@@ -1,7 +1,37 @@
 # 🗺️ ROADMAP INTÉGRALE — Solana DEX Arbitrage (Frankfurt RT + AllenHark)
 
-> **Dernière mise à jour** : 2026-04-21 21:54 UTC+02:00 — **P4.2 logical validation (4/4 couches Kamino) — SUSPENDU en attente AllenHark AH8 RPC**. Gate G0 SATISFAIT, tracks 1-2-3 lancés en parallèle sans dépendance réseau.
+> **Dernière mise à jour** : 2026-04-21 23:55 UTC+02:00 — **Tracks 2 & 3 LIVRÉS + 492 tests PASS + Gates G3/G4 soft-RT PASS**. P4.2 mainnet-sim toujours suspendu en attente AllenHark AH8 RPC. Frankfurt arrêté proprement (reprise 22 avril ~12:00).
 > **Source de vérité unique** : ce fichier. Autres `.md` datés → `docs/archive/2026-04-20/` (voir `docs/archive/README.md`).
+> **Index docs vivantes** : voir `docs/INDEX.md`.
+
+---
+
+## Next 24 h — Reprise 22 avril 2026 ~12:00 UTC+02:00
+
+**Premières actions au démarrage** (dans l'ordre) :
+
+1. `aws ec2 start-instances --instance-ids i-0ecf43c3ededd255e --region eu-central-1` puis SSH `ubuntu@18.199.22.32`.
+2. `sudo rt-smoke.sh` ou équivalent : confirmer `uname -r = 6.8.1-1047-realtime`, `isolcpus=1`, 4 × 1 GB hugepages.
+3. Vérifier l'état de la demande **AllenHark AH8 RPC** (Discord + email) :
+   - **Si répondu** → paiement ~$49, recevoir `http://[IP]:[PORT]` dédié, puis attaquer le plan J0 ci-dessous.
+   - **Si pas encore répondu** → attaquer directement J0 (sans dépendance réseau).
+
+### Plan de câblage (J0 → J2) — non bloqué par AH8
+
+| Step | Travail | Crate/fichier | Tests à passer | Durée |
+|---|---|---|---|---|
+| **J0** | Wire `SlipstreamClient::submit()` dans `main.rs` (remplace `send_transaction` direct). Cascade QUIC → HTTPS → Jito. | `@c:/Workspace/solana-arb/src/main.rs:496-517` → `@c:/Workspace/solana-arb/crates/arb-network/src/slipstream.rs` | +3 nouveaux tests d'intégration | 2 h |
+| **J1** | Wire `AltManager` dans `build_production_instructions` quand `estimate_tx_size_no_alt(...) > 1232`. Gate `should_use_alt()`. | `@c:/Workspace/solana-arb/crates/arb-executor/src/solana_tx.rs` + `alt_manager.rs` | +2 tests TX > 1232 B | 3 h |
+| **J2** | Wire `FlashloanRouter` dans `tx_builder` — remplace l'appel direct à `kamino_flash`. Register 2 providers au boot, `update_stats()` à chaque confirmation. | `@c:/Workspace/solana-arb/crates/arb-executor/src/tx_builder.rs` + `flashloan.rs` | +3 tests router en pipeline | 2 h |
+
+### Plan P4.2 mainnet-sim — dès que AH8 fourni
+
+1. Ajouter env var `KAMINO_MAINNET_RPC=http://[AH8-IP]:[PORT]` à `p42_flash_test.rs` (le harness relit déjà l'URL via arg).
+2. Refaire 10 loops sur mainnet-sim, chaque loop appelle `simulateTransaction` avec `commitment=processed`.
+3. Cible : **10/10 SUCCESS, 0 revert** (vs 4/4 layers logiques déjà validées sur localnet fork).
+4. Si OK → Gate G4 franchi pour le volet flash-loan.
+
+Références croisées : `docs/allenhark_ah8_request.md` (template Discord), `docs/WIRING_AUDIT.md` (pourquoi les modules sont dormants), `docs/p42_flash_loan_validation.md` (4 couches déjà validées).
 
 ---
 
@@ -27,13 +57,13 @@
 | P2.8 ShredStream live + décodeur | 6 | 6 | 0 | **100 %** |
 | P2.9 Audit Jito + AH tip wallets | 3 | 3 | 0 | **100 %** |
 | **P0 Unblock immédiat** | 6 | **6** | 0 | **100 %** ✅ |
-| P3 Robustesse exécution | 8 | **3** | 5 | **38 %** |
-| P4 Testnet & validation | 6 | 0 | 6 | 0 % |
+| P3 Robustesse exécution | 8 | **7** | 1 | **88 %** (code) — 3/8 wired in `main.rs`, 4/8 dormant (voir `docs/WIRING_AUDIT.md`) |
+| P4 Testnet & validation | 6 | **2** | 4 | 33 % (P4.2 layer-4 OK localnet, P4.6 cyclictest PASS) |
 | P5 Production live (6 sprints) | 18 | 0 | 18 | 0 % |
 | P6 Régime permanent | continu | n/a | n/a | — |
-| **TOTAL bloquants G5** | **82** | **50** | **32** | **61 %** |
+| **TOTAL bloquants G5** | **82** | **55** | **27** | **67 %** |
 
-**Métriques actuelles** : **445 tests PASS** (+10 vs hier) · binaire 7.2 MB · RTT Relay AH 1.078 ms ± 22 µs · cyclictest idle p99 = 3 µs · **ShredStream 13 k pps / 131 Mbps / 0 drops** · **gRPC 312 upd/s soutenu sur 10 min / 0 reconnect**.
+**Métriques actuelles** (2026-04-21 23:55) : **492 tests PASS** (+47 vs 21:54) · `cargo check --workspace` EXIT 0 · binaire 7.2 MB · RTT Relay AH 1.078 ms ± 22 µs · **cyclictest 60 s CPU1 RT : p50 4 µs / p99 6 µs / p99.9 8 µs / p99.99 ~20 µs** · **MILP N=500 p50 8.5 ms / p99 11.6 ms** (tropical fallback p50 2 µs @ N=1000) · **ShredStream 13 k pps / 131 Mbps / 0 drops** · **gRPC 312 upd/s soutenu sur 10 min / 0 reconnect**.
 
 ### Gate G0 — état détaillé (SATISFAIT 2026-04-21 16:30)
 
@@ -595,16 +625,16 @@ P0.1 ──┬─▶ P0.2 wire format ──┐
 | Dimension | Note | Commentaire |
 |---|---|---|
 | Fondations RT | 9/10 | PREEMPT_RT + isolcpus + hugepages + busy_poll |
-| Code testé | 8/10 | 435 tests PASS |
+| Code testé | 9/10 | **492 tests PASS** (cargo test --workspace --lib --tests), 0 failed |
 | Latence théorique | 9/10 | Relay 1.078 ms ± 22 µs |
 | Relay opérationnel | 10/10 | Auth validée live |
 | ShredStream opérationnel | 9/10 | 58 pps / 13 Mbps / 0 drop, payload spec pendante |
 | gRPC opérationnel | 9/10 | Whitelist confirmé 2026-04-21 |
 | Capacité CPU | 4/10 | 2 vCPU — migrer P5.7 |
-| Flashloan | 3/10 | Pas de module (P3.8) |
+| Flashloan | 7/10 | P3.8 livré : Kamino 9 bps + Solend 30 bps + router ; dormant en attente wire-up J2 |
 | Observabilité | 5/10 | `arb-metrics` mais pas Grafana |
-| MILP borné | 4/10 | Pas de time_limit (P3.7) |
-| **GLOBAL** | **7.2/10** | **Prêt pour pilote 1-10 SOL dès G4** |
+| MILP borné | 9/10 | P3.7 + P3.7-bis wired en prod ; bench Frankfurt p99 = 11.6 ms @ N=500 |
+| **GLOBAL** | **7.6/10** | **Prêt pour pilote 1-10 SOL dès G4** (+0.4 vs 2026-04-21 15:05) |
 
 ---
 
@@ -621,6 +651,19 @@ P0.1 ──┬─▶ P0.2 wire format ──┐
 ---
 
 ## 12. Changelog
+
+### 2026-04-21 23:55 — Tracks 2 & 3 livrés + 492 tests + Gate G3/G4 PASS + Frankfurt stopped
+- **Track 2 code** : P3.7-bis (wire `solve_mip_with_timeout`) + P3.5-bis (leg Jito Slipstream) + P3.3 (ALT Manager stub+real) + P3.8 (Flashloan trait + Kamino/Solend providers) + P3.8b (FlashloanRouter scoring)
+- **C1 buffer mpsc** 8 192 → 32 768 dans les 3 configs (élimine `WARN Channel full` à l'arrêt)
+- **Track 3 bench** : P3.7b MILP bench (`examples/p37b_bench.rs`) + P4.6 cyclictest 60 s CPU1 isolé → p50 4 µs, p99 6 µs, p99.9 8 µs, 6 outliers 0,01 % (Nitro floor)
+- **Gate G3 (latency)** PASS : MILP N=500 p99 = 11,6 ms dans le budget slot 400 ms (2,9 %) ; +100 µs overhead du wrapper timeout ; fallback tropical 100 % correct @ 2 ms deadline
+- **Gate G4 (kernel RT)** PASS soft-RT : p99.9 8 µs = 1 400× sous la fenêtre de bid Jito 11 ms
+- **Tests collatéraux fixés** : 2 `tip_oracle` (11→12 AH wallets), 4 AH12 conformity, 1 audit F1 scope `/src/`
+- **Git init local** : `.gitignore` complet (`target/`, clés privées, backups, logs) + 2 commits (`0d96100` Track 2, `5069608` Track 3). Pas de remote pour l'instant.
+- **Docs ajoutées** : `docs/WIRING_AUDIT.md`, `docs/p37b_bench_results.md`, `docs/p46_cyclictest_results.md`, `docs/INDEX.md`, `README.md` racine
+- **Audit no-dégradation** : 0 `todo!`/`unimplemented!`/`HACK`/`DEGRAD`/`RELAX` en production, modules Track 2 dormants documentés
+- **Frankfurt** : backup racine profond à 23:55 + `aws ec2 stop-instances` → `stopped`
+- Reprise 22 avril ~12:00 : voir section `# Next 24 h` en tête
 
 ### 2026-04-21 21:54 — P4.2 logical validation + suspension AH8 + lancement tracks 1-2-3
 - Harness `p42_flash_test.rs` livré (590 l, 10 loops, parsing logs)

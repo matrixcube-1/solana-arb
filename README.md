@@ -1,0 +1,115 @@
+# solana-arb — MEV cycle arbitrage on Solana
+
+**Frankfurt-Ubuntu-RT-hosted Solana arbitrage bot.** Ingests pool updates
+via Yellowstone gRPC + ShredStream, detects negative-cycle arbitrage
+opportunities on a tropical-semiring graph, sizes them through a MILP
+portfolio solver, executes them via Kamino flash loans, and submits via
+the AllenHark Relay QUIC / HTTPS / Jito cascade.
+
+## Status snapshot
+
+| Area | State | Reference |
+|---|---|---|
+| Workspace build | ✅ `cargo check --workspace` EXIT 0 | `STATUS.md` |
+| Tests | ✅ **492 PASS / 0 FAIL** (lib 338 + integ 154) | `STATUS.md` |
+| P4.2 Kamino flash-loan localnet | ✅ 4 / 4 Kamino validation layers passed | `docs/p42_flash_loan_validation.md` |
+| P4.2 Kamino flash-loan mainnet sim | ⏳ **BLOCKED on AllenHark AH8 RPC** | `docs/allenhark_ah8_request.md` |
+| Gate G3 (latency) | ✅ MILP p99 = 11.6 ms on N = 500 candidates | `docs/p37b_bench_results.md` |
+| Gate G4 (kernel RT) | ✅ p99.9 = 8 µs / 6 outliers per minute on Nitro | `docs/p46_cyclictest_results.md` |
+| Wiring state | 🟡 Dormant modules documented | `docs/WIRING_AUDIT.md` |
+
+## Workspace layout
+
+```
+solana-arb/
+├── src/main.rs                Pipeline orchestrator (ticks, consume, solve, submit)
+├── crates/
+│   ├── arb-config             Per-region TOML config + AllenHark constants
+│   ├── arb-math               CLMM / CPMM closed-form formulas
+│   ├── arb-graph              Pool→node graph, snapshot service, dedup, pipeline
+│   ├── arb-tropical           Tropical W²..W⁸ cycle detection
+│   ├── arb-solver             MILP (good_lp / HiGHS) + `tropical_top1_fallback`
+│   ├── arb-gate               Pre-trade risk + cycle dedup + balance tracking
+│   ├── arb-executor           TX builder, Kamino flash, DEX Router CPI, ALT mgr, flashloan router
+│   ├── arb-network            gRPC / ShredStream / QUIC / HTTPS / Slipstream / Jito
+│   ├── arb-metrics            Prometheus text exposition
+│   ├── arb-dex-parsers        Raydium V4/CLMM, Whirlpool, Meteora DLMM, PumpSwap, SPL
+│   └── arb-rt                 Real-time helpers (CPU pin, mlockall, prio)
+├── docs/                      Living documentation (see docs/INDEX.md)
+├── config.toml                Default config
+├── config_frankfurt.toml      AWS Frankfurt (RT kernel) config
+├── config_frankfurt_rt.toml   Frankfurt with RT tuning overlay
+├── config_tokyo.toml          AWS Tokyo (secondary) config
+├── Frankfurt_Ubuntu_RT/       Deploy scripts, backups, keys
+├── STATUS.md                  Chronological work log (newest first)
+└── ROADMAP.md                 Gates, SLOs, risks, critical path
+```
+
+## Quick reference
+
+### Run the workspace tests
+```bash
+cargo test --workspace --lib          # 338 unit tests
+cargo test --workspace --tests        # 154 integration tests
+```
+
+### MILP vs tropical bench
+```bash
+cargo run --release -p arb-solver --example p37b_bench
+# Expected on Frankfurt: MILP N=500 p50 ≈ 8.5 ms, fallback N=1000 p50 ≈ 2 µs
+```
+
+### Kernel jitter
+```bash
+ssh ubuntu@18.199.22.32
+sudo cyclictest -a 1 -t 1 -p 95 -i 1000 -D 60 -m -q -h 400 --mainaffinity=0
+# Expected: avg 5 µs, p99.9 ≤ 10 µs, < 10 overflows per minute
+```
+
+### Build for production
+```bash
+cargo build --release --workspace
+# Binary: target/release/solana-arb (< 40 MB after LTO=fat)
+```
+
+## Deployment targets
+
+| Site | Purpose | Endpoint | Kernel |
+|---|---|---|---|
+| **Frankfurt** (AWS `i-0ecf43c3ededd255e`) | Primary EU colo for AllenHark Relay | `18.199.22.32` | `6.8.1-1047-realtime` |
+| Tokyo (secondary) | APAC pool coverage | _planned_ | tbd |
+
+## Blockers for mainnet paper-trade
+
+1. **AllenHark AH8 RPC endpoint** — blocking P4.2 mainnet simulation.
+   Discord request template ready at `docs/allenhark_ah8_request.md`.
+   Whitelist `18.199.22.32`, cost ≈ $49, IP-whitelisted (no API key).
+2. **Slipstream wiring in `main.rs`** — modules ready (`@c:/Workspace/solana-arb/crates/arb-network/src/slipstream.rs`) but main still uses `send_transaction` direct. Planned J0 tomorrow.
+
+See `ROADMAP.md §Next 24 h` for detailed next steps.
+
+## Core design invariants
+
+1. **No degradation** — every new feature ships with a doc comment
+   "No-degradation guarantee" explaining how the legacy path stays intact.
+2. **No random keys** — `Keypair::new()` banned in production (`arb-executor/src/keypair.rs` enforces load-from-file or env). Enforced by
+   `tests/pre_deploy_audit.rs::audit_f1`.
+3. **Deterministic fallback** — every optimisation has a timeout + a
+   deterministic fallback (`solve_mip_with_timeout` → `tropical_top1_fallback`).
+4. **Additive new crates** — `alt_manager`, `flashloan`, `slipstream` are
+   all pure additions; removing them restores the previous behaviour.
+
+## Git
+
+Local-only repository (no remote yet). Two commits as of 2026-04-21:
+
+```
+5069608 (HEAD -> main) [Track 3] P3.7b bench + P4.6 cyclictest + STATUS/docs
+0d96100               [Track 2] P3.3/3.5-bis/3.7-bis/3.8/3.8b + C1 buffer mpsc + 492 tests
+```
+
+Add a remote when ready:
+```powershell
+git remote add origin <url>
+git push -u origin main
+```

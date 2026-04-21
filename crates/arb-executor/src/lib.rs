@@ -40,6 +40,7 @@ pub use alt_manager::{
     EXTEND_BATCH_LIMIT, MAX_TX_SIZE,
 };
 pub use flashloan::{
-    FlashloanError, FlashloanProvider, KaminoProvider, SolendProvider,
+    FlashloanError, FlashloanProvider, FlashloanRouter, KaminoProvider,
+    ProviderStats, ScoreWeights, SolendProvider,
     SOLEND_FLASH_BORROW_TAG, SOLEND_FLASH_REPAY_TAG,
 };
