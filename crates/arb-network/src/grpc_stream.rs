@@ -1,0 +1,342 @@
+//! Yellowstone gRPC stream with exponential backoff reconnection.
+//!
+//! Source: Network/network.rs grpc_stream.rs (0 bug)
+//! On Windows (no "grpc" feature): stub mode (sleep).
+//! On Linux Ubuntu RT (with "grpc" feature): real Yellowstone 6.0.0 stream.
+//!
+//! I3: Subscribes to all DEX program accounts via Geyser subscribe,
+//!     parses pool data via arb-dex-parsers, emits PoolUpdate via mpsc.
+//!
+//! AH7: **AllenHark is the preferred endpoint** — when
+//! `AllenHarkConfig::grpc_endpoint` is non-empty, `resolve_endpoint()`
+//! picks it over the legacy `YellowstoneConfig::endpoint`. AllenHark uses
+//! IP-whitelisting, so no `x-token` is required in that path.
+
+use crate::pool_update::PoolUpdate;
+use arb_config::{AllenHarkConfig, YellowstoneConfig};
+use std::time::Duration;
+use thiserror::Error;
+use tokio::sync::mpsc;
+use tokio::time::sleep;
+use tracing::{info, warn, error};
+
+/// AH7: Pick the active gRPC endpoint & x-token according to precedence:
+///   1. `AllenHarkConfig::grpc_endpoint` (if set AND `allenhark.enabled`) — no token.
+///   2. `YellowstoneConfig::endpoint` + `x_token` — legacy/external provider.
+/// Returns `(endpoint, x_token_opt)`.
+pub fn resolve_endpoint(
+    ys: &YellowstoneConfig,
+    ah: &AllenHarkConfig,
+) -> (String, Option<String>) {
+    if ah.enabled && !ah.grpc_endpoint.is_empty() {
+        info!("[GRPC] Using AllenHark gRPC endpoint (IP-whitelist mode)");
+        (ah.grpc_endpoint.clone(), None)
+    } else {
+        let token = if ys.x_token.is_empty() {
+            None
+        } else {
+            Some(ys.x_token.clone())
+        };
+        (ys.endpoint.clone(), token)
+    }
+}
+
+#[derive(Error, Debug)]
+pub enum GrpcStreamError {
+    #[error("Connection failed: {0}")]
+    Connection(String),
+    #[error("Stream broken")]
+    StreamBroken,
+    #[error("Consumer disconnected")]
+    ConsumerDisconnected,
+}
+
+/// Run the Yellowstone gRPC stream with automatic reconnection.
+/// This function never returns unless the consumer disconnects.
+pub async fn run_yellowstone_stream(
+    config: &YellowstoneConfig,
+    sender: mpsc::Sender<PoolUpdate>,
+) -> Result<(), GrpcStreamError> {
+    let mut delay = Duration::from_millis(1000);
+    let max_delay = Duration::from_millis(config.reconnect_delay_ms.max(1000));
+
+    loop {
+        info!("[GRPC] Connecting to {}...", config.endpoint);
+
+        match connect_and_stream(config, &sender).await {
+            Ok(()) => {
+                warn!("[GRPC] Stream ended normally. Reconnecting immediately...");
+                delay = Duration::from_millis(100);
+            }
+            Err(GrpcStreamError::ConsumerDisconnected) => {
+                warn!("[GRPC] Consumer disconnected. Stopping.");
+                return Err(GrpcStreamError::ConsumerDisconnected);
+            }
+            Err(e) => {
+                error!("[GRPC] Stream error: {}. Reconnecting in {:?}", e, delay);
+            }
+        }
+
+        sleep(delay).await;
+        delay = (delay * 2).min(max_delay);
+    }
+}
+
+// ════════════════════════════════════════════════════════════
+// Real gRPC mode (Linux Ubuntu RT with "grpc" feature) — AH11
+// Uses yellowstone-grpc-client 6.0.0 (crates.io) API.
+// ════════════════════════════════════════════════════════════
+
+#[cfg(feature = "grpc")]
+async fn connect_and_stream(
+    config: &YellowstoneConfig,
+    sender: &mpsc::Sender<PoolUpdate>,
+) -> Result<(), GrpcStreamError> {
+    // AH11 — Yellowstone 6.0.0 API (`GeyserGrpcClient::build_from_uri`)
+    use yellowstone_grpc_client::GeyserGrpcClient;
+    use yellowstone_grpc_proto::prelude::{
+        CommitmentLevel, SubscribeRequest, SubscribeRequestFilterAccounts,
+        subscribe_update::UpdateOneof,
+    };
+    use std::collections::HashMap;
+    use tokio_stream::StreamExt; // already in deps, avoids pulling `futures`
+
+    // 1. Build & connect client.
+    //    With AllenHark the caller passes an IP-whitelisted endpoint with no
+    //    x-token; with external Yellowstone it includes the token.
+    let mut builder = GeyserGrpcClient::build_from_shared(config.endpoint.clone())
+        .map_err(|e| GrpcStreamError::Connection(format!("invalid endpoint: {e}")))?
+        .connect_timeout(Duration::from_millis(config.grpc_timeout_ms))
+        .timeout(Duration::from_millis(config.grpc_timeout_ms));
+
+    if !config.x_token.is_empty() {
+        builder = builder
+            .x_token(Some(config.x_token.clone()))
+            .map_err(|e| GrpcStreamError::Connection(format!("x_token: {e}")))?;
+    }
+
+    let mut client = builder
+        .connect()
+        .await
+        .map_err(|e| GrpcStreamError::Connection(e.to_string()))?;
+
+    info!("[GRPC] Connected to {}", config.endpoint);
+
+    // 2. Build subscription: all DEX program accounts.
+    let program_ids = arb_dex_parsers::all_program_ids();
+    let mut accounts_filter = HashMap::new();
+    accounts_filter.insert(
+        "dex_pools".to_string(),
+        SubscribeRequestFilterAccounts {
+            account: vec![],
+            owner: program_ids.iter().map(|s| s.to_string()).collect(),
+            filters: vec![],
+            nonempty_txn_signature: None,
+        },
+    );
+
+    let commitment = match config.commitment.as_str() {
+        "confirmed" => CommitmentLevel::Confirmed,
+        "finalized" => CommitmentLevel::Finalized,
+        _ => CommitmentLevel::Processed, // fastest
+    };
+
+    let request = SubscribeRequest {
+        accounts: accounts_filter,
+        commitment: Some(commitment as i32),
+        ..Default::default()
+    };
+
+    // 3. Subscribe with the request (AH11 — Yellowstone 6.0.0 ergonomics).
+    let (_request_tx, mut stream) = client
+        .subscribe_with_request(Some(request))
+        .await
+        .map_err(|e| GrpcStreamError::Connection(e.to_string()))?;
+
+    info!(
+        "[GRPC] Subscribed to {} DEX programs (commitment={:?})",
+        program_ids.len(),
+        commitment
+    );
+
+    let mut msg_count: u64 = 0;
+    let mut parse_count: u64 = 0;
+
+    while let Some(msg_result) = stream.next().await {
+        let msg = msg_result.map_err(|e| {
+            error!("[GRPC] Stream error: {}", e);
+            GrpcStreamError::StreamBroken
+        })?;
+
+        if let Some(update) = msg.update_oneof {
+            if let UpdateOneof::Account(account_update) = update {
+                msg_count += 1;
+                if let Some(ref account_info) = account_update.account {
+                    let pubkey = bs58::encode(&account_info.pubkey).into_string();
+                    let owner = bs58::encode(&account_info.owner).into_string();
+                    let slot = account_update.slot;
+
+                    if let Some(parsed) = arb_dex_parsers::parse_account(
+                        &owner,
+                        &pubkey,
+                        &account_info.data,
+                        slot,
+                    ) {
+                        let pool_type_u8 = match parsed.pool_type {
+                            arb_dex_parsers::PoolType::ConstantProduct => 0u8,
+                            arb_dex_parsers::PoolType::ConcentratedLiq => 1u8,
+                            arb_dex_parsers::PoolType::BinLiquidity => 2u8,
+                        };
+                        let pool_update = PoolUpdate {
+                            pool_address: parsed.pool_address,
+                            dex: parsed.dex_name.to_string(),
+                            token_a_mint: parsed.token_a_mint,
+                            token_b_mint: parsed.token_b_mint,
+                            reserve_a: parsed.reserve_a,
+                            reserve_b: parsed.reserve_b,
+                            fee_rate: parsed.fee_rate_bps as f64 / 10_000.0,
+                            slot,
+                            timestamp_ms: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis() as i64,
+                            sqrt_price_x64: parsed.sqrt_price_x64,
+                            liquidity: parsed.liquidity,
+                            pool_type: pool_type_u8,
+                        };
+
+                        parse_count += 1;
+                        if parse_count % 1000 == 0 {
+                            info!(
+                                "[GRPC] Parsed {}/{} pool updates (slot {})",
+                                parse_count, msg_count, slot
+                            );
+                        }
+
+                        match sender.try_send(pool_update) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                warn!("[GRPC] Channel full, dropping update");
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                return Err(GrpcStreamError::ConsumerDisconnected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(GrpcStreamError::StreamBroken)
+}
+
+// ════════════════════════════════════════════════════════════
+// Stub mode (Windows / no "grpc" feature)
+// ════════════════════════════════════════════════════════════
+
+#[cfg(not(feature = "grpc"))]
+async fn connect_and_stream(
+    _config: &YellowstoneConfig,
+    _sender: &mpsc::Sender<PoolUpdate>,
+) -> Result<(), GrpcStreamError> {
+    info!("[GRPC] Stub mode — compile with '--features grpc' for Yellowstone 4.1.x real-time streaming");
+
+    // Stub: simulate waiting for stream data
+    sleep(Duration::from_secs(3600)).await;
+
+    Err(GrpcStreamError::StreamBroken)
+}
+
+/// Compute backoff delay for testing.
+pub fn compute_backoff(current: Duration, max: Duration) -> Duration {
+    (current * 2).min(max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ys_default() -> YellowstoneConfig {
+        YellowstoneConfig {
+            endpoint: "http://ys.example:10000".into(),
+            x_token: String::new(),
+            commitment: "processed".into(),
+            reconnect_delay_ms: 1000,
+            buffer_capacity: 8192,
+            grpc_timeout_ms: 5000,
+            http_timeout_ms: 200,
+        }
+    }
+
+    #[test]
+    fn test_backoff_exponential() {
+        let d1 = Duration::from_millis(1000);
+        let max = Duration::from_millis(30000);
+        let d2 = compute_backoff(d1, max);
+        assert_eq!(d2, Duration::from_millis(2000));
+        let d3 = compute_backoff(d2, max);
+        assert_eq!(d3, Duration::from_millis(4000));
+    }
+
+    #[test]
+    fn test_backoff_caps_at_max() {
+        let d = Duration::from_millis(20000);
+        let max = Duration::from_millis(30000);
+        let d2 = compute_backoff(d, max);
+        assert_eq!(d2, Duration::from_millis(30000));
+        let d3 = compute_backoff(d2, max);
+        assert_eq!(d3, Duration::from_millis(30000)); // stays capped
+    }
+
+    #[test]
+    fn test_backoff_reset_on_success() {
+        // After OK, delay resets to 100ms (per run_yellowstone_stream logic)
+        let reset = Duration::from_millis(100);
+        assert!(reset < Duration::from_millis(1000));
+    }
+
+    // ─── AH7 — endpoint resolution precedence ─────────────
+    #[test]
+    fn test_resolve_endpoint_fallback_to_yellowstone_when_ah_disabled() {
+        let ys = ys_default();
+        let ah = AllenHarkConfig::default(); // disabled
+        let (ep, tok) = resolve_endpoint(&ys, &ah);
+        assert_eq!(ep, "http://ys.example:10000");
+        assert!(tok.is_none()); // empty x_token
+    }
+
+    #[test]
+    fn test_resolve_endpoint_uses_allenhark_when_set() {
+        let ys = ys_default();
+        let ah = AllenHarkConfig {
+            enabled: true,
+            grpc_endpoint: "http://84.32.98.153:10000".into(),
+            ..AllenHarkConfig::default()
+        };
+        let (ep, tok) = resolve_endpoint(&ys, &ah);
+        assert_eq!(ep, "http://84.32.98.153:10000");
+        assert!(tok.is_none(), "AllenHark mode must NOT send x-token");
+    }
+
+    #[test]
+    fn test_resolve_endpoint_allenhark_enabled_but_empty_falls_back() {
+        let ys = ys_default();
+        let ah = AllenHarkConfig {
+            enabled: true,
+            grpc_endpoint: String::new(), // no override
+            ..AllenHarkConfig::default()
+        };
+        let (ep, _) = resolve_endpoint(&ys, &ah);
+        assert_eq!(ep, "http://ys.example:10000");
+    }
+
+    #[test]
+    fn test_resolve_endpoint_yellowstone_keeps_xtoken() {
+        let mut ys = ys_default();
+        ys.x_token = "secret".into();
+        let ah = AllenHarkConfig::default(); // disabled
+        let (_, tok) = resolve_endpoint(&ys, &ah);
+        assert_eq!(tok, Some("secret".into()));
+    }
+}

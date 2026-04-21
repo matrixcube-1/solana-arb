@@ -1,0 +1,252 @@
+//! PreTradeChecker — 9 checks from quantum_risk, adapted for Solana DEX.
+//!
+//! Checks: fat_finger_qty, fat_finger_notional, exposure_instrument,
+//!   exposure_portfolio, insufficient_margin, price_drift,
+//!   stale_book, thin_wall, excessive_slippage
+
+use arb_math::compute_vwap;
+
+#[derive(Debug, Clone)]
+pub struct CheckResult {
+    pub passed: bool,
+    pub reject_code: &'static str,
+    pub estimated_slippage_bps: f64,
+    pub vwap_price: f64,
+}
+
+impl CheckResult {
+    fn pass(slip: f64, vwap: f64) -> Self {
+        Self { passed: true, reject_code: "PASSED", estimated_slippage_bps: slip, vwap_price: vwap }
+    }
+    fn reject(code: &'static str) -> Self {
+        Self { passed: false, reject_code: code, estimated_slippage_bps: 0.0, vwap_price: 0.0 }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PreTradeChecker {
+    pub max_order_sol: f64,
+    pub max_notional_usd: f64,
+    pub max_position_sol: f64,
+    pub max_portfolio_usd: f64,
+    pub max_price_drift_bps: f64,
+    pub min_wall_usd: f64,
+    pub max_book_age_ms: i64,
+    pub max_slippage_bps: f64,
+    pub min_levels: usize,
+    pub impact_k: f64,
+}
+
+impl Default for PreTradeChecker {
+    fn default() -> Self {
+        Self {
+            max_order_sol: 100.0,
+            max_notional_usd: 50_000.0,
+            max_position_sol: 50.0,
+            max_portfolio_usd: 100_000.0,
+            max_price_drift_bps: 50.0,
+            min_wall_usd: 5_000.0,
+            max_book_age_ms: 2000,
+            max_slippage_bps: 80.0,
+            min_levels: 1,
+            impact_k: 0.01,
+        }
+    }
+}
+
+impl PreTradeChecker {
+    /// Run all 10 checks (9 original + AMM slippage).
+    pub fn check(
+        &self,
+        quantity_sol: f64,
+        notional_usd: f64,
+        current_position_sol: f64,
+        portfolio_usd: f64,
+        best_price: f64,
+        exec_price: f64,
+        book_levels: Option<&[(f64, f64)]>,
+        book_age_ms: i64,
+    ) -> CheckResult {
+        // Check 1: Fat finger qty
+        if quantity_sol > self.max_order_sol {
+            return CheckResult::reject("FAT_FINGER_QTY");
+        }
+        // Check 2: Fat finger notional
+        if notional_usd > self.max_notional_usd {
+            return CheckResult::reject("FAT_FINGER_NOTIONAL");
+        }
+        // Check 3: Exposure instrument
+        if current_position_sol.abs() + quantity_sol > self.max_position_sol {
+            return CheckResult::reject("EXPOSURE_INSTRUMENT");
+        }
+        // Check 4: Portfolio exposure
+        if portfolio_usd + notional_usd > self.max_portfolio_usd {
+            return CheckResult::reject("EXPOSURE_PORTFOLIO");
+        }
+        // Check 5: Insufficient margin (W5 FIX: was missing)
+        if notional_usd > 0.0 && portfolio_usd > 0.0 {
+            let margin_ratio = notional_usd / portfolio_usd;
+            if margin_ratio > 0.5 {
+                return CheckResult::reject("INSUFFICIENT_MARGIN");
+            }
+        }
+        // Check 6: Price drift
+        if best_price > 0.0 && exec_price > 0.0 {
+            let drift = ((exec_price - best_price).abs() / best_price) * 10_000.0;
+            if drift > self.max_price_drift_bps {
+                return CheckResult::reject("PRICE_DRIFT");
+            }
+        }
+        // Check 7-9: Book-based checks
+        let levels = match book_levels {
+            Some(l) if l.len() >= self.min_levels => l,
+            Some(_) => return CheckResult::reject("INSUFFICIENT_BOOK_LEVELS"),
+            None => return CheckResult::reject("MISSING_BOOK_LEVELS"),
+        };
+
+        // AMM mode: if min_levels=0 and empty book, use AMM slippage estimate
+        let mut est_slip = 0.0_f64;
+        let mut vwap_price = exec_price;
+
+        if levels.is_empty() {
+            // M5 FIX: AMM slippage check — use impact_k × sqrt(Q/depth) as proxy
+            // In AMM mode, best_price can serve as a reserve ratio proxy
+            if notional_usd > 0.0 && best_price > 0.0 {
+                let depth_proxy = best_price * 1000.0; // rough depth estimate
+                let amm_slip = self.impact_k * (notional_usd / depth_proxy.max(1.0)).sqrt() * 10_000.0;
+                est_slip = amm_slip;
+                if amm_slip > self.max_slippage_bps {
+                    return CheckResult::reject("AMM_SLIPPAGE_TOO_HIGH");
+                }
+            }
+        } else if !levels.is_empty() {
+            // Check 7: Stale book
+            if book_age_ms > self.max_book_age_ms {
+                return CheckResult::reject("STALE_BOOK");
+            }
+
+            // VWAP computation
+            let (vwap, filled, total_depth, _consumed) = compute_vwap(notional_usd, levels);
+
+            // Check 8: Thin wall
+            if total_depth < self.min_wall_usd {
+                return CheckResult::reject("THIN_WALL");
+            }
+            if filled < notional_usd * 0.95 {
+                return CheckResult::reject("THIN_WALL");
+            }
+
+            // Check 9: Excessive slippage
+            let slip_bps = if best_price > 0.0 && vwap > 0.0 {
+                ((vwap - best_price).abs() / best_price) * 10_000.0
+            } else {
+                0.0
+            };
+
+            let depth = total_depth.max(1.0);
+            let impact = self.impact_k * (notional_usd / depth).sqrt() * 10_000.0;
+            est_slip = (slip_bps + impact).max(slip_bps);
+            vwap_price = vwap;
+
+            if est_slip > self.max_slippage_bps {
+                return CheckResult::reject("EXCESSIVE_SLIPPAGE");
+            }
+        }
+
+        CheckResult::pass(est_slip, vwap_price)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_checker() -> PreTradeChecker {
+        PreTradeChecker::default()
+    }
+
+    fn good_levels() -> Vec<(f64, f64)> {
+        vec![(100.0, 100.0), (101.0, 100.0), (102.0, 100.0)] // 30K depth
+    }
+
+    #[test]
+    fn test_check1_fat_finger_qty() {
+        let c = default_checker();
+        let r = c.check(999.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0);
+        assert!(!r.passed);
+        assert_eq!(r.reject_code, "FAT_FINGER_QTY");
+    }
+
+    #[test]
+    fn test_check2_fat_finger_notional() {
+        let c = default_checker();
+        let r = c.check(1.0, 999_999.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0);
+        assert!(!r.passed);
+        assert_eq!(r.reject_code, "FAT_FINGER_NOTIONAL");
+    }
+
+    #[test]
+    fn test_check3_exposure_instrument() {
+        let c = default_checker();
+        let r = c.check(30.0, 100.0, 30.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0);
+        assert!(!r.passed);
+        assert_eq!(r.reject_code, "EXPOSURE_INSTRUMENT");
+    }
+
+    #[test]
+    fn test_check4_exposure_portfolio() {
+        let c = default_checker();
+        let r = c.check(1.0, 40_000.0, 0.0, 70_000.0, 100.0, 100.0, Some(&good_levels()), 0);
+        assert!(!r.passed);
+        assert_eq!(r.reject_code, "EXPOSURE_PORTFOLIO");
+    }
+
+    #[test]
+    fn test_check6_price_drift() {
+        let c = default_checker();
+        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 101.0, Some(&good_levels()), 0);
+        // 1% drift = 100 bps > 50 bps max
+        assert!(!r.passed);
+        assert_eq!(r.reject_code, "PRICE_DRIFT");
+    }
+
+    #[test]
+    fn test_check7_stale_book() {
+        let c = default_checker();
+        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 5000);
+        assert!(!r.passed);
+        assert_eq!(r.reject_code, "STALE_BOOK");
+    }
+
+    #[test]
+    fn test_check8_thin_wall() {
+        let c = PreTradeChecker { min_wall_usd: 999_999.0, ..Default::default() };
+        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0);
+        assert!(!r.passed);
+        assert_eq!(r.reject_code, "THIN_WALL");
+    }
+
+    #[test]
+    fn test_check9_excessive_slippage() {
+        let c = PreTradeChecker { max_slippage_bps: 0.001, ..Default::default() };
+        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0);
+        assert!(!r.passed);
+        assert_eq!(r.reject_code, "EXCESSIVE_SLIPPAGE");
+    }
+
+    #[test]
+    fn test_missing_book_levels() {
+        let c = default_checker();
+        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, None, 0);
+        assert!(!r.passed);
+        assert_eq!(r.reject_code, "MISSING_BOOK_LEVELS");
+    }
+
+    #[test]
+    fn test_all_checks_pass() {
+        let c = default_checker();
+        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 100);
+        assert!(r.passed, "Should pass with good data, got: {}", r.reject_code);
+        assert!(r.estimated_slippage_bps >= 0.0);
+    }
+}

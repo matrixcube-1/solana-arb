@@ -1,0 +1,46 @@
+[package]
+name = "arb-network"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+# AH11 — grpc feature: Yellowstone 6.0.0 (crates.io). Compatible with
+# AllenHark gRPC (IP-whitelist mode) and with direct Yellowstone endpoints.
+# Build on Linux Ubuntu RT: cargo build --features grpc
+grpc = ["dep:yellowstone-grpc-client", "dep:yellowstone-grpc-proto", "dep:prost"]
+# AH1-AH10 — quic feature: AllenHark Relay QUIC client (Quinn + rustls)
+quic = ["dep:quinn", "dep:rustls", "dep:webpki-roots"]
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(feature, values("grpc", "quic"))'] }
+
+[dependencies]
+arb-config = { path = "../arb-config" }
+arb-dex-parsers = { path = "../arb-dex-parsers" }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+bs58 = { workspace = true }
+rand = { workspace = true }
+# AH16: shred reassembly ring uses parking_lot mutexes (lock-free on fast path).
+parking_lot = { workspace = true }
+# AH14: shredstream uses libc::setsockopt directly for SO_RCVBUF tuning
+# (tokio::net::UdpSocket doesn't expose the raw option).
+libc = "0.2"
+
+# P1.4 / AH1-AH10: AllenHark QUIC dependencies (optional; required on RT target)
+quinn = { version = "0.11", optional = true }
+rustls = { version = "0.23", optional = true }
+webpki-roots = { version = "0.26", optional = true }
+
+# AH11 — Yellowstone Geyser 6.0.0 (crates.io). Compatible with Solana SDK 2.x.
+# NOTE: we keep Git option commented out as a safety fallback.
+prost = { workspace = true, optional = true }
+yellowstone-grpc-client = { version = "6.0.0", optional = true }
+yellowstone-grpc-proto  = { version = "6.0.0", optional = true }

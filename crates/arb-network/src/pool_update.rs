@@ -1,0 +1,64 @@
+//! PoolUpdate — Raw data received from Yellowstone gRPC stream.
+
+#[derive(Debug, Clone)]
+pub struct PoolUpdate {
+    pub pool_address: String,
+    pub dex: String,
+    pub token_a_mint: String,
+    pub token_b_mint: String,
+    pub reserve_a: u64,
+    pub reserve_b: u64,
+    pub fee_rate: f64,
+    pub slot: u64,
+    pub timestamp_ms: i64,
+    pub sqrt_price_x64: Option<u128>, // B1: CLMM only
+    pub liquidity: Option<u128>,      // B1: CLMM only
+    pub pool_type: u8,                // B1: 0=CPMM, 1=CLMM, 2=DLMM
+}
+
+impl PoolUpdate {
+    pub fn is_valid(&self) -> bool {
+        let has_reserves = self.reserve_a > 0 && self.reserve_b > 0;
+        let has_clmm_data = self.liquidity.map_or(false, |l| l > 0);
+        (has_reserves || has_clmm_data) && self.fee_rate >= 0.0 && self.fee_rate < 1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pool_update_valid() {
+        let pu = PoolUpdate {
+            pool_address: "abc".into(),
+            dex: "raydium".into(),
+            token_a_mint: "SOL".into(),
+            token_b_mint: "USDC".into(),
+            reserve_a: 1000,
+            reserve_b: 50000,
+            fee_rate: 0.003,
+            slot: 100,
+            timestamp_ms: 1000,
+            sqrt_price_x64: None, liquidity: None, pool_type: 0,
+        };
+        assert!(pu.is_valid());
+    }
+
+    #[test]
+    fn test_pool_update_zero_reserves_invalid() {
+        let pu = PoolUpdate {
+            pool_address: "abc".into(),
+            dex: "orca".into(),
+            token_a_mint: "A".into(),
+            token_b_mint: "B".into(),
+            reserve_a: 0,
+            reserve_b: 50000,
+            fee_rate: 0.003,
+            slot: 100,
+            timestamp_ms: 1000,
+            sqrt_price_x64: None, liquidity: None, pool_type: 0,
+        };
+        assert!(!pu.is_valid());
+    }
+}

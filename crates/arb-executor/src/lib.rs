@@ -1,0 +1,45 @@
+//! arb-executor — Transaction building, flash loans, route mapping, Jito submission.
+//!
+//! G6: TX builder (V0 atomic: compute_budget → flash_borrow → swaps → flash_repay → tip)
+//! G6b: Route mapper (cycle indices → mint Pubkeys)
+//! G6c: Flash loan builder (Kamino borrow/repay instructions)
+//! G10: Keypair loader (file/env, never Keypair::new())
+//!
+//! Feature "solana" enables real Solana SDK types. Without it, logic is testable with stubs.
+//!
+//! Phase A modules (I1-I4):
+//!   kamino_flash    — I1: Real Kamino flash_borrow/flash_repay instructions
+//!   dex_router_cpi  — I2: Real DEX Router swap CPI (6m2C... Anchor program)
+//!   tx_compiler     — I4: Keypair, blockhash, V0 message compile, sign, base64
+
+pub mod route_mapper;
+pub mod tx_builder;
+pub mod keypair;
+pub mod solana_tx;
+pub mod kamino_flash;
+pub mod dex_router_cpi;
+pub mod tx_compiler;
+pub mod account_resolver;
+pub mod alt_manager;
+pub mod flashloan;
+
+pub use route_mapper::RouteMapper;
+pub use tx_builder::{TxPlan, build_tx_plan};
+pub use keypair::load_keypair_path;
+pub use solana_tx::{
+    ProductionTxPlan, InstructionDesc, build_production_instructions, estimate_compute_units,
+    select_relay, RelayChoice, SandwichProtection, VaultAccounts, WsolWrapPlan, AtaCreatePlan,
+};
+pub use kamino_flash::KaminoFlashAccounts;
+pub use dex_router_cpi::{DexType, SwapLeg, DexRouterSwapAccounts};
+pub use tx_compiler::SignedTxResult;
+pub use account_resolver::{ResolvedAccounts, PoolInfo, resolve_cycle_accounts};
+pub use alt_manager::{
+    AltManager, AltRecord, AltError, should_use_alt, estimate_tx_size_no_alt,
+    estimate_tx_size_with_alt, ADDRESS_LOOKUP_TABLE_PROGRAM_ID, ALT_MAX_ADDRESSES,
+    EXTEND_BATCH_LIMIT, MAX_TX_SIZE,
+};
+pub use flashloan::{
+    FlashloanError, FlashloanProvider, KaminoProvider, SolendProvider,
+    SOLEND_FLASH_BORROW_TAG, SOLEND_FLASH_REPAY_TAG,
+};

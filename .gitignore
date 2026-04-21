@@ -1,0 +1,61 @@
+# ── Rust build artifacts ──────────────────────────────────────
+target/
+target-check/
+**/*.rs.bk
+**/target/
+Cargo.lock.bak
+
+# ── Python cache ──────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# ── Logs ──────────────────────────────────────────────────────
+*.log
+frankfurt_build.log
+install.log
+
+# ── Secrets: SSH keys, wallet keypairs, .env ──────────────────
+# NEVER commit these. The Frankfurt SSH key stays local/1Password.
+Frankfurt_Ubuntu_RT/keys/*.pem
+Frankfurt_Ubuntu_RT/keys/*.key
+*.pem
+*.key
+!**/rustls-*-test*.pem    # whitelist test fixtures if any
+id.json
+keypair.json
+wallet.json
+*.keypair.json
+.env
+.env.*
+
+# ── Large backups & binary artifacts ──────────────────────────
+# These are handled by the backup workflow, not git.
+Frankfurt_Ubuntu_RT/backup/
+**/*.tar.gz
+**/*.tar.zst
+**/*.zip
+!scripts/*.zip   # allow small helper zips if ever committed
+
+# ── Reference vendor dumps (kept out: regenerable, noisy) ─────
+*_docs_raw.json
+
+# ── IDE / editor ──────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ── OS scratch ────────────────────────────────────────────────
+desktop.ini
+
+# ── Empty legacy folder ───────────────────────────────────────
+2026-03-19_11-04/
+
+# ── Staged bench output ───────────────────────────────────────
+criterion/
+flamegraph.svg
+perf.data*

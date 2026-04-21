@@ -1,0 +1,10 @@
+
+
+
+StreamingFast est bénéfique pour l'arbitrage car il élimine le délai de latence entre l'événement sur la blockchain et votre prise de décision grâce à ses technologies Firehose et Substreams. 
+Voici comment cela optimise spécifiquement vos stratégies d'arbitrage :
+Vitesse d'exécution ultra-rapide : Contrairement aux nœuds RPC classiques qui nécessitent des requêtes (polling), Firehose pousse les données vers vous en temps réel. Vous voyez les écarts de prix avant les autres traders.
+Filtrage personnalisé avec Substreams : Vous pouvez créer des modules Substreams pour n'extraire que les mouvements de liquidité ou les swaps spécifiques sur des DEX (comme Uniswap ou PancakeSwap). Cela réduit le bruit et permet à votre bot de se concentrer uniquement sur les opportunités rentables.
+Historique massif pour le Backtesting : StreamingFast permet de traiter des réseaux entiers en quelques minutes. C'est idéal pour tester vos algorithmes d'arbitrage sur des données historiques avant de les lancer en conditions réelles.
+Données Multi-chaînes : Avec le support de chaînes comme Ethereum, Arbitrum et Polygon, vous pouvez facilement surveiller les opportunités d'arbitrage cross-chain, où les différences de prix sont souvent plus marquées.
+Fiabilité des données : Le modèle de fichiers plats utilisé garantit que vous ne manquez aucun bloc, ce qui est critique pour éviter les erreurs de calcul de profit (slippage) lors d'une transaction d'arbitrage. 

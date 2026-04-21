@@ -1,0 +1,105 @@
+//! Keypair loader — Secure key loading from file or environment.
+//!
+//! G10: NEVER use Keypair::new() in production. Always load from:
+//!   1. File path (e.g., ~/.config/solana/id.json)
+//!   2. Environment variable SOLANA_KEYPAIR (base58)
+//!
+//! The actual Solana Keypair type requires the "solana" feature.
+//! Without it, we validate the path/env and return the raw path.
+
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+pub enum KeypairError {
+    #[error("Keypair file not found: {0}")]
+    FileNotFound(String),
+    #[error("SOLANA_KEYPAIR env not set and no file path provided")]
+    NoKeySource,
+    #[error("File read error: {0}")]
+    ReadError(String),
+}
+
+/// Resolve the keypair path: expand ~ and check existence.
+/// Returns the resolved absolute path.
+pub fn load_keypair_path(config_path: &str) -> Result<String, KeypairError> {
+    // Try env first
+    if let Ok(env_key) = std::env::var("SOLANA_KEYPAIR") {
+        if !env_key.is_empty() {
+            return Ok(format!("env:SOLANA_KEYPAIR({}...)", &env_key[..env_key.len().min(8)]));
+        }
+    }
+
+    // Expand ~ in path
+    let expanded = if config_path.starts_with('~') {
+        if let Some(home) = home_dir() {
+            config_path.replacen('~', &home, 1)
+        } else {
+            config_path.to_string()
+        }
+    } else {
+        config_path.to_string()
+    };
+
+    // Check file exists
+    if !std::path::Path::new(&expanded).exists() {
+        return Err(KeypairError::FileNotFound(expanded));
+    }
+
+    Ok(expanded)
+}
+
+fn home_dir() -> Option<String> {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_keypair_file_not_found() {
+        std::env::remove_var("SOLANA_KEYPAIR");
+        let err = load_keypair_path("/nonexistent/path/id.json").unwrap_err();
+        assert!(matches!(err, KeypairError::FileNotFound(_)));
+    }
+
+    #[test]
+    fn test_keypair_env_override() {
+        // Temporarily set env (won't affect other tests since test runs are isolated)
+        std::env::set_var("SOLANA_KEYPAIR", "5K1fake_base58_key_for_test");
+        let result = load_keypair_path("/any/path");
+        assert!(result.is_ok());
+        assert!(result.unwrap().starts_with("env:"));
+        std::env::remove_var("SOLANA_KEYPAIR");
+    }
+
+    #[test]
+    fn test_no_keypair_new_anywhere() {
+        // Meta-test: verify the forbidden pattern doesn't appear in non-comment/non-test code
+        let forbidden = ["Keypair", "::new()"].concat();
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(src_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().map_or(false, |e| e == "rs") {
+                let content = std::fs::read_to_string(&path).unwrap();
+                let code_lines: Vec<&str> = content
+                    .lines()
+                    .filter(|l| {
+                        let t = l.trim_start();
+                        !t.starts_with("//") && !t.starts_with("///")
+                            && !t.starts_with("#[test]") && !t.contains("forbidden")
+                            && !t.contains("concat")
+                    })
+                    .collect();
+                let code_only = code_lines.join("\n");
+                assert!(
+                    !code_only.contains(&forbidden),
+                    "SECURITY AUDIT FAIL in {:?}",
+                    path
+                );
+            }
+        }
+    }
+}

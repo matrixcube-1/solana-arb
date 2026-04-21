@@ -1,0 +1,8 @@
+[package]
+name = "arb-tropical"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arb-math = { path = "../arb-math" }
+rayon = { workspace = true }

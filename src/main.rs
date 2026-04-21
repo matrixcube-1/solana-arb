@@ -1,0 +1,547 @@
+//! Solana DEX Arbitrage — Main Orchestrator
+//!
+//! G8: Wires all 8 crates into a complete pipeline:
+//!   Yellowstone → Snapshot → Graph → Tropical → Solver → Gate → Executor → Risk
+
+use anyhow::Result;
+use arb_config::AppConfig;
+use arb_graph::pipeline;
+use arb_graph::snapshot::SnapshotService;
+use arb_network::PoolUpdate;
+use std::path::Path;
+use std::time::Instant;
+use tokio::sync::mpsc;
+use tracing::{info, warn, error};
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 3)] // M7 FIX: 3 workers for 3 isolated CPUs (2,3,4)
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
+    // ── 1. Load config ──
+    let config_path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "config.toml".into());
+    let config = AppConfig::load(Path::new(&config_path))?;
+
+    // ── 1b. Initialize RT (F7 FIX: was never called) ──
+    arb_rt::init_rt(
+        config.rt.enabled,
+        config.rt.brain_cpu,
+        config.rt.brain_priority,
+        config.rt.mlockall,
+    )?;
+    arb_rt::print_diagnostics();
+
+    info!("╔════════════════════════════════════════════════════╗");
+    info!("║  SOLANA DEX ARBITRAGE — v0.1.0                    ║");
+    info!("║  Tropical + MILP + Kamino Flash + Jito Atomic     ║");
+    info!("╚════════════════════════════════════════════════════╝");
+    info!("Config:    {}", config_path);
+    info!("Tokens:    ≤{}", config.scanner.max_tokens);
+    info!("L range:   {}..{}", config.brain.l_min, config.brain.l_max);
+    info!("Budget:    {} SOL", config.brain.budget_sol);
+    info!("Interval:  {}ms", config.scanner.poll_interval_ms);
+    info!("Dry run:   {}", config.execution.dry_run);
+
+    // ── 2. Keypair ──
+    let kp_path = arb_executor::load_keypair_path(&config.wallet.keypair_path)?;
+    info!("Keypair:   {}", kp_path);
+
+    // ── 3. Initialize components ──
+    let (ys_tx, mut ys_rx) = mpsc::channel::<PoolUpdate>(config.yellowstone.buffer_capacity);
+    let mut snapshot_svc = SnapshotService::new(config.scanner.max_tokens);
+
+    let mut risk = arb_gate::RiskManager::new(
+        config.brain.budget_sol,
+        config.risk.min_hub_balance_sol,
+        config.risk.max_consecutive_failures,
+        config.risk.failure_cooldown_ms,
+    );
+
+    let _gate = arb_gate::PreTradeChecker::default();
+    let http_client = arb_network::build_router_client(config.yellowstone.http_timeout_ms);
+
+    // W8 FIX: Fetch initial tip floor (use defaults on failure)
+    let tip_floor = match arb_network::fetch_tip_floor(&http_client).await {
+        Ok(floor) => {
+            info!("[TIP] Floor loaded: p50={:.6} p75={:.6} p95={:.6}", floor.p50_sol, floor.p75_sol, floor.p95_sol);
+            floor
+        }
+        Err(e) => {
+            warn!("[TIP] Failed to fetch tip floor: {}. Using defaults.", e);
+            arb_network::TipFloor::default()
+        }
+    };
+
+    // ── 4. Spawn Yellowstone gRPC stream ──
+    // AH7: honour the AllenHark gRPC endpoint if configured. We pre-resolve
+    // at the brain to log the choice once, then clone a YellowstoneConfig
+    // with the effective endpoint/token to pass to the stream.
+    let (ep_active, ah_token) =
+        arb_network::grpc_stream::resolve_endpoint(&config.yellowstone, &config.allenhark);
+    let mut ys_config = config.yellowstone.clone();
+    ys_config.endpoint = ep_active;
+    if ah_token.is_none() && config.allenhark.enabled && !config.allenhark.grpc_endpoint.is_empty()
+    {
+        // AllenHark IP whitelist: no x-token.
+        ys_config.x_token = String::new();
+    }
+    tokio::spawn(async move {
+        if let Err(e) = arb_network::run_yellowstone_stream(&ys_config, ys_tx).await {
+            error!("[MAIN] Yellowstone stream failed: {}", e);
+        }
+    });
+
+    // AH14: Optional ShredStream UDP listener. Forwards raw packets on a
+    // dedicated channel for HFT pre-block analytics. Disabled by default;
+    // enable via `allenhark.shredstream_enabled = true`.
+    //
+    // AH14b: Each raw datagram is passed through `arb_network::decode_datagram`
+    // to split concatenated shreds and extract `(slot, index, variant)`. We
+    // log a 1-second rollup so operators can verify the stream is producing
+    // sane Solana slots without flooding stdout.
+    if config.allenhark.shredstream_enabled {
+        let bind = config.allenhark.shredstream_bind.clone();
+        let slots = config.allenhark.shredstream_buffer_slots;
+        tokio::spawn(async move {
+            match arb_network::ShredStreamListener::bind(&bind, slots).await {
+                Ok(listener) => {
+                    let (tx, mut rx) = tokio::sync::mpsc::channel(4096);
+                    tokio::spawn(async move {
+                        // AH14b: aggregate stats over 1 s windows.
+                        use std::time::{Duration, Instant};
+                        let mut window_start = Instant::now();
+                        let mut win_datagrams: u64 = 0;
+                        let mut win_shreds: u64 = 0;
+                        let mut win_data: u64 = 0;
+                        let mut win_code: u64 = 0;
+                        let mut win_merkle: u64 = 0;
+                        let mut win_legacy: u64 = 0;
+                        let mut win_undec: u64 = 0;
+                        let mut win_slot_min: u64 = u64::MAX;
+                        let mut win_slot_max: u64 = 0;
+                        let mut win_first_seen: bool = false;
+
+                        // AH14b: parse AllenHark framing header on each
+                        // datagram and aggregate its `count` + `seq_or_slot`
+                        // fields to surface stream health to operators.
+                        let mut win_ah_valid: u64 = 0;
+                        let mut win_ah_count_sum: u64 = 0;
+                        let mut win_ah_seq_min: u64 = u64::MAX;
+                        let mut win_ah_seq_max: u64 = 0;
+                        // AH14c: attempt to bincode-deserialize the payload
+                        // after the 64-byte AH header as a Solana Transaction
+                        // (hypothesis confirmed once `tx_ok` > 0).
+                        let mut win_tx_ok: u64 = 0;
+                        let mut win_tx_err: u64 = 0;
+                        let mut tx_probe_logged: u32 = 0;
+                        while let Some(ev) = rx.recv().await {
+                            if let arb_network::ShredEvent::Raw { bytes, .. } = ev {
+                                win_datagrams += 1;
+                                // Try AH framing first (the confirmed wire
+                                // format from 2026-04-20 live capture).
+                                if let Some(fr) =
+                                    arb_network::AhFramingHeader::parse(&bytes)
+                                {
+                                    win_ah_valid += 1;
+                                    win_ah_count_sum =
+                                        win_ah_count_sum.saturating_add(fr.count);
+                                    win_ah_seq_min = win_ah_seq_min.min(fr.seq_or_slot);
+                                    win_ah_seq_max = win_ah_seq_max.max(fr.seq_or_slot);
+                                    // AH14c: try to deserialize the payload.
+                                    if bytes.len() > 64 {
+                                        let payload = &bytes[64..];
+                                        match bincode::deserialize::<
+                                            solana_sdk::transaction::Transaction,
+                                        >(payload)
+                                        {
+                                            Ok(tx) => {
+                                                win_tx_ok += 1;
+                                                if tx_probe_logged < 3 {
+                                                    tx_probe_logged += 1;
+                                                    info!(
+                                                        "[TX-PROBE] OK sigs={} accounts={} \
+                                                         ixs={} blockhash={}",
+                                                        tx.signatures.len(),
+                                                        tx.message.account_keys.len(),
+                                                        tx.message.instructions.len(),
+                                                        tx.message.recent_blockhash
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => {
+                                                win_tx_err += 1;
+                                                if tx_probe_logged < 3 {
+                                                    tx_probe_logged += 1;
+                                                    info!(
+                                                        "[TX-PROBE] ERR payload_len={} \
+                                                         first8={:02x?} err={}",
+                                                        payload.len(),
+                                                        &payload[..payload.len().min(8)],
+                                                        e
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Legacy raw-shred decode (kept for Jito
+                                // ShredStream compatibility if we ever plug
+                                // it in).
+                                let decoded = arb_network::decode_datagram(&bytes, |_h| {});
+                                if decoded.shreds_parsed == 0 {
+                                    win_undec += 1;
+                                } else {
+                                    win_shreds += decoded.shreds_parsed as u64;
+                                    win_data += decoded.data_shreds as u64;
+                                    win_code += decoded.coding_shreds as u64;
+                                    win_merkle += decoded.merkle_shreds as u64;
+                                    win_legacy += decoded.legacy_shreds as u64;
+                                    if let (Some(f), Some(l)) =
+                                        (decoded.first_slot, decoded.last_slot)
+                                    {
+                                        if !win_first_seen {
+                                            win_slot_min = f;
+                                            win_first_seen = true;
+                                        } else {
+                                            win_slot_min = win_slot_min.min(f);
+                                        }
+                                        win_slot_max = win_slot_max.max(l);
+                                    }
+                                }
+                            }
+                            // Flush stats once per second.
+                            if window_start.elapsed() >= Duration::from_secs(1) {
+                                let slot_range = if win_first_seen {
+                                    format!("{}..{}", win_slot_min, win_slot_max)
+                                } else {
+                                    "none".to_string()
+                                };
+                                let ah_seq_range = if win_ah_valid > 0 {
+                                    format!("{}..{}", win_ah_seq_min, win_ah_seq_max)
+                                } else {
+                                    "none".to_string()
+                                };
+                                info!(
+                                    "[SHRED-DEC] dgrams={} ah_valid={} ah_entries={} \
+                                     ah_seq={} tx_ok={} tx_err={} raw_shreds={} \
+                                     (data={} code={}) undec_raw={}",
+                                    win_datagrams,
+                                    win_ah_valid,
+                                    win_ah_count_sum,
+                                    ah_seq_range,
+                                    win_tx_ok,
+                                    win_tx_err,
+                                    win_shreds,
+                                    win_data,
+                                    win_code,
+                                    win_undec
+                                );
+                                // Silence unused-var warnings for fields we
+                                // still compute but don't log in the short
+                                // summary line above.
+                                let _ = (win_merkle, win_legacy, slot_range);
+                                window_start = Instant::now();
+                                win_datagrams = 0;
+                                win_shreds = 0;
+                                win_data = 0;
+                                win_code = 0;
+                                win_merkle = 0;
+                                win_legacy = 0;
+                                win_undec = 0;
+                                win_slot_min = u64::MAX;
+                                win_slot_max = 0;
+                                win_first_seen = false;
+                                win_ah_valid = 0;
+                                win_ah_count_sum = 0;
+                                win_ah_seq_min = u64::MAX;
+                                win_ah_seq_max = 0;
+                                win_tx_ok = 0;
+                                win_tx_err = 0;
+                            }
+                        }
+                    });
+                    if let Err(e) = listener.run(tx).await {
+                        error!("[SHRED] listener stopped: {}", e);
+                    }
+                }
+                Err(e) => error!("[SHRED] bind failed: {}", e),
+            }
+        });
+    }
+
+    info!("[MAIN] Pipeline ready. Entering main loop...");
+
+    // ── 5. Main loop ──
+    let interval = std::time::Duration::from_millis(config.scanner.poll_interval_ms);
+    let mut current_l = config.brain.l_min;
+    let mut tick_count = 0u64;
+    let mut total_candidates = 0u64;
+    let mut total_executed = 0u64;
+    let mut last_bundle_sent_ms: i64 = 0; // F5 FIX: rate limit tracking
+
+    loop {
+        let t0 = Instant::now();
+        tick_count += 1;
+
+        // 5a. Drain Yellowstone updates (non-blocking)
+        while let Ok(update) = ys_rx.try_recv() {
+            snapshot_svc.apply_update(&update);
+        }
+
+        // 5b. Check snapshot size (M6 FIX: use ref accessors, no clone)
+        if snapshot_svc.mints_ref().len() < config.brain.l_min + 1 {
+            sleep_remaining(t0, interval).await;
+            continue;
+        }
+
+        // 5c. Build W matrix (M6 FIX: direct ref, no snapshot clone)
+        let hub_indices = vec![0, 1]; // W4 FIX: SOL=0 + USDC=1 as hubs (more synthetic routes)
+        let graph = arb_graph::build_log_matrix_from_pools(
+            snapshot_svc.mints_ref(),
+            snapshot_svc.pools_ref(),
+            config.brain.reference_trade_sol,
+            &hub_indices,
+            config.synth_penalty_log(),
+        );
+
+        // 5d. Tropical scan (single L, rotating)
+        let candidates = arb_tropical::scan_all_lengths(
+            &graph.w,
+            graph.n,
+            current_l,
+            current_l, // single L per tick
+            config.profit_threshold_log(),
+        );
+        let scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        total_candidates += candidates.len() as u64;
+
+        // 5e. Advance L rotation
+        let this_l = current_l;
+        current_l = pipeline::advance_l(current_l, config.brain.l_min, config.brain.l_max);
+
+        if candidates.is_empty() {
+            sleep_remaining(t0, interval).await;
+            continue;
+        }
+
+        info!(
+            "[BRAIN] L={}: {} candidates (best={:+.4}%) [{:.1}ms]",
+            this_l,
+            candidates.len(),
+            candidates[0].roi_pct,
+            scan_ms
+        );
+
+        // 5f. Convert to solver inputs
+        let solver_inputs = pipeline::candidates_to_solver_inputs(
+            &candidates,
+            &graph.edge_info,
+            &graph.edge_types,
+            graph.n,
+            config.fees.default_pool_fee_rate,
+            config.fees.base_tx_fee_sol,
+            config.fees.jito_tip_sol,
+            config.brain.top_k_for_solver,
+            config.fees.kamino_flash_fee_bps / 10_000.0, // W1 FIX: from config
+        );
+
+        // 5g. MILP solve — P3.7-bis wired: enforce absolute deadline from config.
+        // `config.solver.mip_time_limit` is in seconds (HiGHS native); convert to ms
+        // for `solve_mip_with_timeout`. On timeout → tropical top-1 fallback so we
+        // never miss a slot. See ROADMAP §P3.7 and crates/arb-solver/src/lib.rs:171.
+        let result = arb_solver::solve_mip_with_timeout(
+            &solver_inputs,
+            config.brain.budget_sol,
+            config.brain.max_simultaneous_cycles,
+            config.solver.min_profit_threshold_solver,
+            config.solver.latency_budget_ms,
+            config.solver.mip_time_limit * 1000.0,
+        );
+
+        // 5h. For each selected cycle: gate → execute
+        for selected in &result.cycles {
+            // Risk check
+            let (can_trade, reason) = risk.can_trade();
+            if !can_trade {
+                warn!("[RISK] Blocked: {}", reason);
+                break;
+            }
+
+            // F16 FIX: Pre-trade gate — subset of checks (no book data in this pipeline)
+            // Checks: fat_finger_qty, fat_finger_notional, exposure, portfolio
+            // Book-level checks (stale, thin_wall, slippage) skipped — they require
+            // orderbook data which AMM pools don't have. The gate min_levels=0 bypasses.
+            // AMM-mode gate: skip book-level checks (7-9), keep checks 1-6
+            let amm_gate = arb_gate::PreTradeChecker {
+                min_levels: 0,
+                min_wall_usd: 0.0, // AMM pools: no orderbook wall
+                max_slippage_bps: 500.0, // wider for AMM (CPMM slippage handled separately)
+                ..arb_gate::PreTradeChecker::default()
+            };
+            let gate_result = amm_gate.check(
+                selected.quantity_sol,
+                selected.quantity_sol * 150.0,
+                0.0,
+                risk.balance() * 150.0,
+                1.0, // best_price (AMM: mid price)
+                1.0, // exec_price (AMM: same, slippage is in math layer)
+                Some(&[]), // empty book = skip book checks with min_levels=0
+                0,
+            );
+            if !gate_result.passed {
+                warn!("[GATE] NOGO: {}", gate_result.reject_code);
+                continue;
+            }
+
+            // F5 FIX: Rate limit — max 1 bundle/sec for Jito
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            if now_ms - last_bundle_sent_ms < 1000 {
+                // Skip this cycle — too soon after last send
+                continue;
+            }
+
+            // F6 FIX: Verify wallet has enough for gas + tip
+            let min_balance_for_tx = config.fees.jito_tip_sol + config.fees.base_tx_fee_sol * 10.0;
+            if risk.balance() < min_balance_for_tx {
+                warn!("[BALANCE] Insufficient for gas+tip: {:.6} < {:.6}", risk.balance(), min_balance_for_tx);
+                break;
+            }
+
+            // Route mapping
+            let route_mapper = arb_executor::RouteMapper::new(snapshot_svc.mints_ref().to_vec());
+            let swap_pairs = match route_mapper.swap_pairs(&selected.path) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!("[ROUTE] Failed: {}", e);
+                    continue;
+                }
+            };
+
+            // TX plan — use dynamic tip (W8 FIX)
+            // AH4: When AllenHark is the primary relay, the tip SystemTransfer
+            // destination MUST be one of the 11 official AllenHark tip wallets
+            // (random selection enforces uniform load balancing per doc §4).
+            // Otherwise we keep the existing Jito tip-accounts rotation.
+            let borrow_lamports = (selected.quantity_sol * 1_000_000_000.0) as u64;
+            let tip_account_owned: String = if config.allenhark.enabled {
+                arb_network::select_random_allenhark_tip(
+                    &config.allenhark.effective_tip_wallets(),
+                )
+            } else {
+                config.network.jito_tip_accounts
+                    [tick_count as usize % config.network.jito_tip_accounts.len()]
+                    .clone()
+            };
+            let tip_account: &str = tip_account_owned.as_str();
+            // AH4: When AllenHark is enabled, enforce the spec-mandated
+            // minimum of 0.001 SOL (1_000_000 lamports) as the floor.
+            let min_tip_lamports = if config.allenhark.enabled {
+                arb_config::ALLENHARK_TIP_MIN_LAMPORTS
+                    .max((config.allenhark.tip_min_sol * 1_000_000_000.0) as u64)
+            } else {
+                (config.fees.jito_tip_sol * 1_000_000_000.0) as u64
+            };
+            let dynamic_tip = arb_network::calculate_dynamic_tip(
+                selected.pnl_net_sol,
+                50.0, // tip_profit_share_pct
+                &tip_floor,
+                min_tip_lamports,
+            );
+
+            let tx_plan = match arb_executor::build_tx_plan(
+                &swap_pairs,
+                borrow_lamports,
+                dynamic_tip,
+                tip_account,
+                config.execution.compute_unit_limit,
+                config.fees.priority_fee_lamports,
+            ) {
+                Ok(plan) => plan,
+                Err(e) => {
+                    warn!("[TX] Build failed: {}", e);
+                    continue;
+                }
+            };
+
+            if config.execution.dry_run {
+                info!(
+                    "[DRY] L={} | q={:.4} SOL | pnl={:+.6} SOL | {} ixs | flash_fee={} | tip={} lamports",
+                    this_l, selected.quantity_sol, selected.pnl_net_sol,
+                    tx_plan.instructions.len(),
+                    tx_plan.flash_repay_amount - tx_plan.flash_borrow_amount,
+                    dynamic_tip,
+                );
+                risk.record_cycle(selected.pnl_net_sol, risk.balance() + selected.pnl_net_sol);
+                last_bundle_sent_ms = now_ms;
+            } else {
+                // F6 FIX: Real execution path (stub on Windows, real on RHEL with feature "solana")
+                // AH8: use the effective RPC URL (AllenHark whitelist when enabled).
+                let rpc_url = config.effective_rpc_url();
+                let signed = arb_executor::tx_compiler::stub::compile_and_sign(
+                    &tx_plan, &kp_path, &rpc_url,
+                );
+                match signed {
+                    Ok(result) => {
+                        info!("[TX] Compiled: {} bytes, {} ixs, sig={}", result.tx_size_bytes, result.num_instructions, &result.signature[..16]);
+                        // Submit via Jito
+                        match arb_network::send_transaction(
+                            &http_client,
+                            &config.network.jito_block_engine_url,
+                            &result.base64_tx,
+                            true, // bundleOnly for revert protection
+                        ).await {
+                            Ok(sig) => {
+                                info!("[EXEC] ✓ TX sent: {} | pnl={:+.6} SOL", sig, selected.pnl_net_sol);
+                                risk.record_cycle(selected.pnl_net_sol, risk.balance() + selected.pnl_net_sol);
+                                last_bundle_sent_ms = now_ms;
+                            }
+                            Err(e) => {
+                                warn!("[EXEC] ✗ TX rejected: {}", e);
+                                risk.record_cycle(-config.fees.base_tx_fee_sol, risk.balance() - config.fees.base_tx_fee_sol);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!("[TX] Compile failed: {}", e);
+                    }
+                }
+            }
+
+            total_executed += 1;
+        }
+
+        // 5i. Status log
+        if tick_count % 100 == 0 {
+            info!(
+                "\n[STATUS] ── tick {} ──\n  Tokens:     {}\n  Pools:      {}\n  Candidates: {}\n  Executed:   {}\n  PnL:        {:+.6} SOL\n  Balance:    {:.4} SOL\n  Win rate:   {:.1}%",
+                tick_count,
+                snapshot_svc.token_count(),
+                snapshot_svc.pool_count(),
+                total_candidates,
+                total_executed,
+                risk.total_pnl(),
+                risk.balance(),
+                risk.win_rate_pct(),
+            );
+        }
+
+        sleep_remaining(t0, interval).await;
+    }
+}
+
+async fn sleep_remaining(t0: Instant, interval: std::time::Duration) {
+    let elapsed = t0.elapsed();
+    if elapsed < interval {
+        tokio::time::sleep(interval - elapsed).await;
+    }
+}

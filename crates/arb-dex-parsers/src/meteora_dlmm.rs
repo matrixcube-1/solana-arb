@@ -1,0 +1,48 @@
+//! Meteora DLMM parser (Bin-based liquidity, ~904 bytes).
+
+use crate::helpers::*;
+use crate::{ParsedPool, PoolType};
+
+pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
+    if data.len() < 232 { return None; }
+
+    let _active_id = read_i32_le(data, 76)?;
+    let bin_step = read_u16_le(data, 80)?;
+    let status = *data.get(82)?;
+    if status == 0 { return None; }
+
+    let mint_a = read_pubkey_bs58(data, 104)?;
+    let mint_b = read_pubkey_bs58(data, 136)?;
+    let vault_a = read_pubkey_bs58(data, 168)?;
+    let vault_b = read_pubkey_bs58(data, 200)?;
+
+    let fee_bps = ((bin_step as f64 * 0.01 * 100.0) as u16).clamp(1, 1000);
+
+    Some(ParsedPool {
+        pool_address: pubkey.to_string(),
+        dex_name: "meteora_dlmm",
+        token_a_mint: mint_a, token_b_mint: mint_b,
+        reserve_a: 0, reserve_b: 0, // filled by vault tracker
+        fee_rate_bps: fee_bps,
+        pool_type: PoolType::BinLiquidity,
+        vault_a: Some(vault_a), vault_b: Some(vault_b), slot,
+        sqrt_price_x64: None, liquidity: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_disabled_pool() {
+        let mut data = vec![1u8; 300];
+        data[82] = 0; // status disabled
+        assert!(parse("p", &data, 0).is_none());
+    }
+
+    #[test]
+    fn test_parse_too_short() {
+        assert!(parse("p", &[0u8; 50], 0).is_none());
+    }
+}

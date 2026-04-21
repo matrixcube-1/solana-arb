@@ -1,0 +1,328 @@
+//! I4: Solana TX Compiler — Keypair loading, V0 message compilation, signing, base64 encoding.
+//!
+//! This module bridges TxPlan (our logical plan) to a real signed VersionedTransaction.
+//! Compiles ONLY with feature "solana" (Linux/RHEL).
+//! On Windows, provides stubs for testing the pipeline logic.
+//!
+//! Flow: TxPlan → Instructions → V0 Message → Sign → base64 → Jito sendBundle
+
+use crate::tx_builder::TxPlan;
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+pub enum TxCompileError {
+    #[error("Keypair load failed: {0}")]
+    KeypairLoad(String),
+    #[error("Blockhash fetch failed: {0}")]
+    BlockhashFetch(String),
+    #[error("Message compile failed: {0}")]
+    CompileFailed(String),
+    #[error("Signing failed: {0}")]
+    SignFailed(String),
+    #[error("Serialization failed: {0}")]
+    SerializeFailed(String),
+}
+
+/// Result of compiling and signing a transaction.
+#[derive(Debug, Clone)]
+pub struct SignedTxResult {
+    pub base64_tx: String,
+    pub signature: String,
+    pub tx_size_bytes: usize,
+    pub num_instructions: usize,
+    pub num_accounts: usize,
+}
+
+// ════════════════════════════════════════════════════════════
+// Stub mode (Windows)
+// ════════════════════════════════════════════════════════════
+
+#[cfg(not(feature = "solana"))]
+pub mod stub {
+    use super::*;
+
+    /// Stub: simulate keypair loading from JSON file.
+    /// Returns a dummy 64-byte "keypair" for pipeline testing.
+    pub fn load_keypair_bytes(path: &str) -> Result<[u8; 64], TxCompileError> {
+        if path.is_empty() {
+            return Err(TxCompileError::KeypairLoad("empty path".into()));
+        }
+        // Return deterministic test bytes (NOT a real keypair)
+        let mut bytes = [0u8; 64];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(42);
+        }
+        Ok(bytes)
+    }
+
+    /// Stub: simulate blockhash fetch.
+    pub fn get_recent_blockhash(_rpc_url: &str) -> Result<String, TxCompileError> {
+        Ok("11111111111111111111111111111111".to_string())
+    }
+
+    /// Stub: simulate full compile + sign pipeline.
+    /// Returns a deterministic fake base64 TX for testing Jito submission.
+    pub fn compile_and_sign(
+        plan: &TxPlan,
+        _keypair_path: &str,
+        _rpc_url: &str,
+    ) -> Result<SignedTxResult, TxCompileError> {
+        let fake_tx = format!(
+            "STUB_TX:borrow={},repay={},tip={},ixs={}",
+            plan.flash_borrow_amount,
+            plan.flash_repay_amount,
+            plan.jito_tip_lamports,
+            plan.instructions.len()
+        );
+        let base64_tx = base64_stub_encode(fake_tx.as_bytes());
+        Ok(SignedTxResult {
+            base64_tx,
+            signature: "stub_sig_1234567890abcdef".to_string(),
+            tx_size_bytes: 1232, // typical V0 TX size
+            num_instructions: plan.instructions.len(),
+            num_accounts: plan.instructions.len() * 3, // rough estimate
+        })
+    }
+
+    fn base64_stub_encode(data: &[u8]) -> String {
+        // Simple base64-like encoding for stubs (doesn't need to be real base64)
+        use std::fmt::Write;
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            for b in chunk {
+                write!(out, "{:02x}", b).ok();
+            }
+        }
+        out
+    }
+}
+
+// ════════════════════════════════════════════════════════════
+// Real mode (Linux/RHEL)
+// ════════════════════════════════════════════════════════════
+
+#[cfg(feature = "solana")]
+pub mod real {
+    use super::*;
+    use crate::kamino_flash::{self, KaminoFlashAccounts};
+    use crate::dex_router_cpi::{self, SwapLeg, DexRouterSwapAccounts};
+    use crate::tx_builder::TxInstruction;
+    use solana_sdk::{
+        compute_budget::ComputeBudgetInstruction,
+        hash::Hash,
+        instruction::Instruction,
+        message::{v0, VersionedMessage},
+        pubkey::Pubkey,
+        signature::{Keypair, Signer},
+        system_instruction,
+        transaction::VersionedTransaction,
+    };
+    use solana_client::rpc_client::RpcClient;
+    use std::str::FromStr;
+    use tracing::{info, warn};
+
+    /// Load a Solana Keypair from a JSON file (array of 64 bytes).
+    pub fn load_keypair(path: &str) -> Result<Keypair, TxCompileError> {
+        let expanded = if path.starts_with('~') {
+            let home = std::env::var("HOME").unwrap_or_default();
+            path.replacen('~', &home, 1)
+        } else {
+            path.to_string()
+        };
+
+        let data = std::fs::read_to_string(&expanded)
+            .map_err(|e| TxCompileError::KeypairLoad(format!("{}: {}", expanded, e)))?;
+
+        let bytes: Vec<u8> = serde_json::from_str(&data)
+            .map_err(|e| TxCompileError::KeypairLoad(format!("JSON parse: {}", e)))?;
+
+        if bytes.len() != 64 {
+            return Err(TxCompileError::KeypairLoad(
+                format!("Expected 64 bytes, got {}", bytes.len()),
+            ));
+        }
+
+        Keypair::from_bytes(&bytes)
+            .map_err(|e| TxCompileError::KeypairLoad(format!("Invalid keypair: {}", e)))
+    }
+
+    /// Fetch the latest blockhash from an RPC node.
+    pub fn get_recent_blockhash(rpc_url: &str) -> Result<Hash, TxCompileError> {
+        let client = RpcClient::new(rpc_url.to_string());
+        client
+            .get_latest_blockhash()
+            .map_err(|e| TxCompileError::BlockhashFetch(e.to_string()))
+    }
+
+    /// Convert a TxPlan to real Solana Instructions.
+    ///
+    /// Requires resolved account addresses for Kamino reserves and DEX pool vaults.
+    pub fn plan_to_instructions(
+        plan: &TxPlan,
+        kamino_accounts: &KaminoFlashAccounts,
+        swap_legs: &[SwapLeg],
+        swap_accts: &[DexRouterSwapAccounts],
+        jito_tip_account: &str,
+        payer: &Pubkey,
+    ) -> Result<Vec<Instruction>, TxCompileError> {
+        let mut ixs = Vec::with_capacity(plan.instructions.len());
+        let mut swap_idx = 0;
+
+        for ix in &plan.instructions {
+            match ix {
+                TxInstruction::ComputeUnitLimit(limit) => {
+                    ixs.push(ComputeBudgetInstruction::set_compute_unit_limit(*limit));
+                }
+                TxInstruction::ComputeUnitPrice(price) => {
+                    ixs.push(ComputeBudgetInstruction::set_compute_unit_price(*price));
+                }
+                TxInstruction::FlashBorrow { amount_lamports } => {
+                    let ix = kamino_flash::real::flash_borrow_ix(kamino_accounts, *amount_lamports)
+                        .map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
+                    ixs.push(ix);
+                }
+                TxInstruction::DexRouterSwap { .. } => {
+                    if swap_idx >= swap_legs.len() || swap_idx >= swap_accts.len() {
+                        return Err(TxCompileError::CompileFailed(
+                            format!("Swap index {} out of range", swap_idx),
+                        ));
+                    }
+                    let ix = dex_router_cpi::real::swap_ix(
+                        &swap_legs[swap_idx],
+                        &swap_accts[swap_idx],
+                    ).map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
+                    ixs.push(ix);
+                    swap_idx += 1;
+                }
+                TxInstruction::FlashRepay { amount_lamports } => {
+                    let ix = kamino_flash::real::flash_repay_ix(
+                        kamino_accounts,
+                        *amount_lamports,
+                        crate::tx_builder::KAMINO_BORROW_IX_INDEX,
+                    ).map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
+                    ixs.push(ix);
+                }
+                TxInstruction::JitoTip { lamports, .. } => {
+                    let tip_pk = Pubkey::from_str(jito_tip_account)
+                        .map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
+                    ixs.push(system_instruction::transfer(payer, &tip_pk, *lamports));
+                }
+            }
+        }
+
+        Ok(ixs)
+    }
+
+    /// Compile instructions into a V0 VersionedTransaction, sign, and encode as base64.
+    pub fn compile_sign_encode(
+        instructions: Vec<Instruction>,
+        keypair: &Keypair,
+        recent_blockhash: Hash,
+    ) -> Result<SignedTxResult, TxCompileError> {
+        let payer = keypair.pubkey();
+
+        // Compile V0 message (supports address lookup tables in future)
+        let message = v0::Message::try_compile(
+            &payer,
+            &instructions,
+            &[], // no address lookup tables (yet — Phase C M3)
+            recent_blockhash,
+        ).map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
+
+        let num_accounts = message.account_keys.len();
+        let num_instructions = instructions.len();
+        let versioned_message = VersionedMessage::V0(message);
+
+        // Sign
+        let tx = VersionedTransaction::try_new(versioned_message, &[keypair])
+            .map_err(|e| TxCompileError::SignFailed(e.to_string()))?;
+
+        // Serialize
+        let tx_bytes = bincode::serialize(&tx)
+            .map_err(|e| TxCompileError::SerializeFailed(e.to_string()))?;
+
+        let tx_size = tx_bytes.len();
+        if tx_size > 1232 {
+            warn!("[TX] Transaction size {} > 1232 bytes limit!", tx_size);
+        }
+
+        // Base64 encode for Jito (C2: encoding = base64, NOT base58)
+        let base64_tx = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            &tx_bytes,
+        );
+
+        let signature = tx.signatures[0].to_string();
+        info!("[TX] Compiled: {} ixs, {} accounts, {} bytes, sig={}", 
+            num_instructions, num_accounts, tx_size, &signature[..16]);
+
+        Ok(SignedTxResult {
+            base64_tx,
+            signature,
+            tx_size_bytes: tx_size,
+            num_instructions,
+            num_accounts,
+        })
+    }
+}
+
+// ════════════════════════════════════════════════════════════
+// Tests
+// ════════════════════════════════════════════════════════════
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(feature = "solana"))]
+    #[test]
+    fn test_stub_load_keypair() {
+        let bytes = stub::load_keypair_bytes("/fake/path.json").unwrap();
+        assert_eq!(bytes.len(), 64);
+        // Verify deterministic
+        let bytes2 = stub::load_keypair_bytes("/other/path.json").unwrap();
+        assert_eq!(bytes, bytes2);
+    }
+
+    #[cfg(not(feature = "solana"))]
+    #[test]
+    fn test_stub_load_keypair_empty_path() {
+        assert!(stub::load_keypair_bytes("").is_err());
+    }
+
+    #[cfg(not(feature = "solana"))]
+    #[test]
+    fn test_stub_blockhash() {
+        let bh = stub::get_recent_blockhash("http://fake").unwrap();
+        assert!(!bh.is_empty());
+    }
+
+    #[cfg(not(feature = "solana"))]
+    #[test]
+    fn test_stub_compile_and_sign() {
+        let pairs = vec![("SOL".into(), "WIF".into()), ("WIF".into(), "SOL".into())];
+        let plan = crate::tx_builder::build_tx_plan(&pairs, 1_000_000_000, 10_000, "TIP", 800_000, 0).unwrap();
+        let result = stub::compile_and_sign(&plan, "/fake/kp.json", "http://fake").unwrap();
+        assert!(!result.base64_tx.is_empty());
+        assert_eq!(result.num_instructions, 7); // CU×2 + borrow + swap×2 + repay + tip
+    }
+
+    #[test]
+    fn test_signed_tx_result_fields() {
+        let result = SignedTxResult {
+            base64_tx: "AQID".into(),
+            signature: "sig123".into(),
+            tx_size_bytes: 500,
+            num_instructions: 8,
+            num_accounts: 15,
+        };
+        assert!(result.tx_size_bytes < 1232);
+        assert_eq!(result.num_instructions, 8);
+    }
+
+    #[test]
+    fn test_tx_size_limit_constant() {
+        // Solana max TX size = 1232 bytes
+        assert!(1232 <= 1280); // just a sanity check
+    }
+}

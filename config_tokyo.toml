@@ -1,0 +1,104 @@
+# Solana DEX Arbitrage — TOKYO Region Config
+# RHEL RT deployment — Jito Tokyo primary
+
+[network]
+rpc_url = "https://api.mainnet-beta.solana.com"
+rpc_ws_url = "wss://api.mainnet-beta.solana.com"
+jito_block_engine_url = "https://tokyo.mainnet.block-engine.jito.wtf"
+jito_shred_receiver = "202.8.9.160:1002"
+jito_ntp_server = "ntp.tokyo.jito.wtf"
+jito_tip_accounts = [
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4bVqkfRtQ7NmXwkiNPLArUT",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+    "ADaUMid9yfUytqMBgopwjb2DTLSrUUHTLS2A1xLo1JqZ",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSWMHLnkyS9VhHm4p1b",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+    "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+]
+okx_router_url = "http://127.0.0.1:8080"
+
+[wallet]
+keypair_path = "~/.config/solana/arb-wallet.json"
+
+[hub]
+sol_mint = "So11111111111111111111111111111111111111112"
+usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+[scanner]
+min_pool_liquidity_usd = 1000.0
+max_tokens = 5000
+poll_interval_ms = 200
+dexes = ["raydium_v4", "raydium_clmm", "raydium_cpmm", "orca_whirlpool", "meteora_dlmm", "meteora_pools"]
+mode = "yellowstone"
+
+[brain]
+l_min = 3
+l_max = 8
+min_profit_threshold_pct = 0.3
+max_candidates = 200
+top_k_for_solver = 30
+budget_sol = 10.0
+max_simultaneous_cycles = 5
+reference_trade_sol = 0.1
+synth_penalty_bps = 2.5
+
+[fees]
+base_tx_fee_sol = 0.000005
+priority_fee_lamports = 0
+jito_tip_sol = 0.00004
+default_pool_fee_rate = 0.003
+kamino_flash_fee_bps = 9.0
+# Tip calibration: 50-60% of estimated profit for competitive bidding
+tip_profit_share_pct = 50.0
+
+[execution]
+max_slippage_bps = 50
+timeout_ms = 2000
+compute_unit_limit = 400000
+dry_run = true
+simulate_before_send = true
+max_accounts_per_tx = 25
+jitodontfront_enabled = true
+
+[risk]
+min_hub_balance_sol = 0.05
+max_consecutive_failures = 5
+failure_cooldown_ms = 10000
+max_revert_rate_pct = 30.0
+
+[solver]
+mip_time_limit = 0.05
+mip_rel_gap = 0.01
+min_profit_threshold_solver = 0.0001
+latency_budget_ms = 5.0
+
+[yellowstone]
+endpoint = "http://your-tokyo-yellowstone:10000"
+x_token = ""
+commitment = "processed"
+reconnect_delay_ms = 1000
+buffer_capacity = 32768  # C1: 8192 → 32768 to absorb shutdown backpressure
+grpc_timeout_ms = 5000
+http_timeout_ms = 200
+
+[oracle]
+pyth_sol_usd_feed = "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d"
+pyth_max_confidence_bps = 50.0
+pyth_max_age_ms = 2000
+
+[allenhark]
+enabled = false
+relay_quic = "relay.allenhark.com:4433"
+api_key = ""
+tip_min_sol = 0.001
+
+[rt]
+enabled = true
+brain_cpu = 2
+network_cpu = 3
+execution_cpu = 4
+brain_priority = 90
+mlockall = true
+prefault_stack_bytes = 8388608

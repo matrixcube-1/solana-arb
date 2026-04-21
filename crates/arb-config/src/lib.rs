@@ -1,0 +1,620 @@
+pub mod tokens;
+
+use anyhow::Result;
+use serde::Deserialize;
+use std::path::Path;
+
+// ── Top-level config ──
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppConfig {
+    pub network: NetworkConfig,
+    pub wallet: WalletConfig,
+    pub hub: HubConfig,
+    pub scanner: ScannerConfig,
+    pub brain: BrainConfig,
+    pub fees: FeesConfig,
+    pub execution: ExecutionConfig,
+    pub risk: RiskConfig,
+    pub solver: SolverConfig,
+    pub yellowstone: YellowstoneConfig,
+    pub oracle: OracleConfig,
+    #[serde(default)]
+    pub rt: RtConfig,
+    /// AH1..AH14: AllenHark is the central network contact (RPC + gRPC + Relay QUIC).
+    /// Optional to keep backward compat with existing configs.
+    #[serde(default)]
+    pub allenhark: AllenHarkConfig,
+}
+
+impl AppConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let contents = std::fs::read_to_string(path)?;
+        let config: AppConfig = toml::from_str(&contents)?;
+        Ok(config)
+    }
+
+    pub fn profit_threshold_log(&self) -> f64 {
+        (1.0 + self.brain.min_profit_threshold_pct / 100.0).ln()
+    }
+
+    pub fn synth_penalty_log(&self) -> f64 {
+        (1.0 - self.brain.synth_penalty_bps / 10_000.0).ln()
+    }
+
+    /// AH8: Effective Solana RPC URL. When AllenHark is enabled AND a
+    /// whitelisted RPC endpoint is configured, we prefer it over the public
+    /// Solana RPC (which is rate-limited and often returns 503 on HFT loads).
+    pub fn effective_rpc_url(&self) -> String {
+        if self.allenhark.enabled && !self.allenhark.rpc_endpoint.is_empty() {
+            self.allenhark.rpc_endpoint.clone()
+        } else {
+            self.network.rpc_url.clone()
+        }
+    }
+
+    /// AH8: Effective WS URL (same precedence; AllenHark does not (yet)
+    /// expose WebSocket distinctly, so we keep WS from NetworkConfig).
+    pub fn effective_ws_url(&self) -> String {
+        self.network.rpc_ws_url.clone()
+    }
+}
+
+// ── Sub-configs ──
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NetworkConfig {
+    pub rpc_url: String,
+    pub rpc_ws_url: String,
+    pub jito_block_engine_url: String,
+    pub jito_tip_accounts: Vec<String>,
+    pub okx_router_url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct WalletConfig {
+    pub keypair_path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HubConfig {
+    pub sol_mint: String,
+    pub usdc_mint: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScannerConfig {
+    pub min_pool_liquidity_usd: f64,
+    pub max_tokens: usize,
+    pub poll_interval_ms: u64,
+    pub dexes: Vec<String>,
+    #[serde(default = "default_scanner_mode")]
+    pub mode: String,
+}
+
+fn default_scanner_mode() -> String {
+    "dexscreener".into()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BrainConfig {
+    pub l_min: usize,
+    pub l_max: usize,
+    pub min_profit_threshold_pct: f64,
+    pub max_candidates: usize,
+    pub top_k_for_solver: usize,
+    pub budget_sol: f64,
+    pub max_simultaneous_cycles: usize,
+    pub reference_trade_sol: f64,
+    pub synth_penalty_bps: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FeesConfig {
+    pub base_tx_fee_sol: f64,
+    pub priority_fee_lamports: u64,
+    pub jito_tip_sol: f64,
+    pub default_pool_fee_rate: f64,
+    pub kamino_flash_fee_bps: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExecutionConfig {
+    pub max_slippage_bps: u16,
+    pub timeout_ms: u64,
+    pub compute_unit_limit: u32,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RiskConfig {
+    pub min_hub_balance_sol: f64,
+    pub max_consecutive_failures: u32,
+    pub failure_cooldown_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SolverConfig {
+    pub mip_time_limit: f64,
+    pub mip_rel_gap: f64,
+    pub min_profit_threshold_solver: f64,
+    pub latency_budget_ms: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct YellowstoneConfig {
+    pub endpoint: String,
+    #[serde(default)]
+    pub x_token: String,
+    #[serde(default = "default_commitment")]
+    pub commitment: String,
+    #[serde(default = "default_reconnect_delay")]
+    pub reconnect_delay_ms: u64,
+    #[serde(default = "default_buffer_capacity")]
+    pub buffer_capacity: usize,
+    #[serde(default = "default_grpc_timeout")]
+    pub grpc_timeout_ms: u64,
+    #[serde(default = "default_http_timeout")]
+    pub http_timeout_ms: u64,
+}
+
+fn default_commitment() -> String {
+    "processed".into()
+}
+fn default_reconnect_delay() -> u64 {
+    1000
+}
+fn default_buffer_capacity() -> usize {
+    // C1 (P3 pending): 8192 → 32768. At 312 updates/s sustained the old
+    // cap gave ~26 s of backlog; `WARN Channel full` showed up on shutdown
+    // when the consumer is draining. 32768 gives ~105 s of slack for the
+    // same throughput, eliminates the warn without measurable RAM cost
+    // (each PoolUpdate ≈ 120 B → 32768 × 120 B ≈ 3.9 MB worst case).
+    32768
+}
+fn default_grpc_timeout() -> u64 {
+    5000
+}
+fn default_http_timeout() -> u64 {
+    200
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OracleConfig {
+    #[serde(default)]
+    pub pyth_sol_usd_feed: String,
+    #[serde(default = "default_pyth_max_confidence")]
+    pub pyth_max_confidence_bps: f64,
+    #[serde(default = "default_pyth_max_age")]
+    pub pyth_max_age_ms: u64,
+}
+
+fn default_pyth_max_confidence() -> f64 {
+    50.0
+}
+fn default_pyth_max_age() -> u64 {
+    2000
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RtConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_brain_cpu")]
+    pub brain_cpu: usize,
+    #[serde(default = "default_network_cpu")]
+    pub network_cpu: usize,
+    #[serde(default = "default_execution_cpu")]
+    pub execution_cpu: usize,
+    #[serde(default = "default_brain_priority")]
+    pub brain_priority: i32,
+    #[serde(default)]
+    pub mlockall: bool,
+    #[serde(default = "default_prefault_stack")]
+    pub prefault_stack_bytes: usize,
+}
+
+fn default_brain_cpu() -> usize {
+    2
+}
+fn default_network_cpu() -> usize {
+    3
+}
+fn default_execution_cpu() -> usize {
+    4
+}
+fn default_brain_priority() -> i32 {
+    90
+}
+fn default_prefault_stack() -> usize {
+    8_388_608
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// AH3: AllenHarkConfig — the central network contact point for ultra-low
+// latency Solana arbitrage. AllenHark provides three complementary services:
+//   1. RPC        : whitelisted IP access (no API key) — replaces public RPC
+//   2. gRPC       : Yellowstone Geyser stream (whitelist) — pool state
+//   3. Relay QUIC : ultra-low latency TX submission (~0.1 ms)
+// Additionally: ShredStream (UDP), Slipstream (multi-protocol), TurboStream.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AllenHarkConfig {
+    /// Master switch: if false, AllenHark is fully disabled (Jito-only mode).
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// QUIC relay endpoint (DNS form), e.g. "relay.allenhark.com:4433".
+    #[serde(default = "default_ah_relay_quic")]
+    pub relay_quic: String,
+
+    /// AH9: Direct IP for the Frankfurt relay. When `prefer_ip_direct=true`
+    /// the client skips DNS resolution for -50..-100 µs latency.
+    #[serde(default = "default_ah_relay_ip")]
+    pub relay_ip: String,
+
+    /// AH9: When true, connect by IP literal (skip DNS), using `relay_quic`
+    /// host name only for TLS SNI.
+    #[serde(default = "default_true")]
+    pub prefer_ip_direct: bool,
+
+    /// AH1: API key (Discord-provisioned). Empty string = IP-whitelist mode.
+    #[serde(default)]
+    pub api_key: String,
+
+    /// AH7: AllenHark gRPC Geyser endpoint (e.g. "http://[IP]:[PORT]").
+    /// Empty => fallback to `yellowstone` config. When set, used as primary.
+    #[serde(default)]
+    pub grpc_endpoint: String,
+
+    /// AH8: AllenHark RPC endpoint (whitelisted IP). Empty => keep
+    /// `network.rpc_url`.
+    #[serde(default)]
+    pub rpc_endpoint: String,
+
+    /// Tip in SOL embedded INSIDE the TX via `SystemTransfer` to one of the
+    /// 11 tip wallets (doc §4). Minimum 0.001 SOL, recommended 0.002-0.005
+    /// during congestion.
+    #[serde(default = "default_ah_tip_min")]
+    pub tip_min_sol: f64,
+
+    /// AH3: Override tip wallets list. Empty => use
+    /// `ALLENHARK_TIP_WALLETS` (the 12 official ones).
+    #[serde(default)]
+    pub tip_wallets: Vec<String>,
+
+    /// AH5: Keep-alive ping interval (ms). Spec recommends 3000 ms.
+    #[serde(default = "default_ah_keepalive_ms")]
+    pub keepalive_interval_ms: u64,
+
+    /// AH5: Connection idle timeout (ms). Spec recommends 10_000..15_000 ms.
+    #[serde(default = "default_ah_idle_timeout_ms")]
+    pub idle_timeout_ms: u64,
+
+    /// AH6: Client-side rate limit (requests per second). Spec default: 100.
+    #[serde(default = "default_ah_rps")]
+    pub rate_limit_rps: u32,
+
+    /// Submission timeout for a single TX (ms). Aggressive for HFT.
+    #[serde(default = "default_ah_send_timeout_ms")]
+    pub send_timeout_ms: u64,
+
+    /// AH13: Enable Slipstream multi-protocol fallback chain.
+    #[serde(default)]
+    pub slipstream_enabled: bool,
+
+    /// AH14: Enable ShredStream UDP listener (HFT pre-block signal).
+    #[serde(default)]
+    pub shredstream_enabled: bool,
+
+    /// AH14: UDP bind address for ShredStream receiver.
+    #[serde(default = "default_shredstream_bind")]
+    pub shredstream_bind: String,
+
+    /// AH16: ShredStream fragment reassembly buffer slots (power of two).
+    #[serde(default = "default_shred_buffer")]
+    pub shredstream_buffer_slots: usize,
+}
+
+impl Default for AllenHarkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            relay_quic: default_ah_relay_quic(),
+            relay_ip: default_ah_relay_ip(),
+            prefer_ip_direct: true,
+            api_key: String::new(),
+            grpc_endpoint: String::new(),
+            rpc_endpoint: String::new(),
+            tip_min_sol: default_ah_tip_min(),
+            tip_wallets: Vec::new(),
+            keepalive_interval_ms: default_ah_keepalive_ms(),
+            idle_timeout_ms: default_ah_idle_timeout_ms(),
+            rate_limit_rps: default_ah_rps(),
+            send_timeout_ms: default_ah_send_timeout_ms(),
+            slipstream_enabled: false,
+            shredstream_enabled: false,
+            shredstream_bind: default_shredstream_bind(),
+            shredstream_buffer_slots: default_shred_buffer(),
+        }
+    }
+}
+
+impl AllenHarkConfig {
+    /// Returns the effective tip wallet list: overrides ∪ officials if none.
+    pub fn effective_tip_wallets(&self) -> Vec<String> {
+        if self.tip_wallets.is_empty() {
+            ALLENHARK_TIP_WALLETS.iter().map(|s| s.to_string()).collect()
+        } else {
+            self.tip_wallets.clone()
+        }
+    }
+
+    /// Target used for the QUIC connect(addr, sni) call.
+    /// - Returns a SocketAddr string (IP literal + port) when `prefer_ip_direct`
+    ///   is true AND `relay_ip` is non-empty and valid
+    /// - Else falls back to the DNS form in `relay_quic`.
+    pub fn resolved_quic_target(&self) -> String {
+        if self.prefer_ip_direct && !self.relay_ip.is_empty() {
+            // Preserve port from relay_quic (after ':')
+            let port = self
+                .relay_quic
+                .rsplit(':')
+                .next()
+                .unwrap_or("4433");
+            format!("{}:{}", self.relay_ip, port)
+        } else {
+            self.relay_quic.clone()
+        }
+    }
+
+    /// SNI (TLS Server Name Indication) extracted from the DNS form.
+    pub fn tls_sni(&self) -> String {
+        self.relay_quic
+            .split(':')
+            .next()
+            .unwrap_or("relay.allenhark.com")
+            .to_string()
+    }
+}
+
+fn default_ah_relay_quic() -> String {
+    "relay.allenhark.com:4433".into()
+}
+fn default_ah_relay_ip() -> String {
+    ALLENHARK_RELAY_FRANKFURT_IP.into()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_ah_tip_min() -> f64 {
+    0.001
+}
+fn default_ah_keepalive_ms() -> u64 {
+    3_000
+}
+fn default_ah_idle_timeout_ms() -> u64 {
+    15_000
+}
+fn default_ah_rps() -> u32 {
+    100
+}
+fn default_ah_send_timeout_ms() -> u64 {
+    500
+}
+fn default_shredstream_bind() -> String {
+    "0.0.0.0:0".into()
+}
+fn default_shred_buffer() -> usize {
+    4096
+}
+
+// ── Constants ──
+
+pub const SOL_MINT: &str = "So11111111111111111111111111111111111111112";
+pub const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+pub const KAMINO_MARKET: &str = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF";
+pub const KAMINO_PROGRAM: &str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD";
+
+/// The 8 OFFICIAL Jito tip accounts, verbatim from
+/// https://docs.jito.wtf/lowlatencytxnsend/#response-example-tips and
+/// the `getTipAccounts` JSON-RPC response. **Any tip sent to an address
+/// not in this list is lost** and disqualifies the bundle from the
+/// auction. The list is also pinned in `jito_documentation.md`
+/// (extracted 2026-04-20).
+///
+/// Audit trail:
+/// - 2026-04-20 — corrected indices 1, 3, 5 (corrupted copies detected
+///   vs the official list).
+pub const JITO_TIP_ACCOUNTS: &[&str] = &[
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+    "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+    "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+];
+
+// AH3: The 12 OFFICIAL AllenHark tip wallets (allenhark.com/docs §4 +
+// live `POST /v1/sendTx` response `allowed_addresses` field, captured
+// 2026-04-20 via API key ak_11312875314092979513).
+// These are used as the destination of the `SystemTransfer` tip instruction
+// inside the transaction when submitting via AllenHark Relay. The server
+// returns a `tip_missing` error if the tip is not sent to one of these.
+// Audit trail:
+//   2026-04-20 — added 12th wallet (ArkFA97...) discovered in live response.
+pub const ALLENHARK_TIP_WALLETS: &[&str] = &[
+    "hark1zxc5Rz3K8Kquz79WPWFEgNCFeJnsMJ16f22uNP",
+    "harkm2BTWxZuszoNpZnfe84jRbQTg6KGHaQBmWzDGQQ",
+    "hark4CwtTnN2y9FaxjcFBAJdJqQrpouu5pgEixfqdEz",
+    "harkoJfnM6dxrJydx5eVmDVwAgwC94KbhuxF69UbXwP",
+    "hark6hUDUTekc1DGxWdJcuyDZwf6pJdCxd4SXAVtta6",
+    "harkoTvFpKSrEQduYrNHXCurARVT19Ud3BnFhVxabos",
+    "harkEpXoJv5qVzHaN7HSuUAd6PHjyMcFMcDYBMDJCEQ",
+    "harkyXDdZSoJGyCxa24t2QXx1poPyp8YfghbtpzGSzK",
+    "harkR2YJ4Dpt4UDJTcBirjnSPBhNpQFcoFkNpCkVqNk",
+    "harkRBygM8pHYe4K8eBjfxyEX19oJn3LepFjvNbLbyi",
+    "harkYFxB6DuUFNwDLvA5CQ66KpfRvFgUoVypMagNcmd",
+    "ArkFA97iWgWxLGwwN77AsopyVWtpFYk4VnVFxwKWYsyz",
+];
+
+/// AH9: Static IP of the AllenHark Frankfurt relay (doc §4).
+pub const ALLENHARK_RELAY_FRANKFURT_IP: &str = "84.32.98.153";
+
+/// Spec-mandated minimum tip in lamports (doc §4 — 0.001 SOL).
+pub const ALLENHARK_TIP_MIN_LAMPORTS: u64 = 1_000_000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_profit_threshold_log() {
+        let cfg = BrainConfig {
+            l_min: 3, l_max: 8, min_profit_threshold_pct: 0.3,
+            max_candidates: 200, top_k_for_solver: 30, budget_sol: 10.0,
+            max_simultaneous_cycles: 5, reference_trade_sol: 0.1, synth_penalty_bps: 2.5,
+        };
+        let log_val = (1.0 + cfg.min_profit_threshold_pct / 100.0).ln();
+        assert!(log_val > 0.0);
+        assert!((log_val - 0.002996).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_synth_penalty_log() {
+        let val = (1.0_f64 - 2.5 / 10_000.0).ln();
+        assert!(val < 0.0);
+        assert!((val - (-0.000250)).abs() < 0.0001);
+    }
+
+    #[test]
+    fn test_constants_valid() {
+        assert!(SOL_MINT.len() >= 32, "SOL_MINT too short: {}", SOL_MINT.len());
+        assert!(USDC_MINT.len() >= 32, "USDC_MINT too short: {}", USDC_MINT.len());
+        assert_eq!(JITO_TIP_ACCOUNTS.len(), 8);
+    }
+
+    // ─── AH3: AllenHark tip wallets constants ─────────────────
+    #[test]
+    fn test_allenhark_tip_wallets_count() {
+        assert_eq!(
+            ALLENHARK_TIP_WALLETS.len(),
+            12,
+            "Doc §4 + live server response confirm exactly 12 official tip wallets"
+        );
+    }
+
+    #[test]
+    fn test_allenhark_tip_wallets_prefix_hark() {
+        // 11 wallets use the vanity prefix "hark"; the 12th (added 2026-04-20
+        // from the live server response) uses "ArkF" (capital A). Accept both
+        // case-insensitively to guard against future additions while still
+        // catching typos.
+        for (i, w) in ALLENHARK_TIP_WALLETS.iter().enumerate() {
+            let lower = w.to_ascii_lowercase();
+            assert!(
+                lower.starts_with("hark") || lower.starts_with("arkf"),
+                "Tip wallet #{} must start with an AllenHark vanity prefix \
+                 (hark*/ArkF*): {}",
+                i,
+                w
+            );
+        }
+    }
+
+    #[test]
+    fn test_allenhark_tip_wallets_base58_size_sane() {
+        // Base58(32 bytes) = 43..44 chars. The doc lists 43-char values.
+        for w in ALLENHARK_TIP_WALLETS {
+            let len = w.len();
+            assert!(
+                (32..=44).contains(&len),
+                "Wallet length out of base58 range: {} ({} chars)",
+                w,
+                len
+            );
+        }
+    }
+
+    #[test]
+    fn test_allenhark_tip_wallets_unique() {
+        use std::collections::HashSet;
+        let set: HashSet<&&str> = ALLENHARK_TIP_WALLETS.iter().collect();
+        assert_eq!(
+            set.len(),
+            ALLENHARK_TIP_WALLETS.len(),
+            "Duplicate tip wallet detected"
+        );
+    }
+
+    #[test]
+    fn test_allenhark_tip_min_equals_doc() {
+        // Doc §4: "Minimum: 0.001 SOL (1,000,000 lamports)"
+        assert_eq!(ALLENHARK_TIP_MIN_LAMPORTS, 1_000_000);
+    }
+
+    // ─── AllenHarkConfig defaults ─────────────────────────────
+    #[test]
+    fn test_allenhark_config_defaults_safe() {
+        let c = AllenHarkConfig::default();
+        assert!(!c.enabled, "Must default to DISABLED (opt-in)");
+        assert_eq!(c.relay_quic, "relay.allenhark.com:4433");
+        assert_eq!(c.relay_ip, "84.32.98.153");
+        assert!(c.prefer_ip_direct);
+        assert_eq!(c.keepalive_interval_ms, 3_000);
+        assert!(c.idle_timeout_ms >= 10_000 && c.idle_timeout_ms <= 15_000);
+        assert_eq!(c.rate_limit_rps, 100);
+        assert!((c.tip_min_sol - 0.001).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_allenhark_config_effective_tip_wallets_fallback() {
+        let mut c = AllenHarkConfig::default();
+        // No overrides → returns the 12 officials
+        assert_eq!(c.effective_tip_wallets().len(), 12);
+        // Override → returns overrides only
+        c.tip_wallets = vec!["harkABC".to_string(), "harkXYZ".to_string()];
+        assert_eq!(c.effective_tip_wallets().len(), 2);
+    }
+
+    #[test]
+    fn test_allenhark_config_resolved_quic_target_ip() {
+        let c = AllenHarkConfig::default();
+        // IP-direct by default → "84.32.98.153:4433"
+        assert_eq!(c.resolved_quic_target(), "84.32.98.153:4433");
+    }
+
+    #[test]
+    fn test_allenhark_config_resolved_quic_target_dns() {
+        let c = AllenHarkConfig {
+            prefer_ip_direct: false,
+            ..AllenHarkConfig::default()
+        };
+        assert_eq!(c.resolved_quic_target(), "relay.allenhark.com:4433");
+    }
+
+    #[test]
+    fn test_allenhark_config_resolved_quic_target_no_ip() {
+        let c = AllenHarkConfig {
+            relay_ip: String::new(),
+            ..AllenHarkConfig::default()
+        };
+        // Empty IP → falls back to DNS form
+        assert_eq!(c.resolved_quic_target(), "relay.allenhark.com:4433");
+    }
+
+    #[test]
+    fn test_allenhark_config_tls_sni() {
+        let c = AllenHarkConfig::default();
+        assert_eq!(c.tls_sni(), "relay.allenhark.com");
+    }
+
+    #[test]
+    fn test_allenhark_relay_ip_is_frankfurt() {
+        assert_eq!(ALLENHARK_RELAY_FRANKFURT_IP, "84.32.98.153");
+    }
+}

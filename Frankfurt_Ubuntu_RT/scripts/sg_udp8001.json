@@ -1,0 +1,10 @@
+[
+  {
+    "IpProtocol": "udp",
+    "FromPort": 8001,
+    "ToPort": 8001,
+    "IpRanges": [
+      { "CidrIp": "84.32.0.0/16", "Description": "AllenHark ShredStream UDP egress" }
+    ]
+  }
+]

@@ -1,0 +1,161 @@
+# Solana DEX Arbitrage — FRANKFURT Region Config
+# RHEL RT deployment — AllenHark QUIC primary, Jito Frankfurt backup
+
+[network]
+rpc_url = "https://api.mainnet-beta.solana.com"
+rpc_ws_url = "wss://api.mainnet-beta.solana.com"
+jito_block_engine_url = "https://frankfurt.mainnet.block-engine.jito.wtf"
+jito_shred_receiver = "64.130.50.14:1002"
+jito_ntp_server = "ntp.frankfurt.jito.wtf"
+jito_tip_accounts = [
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4bVqkfRtQ7NmXwkiNPLArUT",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+    "ADaUMid9yfUytqMBgopwjb2DTLSrUUHTLS2A1xLo1JqZ",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSWMHLnkyS9VhHm4p1b",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+    "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+]
+okx_router_url = "http://127.0.0.1:8080"
+
+[wallet]
+keypair_path = "~/.config/solana/arb-wallet.json"
+
+[hub]
+sol_mint = "So11111111111111111111111111111111111111112"
+usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+[scanner]
+min_pool_liquidity_usd = 1000.0
+max_tokens = 5000
+poll_interval_ms = 200
+dexes = ["raydium_v4", "raydium_clmm", "raydium_cpmm", "orca_whirlpool", "meteora_dlmm", "meteora_pools"]
+mode = "yellowstone"
+
+[brain]
+l_min = 3
+l_max = 8
+min_profit_threshold_pct = 0.3
+max_candidates = 200
+top_k_for_solver = 30
+budget_sol = 10.0
+max_simultaneous_cycles = 5
+reference_trade_sol = 0.1
+synth_penalty_bps = 2.5
+
+[fees]
+base_tx_fee_sol = 0.000005
+priority_fee_lamports = 0
+jito_tip_sol = 0.00004
+default_pool_fee_rate = 0.003
+kamino_flash_fee_bps = 9.0
+tip_profit_share_pct = 50.0
+
+[execution]
+max_slippage_bps = 50
+timeout_ms = 2000
+compute_unit_limit = 400000
+dry_run = true
+simulate_before_send = true
+max_accounts_per_tx = 25
+jitodontfront_enabled = true
+
+[risk]
+min_hub_balance_sol = 0.05
+max_consecutive_failures = 5
+failure_cooldown_ms = 10000
+max_revert_rate_pct = 30.0
+
+[solver]
+mip_time_limit = 0.05
+mip_rel_gap = 0.01
+min_profit_threshold_solver = 0.0001
+latency_budget_ms = 5.0
+
+[yellowstone]
+endpoint = "http://your-frankfurt-yellowstone:10000"
+x_token = ""
+commitment = "processed"
+reconnect_delay_ms = 1000
+buffer_capacity = 32768  # C1: 8192 → 32768 to absorb shutdown backpressure (0 WARN Channel full)
+grpc_timeout_ms = 5000
+http_timeout_ms = 200
+
+[oracle]
+pyth_sol_usd_feed = "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d"
+pyth_max_confidence_bps = 50.0
+pyth_max_age_ms = 2000
+
+[allenhark]
+# AH1-AH16 — AllenHark is the CENTRAL network contact (RPC + gRPC + Relay QUIC).
+enabled = true
+
+# ───── QUIC relay (AH1, AH2, AH5, AH9, AH10) ─────
+# AllenHark dashboard 2026-04-20 — Relay Service status: ACTIVE
+#   Connection Credentials : 84.32.223.83:4433  (measured 1.17 ms ± 13 µs RTT)
+#   HTTPS Endpoint         : https://relay.allenhark.com
+#   IP Whitelist (theirs)  : 18.199.22.32  (our public IP — already registered)
+relay_quic = "relay.allenhark.com:4433"
+relay_ip = "84.32.223.83"
+prefer_ip_direct = true             # bypass DNS — 84.32.223.83 confirmed co-lo
+api_key = "ak_11312875314092979513" # AllenHark Relay Service API key
+
+# ───── AllenHark gRPC (AH7) — Geyser stream (DISTINCT service) ─────
+# Separate service on 84.32.223.12:10001 (NOT the relay). Plain h2c.
+# NB: RTT to 84.32.223.12 is 17 ms (vs 1.17 ms to .83) → probably not
+# Frankfurt-local. To confirm with AllenHark.
+grpc_endpoint = "http://84.32.223.12:10001"
+
+# ───── AllenHark RPC (AH8) — whitelisted Solana JSON-RPC ─────
+rpc_endpoint = ""                   # not yet provided by AllenHark
+
+# ───── Tips (AH3, AH4) ─────
+# Minimum on-chain tip in SOL embedded as SystemTransfer in the TX.
+# Doc §4: 0.001 SOL minimum, 0.002–0.005 recommended during congestion.
+tip_min_sol = 0.001
+tip_wallets = [
+    "hark1zxc5Rz3K8Kquz79WPWFEgNCFeJnsMJ16f22uNP",
+    "harkm2BTWxZuszoNpZnfe84jRbQTg6KGHaQBmWzDGQQ",
+    "hark4CwtTnN2y9FaxjcFBAJdJqQrpouu5pgEixfqdEz",
+    "harkoJfnM6dxrJydx5eVmDVwAgwC94KbhuxF69UbXwP",
+    "hark6hUDUTekc1DGxWdJcuyDZwf6pJdCxd4SXAVtta6",
+    "harkoTvFpKSrEQduYrNHXCurARVT19Ud3BnFhVxabos",
+    "harkEpXoJv5qVzHaN7HSuUAd6PHjyMcFMcDYBMDJCEQ",
+    "harkyXDdZSoJGyCxa24t2QXx1poPyp8YfghbtpzGSzK",
+    "harkR2YJ4Dpt4UDJTcBirjnSPBhNpQFcoFkNpCkVqNk",
+    "harkRBygM8pHYe4K8eBjfxyEX19oJn3LepFjvNbLbyi",
+    "harkYFxB6DuUFNwDLvA5CQ66KpfRvFgUoVypMagNcmd",
+]
+
+# ───── Connection timings (AH5, AH6) ─────
+keepalive_interval_ms = 3000        # doc §4 "Keep-alive ping: every 3 s"
+idle_timeout_ms       = 15000       # doc §4 "Timeout: 10–15 s"
+rate_limit_rps        = 100         # doc §4 "Default: 100 req/s per API key"
+send_timeout_ms       = 500         # per-TX bounded wait
+
+# ───── Slipstream cascade (AH13) ─────
+slipstream_enabled = true           # multi-protocol fallback QUIC → HTTPS
+
+# ───── ShredStream UDP (AH14, AH16) ─────
+# Subscription ACTIVE 2026-04-20. Dashboard:
+#   Target = 18.199.22.32:8001 (ours), Source = 84.32.223.83:9093
+#   Observed: ~50 pps, 15 Mbps, datagrams 18-59 KB (IP-fragmented batches).
+# AWS SG sg-0685bf2fd34a92b44 opened UDP/8001 ← 84.32.0.0/16.
+shredstream_enabled       = true
+shredstream_bind          = "0.0.0.0:8001"
+shredstream_buffer_slots  = 8192    # power of two; 8k × ~60 KB ≈ 480 MB worst
+
+[rt]
+# r7i.xlarge on this account exposes only 2 vCPUs (HT off):
+#   CPU 0 = housekeeping + IRQs  (irqaffinity=0 in boot cmdline)
+#   CPU 1 = isolated             (isolcpus=...,1 + nohz_full=1 + rcu_nocbs=1)
+# All RT worker threads must pin to CPU 1 (the only isolated core).
+# Migrate to r7i.2xlarge/c7i.2xlarge to reclaim distinct brain/network cores.
+enabled = true
+brain_cpu = 1
+network_cpu = 1
+execution_cpu = 1
+brain_priority = 90
+mlockall = true
+prefault_stack_bytes = 8388608

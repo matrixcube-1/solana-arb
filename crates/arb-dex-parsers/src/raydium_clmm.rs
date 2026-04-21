@@ -1,0 +1,58 @@
+//! Raydium CLMM parser (Concentrated Liquidity, ~1544 bytes).
+
+use crate::helpers::*;
+use crate::{ParsedPool, PoolType};
+
+pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
+    if data.len() < 375 { return None; }
+
+    let mint_a = read_pubkey_bs58(data, 73)?;
+    let mint_b = read_pubkey_bs58(data, 105)?;
+    let vault_a = read_pubkey_bs58(data, 137)?;
+    let vault_b = read_pubkey_bs58(data, 169)?;
+
+    let tick_spacing = read_u16_le(data, 235)?;
+    let liquidity = read_u128_le(data, 237)?;
+    let sqrt_price_x64 = read_u128_le(data, 253)?;
+
+    if liquidity == 0 || sqrt_price_x64 == 0 { return None; }
+
+    // B1: Approximate reserves for depth estimation only.
+    // Real swap output uses clmm_math with sqrt_price + liquidity.
+    let sqrt_price = sqrt_price_x64 as f64 / (1u128 << 64) as f64;
+    let approx_reserve_a = if sqrt_price > 1e-18 { (liquidity as f64 / sqrt_price) as u64 } else { 0 };
+    let approx_reserve_b = (liquidity as f64 * sqrt_price) as u64;
+
+    let fee_bps = match tick_spacing {
+        1 => 1, 10 => 5, 60 => 25, 120 => 100, _ => 25,
+    };
+
+    Some(ParsedPool {
+        pool_address: pubkey.to_string(),
+        dex_name: "raydium_clmm",
+        token_a_mint: mint_a, token_b_mint: mint_b,
+        reserve_a: approx_reserve_a, reserve_b: approx_reserve_b,
+        fee_rate_bps: fee_bps,
+        pool_type: PoolType::ConcentratedLiq,
+        vault_a: Some(vault_a), vault_b: Some(vault_b), slot,
+        sqrt_price_x64: Some(sqrt_price_x64), // B1: real CLMM data
+        liquidity: Some(liquidity),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_too_short() {
+        assert!(parse("p", &[0u8; 100], 0).is_none());
+    }
+
+    #[test]
+    fn test_parse_zero_liquidity() {
+        let mut data = vec![1u8; 400];
+        data[237..253].copy_from_slice(&0u128.to_le_bytes()); // liquidity = 0
+        assert!(parse("p", &data, 0).is_none());
+    }
+}

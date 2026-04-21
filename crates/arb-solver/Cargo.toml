@@ -1,0 +1,12 @@
+[package]
+name = "arb-solver"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["minilp"]
+minilp = ["good_lp/minilp"]
+highs = ["good_lp/highs"]
+
+[dependencies]
+good_lp = { version = "1.8", default-features = false }

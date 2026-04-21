@@ -1,0 +1,458 @@
+//! Pipeline — Wiring between tropical scanner and MILP solver.
+//!
+//! G2: L rotation strategy (3→4→5→6→7→8→3...)
+//! G3: CycleCandidate → CycleInput conversion (alpha, beta, gamma, depth)
+//! H8: Cycle deduplication to prevent overlapping pool usage
+
+use crate::{cycle_dedup::RecentPoolTracker, EdgeInfo};
+use arb_solver::CycleInput;
+use arb_tropical::CycleCandidate;
+use std::collections::HashMap;
+
+/// H8: Filter cycles to prevent overlapping pool usage.
+///
+/// Takes a list of cycles (each with associated pool addresses) and a tracker
+/// of recently-used pools. Returns only cycles whose pools are all available.
+///
+/// Also marks newly-selected cycles' pools as used in the tracker.
+pub fn filter_non_overlapping_cycles(
+    cycles: &[CycleInput],
+    pool_addresses_per_cycle: &[Vec<String>],
+    tracker: &mut RecentPoolTracker,
+) -> Vec<CycleInput> {
+    let mut result = Vec::with_capacity(cycles.len());
+
+    for (cycle, pools) in cycles.iter().zip(pool_addresses_per_cycle.iter()) {
+        // Check if any pool in this cycle conflicts with recent usage
+        if tracker.any_recent(pools).is_none() {
+            // No conflict - this cycle is OK to use
+            tracker.mark_many_used(pools.clone());
+            result.push(cycle.clone());
+        }
+        // If conflict exists, skip this cycle (it would fail anyway)
+    }
+
+    result
+}
+
+/// Extract pool addresses from a cycle using edge_info mapping.
+pub fn extract_cycle_pools(
+    cycle: &CycleInput,
+    edge_info: &HashMap<(usize, usize), EdgeInfo>,
+) -> Vec<String> {
+    let mut pools = Vec::with_capacity(cycle.path.len());
+
+    for k in 0..cycle.path.len().saturating_sub(1) {
+        let i = cycle.path[k] as usize;
+        let j = cycle.path[k + 1] as usize;
+        if let Some(ei) = edge_info.get(&(i, j)) {
+            pools.push(ei.pool_ref.clone());
+        }
+    }
+
+    // Deduplicate pool addresses
+    pools.sort();
+    pools.dedup();
+    pools
+}
+
+/// G2: Advance the rotating L value.
+/// One L per tick: 3→4→5→6→7→8→3→...
+#[inline]
+pub fn advance_l(current: usize, l_min: usize, l_max: usize) -> usize {
+    if current >= l_max { l_min } else { current + 1 }
+}
+
+/// G3: Convert tropical CycleCandidates into solver CycleInputs.
+///
+/// For each candidate, compute:
+///   alpha = e^log_profit - 1 (gross profit rate)
+///   beta  = pool_fee_rate × n_transactions
+///   gamma = base_tx_fee + jito_tip (fixed costs)
+///   depth = min reserve_in across all edges
+pub fn candidates_to_solver_inputs(
+    candidates: &[CycleCandidate],
+    edge_info: &HashMap<(usize, usize), EdgeInfo>,
+    edge_types: &[u8],
+    n: usize,
+    default_fee_rate: f64,
+    base_tx_fee_sol: f64,
+    jito_tip_sol: f64,
+    top_k: usize,
+    kamino_flash_fee_rate: f64, // W1 FIX: from config, not hardcoded
+) -> Vec<CycleInput> {
+    candidates
+        .iter()
+        .take(top_k)
+        .enumerate()
+        .filter_map(|(idx, c)| {
+            // Alpha: gross profit rate
+            let alpha = if c.log_profit > -10.0 {
+                c.log_profit.exp() - 1.0
+            } else {
+                0.0
+            };
+            if alpha <= 0.0 {
+                return None;
+            }
+
+            // Count transactions (hub edges = 2 tx, direct = 1 tx)
+            let n_txs = count_path_transactions(&c.path, edge_types, n);
+
+            // Beta: variable fees + F3 FIX: include Kamino flash fee
+            let beta = default_fee_rate * n_txs as f64 + kamino_flash_fee_rate;
+
+            // Gamma: fixed costs per cycle
+            // F2 FIX: use higher tip estimate (50% of alpha as dynamic tip floor)
+            let estimated_tip = (alpha * 0.5).max(jito_tip_sol);
+            let gamma = base_tx_fee_sol * n_txs as f64 + estimated_tip;
+
+            // Depth: min reserve across all edges in the path
+            let mut min_depth = f64::INFINITY;
+            for k in 0..c.path.len().saturating_sub(1) {
+                let i = c.path[k] as usize;
+                let j = c.path[k + 1] as usize;
+                if let Some(ei) = edge_info.get(&(i, j)) {
+                    min_depth = min_depth.min(ei.reserve_in);
+                }
+            }
+            let depth = if min_depth.is_finite() && min_depth > 0.0 {
+                min_depth
+            } else {
+                return None; // F18 FIX: no depth info → exclude cycle (was 0.01 = too generous)
+            };
+
+            // Estimated latency
+            let latency_ms = n_txs as f64 * 0.4;
+
+            Some(CycleInput {
+                id: idx,
+                alpha,
+                beta,
+                gamma,
+                depth,
+                latency_ms,
+                path: c.path.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Count total transactions for a path using edge_types.
+fn count_path_transactions(path: &[u32], edge_types: &[u8], n: usize) -> u32 {
+    let mut total = 0u32;
+    for k in 0..path.len().saturating_sub(1) {
+        let i = path[k] as usize;
+        let j = path[k + 1] as usize;
+        if i < n && j < n {
+            let et = edge_types[i * n + j];
+            total += if et == 2 { 2 } else { 1 };
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_g2_rotation_basic() {
+        assert_eq!(advance_l(3, 3, 8), 4);
+        assert_eq!(advance_l(7, 3, 8), 8);
+        assert_eq!(advance_l(8, 3, 8), 3); // wraps
+    }
+
+    #[test]
+    fn test_g2_rotation_full_cycle() {
+        let mut l = 3;
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            seen.push(l);
+            l = advance_l(l, 3, 8);
+        }
+        assert_eq!(seen, vec![3, 4, 5, 6, 7, 8]);
+        assert_eq!(l, 3); // back to start
+    }
+
+    #[test]
+    fn test_g3_conversion_basic() {
+        let candidates = vec![CycleCandidate {
+            hub: 0,
+            length: 3,
+            log_profit: 0.05_f64.ln_1p(), // ~4.88% → alpha ≈ 0.05
+            roi_pct: 5.0,
+            path: vec![0, 1, 2, 0],
+        }];
+
+        let mut edge_info = HashMap::new();
+        edge_info.insert((0, 1), EdgeInfo {
+            log_rate: 0.01, dex: "ray".into(), pool_ref: "p1".into(),
+            edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+        });
+        edge_info.insert((1, 2), EdgeInfo {
+            log_rate: 0.02, dex: "orca".into(), pool_ref: "p2".into(),
+            edge_type: 1, fee_rate: 0.003, reserve_in: 50.0,
+        });
+        edge_info.insert((2, 0), EdgeInfo {
+            log_rate: 0.02, dex: "ray".into(), pool_ref: "p3".into(),
+            edge_type: 1, fee_rate: 0.003, reserve_in: 200.0,
+        });
+
+        // 3×3 edge_types: all direct (type=1)
+        let mut et = vec![0u8; 9];
+        et[0 * 3 + 1] = 1;
+        et[1 * 3 + 2] = 1;
+        et[2 * 3 + 0] = 1;
+
+        let inputs = candidates_to_solver_inputs(
+            &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009,
+        );
+
+        assert_eq!(inputs.len(), 1);
+        let inp = &inputs[0];
+        assert!(inp.alpha > 0.04, "alpha should be ~0.05, got {}", inp.alpha);
+        assert!((inp.beta - 0.0099).abs() < 0.001, "beta = 0.003×3 + 0.0009 = 0.0099");
+        assert!((inp.depth - 50.0).abs() < 0.01, "depth = min(100, 50, 200) = 50");
+        assert!(inp.gamma > 0.001, "gamma should include jito tip");
+    }
+
+    #[test]
+    fn test_g3_filters_unprofitable() {
+        let candidates = vec![CycleCandidate {
+            hub: 0, length: 3,
+            log_profit: -0.01, // negative = loss
+            roi_pct: -1.0,
+            path: vec![0, 1, 2, 0],
+        }];
+
+        let inputs = candidates_to_solver_inputs(
+            &candidates, &HashMap::new(), &vec![0u8; 9], 3, 0.003, 0.000005, 0.001, 30, 0.0009,
+        );
+
+        assert!(inputs.is_empty(), "Negative alpha should be filtered out");
+    }
+
+    #[test]
+    fn test_g3_respects_top_k() {
+        let candidates: Vec<_> = (0..10).map(|_i| CycleCandidate {
+            hub: 0, length: 3,
+            log_profit: 0.05,
+            roi_pct: 5.0,
+            path: vec![0, 1, 2, 0],
+        }).collect();
+
+        let mut edge_info = HashMap::new();
+        edge_info.insert((0, 1), EdgeInfo {
+            log_rate: 0.01, dex: "r".into(), pool_ref: "p".into(),
+            edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+        });
+        edge_info.insert((1, 2), EdgeInfo {
+            log_rate: 0.01, dex: "r".into(), pool_ref: "p".into(),
+            edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+        });
+        edge_info.insert((2, 0), EdgeInfo {
+            log_rate: 0.01, dex: "r".into(), pool_ref: "p".into(),
+            edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+        });
+
+        let inputs = candidates_to_solver_inputs(
+            &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001, 5, 0.0009,
+        );
+
+        assert_eq!(inputs.len(), 5, "Should respect top_k=5");
+    }
+
+    #[test]
+    fn test_g3_hub_edge_double_tx() {
+        let candidates = vec![CycleCandidate {
+            hub: 0, length: 3,
+            log_profit: 0.05, roi_pct: 5.0,
+            path: vec![0, 1, 2, 0],
+        }];
+
+        // Edge 1→2 is hub (type=2) = 2 transactions, others direct (type=1)
+        let mut et = vec![0u8; 9];
+        et[0 * 3 + 1] = 1; // direct
+        et[1 * 3 + 2] = 2; // hub = 2 tx
+        et[2 * 3 + 0] = 1; // direct
+
+        let mut edge_info = HashMap::new();
+        for &(i, j) in &[(0, 1), (1, 2), (2, 0)] {
+            edge_info.insert((i, j), EdgeInfo {
+                log_rate: 0.01, dex: "r".into(), pool_ref: "p".into(),
+                edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+            });
+        }
+
+        let inputs = candidates_to_solver_inputs(
+            &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009,
+        );
+
+        // 1(direct) + 2(hub) + 1(direct) = 4 transactions
+        // beta = 0.003 × 4 + 0.0009 = 0.0129
+        assert!((inputs[0].beta - 0.0129).abs() < 0.001,
+            "Hub edge should count as 2 tx: beta={}", inputs[0].beta);
+    }
+
+    // ═══════════════════════════════════════════════════════
+    // H8: Cycle Deduplication Tests
+    // ═══════════════════════════════════════════════════════
+
+    use crate::cycle_dedup::RecentPoolTracker;
+
+    #[test]
+    fn test_h8_filter_non_overlapping_basic() {
+        let mut tracker = RecentPoolTracker::new(30, 100);
+
+        // Two cycles with different pools
+        let cycle1 = CycleInput {
+            id: 1, alpha: 0.1, beta: 0.01, gamma: 0.001, depth: 100.0, latency_ms: 1.0,
+            path: vec![0, 1, 2, 0],
+        };
+        let cycle2 = CycleInput {
+            id: 2, alpha: 0.08, beta: 0.01, gamma: 0.001, depth: 80.0, latency_ms: 1.0,
+            path: vec![3, 4, 5, 3],
+        };
+
+        let pools1 = vec!["pool_a".to_string(), "pool_b".to_string()];
+        let pools2 = vec!["pool_c".to_string(), "pool_d".to_string()];
+
+        let cycles = vec![cycle1.clone(), cycle2.clone()];
+        let pools_per_cycle = vec![pools1, pools2];
+
+        let filtered = filter_non_overlapping_cycles(&cycles, &pools_per_cycle, &mut tracker);
+
+        // Both should be accepted (no overlap)
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(tracker.len(), 4); // All 4 pools marked as used
+    }
+
+    #[test]
+    fn test_h8_filter_overlapping_cycles() {
+        let mut tracker = RecentPoolTracker::new(30, 100);
+
+        // Two cycles sharing pool_b
+        let cycle1 = CycleInput {
+            id: 1, alpha: 0.1, beta: 0.01, gamma: 0.001, depth: 100.0, latency_ms: 1.0,
+            path: vec![0, 1, 2, 0],
+        };
+        let cycle2 = CycleInput {
+            id: 2, alpha: 0.08, beta: 0.01, gamma: 0.001, depth: 80.0, latency_ms: 1.0,
+            path: vec![1, 2, 3, 1], // shares edge with cycle1
+        };
+
+        let pools1 = vec!["pool_a".to_string(), "pool_b".to_string()];
+        let pools2 = vec!["pool_b".to_string(), "pool_c".to_string()]; // pool_b overlaps!
+
+        let cycles = vec![cycle1.clone(), cycle2.clone()];
+        let pools_per_cycle = vec![pools1, pools2];
+
+        let filtered = filter_non_overlapping_cycles(&cycles, &pools_per_cycle, &mut tracker);
+
+        // Only first should be accepted (second conflicts on pool_b)
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, 1);
+    }
+
+    #[test]
+    fn test_h8_filter_multiple_non_overlapping() {
+        let mut tracker = RecentPoolTracker::new(30, 100);
+
+        // Three completely independent cycles
+        let cycles: Vec<CycleInput> = (0..3).map(|i| CycleInput {
+            id: i,
+            alpha: 0.05,
+            beta: 0.01,
+            gamma: 0.001,
+            depth: 100.0,
+            latency_ms: 1.0,
+            path: vec![(i * 3) as u32, (i * 3 + 1) as u32, (i * 3 + 2) as u32, (i * 3) as u32],
+        }).collect();
+
+        let pools_per_cycle: Vec<Vec<String>> = vec![
+            vec!["p1".to_string(), "p2".to_string()],
+            vec!["p3".to_string(), "p4".to_string()],
+            vec!["p5".to_string(), "p6".to_string()],
+        ];
+
+        let filtered = filter_non_overlapping_cycles(&cycles, &pools_per_cycle, &mut tracker);
+
+        // All three should be accepted (no overlaps)
+        assert_eq!(filtered.len(), 3);
+        assert_eq!(tracker.len(), 6); // 6 unique pools tracked
+    }
+
+    #[test]
+    fn test_h8_extract_cycle_pools() {
+        use std::collections::HashMap;
+
+        let cycle = CycleInput {
+            id: 1, alpha: 0.1, beta: 0.01, gamma: 0.001, depth: 100.0, latency_ms: 1.0,
+            path: vec![0, 1, 2, 0],
+        };
+
+        let mut edge_info = HashMap::new();
+        edge_info.insert((0, 1), EdgeInfo {
+            log_rate: 0.01, dex: "ray".into(), pool_ref: "pool_xyz".into(),
+            edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+        });
+        edge_info.insert((1, 2), EdgeInfo {
+            log_rate: 0.02, dex: "orca".into(), pool_ref: "pool_abc".into(),
+            edge_type: 1, fee_rate: 0.003, reserve_in: 50.0,
+        });
+        edge_info.insert((2, 0), EdgeInfo {
+            log_rate: 0.02, dex: "ray".into(), pool_ref: "pool_xyz".into(), // duplicate!
+            edge_type: 1, fee_rate: 0.003, reserve_in: 200.0,
+        });
+
+        let pools = extract_cycle_pools(&cycle, &edge_info);
+
+        // Should deduplicate: pool_xyz appears twice but only listed once
+        assert_eq!(pools.len(), 2);
+        assert!(pools.contains(&"pool_xyz".to_string()));
+        assert!(pools.contains(&"pool_abc".to_string()));
+    }
+
+    #[test]
+    fn test_h8_realistic_scenario() {
+        // Simulates real arbitrage scenario where multiple cycles compete
+        let mut tracker = RecentPoolTracker::new(30, 100);
+
+        // Cycle 1: SOL → WIF → BONK → SOL (uses pool_a, pool_b, pool_c)
+        let cycle1 = CycleInput {
+            id: 1, alpha: 0.15, beta: 0.02, gamma: 0.002, depth: 500.0, latency_ms: 2.0,
+            path: vec![0, 1, 2, 0],
+        };
+        // Cycle 2: SOL → WIF → POPCAT → SOL (uses pool_a, pool_b, pool_d) - overlaps!
+        let cycle2 = CycleInput {
+            id: 2, alpha: 0.12, beta: 0.02, gamma: 0.002, depth: 400.0, latency_ms: 2.0,
+            path: vec![0, 1, 3, 0],
+        };
+        // Cycle 3: SOL → BONK → POPCAT → SOL (uses pool_c, pool_d, pool_e) - overlaps with both!
+        let cycle3 = CycleInput {
+            id: 3, alpha: 0.10, beta: 0.02, gamma: 0.002, depth: 300.0, latency_ms: 2.0,
+            path: vec![0, 2, 3, 0],
+        };
+        // Cycle 4: SOL → MEW → GIGA → SOL (uses pool_f, pool_g, pool_h) - independent!
+        let cycle4 = CycleInput {
+            id: 4, alpha: 0.08, beta: 0.02, gamma: 0.002, depth: 200.0, latency_ms: 2.0,
+            path: vec![0, 4, 5, 0],
+        };
+
+        let cycles = vec![cycle1, cycle2, cycle3, cycle4];
+        let pools_per_cycle: Vec<Vec<String>> = vec![
+            vec!["pool_a".to_string(), "pool_b".to_string(), "pool_c".to_string()],
+            vec!["pool_a".to_string(), "pool_b".to_string(), "pool_d".to_string()], // overlaps c1
+            vec!["pool_c".to_string(), "pool_d".to_string(), "pool_e".to_string()], // overlaps c1, c2
+            vec!["pool_f".to_string(), "pool_g".to_string(), "pool_h".to_string()], // independent
+        ];
+
+        let filtered = filter_non_overlapping_cycles(&cycles, &pools_per_cycle, &mut tracker);
+
+        // Should accept c1 (first), reject c2/c3 (overlap), accept c4 (independent)
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].id, 1);
+        assert_eq!(filtered[1].id, 4);
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "arb-graph"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arb-math = { path = "../arb-math" }
+arb-network = { path = "../arb-network" }
+arb-config = { path = "../arb-config" }
+arb-tropical = { path = "../arb-tropical" }
+arb-solver = { path = "../arb-solver" }
+tokio = { workspace = true }

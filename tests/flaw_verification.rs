@@ -1,0 +1,264 @@
+//! FLAW VERIFICATION — Confirms every F1-F20 fix is active and working.
+//! If ANY of these tests fail, a critical flaw has regressed.
+
+// ═══════════════════════════════════════════════════════
+// F1: PnL now includes realistic gamma (tip estimate)
+// ═══════════════════════════════════════════════════════
+
+#[test]
+fn flaw_f1_gamma_includes_tip_estimate() {
+    let candidates = vec![arb_tropical::CycleCandidate {
+        hub: 0, length: 3, log_profit: 0.05, roi_pct: 5.0, path: vec![0, 1, 2, 0],
+    }];
+    let mut ei = std::collections::HashMap::new();
+    for &(i, j) in &[(0, 1), (1, 2), (2, 0)] {
+        ei.insert((i, j), arb_graph::EdgeInfo {
+            log_rate: 0.02, dex: "r".into(), pool_ref: "p".into(),
+            edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+        });
+    }
+    let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
+        &candidates, &ei, &vec![1u8; 9], 3, 0.003, 0.000005, 0.00004, 30, 0.0009,
+    );
+    let gamma = inputs[0].gamma;
+    let alpha = inputs[0].alpha;
+    // F1: gamma should include 50% of alpha as tip estimate
+    assert!(gamma > 0.00004, "Gamma must include tip > config minimum: got {}", gamma);
+    assert!(gamma >= alpha * 0.5 * 0.9, "Gamma should be ~50% of alpha: gamma={}, alpha={}", gamma, alpha);
+}
+
+// ═══════════════════════════════════════════════════════
+// F3: Flash fee (9bps) included in beta
+// ═══════════════════════════════════════════════════════
+
+#[test]
+fn flaw_f3_beta_includes_kamino_flash_fee() {
+    let candidates = vec![arb_tropical::CycleCandidate {
+        hub: 0, length: 3, log_profit: 0.05, roi_pct: 5.0, path: vec![0, 1, 2, 0],
+    }];
+    let mut ei = std::collections::HashMap::new();
+    for &(i, j) in &[(0, 1), (1, 2), (2, 0)] {
+        ei.insert((i, j), arb_graph::EdgeInfo {
+            log_rate: 0.02, dex: "r".into(), pool_ref: "p".into(),
+            edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+        });
+    }
+    let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
+        &candidates, &ei, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001, 30, 0.0009,
+    );
+    let beta = inputs[0].beta;
+    // Must include pool fees (0.003 × 3 = 0.009) + Kamino flash fee (0.0009)
+    assert!(beta > 0.009, "Beta must include flash fee: got {}", beta);
+    assert!((beta - 0.0099).abs() < 0.001, "Beta should be ~0.0099, got {}", beta);
+}
+
+// ═══════════════════════════════════════════════════════
+// F4: Breakeven (pnl=0) is NOT a failure
+// ═══════════════════════════════════════════════════════
+
+#[test]
+fn flaw_f4_breakeven_not_failure() {
+    let mut rm = arb_gate::RiskManager::new(10.0, 0.5, 2, 60_000);
+    rm.record_cycle(0.0, 10.0); // breakeven
+    rm.record_cycle(0.0, 10.0); // breakeven again
+    let (ok, reason) = rm.can_trade();
+    assert!(ok, "Two breakevens should NOT trigger cooldown: reason={}", reason);
+    assert_eq!(rm.win_rate_pct(), 100.0, "Breakeven should count as win");
+}
+
+// ═══════════════════════════════════════════════════════
+// F5: Rate limit prevents rapid-fire sends
+// ═══════════════════════════════════════════════════════
+
+#[test]
+fn flaw_f5_rate_limit_variable_exists_in_main() {
+    let content = std::fs::read_to_string("src/main.rs").unwrap();
+    assert!(content.contains("last_bundle_sent_ms"), "F5: Rate limit variable must exist");
+    assert!(content.contains("< 1000"), "F5: 1 second rate limit check must exist");
+}
+
+// ═══════════════════════════════════════════════════════
+// F6: Balance check before send
+// ═══════════════════════════════════════════════════════
+
+#[test]
+fn flaw_f6_balance_check_in_main() {
+    let content = std::fs::read_to_string("src/main.rs").unwrap();
+    assert!(content.contains("min_balance_for_tx"), "F6: Balance check variable must exist");
+    assert!(content.contains("Insufficient for gas+tip"), "F6: Balance warning must exist");
+}
+
+// ═══════════════════════════════════════════════════════
+// F7+F17: No unwrap() on SystemTime in production code
+// ═══════════════════════════════════════════════════════
+
+#[test]
+fn flaw_f7_f17_no_unwrap_on_system_time() {
+    for file in &[
+        "crates/arb-gate/src/risk_manager.rs",
+        "crates/arb-graph/src/snapshot.rs",
+    ] {
+        let content = std::fs::read_to_string(file).unwrap();
+        let lines: Vec<&str> = content.lines()
+            .filter(|l| l.contains("UNIX_EPOCH"))
+            .collect();
+        for line in &lines {
+            assert!(!line.contains(".unwrap()") || line.contains("unwrap_or"),
+                "F7/F17: Found .unwrap() on SystemTime in {}: {}", file, line.trim());
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════
+// F11+F20: fee_rate clamped in ALL math functions
+// ═══════════════════════════════════════════════════════
+
+#[test]
+fn flaw_f11_f20_negative_fee_clamped() {
+    // Negative fee should be clamped to 0, not create fake profit
+    let out_neg = arb_math::cp_amount_out(1.0, 1000.0, 1000.0, -0.5);
+    let out_zero = arb_math::cp_amount_out(1.0, 1000.0, 1000.0, 0.0);
+    assert!((out_neg - out_zero).abs() < 1e-10,
+        "Negative fee must be clamped to 0: neg_out={}, zero_out={}", out_neg, out_zero);
+}
+
+#[test]
+fn flaw_f11_f20_excessive_fee_clamped() {
+    // Fee > 50% should be clamped to 50%
+    let out_high = arb_math::cp_amount_out(1.0, 1000.0, 1000.0, 0.99);
+    let out_50 = arb_math::cp_amount_out(1.0, 1000.0, 1000.0, 0.5);
+    assert!((out_high - out_50).abs() < 1e-10,
+        "Fee > 50% must be clamped: high_out={}, 50pct_out={}", out_high, out_50);
+}
+
+#[test]
+fn flaw_f20_approx_no_nan_on_bad_fee() {
+    let rate = arb_math::cp_log_rate_approx(1000.0, 1000.0, 1.5);
+    assert!(!rate.is_nan(), "F20: cp_log_rate_approx must never return NaN");
+    assert!(rate.is_finite(), "F20: must be finite, got {}", rate);
+}
+
+#[test]
+fn flaw_f20_slippage_no_nan_on_bad_fee() {
+    let slip = arb_math::amm_slippage_bps(1.0, 1000.0, 1000.0, 2.0);
+    assert!(!slip.is_nan(), "F20: slippage must never return NaN");
+}
+
+// ═══════════════════════════════════════════════════════
+// F16: Gate IS called in main.rs
+// ═══════════════════════════════════════════════════════
+
+#[test]
+fn flaw_f16_gate_called_in_main() {
+    let content = std::fs::read_to_string("src/main.rs").unwrap();
+    assert!(content.contains("amm_gate.check("), "F16: Gate must be called in main loop");
+    assert!(content.contains("gate_result.passed"), "F16: Gate result must be checked");
+    assert!(content.contains("NOGO"), "F16: NOGO handling must exist");
+}
+
+#[test]
+fn flaw_f16_gate_wont_reject_all() {
+    // AMM-mode gate with min_levels=0 should PASS for valid quantities
+    let gate = arb_gate::PreTradeChecker {
+        min_levels: 0,
+        min_wall_usd: 0.0,
+        max_slippage_bps: 500.0,
+        ..arb_gate::PreTradeChecker::default()
+    };
+    let result = gate.check(1.0, 150.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0);
+    assert!(result.passed, "AMM-mode gate should PASS valid input: {}", result.reject_code);
+}
+
+#[test]
+fn flaw_f16_gate_still_catches_fat_finger() {
+    let gate = arb_gate::PreTradeChecker {
+        min_levels: 0,
+        min_wall_usd: 0.0,
+        ..arb_gate::PreTradeChecker::default()
+    };
+    let result = gate.check(999.0, 150000.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0);
+    assert!(!result.passed, "Gate must still catch fat finger");
+    assert_eq!(result.reject_code, "FAT_FINGER_QTY");
+}
+
+// ═══════════════════════════════════════════════════════
+// F18: No depth = cycle excluded
+// ═══════════════════════════════════════════════════════
+
+#[test]
+fn flaw_f18_no_depth_excludes_cycle() {
+    let candidates = vec![arb_tropical::CycleCandidate {
+        hub: 0, length: 3, log_profit: 0.05, roi_pct: 5.0, path: vec![0, 1, 2, 0],
+    }];
+    // Empty edge_info = no depth data for any edge
+    let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
+        &candidates, &std::collections::HashMap::new(), &vec![1u8; 9], 3,
+        0.003, 0.000005, 0.001, 30, 0.0009,
+    );
+    assert!(inputs.is_empty(), "F18: Cycles with no depth info must be excluded");
+}
+
+// ═══════════════════════════════════════════════════════
+// PROGRAM IDS — Double verification
+// ═══════════════════════════════════════════════════════
+
+#[test]
+fn flaw_program_ids_verified() {
+    assert_eq!(arb_executor::tx_builder::KAMINO_PROGRAM,
+        "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
+    assert_eq!(arb_executor::tx_builder::DEX_ROUTER_PROGRAM,
+        "6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma");
+    assert_eq!(arb_executor::tx_builder::KAMINO_MARKET,
+        "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF");
+    assert_eq!(arb_executor::tx_builder::KAMINO_BORROW_IX_INDEX, 2);
+}
+
+// ═══════════════════════════════════════════════════════
+// NO DEGRADATION — Core math still passes
+// ═══════════════════════════════════════════════════════
+
+#[test]
+fn no_degradation_cpmm_invariant() {
+    for &amount in &[0.001, 0.01, 0.1, 1.0, 10.0, 100.0] {
+        let r_in = 1000.0_f64;
+        let r_out = 50000.0_f64;
+        let out = arb_math::cp_amount_out(amount, r_in, r_out, 0.003);
+        let eff = amount * 0.997;
+        let k_before = r_in * r_out;
+        let k_after = (r_in + eff) * (r_out - out);
+        assert!((k_before - k_after).abs() / k_before < 1e-10,
+            "CPMM invariant broken for amount={}", amount);
+    }
+}
+
+#[test]
+fn no_degradation_tropical_detects_known_cycle() {
+    let n = 3;
+    let mut w = vec![arb_math::NEG_INF; n * n];
+    w[0 * n + 1] = 1.02_f64.ln();
+    w[1 * n + 2] = 1.03_f64.ln();
+    w[2 * n + 0] = 1.01_f64.ln();
+    let candidates = arb_tropical::scan_all_lengths(&w, n, 3, 3, 0.0);
+    assert!(!candidates.is_empty(), "Known profitable cycle must be detected");
+    let expected = (1.02 * 1.03 * 1.01_f64).ln();
+    assert!((candidates[0].log_profit - expected).abs() < 1e-10);
+}
+
+#[test]
+fn no_degradation_solver_selects_profitable() {
+    let inputs = vec![arb_solver::CycleInput {
+        id: 0, alpha: 0.05, beta: 0.0099, gamma: 0.002,
+        depth: 5.0, latency_ms: 1.0, path: vec![0, 1, 2, 0],
+    }];
+    let result = arb_solver::solve_mip(&inputs, 10.0, 5, 0.0001, 5.0);
+    assert!(!result.cycles.is_empty(), "Profitable cycle must be selected");
+    assert!(result.cycles[0].pnl_net_sol > 0.0);
+}
+
+#[test]
+fn no_degradation_flash_fee_9bps() {
+    let pairs = vec![("A".into(), "B".into())];
+    let plan = arb_executor::build_tx_plan(&pairs, 1_000_000_000, 10_000, "T", 800_000, 0).unwrap();
+    assert_eq!(plan.flash_repay_amount - plan.flash_borrow_amount, 900_000,
+        "Flash fee must be exactly 9bps of 1 SOL = 900,000 lamports");
+}

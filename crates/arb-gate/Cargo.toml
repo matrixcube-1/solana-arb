@@ -1,0 +1,9 @@
+[package]
+name = "arb-gate"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arb-math = { path = "../arb-math" }
+arb-config = { path = "../arb-config" }
+tracing = { workspace = true }

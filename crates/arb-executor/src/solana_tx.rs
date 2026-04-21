@@ -1,0 +1,363 @@
+//! Solana TX — Real transaction building, signing, and submission.
+//!
+//! Phase A: I1 (Kamino), I2 (DEX Router CPI), I4 (SDK), M1 (ATA), M2 (vaults), M5 (wSOL)
+//! Phase B: I7 (sandwich), I17 (simulation), M3 (ALT), M4 (CU estimation)
+//!
+//! This module compiles ONLY with feature "solana" (Linux/RHEL).
+//! On Windows it provides type stubs for the rest of the codebase.
+
+use crate::tx_builder::{TxPlan, TxInstruction};
+
+// ═══════════════════════════════════════════════════════
+// Program IDs & Constants (verified from official docs)
+// ═══════════════════════════════════════════════════════
+
+pub const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
+pub const ASSOCIATED_TOKEN_PROGRAM: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+pub const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+pub const SYSTEM_PROGRAM: &str = "11111111111111111111111111111111";
+pub const JITODONTFRONT: &str = "jitodontfront111111111111111111111111111111";
+pub const KAMINO_STAGING: &str = "SLendK7ySfcEzyaFqy93gDnD3RtrpXJcnRwb6zFHJSh";
+
+/// M5: wSOL wrap amount (sync_native after transfer)
+#[derive(Debug, Clone)]
+pub struct WsolWrapPlan {
+    pub amount_lamports: u64,
+    pub user_wsol_ata: String,
+}
+
+/// M1: ATA creation (idempotent — won't fail if already exists)
+#[derive(Debug, Clone)]
+pub struct AtaCreatePlan {
+    pub mint: String,
+    pub owner: String,
+}
+
+/// M2: Vault accounts needed for each swap leg
+#[derive(Debug, Clone)]
+pub struct VaultAccounts {
+    pub pool_address: String,
+    pub vault_a: String,
+    pub vault_b: String,
+    pub token_a_mint: String,
+    pub token_b_mint: String,
+}
+
+/// I7: Sandwich protection — jitodontfront account
+#[derive(Debug, Clone)]
+pub struct SandwichProtection {
+    pub enabled: bool,
+    pub pubkey: String,
+}
+
+impl Default for SandwichProtection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pubkey: JITODONTFRONT.to_string(),
+        }
+    }
+}
+
+/// M4: Dynamic CU estimation based on swap count and DEX type
+pub fn estimate_compute_units(swap_count: usize, has_flash_loan: bool) -> u32 {
+    let base = if has_flash_loan { 100_000 } else { 50_000 };
+    let per_swap = 120_000; // Raydium ≈ 80K, Orca CLMM ≈ 150K, average 120K
+    let overhead = 30_000; // compute budget + tip + ATA
+    let total = base + (per_swap * swap_count as u32) + overhead;
+    total.min(1_400_000) // Solana max
+}
+
+/// I15: Relay selection based on PnL and region
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RelayChoice {
+    JitoBundle,          // Atomic bundle, 50ms auction
+    JitoSendTransaction, // Single TX, MEV protection, faster than bundle
+    AllenHarkQuic,       // 0.1ms, only beneficial if co-located Frankfurt
+    Skip,                // Not profitable enough
+}
+
+pub fn select_relay(
+    estimated_pnl_sol: f64,
+    allenhark_enabled: bool,
+    tip_profit_share_pct: f64,
+    jito_min_tip_lamports: u64,
+    allenhark_min_tip_sol: f64,
+) -> (RelayChoice, u64) {
+    let jito_tip = ((estimated_pnl_sol * tip_profit_share_pct / 100.0) * 1_000_000_000.0) as u64;
+    let jito_tip = jito_tip.max(jito_min_tip_lamports);
+    let allenhark_tip = (allenhark_min_tip_sol * 1_000_000_000.0) as u64;
+
+    if allenhark_enabled && estimated_pnl_sol > allenhark_min_tip_sol * 3.0 {
+        // AllenHark only if PnL covers tip 3× (profitable after 0.001 SOL tip)
+        (RelayChoice::AllenHarkQuic, allenhark_tip)
+    } else if estimated_pnl_sol > 0.0005 {
+        // Jito sendTransaction for medium PnL
+        (RelayChoice::JitoSendTransaction, jito_tip)
+    } else if estimated_pnl_sol > 0.0001 {
+        // Jito bundle for small PnL (lowest tip)
+        (RelayChoice::JitoBundle, jito_min_tip_lamports)
+    } else {
+        (RelayChoice::Skip, 0)
+    }
+}
+
+/// Build the complete production TX instruction list from a TxPlan.
+/// Adds: wSOL wrap, ATA creation, sandwich protection, dynamic CU.
+pub fn build_production_instructions(
+    plan: &TxPlan,
+    wallet_pubkey: &str,
+    vaults: &[VaultAccounts],
+    sandwich: &SandwichProtection,
+) -> ProductionTxPlan {
+    let swap_count = plan.instructions.iter().filter(|ix| matches!(ix, TxInstruction::DexRouterSwap { .. })).count();
+    let cu = estimate_compute_units(swap_count, true);
+
+    // M1: Collect all mints that need ATAs
+    let mut ata_mints: Vec<String> = Vec::new();
+    ata_mints.push(WSOL_MINT.to_string()); // Always need wSOL ATA for flash loan
+    for v in vaults {
+        if !ata_mints.contains(&v.token_a_mint) { ata_mints.push(v.token_a_mint.clone()); }
+        if !ata_mints.contains(&v.token_b_mint) { ata_mints.push(v.token_b_mint.clone()); }
+    }
+
+    // M2: Vault accounts for execution
+    let vault_count = vaults.len();
+
+    // Account count estimate (M3: ALT check)
+    let estimated_accounts = 5 // compute budget + flash borrow/repay + tip + signer
+        + ata_mints.len() * 4 // each ATA: mint, owner, ata, token_program
+        + vault_count * 3 // each vault: pool, vault_a, vault_b
+        + if sandwich.enabled { 1 } else { 0 };
+    let needs_alt = estimated_accounts > 25; // M3: conservative limit
+
+    ProductionTxPlan {
+        compute_unit_limit: cu,
+        ata_creates: ata_mints.iter().map(|m| AtaCreatePlan {
+            mint: m.clone(), owner: wallet_pubkey.to_string(),
+        }).collect(),
+        wsol_wrap: Some(WsolWrapPlan {
+            amount_lamports: plan.flash_borrow_amount,
+            user_wsol_ata: format!("ATA({},{})", wallet_pubkey, WSOL_MINT),
+        }),
+        sandwich_protection: sandwich.clone(),
+        original_plan: plan.instructions.clone(),
+        flash_borrow_amount: plan.flash_borrow_amount,
+        flash_repay_amount: plan.flash_repay_amount,
+        jito_tip_lamports: plan.jito_tip_lamports,
+        vaults: vaults.to_vec(),
+        estimated_accounts,
+        needs_alt,
+    }
+}
+
+/// M11: Platform-independent instruction description.
+/// Converts to real solana_sdk::Instruction on RHEL via tx_compiler.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InstructionDesc {
+    ComputeLimit(u32),
+    ComputePrice(u64),
+    CreateAta { mint: String, owner: String },
+    WsolTransfer { amount_lamports: u64, user_wsol_ata: String },
+    SyncNative { user_wsol_ata: String },
+    FlashBorrow { amount_lamports: u64 },
+    Swap { program_id: String, input_mint: String, output_mint: String, amount_in: u64, min_return: u64, dex_type: String },
+    FlashRepay { amount_lamports: u64 },
+    JitoTip { lamports: u64 },
+}
+
+#[derive(Debug)]
+pub struct ProductionTxPlan {
+    pub compute_unit_limit: u32,
+    pub ata_creates: Vec<AtaCreatePlan>,
+    pub wsol_wrap: Option<WsolWrapPlan>,
+    pub sandwich_protection: SandwichProtection,
+    pub original_plan: Vec<TxInstruction>,
+    pub flash_borrow_amount: u64,
+    pub flash_repay_amount: u64,
+    pub jito_tip_lamports: u64,
+    pub vaults: Vec<VaultAccounts>,
+    pub estimated_accounts: usize,
+    pub needs_alt: bool,
+}
+
+impl ProductionTxPlan {
+    /// Total instruction count in the final TX
+    pub fn total_instructions(&self) -> usize {
+        2 // compute budget (limit + price)
+        + self.ata_creates.len() // ATA creates
+        + if self.wsol_wrap.is_some() { 2 } else { 0 } // wrap (transfer + sync_native)
+        + 1 // flash borrow
+        + self.original_plan.iter().filter(|ix| matches!(ix, TxInstruction::DexRouterSwap { .. })).count() // swaps
+        + 1 // flash repay
+        // sandwich protection: jitodontfront is added as read-only account in an existing ix, not a separate ix
+        + 1 // jito tip
+    }
+
+    /// M11 FIX: Convert this plan into a flat list of instruction descriptions.
+    /// On Windows (stub), returns the instruction names and accounts as strings.
+    /// On RHEL (feature="solana"), returns real solana_sdk::Instruction via tx_compiler.
+    pub fn to_instruction_sequence(&self) -> Vec<InstructionDesc> {
+        let mut ixs = Vec::with_capacity(self.total_instructions());
+
+        // 1. Compute budget
+        ixs.push(InstructionDesc::ComputeLimit(self.compute_unit_limit));
+        ixs.push(InstructionDesc::ComputePrice(0)); // C5: 0 for bundles
+
+        // 2. ATA creation (idempotent — safe to create even if exists)
+        for ata in &self.ata_creates {
+            ixs.push(InstructionDesc::CreateAta {
+                mint: ata.mint.clone(),
+                owner: ata.owner.clone(),
+            });
+        }
+
+        // 3. wSOL wrap (transfer SOL → ATA + sync_native)
+        if let Some(ref wrap) = self.wsol_wrap {
+            ixs.push(InstructionDesc::WsolTransfer {
+                amount_lamports: wrap.amount_lamports,
+                user_wsol_ata: wrap.user_wsol_ata.clone(),
+            });
+            ixs.push(InstructionDesc::SyncNative {
+                user_wsol_ata: wrap.user_wsol_ata.clone(),
+            });
+        }
+
+        // 4. Flash borrow
+        ixs.push(InstructionDesc::FlashBorrow {
+            amount_lamports: self.flash_borrow_amount,
+        });
+
+        // 5. Swaps
+        for ix in &self.original_plan {
+            if let TxInstruction::DexRouterSwap { program_id, input_mint, output_mint, amount_in, min_return, dex_type } = ix {
+                ixs.push(InstructionDesc::Swap {
+                    program_id: program_id.clone(),
+                    input_mint: input_mint.clone(),
+                    output_mint: output_mint.clone(),
+                    amount_in: *amount_in,
+                    min_return: *min_return,
+                    dex_type: dex_type.clone(),
+                });
+            }
+        }
+
+        // 6. Flash repay
+        ixs.push(InstructionDesc::FlashRepay {
+            amount_lamports: self.flash_repay_amount,
+        });
+
+        // 7. Jito tip
+        ixs.push(InstructionDesc::JitoTip {
+            lamports: self.jito_tip_lamports,
+        });
+
+        ixs
+    }
+
+    /// Verify the plan is valid before building real instructions
+    pub fn validate(&self) -> Result<(), String> {
+        if self.flash_borrow_amount == 0 {
+            return Err("Flash borrow amount is zero".into());
+        }
+        if self.flash_repay_amount <= self.flash_borrow_amount {
+            return Err("Flash repay must exceed borrow".into());
+        }
+        if self.estimated_accounts > 64 {
+            return Err(format!("Too many accounts: {} (max 64)", self.estimated_accounts));
+        }
+        if self.compute_unit_limit > 1_400_000 {
+            return Err(format!("CU limit {} exceeds max 1.4M", self.compute_unit_limit));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tx_builder;
+
+    #[test]
+    fn test_cu_estimation_3_swaps() {
+        let cu = estimate_compute_units(3, true);
+        assert!(cu >= 400_000 && cu <= 600_000, "3 swaps + flash should be 400-600K CU, got {}", cu);
+    }
+
+    #[test]
+    fn test_cu_estimation_caps_at_max() {
+        let cu = estimate_compute_units(20, true);
+        assert_eq!(cu, 1_400_000);
+    }
+
+    #[test]
+    fn test_relay_selection_high_pnl_allenhark() {
+        let (relay, tip) = select_relay(0.05, true, 50.0, 1000, 0.001);
+        assert_eq!(relay, RelayChoice::AllenHarkQuic);
+        assert_eq!(tip, 1_000_000); // 0.001 SOL
+    }
+
+    #[test]
+    fn test_relay_selection_medium_pnl_jito() {
+        let (relay, tip) = select_relay(0.005, false, 50.0, 1000, 0.001);
+        assert_eq!(relay, RelayChoice::JitoSendTransaction);
+        assert!(tip >= 1000);
+    }
+
+    #[test]
+    fn test_relay_selection_low_pnl_skip() {
+        let (relay, _) = select_relay(0.00005, false, 50.0, 1000, 0.001);
+        assert_eq!(relay, RelayChoice::Skip);
+    }
+
+    #[test]
+    fn test_relay_allenhark_disabled_falls_to_jito() {
+        let (relay, _) = select_relay(0.05, false, 50.0, 1000, 0.001);
+        assert_eq!(relay, RelayChoice::JitoSendTransaction); // Not AllenHark
+    }
+
+    #[test]
+    fn test_sandwich_protection_default() {
+        let sp = SandwichProtection::default();
+        assert!(sp.enabled);
+        assert!(sp.pubkey.starts_with("jitodontfront"));
+    }
+
+    #[test]
+    fn test_production_plan_validation() {
+        let pairs = vec![("SOL".into(), "WIF".into()), ("WIF".into(), "SOL".into())];
+        let plan = tx_builder::build_tx_plan(&pairs, 1_000_000_000, 10_000, "TIP", 800_000, 0).unwrap();
+        let vaults = vec![VaultAccounts {
+            pool_address: "pool1".into(), vault_a: "va".into(), vault_b: "vb".into(),
+            token_a_mint: WSOL_MINT.into(), token_b_mint: "WIF_MINT".into(),
+        }];
+        let prod = build_production_instructions(&plan, "WALLET", &vaults, &SandwichProtection::default());
+
+        assert!(prod.validate().is_ok());
+        assert!(prod.compute_unit_limit < 1_400_000);
+        assert!(!prod.ata_creates.is_empty());
+        assert!(prod.wsol_wrap.is_some());
+    }
+
+    #[test]
+    fn test_production_plan_too_many_accounts() {
+        let pairs = vec![("A".into(), "B".into())];
+        let plan = tx_builder::build_tx_plan(&pairs, 1_000_000, 10_000, "TIP", 800_000, 0).unwrap();
+        // Create 20 vaults to push account count over 64
+        let vaults: Vec<VaultAccounts> = (0..20).map(|i| VaultAccounts {
+            pool_address: format!("pool{}", i), vault_a: format!("va{}", i), vault_b: format!("vb{}", i),
+            token_a_mint: format!("mint_a{}", i), token_b_mint: format!("mint_b{}", i),
+        }).collect();
+        let prod = build_production_instructions(&plan, "W", &vaults, &SandwichProtection::default());
+        // Should flag needs_alt or fail validation
+        assert!(prod.needs_alt || prod.estimated_accounts > 25);
+    }
+
+    #[test]
+    fn test_wsol_always_in_ata_creates() {
+        let pairs = vec![("A".into(), "B".into())];
+        let plan = tx_builder::build_tx_plan(&pairs, 1_000_000, 10_000, "TIP", 800_000, 0).unwrap();
+        let prod = build_production_instructions(&plan, "W", &[], &SandwichProtection::default());
+        assert!(prod.ata_creates.iter().any(|a| a.mint == WSOL_MINT), "wSOL ATA must always be created");
+    }
+}
