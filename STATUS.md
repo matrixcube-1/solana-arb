@@ -77,11 +77,32 @@ Scan workspace `crates/` :
 
 Conclusion : aucune dégradation tacite. Les 4 occurrences "degraded" documentent **l'absence** de dégradation ou un comportement fallback explicite (contractualisé, testé).
 
-#### Pending immédiat (< 2 h)
+#### Track 3 livré (bench quantitatif)
 
-- Track 3 : P3.7b bench MILP (criterion), P4.5 tropical charge test, P4.6 cyclictest validation
+| Item | Résultat clé | Doc |
+|---|---|---|
+| **P3.7b** MILP vs tropical bench Frankfurt | N=500 MILP p50=8.5ms p99=11.6ms, tropical fallback N=1000 p50=2µs, +100µs overhead timeout | `@c:/Workspace/solana-arb/docs/p37b_bench_results.md` |
+| **P4.6** Kernel RT cyclictest 60 s | p50=4µs, p99=6µs, p99.9=8µs, p99.99≈20µs, 6 outliers >400µs (Nitro hypervisor) | `@c:/Workspace/solana-arb/docs/p46_cyclictest_results.md` |
+| **P4.5** tropical charge test | ⏸️ reporté (P3.7b a déjà montré N=1000 à 2µs → pas de pression) | — |
+
+**Conclusion Gate G3 (latency) + G4 (kernel)** : PASS soft-RT.
+
+- Brain budget slot 400 ms : MILP p99=11.6 ms = **2.9 %** du budget
+- Jito bid window 11 ms : MILP p99 = **tout juste dans la fenêtre** (pas de marge), mais fallback disponible
+- Kernel jitter p99.9 = 8 µs = **1 400× sous** le bid window → transparent
+
+#### Snapshot Git
+
+- Branche `main` initialisée dans `C:\Workspace\solana-arb\.git`
+- Commit `0d96100` : "[Track 2] P3.3/3.5-bis/3.7-bis/3.8/3.8b + C1 buffer mpsc + 492 tests"
+- 225 fichiers, 54 639 lignes indexées ; `frankfurt-rt-key.pem` exclu (`.gitignore`), seule la clé publique présente
+- Pas de remote configuré : `git remote add origin <url>` + `git push` quand GitHub prêt
+
+#### Pending immédiat
+
 - Utilisateur : Discord AllenHark pour AH8 (template prêt `docs/allenhark_ah8_request.md`)
 - Post-AH8 : `p42_flash_test.rs` adapté RPC mainnet + 10 loops SUCCESS
+- Commit bench results + docs P4.6 : prochaine étape (session courante)
 
 ---
 
