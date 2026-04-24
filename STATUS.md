@@ -71,7 +71,29 @@ Réévaluation des durées après lecture détaillée :
 
 #### Décision attendue pour la suite
 
-## Session 24 avril — J2-M FlashloanRouter wire-up **IMPLÉMENTÉ (revue statique OK, validation Frankfurt requise)**
+## Session 24 avril (14:35 UTC+2) — J2-M FlashloanRouter wire-up **VALIDÉ SUR FRANKFURT — 496/496 PASS ✅**
+
+**Validation complète sur instance `i-0ecf43c3ededd255e` (Ubuntu RT `6.8.1-1047-realtime`, cache warm 9.3 GB)** :
+
+| Commande | Résultat |
+|---|---|
+| `cargo test --workspace --lib --tests` (default features) | **496 PASS / 0 FAIL / 0 IGN** exactement comme prévu (492 baseline + 4 J2-M) |
+| Les 4 nouveaux tests J2-M individuellement | tous PASS : `test_default_build_tx_plan_tags_provider_kamino`, `test_build_tx_plan_for_provider_uses_custom_fee_bps`, `test_build_tx_plan_for_provider_rejects_invalid_inputs`, `test_instruction_desc_carries_provider_from_original_plan` |
+| `cargo check -p arb-executor --features solana --lib` | **EXIT 0** (2 warnings `deprecated` pré-existants sur `system_instruction` / `Keypair::from_bytes`, 0 erreur) |
+| `cargo test -p arb-executor --features solana --lib` | **82 PASS / 0 FAIL** — le dispatch `tx_compiler::real::plan_to_instructions` pour Kamino compile et s'intègre correctement avec `real::kamino_flash::flash_borrow_ix/flash_repay_ix` |
+
+**Conclusion** : aucune régression. Les 2 commits locaux (`7fcb204` audit + `5b155c8` J2-M) peuvent être push vers `origin/main` en toute sécurité.
+
+### Bugs pré-existants révélés au passage (hors scope J2-M, à traiter en tâches séparées)
+
+1. **`@c:/Workspace/solana-arb/src/main.rs:523`** — appel `tx_compiler::stub::compile_and_sign` sans garde `#[cfg(not(feature = "solana"))]`. Introduit par commit `0d96100` (Track 2 baseline). Empêche `cargo build --features solana` pour le binaire `solana-arb`. **Fix proposé** (micro-task `FX-MAIN-BIN-SOLANA-DISPATCH`) : wrapper en `cfg_if!` avec branche stub + branche real, ou simple `#[cfg]` double.
+2. **`@c:/Workspace/solana-arb/crates/arb-executor/examples/p42_flash_test.rs`** — utilise `solana_sdk` sans gater l'exemple entier par `#[cfg(feature = "solana")]`. Empêche `cargo test --workspace` (sans filtre) d'aboutir. **Fix proposé** : déclarer l'exemple comme `required-features = ["solana"]` dans `crates/arb-executor/Cargo.toml`.
+
+Ces deux bugs font chacun ~1 ligne à corriger, mais ne bloquent pas le run live actuel (le bot tourne avec default features donc `stub` + dispatch fake). Ils seront à traiter avant le premier `cargo build --release --features solana` pour mainnet.
+
+---
+
+## Session 24 avril (19:00) — J2-M implémenté (avant Frankfurt)
 
 **Livraison code** (24/04 ~19:00 → 19:30 option D retenue, 5 fichiers Rust modifiés en stratégie **additive non-destructive**) :
 
