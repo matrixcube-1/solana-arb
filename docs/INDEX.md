@@ -4,7 +4,8 @@
 
 | Doc | Purpose | When to read |
 |---|---|---|
-| [WIRING_PLAN_J0_J1_J2.md](WIRING_PLAN_J0_J1_J2.md) | **Plan de wire-up détaillé avec diffs ligne-à-ligne** (J0 Slipstream, J1 ALT, J2 FlashloanRouter), scope M vs E, risques, tests à ajouter | **Avant toute modif de `main.rs` / `tx_builder.rs` / `tx_compiler.rs`** |
+| [DRYRUN_ROADMAP.md](DRYRUN_ROADMAP.md) | **Feuille de route COMPLÈTE JX/M1 → premier dry-run end-to-end**. Pipeline cible, 5 sous-milestones (M2a/M2b/M2c/M3/M4), matrice de risques, timeline 5 sessions, gates par commit, invariants. | **Lecture obligatoire avant toute nouvelle session de code** : c'est la source unique du plan live path. |
+| [WIRING_PLAN_J0_J1_J2.md](WIRING_PLAN_J0_J1_J2.md) | Plan initial (session 24/04 matin). **~70% obsolète** depuis les livraisons session : garde la cartographie mais les diffs sont dépassés par les commits J2-M/J0-M/J1-M/J0-M/J1-E/M1+M2/J2-E/JX/M1. Référence historique. | Contexte de départ. |
 | [THEGRAPH_ECOSYSTEM_AUDIT.md](THEGRAPH_ECOSYSTEM_AUDIT.md) | **Audit ultra profond The Graph ecosystem complet (v2)** : 7 produits distincts (Subgraphs, Substreams, Token API, Graph Node, Firehose, Hypergraph, AI Suite MCP), latences réelles vs Yellowstone, **Token API REST = fruit bas 2 h POC**, phase P7 restructurée | Avant toute évaluation The Graph / décision infra analytics |
 | [SUBSTREAMS_AUDIT.md](SUBSTREAMS_AUDIT.md) | Pointeur redirection vers `THEGRAPH_ECOSYSTEM_AUDIT.md` | Référencé par anciens docs |
 | [WIRING_AUDIT.md](WIRING_AUDIT.md) | État de câblage de chaque nouveau module dans `main.rs` (snapshot 21 avril) | Pour lecture rapide quels modules sont dormants |
