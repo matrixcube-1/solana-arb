@@ -1,28 +1,50 @@
 # 🗺️ ROADMAP INTÉGRALE — Solana DEX Arbitrage (Frankfurt RT + AllenHark)
 
-> **Dernière mise à jour** : 2026-04-21 23:55 UTC+02:00 — **Tracks 2 & 3 LIVRÉS + 492 tests PASS + Gates G3/G4 soft-RT PASS**. P4.2 mainnet-sim toujours suspendu en attente AllenHark AH8 RPC. Frankfurt arrêté proprement (reprise 22 avril ~12:00).
+> **Dernière mise à jour** : 2026-04-24 13:00 UTC+02:00 — **Reprise après 2 j d'arrêt**. Audit transverse J0/J1/J2 livré (`docs/WIRING_PLAN_J0_J1_J2.md`), audit ultra profond Substreams livré (`docs/SUBSTREAMS_AUDIT.md`). **Priorité utilisateur réaffirmée** : J2-M FlashloanRouter wire-up + MAJ docs. **Discipline stricte** : robustesse > vitesse, zéro dégradation, aucune modif code sans validation explicite.
+> **Dernière session code** : 2026-04-21 23:55 — Tracks 2 & 3 LIVRÉS, **492 tests PASS**, Gates G3/G4 soft-RT PASS, binaire Frankfurt check EXIT 0.
 > **Source de vérité unique** : ce fichier. Autres `.md` datés → `docs/archive/2026-04-20/` (voir `docs/archive/README.md`).
-> **Index docs vivantes** : voir `docs/INDEX.md`.
+> **Index docs vivantes** : voir `@c:/Workspace/solana-arb/docs/INDEX.md`.
 
 ---
 
-## Next 24 h — Reprise 22 avril 2026 ~12:00 UTC+02:00
+## Next 24 h — Reprise 24 avril 2026 ~12:00 UTC+02:00 (révisée)
 
-**Premières actions au démarrage** (dans l'ordre) :
+**Priorité utilisateur explicite** : *J2-M FlashloanRouter câblé + préparation Solend + MAJ STATUS.md + docs + roadmap.* Robustesse prioritaire sur la vitesse ; aucune action sans validation step-by-step.
+
+**Livrables session 24/04 (docs pures, 0 code Rust touché)** :
+
+- `@c:/Workspace/solana-arb/docs/WIRING_PLAN_J0_J1_J2.md` — audit transverse complet + diffs ligne-à-ligne + matrice risques + scope M vs E.
+- `@c:/Workspace/solana-arb/docs/THEGRAPH_ECOSYSTEM_AUDIT.md` — audit **v2** ultra profond de l'écosystème The Graph complet (7 produits, pas seulement Substreams) : offline 2.2 Mo + online `thegraph.com/docs/en/`. Verdicts : (1) **Substreams ≠ remplacement Yellowstone** (régression 50-100×, V4 batching inutile en live head confirmé), (2) **Token API REST = fruit bas immédiatement actionnable** (12 DEX protocoles Solana supportés, zéro Wasm, POC 2 h). Phase P7 restructurée : Token API d'abord, Substreams après si vraiment limitant.
+
+**Premières actions au démarrage live** (dès que validation wire-up donnée) :
 
 1. `aws ec2 start-instances --instance-ids i-0ecf43c3ededd255e --region eu-central-1` puis SSH `ubuntu@18.199.22.32`.
-2. `sudo rt-smoke.sh` ou équivalent : confirmer `uname -r = 6.8.1-1047-realtime`, `isolcpus=1`, 4 × 1 GB hugepages.
-3. Vérifier l'état de la demande **AllenHark AH8 RPC** (Discord + email) :
-   - **Si répondu** → paiement ~$49, recevoir `http://[IP]:[PORT]` dédié, puis attaquer le plan J0 ci-dessous.
-   - **Si pas encore répondu** → attaquer directement J0 (sans dépendance réseau).
+2. `sudo rt-smoke.sh` (équiv) : confirmer `uname -r = 6.8.1-1047-realtime`, `isolcpus=1`, 4 × 1 GB hugepages.
+3. État demande **AllenHark AH8 RPC** :
+   - **Si répondu** → paiement ~$49 + whitelist IP, puis attaquer P4.2 mainnet-sim 10 loops.
+   - **Si pas répondu** → attaquer **J2-M en priorité** (voir plan ci-dessous), indépendant du réseau.
 
-### Plan de câblage (J0 → J2) — non bloqué par AH8
+### Plan de câblage (révisé 24/04) — priorité J2-M
 
-| Step | Travail | Crate/fichier | Tests à passer | Durée |
-|---|---|---|---|---|
-| **J0** | Wire `SlipstreamClient::submit()` dans `main.rs` (remplace `send_transaction` direct). Cascade QUIC → HTTPS → Jito. | `@c:/Workspace/solana-arb/src/main.rs:496-517` → `@c:/Workspace/solana-arb/crates/arb-network/src/slipstream.rs` | +3 nouveaux tests d'intégration | 2 h |
-| **J1** | Wire `AltManager` dans `build_production_instructions` quand `estimate_tx_size_no_alt(...) > 1232`. Gate `should_use_alt()`. | `@c:/Workspace/solana-arb/crates/arb-executor/src/solana_tx.rs` + `alt_manager.rs` | +2 tests TX > 1232 B | 3 h |
-| **J2** | Wire `FlashloanRouter` dans `tx_builder` — remplace l'appel direct à `kamino_flash`. Register 2 providers au boot, `update_stats()` à chaque confirmation. | `@c:/Workspace/solana-arb/crates/arb-executor/src/tx_builder.rs` + `flashloan.rs` | +3 tests router en pipeline | 2 h |
+Ordre d'exécution recommandé (réordonné selon priorité utilisateur) :
+
+| Step | Travail | Crate/fichier | Tests à ajouter | Durée | Risque |
+|---|---|---|---|---|:---:|
+| **J2-M** (**priorité**) | Enrichir `TxInstruction::FlashBorrow { amount, provider: String }`. `build_tx_plan(..., provider_name, fee_bps)`. `FlashloanRouter::new()` + `register(KaminoProvider)` au boot. Dispatch dans `tx_compiler::real::to_instructions`. Solend resté **inactif** par défaut (branche `"solend"` = erreur explicite jusqu'à J2-E). | `tx_builder.rs`, `tx_compiler.rs`, `lib.rs`, `main.rs` | +3 tests | ~2 h | ⚠️ moyen (breaking change enum ~20 match sites) |
+| **J0-M** | Wire `SlipstreamClient::submit()` dans `main.rs`. Remplacement direct de `arb_network::send_transaction` par cascade QUIC → HTTPS → Jito. Ajout `slipstream_leg_timeout_ms` à `NetworkConfig`. | `@c:/Workspace/solana-arb/src/main.rs:497-512` + `arb-config` | +3 tests intégration | ~2 h | ⚪ faible |
+| **J1-M** | Helpers `estimate_unique_accounts()` + `estimate_ix_data()` dans `solana_tx.rs`. Warning + métrique quand `should_use_alt() == true`, **sans** création d'ALT réel. | `crates/arb-executor/src/solana_tx.rs` + `main.rs:474` | +2 tests | ~40 min | ⚪ quasi-nul |
+| **J1-E** (futur) | Vrai ALT : `AltManager::ensure_alt_or_create()` (RPC `getProgramAccounts`), `compile_sign_encode` prend `&[AddressLookupTableAccount]` non-vide, gestion délai +1 slot. | idem + `tx_compiler.rs:225` | +4 tests (stub + real) | **~6-8 h** (ré-estimé vs 3 h initial) | 🔴 fort |
+| **J2-E** (futur, post-AH8) | Module `solend_flash.rs` (~150 lignes : `build_flash_borrow_instruction` + `build_flash_repay_instruction` + `SolendFlashAccounts`). Activation branche `"solend"` dans dispatch. Live stats gRPC (reserve_available_lamports). | `crates/arb-executor/src/solend_flash.rs` (nouveau) | +6 tests | ~6 h | 🔴 fort |
+
+### Gates de non-régression par commit
+
+Chaque commit M doit passer obligatoirement :
+
+1. `cargo check --workspace` EXIT 0, **0 warning**.
+2. `cargo test --workspace --lib --tests` : 492 tests initiaux + nouveaux tous verts.
+3. `cargo build --release` (Windows stub) sans erreur.
+
+Si l'un de ces 3 gates fail → **revert ou fix avant de toucher au J suivant**. Git : 1 commit atomique par J pour pouvoir `git revert` granulairement.
 
 ### Plan P4.2 mainnet-sim — dès que AH8 fourni
 
@@ -31,7 +53,12 @@
 3. Cible : **10/10 SUCCESS, 0 revert** (vs 4/4 layers logiques déjà validées sur localnet fork).
 4. Si OK → Gate G4 franchi pour le volet flash-loan.
 
-Références croisées : `docs/allenhark_ah8_request.md` (template Discord), `docs/WIRING_AUDIT.md` (pourquoi les modules sont dormants), `docs/p42_flash_loan_validation.md` (4 couches déjà validées).
+Références croisées :
+- `@c:/Workspace/solana-arb/docs/allenhark_ah8_request.md` (template Discord)
+- `@c:/Workspace/solana-arb/docs/WIRING_AUDIT.md` (pourquoi les modules sont dormants)
+- `@c:/Workspace/solana-arb/docs/WIRING_PLAN_J0_J1_J2.md` (plan complet de wire-up avec diffs)
+- `@c:/Workspace/solana-arb/docs/THEGRAPH_ECOSYSTEM_AUDIT.md` (audit v2 écosystème The Graph complet — phase P7 Token API d'abord, Substreams si limitant)
+- `@c:/Workspace/solana-arb/docs/p42_flash_loan_validation.md` (4 couches déjà validées)
 
 ---
 
@@ -61,9 +88,29 @@ Références croisées : `docs/allenhark_ah8_request.md` (template Discord), `do
 | P4 Testnet & validation | 6 | **2** | 4 | 33 % (P4.2 layer-4 OK localnet, P4.6 cyclictest PASS) |
 | P5 Production live (6 sprints) | 18 | 0 | 18 | 0 % |
 | P6 Régime permanent | continu | n/a | n/a | — |
+| **P7 The Graph analytics (offline silo)** | 5 | 0 | 5 | 0 % — **non bloquant G5**, futur post-P4, voir `docs/THEGRAPH_ECOSYSTEM_AUDIT.md` (Token API d'abord, Substreams si limite) |
 | **TOTAL bloquants G5** | **82** | **55** | **27** | **67 %** |
 
 **Métriques actuelles** (2026-04-21 23:55) : **492 tests PASS** (+47 vs 21:54) · `cargo check --workspace` EXIT 0 · binaire 7.2 MB · RTT Relay AH 1.078 ms ± 22 µs · **cyclictest 60 s CPU1 RT : p50 4 µs / p99 6 µs / p99.9 8 µs / p99.99 ~20 µs** · **MILP N=500 p50 8.5 ms / p99 11.6 ms** (tropical fallback p50 2 µs @ N=1000) · **ShredStream 13 k pps / 131 Mbps / 0 drops** · **gRPC 312 upd/s soutenu sur 10 min / 0 reconnect**.
+
+**Phase P7 — The Graph analytics (détail v2 restructuré, non-bloquant G5)** :
+
+| Sous-phase | Objectif | Effort | Prérequis |
+|---|---|---|---|
+| **P7.1** | **Token API REST POC** : inscription `thegraph.market` freemium + 1 script Rust `reqwest` qui interroge `/v1/svm/swaps?protocol=raydium_amm_v4&limit=100`, valide vs nos parsers locaux | **2 h** | AH8 reçu + P4.2 validé |
+| **P7.2** | **Post-trade audit script** : après chaque run live, Token API avec notre pubkey signer, compare logs locaux vs données officielles, détection divergences | 4-6 h | P7.1 OK |
+| **P7.3** | **Backtest loader Token API** : 7 j swaps sur pools-clés → Parquet/Postgres + feed backtester pour calibration (`profit_threshold`, `budget_sol`, fenêtres horaires) | 1-2 j | P7.2 OK |
+| **P7.4** | **POC Substreams heavy** : seulement si P7.3 révèle limite Token API (ex: besoin OHLC granulaires, account states custom hors Swap) | 2 h | P7.3 révèle limite concrète |
+| **P7.5** | **Crate `backtest/` HORS workspace** + module Substreams Rust/Wasm + sink Postgres | 3-4 j | P7.4 justifie |
+
+**Gain vs plan v1** : ROI premier en **2 h Token API REST** au lieu de **3-4 j Substreams Wasm** = barrière d'entrée divisée par ~40. Voir `docs/THEGRAPH_ECOSYSTEM_AUDIT.md §10.6` pour détail.
+
+**Règles de discipline P7 (non-négociables)** :
+- **Aucun code dans `crates/` ou `src/main.rs`** pour P7. Tout en scripts externes ou nouveau binaire `tools/audit_tokenapi.rs`.
+- Aucune clé API dans Git. `export THEGRAPH_JWT=…` via shell ou `.env` gitignored.
+- Pas de dépendance forte : si Token API/Substreams tombe ou change, **aucun impact** sur le pipeline live.
+- Si **crate `backtest/`** créé (P7.5) : **jamais** ajouté au `[workspace]` Rust principal. Aucun `use arb_config::...`. Communication prod ↔ backtest **uniquement** via base de données/fichier plat.
+- `cargo build --release` de prod ne télécharge **aucune** dépendance `substreams*` ni `thegraph*`.
 
 ### Gate G0 — état détaillé (SATISFAIT 2026-04-21 16:30)
 
