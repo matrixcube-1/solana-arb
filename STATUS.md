@@ -3,6 +3,95 @@
 
 ---
 
+### 🕐 24 avril 2026 — 18:15 UTC+2 — **J2-E COMPLET (M1+M2+M3) livré + push. Solend Protocol v2 wired end-to-end. 509 PASS + 95 PASS --features solana**
+
+**Résultat J2-E** : **3 commits atomiques supplémentaires** push `origin/main`, Solend Protocol v2 entièrement wiré (module `solend_flash` + dispatch `tx_compiler::real` + registration FlashloanRouter), validés Frankfurt avec zéro régression.
+
+| Hash | Sujet | Tests ajoutés | Frankfurt |
+|---|---|---|---|
+| `77fbe82` | `[J2-E/M1]` Nouveau module `solend_flash.rs` (460 l : `SolendFlashAccounts` + `stub` + `real::{flash_borrow_ix, flash_repay_ix}`) | +7 (2 platform-agnostic + 5 stub/real cfg-gated) | ✅ 105 PASS default / 94 PASS --features solana |
+| `d2b6862` | `[J2-E/M2]` Activate `"solend"` branch dans `tx_compiler::real::plan_to_instructions` + nouveau param `solend_accounts: Option<&>` | +1 (dispatch happy + error path) | ✅ 95 PASS --features solana |
+| `4317696` | `[J2-E/M3]` Register `SolendProvider` dans `main.rs::FlashloanRouter` alongside Kamino | 0 (boot wiring, existing scoring tests cover) | ✅ 509 PASS / 0 FAIL |
+
+**Baseline validée** :
+- `cargo test --workspace --lib --tests` → **509 PASS / 0 FAIL / 0 IGN** (502 + 7 Solend stub).
+- `cargo test -p arb-executor --features solana --lib` → **95 PASS / 0 FAIL** (89 + 5 Solend real + 1 dispatch).
+- `cargo check -p solana-arb --features arb-executor/solana` → EXIT 0 (2 warnings `deprecated` pré-existants).
+
+#### Architecture J2-E
+
+Solend est architecturé en miroir symétrique de Kamino, partageant l'architecture générale du workspace :
+
+```
+crates/arb-executor/src/
+├── flashloan.rs           ← trait FlashloanProvider + Kamino/Solend impls (déjà existant)
+│   ├── KaminoProvider     ← 9 bps, tag 8-byte Anchor discriminator
+│   └── SolendProvider     ← 30 bps, tag 1-byte u8 (19 borrow, 20 repay)
+├── kamino_flash.rs        ← mod stub::* + mod real::{flash_borrow_ix, flash_repay_ix}
+└── solend_flash.rs        ← NEW (J2-E/M1) : mod stub::* + mod real::{flash_borrow_ix, flash_repay_ix}
+```
+
+Le dispatch `tx_compiler::real::plan_to_instructions` accepte maintenant les deux providers :
+```rust
+match provider.as_str() {
+    "kamino" => kamino_flash::real::flash_borrow_ix(kamino_accounts, amount)?,
+    "solend" => {
+        let accounts = solend_accounts.ok_or(CompileFailed("requires solend_accounts"))?;
+        solend_flash::real::flash_borrow_ix(accounts, amount)?
+    }
+    other => return Err(CompileFailed(format!("{} not wired", other))),
+}
+```
+
+Le `FlashloanRouter::pick(amount)` score les providers et retourne le meilleur. Avec `ProviderStats::default()` (état actuel, AH8 non provisionné) :
+- `score(kamino) = 1.0*(-9) + 50.0*1.0 + 0.001*0 = 41`
+- `score(solend) = 1.0*(-30) + 50.0*1.0 + 0.001*0 = 20`
+- **Kamino gagne unconditionnellement** tant que `update_stats` n'a pas injecté de vraies données (Kamino reserve dry, success rate drop, etc.).
+
+#### Détails techniques par commit
+
+**`77fbe82` J2-E/M1 — module `solend_flash.rs`** :
+
+- `SolendFlashAccounts { user_authority, lending_market, lending_market_authority, reserve, reserve_source_liquidity, user_destination_liquidity, reserve_liquidity_fee_receiver, host_fee_receiver }` — 8 champs base58, symétrique avec `KaminoFlashAccounts`.
+- `SOLEND_PROGRAM = "So1endDq2YkqhipRh3WViPa8hdiSpxWy6z3Z6tMCpAo"`, tags re-exportés depuis `flashloan.rs` (19 borrow, 20 repay).
+- `stub::flash_borrow_ix_data` / `flash_repay_ix_data` : wrappers fins sur `SolendProvider::{borrow,repay}_ix_data` → **single source of truth** pour les bytes on-wire.
+- `real::derive_lending_market_authority(market)` : PDA 1-seed `find_program_address(&[market.key], &SOLEND_PROGRAM)` (vs Kamino 2-seed `[b"lma", market]`).
+- `real::flash_borrow_ix(accounts, amount)` : 8 account metas + 9 bytes data. **Permissionless** (no signer) — l'atomicité est enforcée par l'introspection sysvar du repay.
+- `real::flash_repay_ix(accounts, amount, borrow_ix_index)` : 9 account metas + 10 bytes data. **Signer à l'index 6** (user_transfer_authority).
+- Spec : `solend-program-library/token-lending/program/src/instruction.rs` (documenté en en-tête du module).
+
+**`d2b6862` J2-E/M2 — dispatch activation** :
+
+- Signature `plan_to_instructions` enrichie : ajout `solend_accounts: Option<&SolendFlashAccounts>` (additif, zero call-site prod touché car `plan_to_instructions` n'est appelé que depuis tests + future JX-main-integration).
+- Branche `"solend"` : si `solend_accounts = Some(..)` → dispatch `solend_flash::real::flash_borrow_ix/repay_ix`. Si `None` + tag solend → **hard error explicite** (pas de silent fallback Kamino).
+- Message d'erreur unknown provider mis à jour : `"not wired (only kamino and solend as of J2-E)"`.
+- +1 test `test_plan_to_instructions_dispatches_solend_branch` : happy path (5 ix produits, borrow + repay target `SOLEND_PROGRAM`) + unhappy path (`None` + solend tag → err contient "solend" et "None").
+
+**`4317696` J2-E/M3 — registration router** :
+
+- `main.rs` boot (~ligne 76) : `flash_router.register(Box::new(arb_executor::SolendProvider))` ajouté après Kamino.
+- Log de boot mis à jour : `"FlashLoan: router with 2 provider(s) — Kamino (9 bps, primary) + Solend (30 bps, backup)"`.
+- **Aucune régression** grâce à l'invariant de scoring par défaut (démonstration arithmétique dans le commit message).
+- 0 nouveau test — les tests existants dans `flashloan::tests::test_router_prefers_cheaper_provider` couvrent déjà le cas 2-providers.
+
+#### Status J1-E/M3 mis à jour
+
+J1-E/M3 (main.rs hot loop intégration AltManager) est désormais **débloqué** dans le sens où l'ossature J2-E est posée (dispatch dual-provider, router registered). La prochaine étape consiste à enrichir la façade `tx_compiler::compile_and_sign` pour threader `kamino_accounts`/`solend_accounts`/`swap_legs`/`tip_account` depuis le hot loop — cette plomberie de résolution d'accounts runtime est tracking `JX-main-integration` (séparée de J1-E et J2-E).
+
+#### État Frankfurt
+
+- Instance `i-0ecf43c3ededd255e` toujours running (~4h cumul session, ~$0.60 accumulé).
+- `target/` 9.3 GB cache warm, builds incrémentaux < 1.5s.
+- 12 commits atomiques en une session : `7fcb204` audit + `5b155c8`/`7330af7` J2-M + `8bf0f62` FX + `db03660` J1-M + `b5b6cb5` J0-M + `474b06c` docs + `cd3fd3a`/`eacacdb` J1-E/M2+M1 + `1e53735` docs + `77fbe82`/`d2b6862`/`4317696` J2-E/M1+M2+M3.
+
+#### Prochaines priorités
+
+1. **JX-main-integration** (~4-6h) : thread `kamino_accounts` + `solend_accounts` + `swap_legs` + `dex_router_swap_accounts` + `jito_tip_account` depuis la hot loop vers `compile_and_sign`. Débloque à la fois J1-E/M3 (ALT threading) et le vrai path on-chain sous `--features solana`.
+2. **J0-E** (post-AH8) : validation live cascade Slipstream + métriques par leg.
+3. **P7.1** (~3-4h, parallèle hors hot path) : POC Token API REST (6 endpoints SVM).
+
+---
+
 ### 🕐 24 avril 2026 — 17:00 UTC+2 — **Session suite : J1-E/M1 + J1-E/M2 livrés. M3 différé vers J2-E. 502 PASS + 89 PASS --features solana**
 
 **Résultat continuation** : **2 commits atomiques supplémentaires** push `origin/main`, J1-E (vrai ALT) partiellement livré sous forme de **primitives async self-contained**, validés Frankfurt avec zéro régression.

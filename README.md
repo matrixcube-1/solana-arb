@@ -11,9 +11,10 @@ the AllenHark Relay QUIC / HTTPS / Jito cascade.
 | Area | State | Reference |
 |---|---|---|
 | Workspace build | ✅ `cargo check --workspace` EXIT 0 | `STATUS.md` |
-| Tests (default features) | ✅ **502 PASS / 0 FAIL** (Frankfurt Ubuntu RT `6.8.1-1047-realtime`) | `STATUS.md` |
-| Tests (`-p arb-executor --features solana --lib`) | ✅ **89 PASS / 0 FAIL** (since J1-E/M1 `eacacdb`) | `STATUS.md` |
+| Tests (default features) | ✅ **509 PASS / 0 FAIL** (Frankfurt Ubuntu RT `6.8.1-1047-realtime`) | `STATUS.md` |
+| Tests (`-p arb-executor --features solana --lib`) | ✅ **95 PASS / 0 FAIL** (since J2-E/M2 `d2b6862`) | `STATUS.md` |
 | Binary with `--features solana` | ✅ `cargo check -p solana-arb --features arb-executor/solana` EXIT 0 (since FX `8bf0f62`) | `STATUS.md` |
+| Flash-loan providers wired | ✅ Kamino (9 bps, J2-M `5b155c8`) + Solend (30 bps, J2-E `4317696`) dual-provider in router | `STATUS.md` |
 | P4.2 Kamino flash-loan localnet | ✅ 4 / 4 Kamino validation layers passed | `docs/p42_flash_loan_validation.md` |
 | P4.2 Kamino flash-loan mainnet sim | ⏳ **BLOCKED on AllenHark AH8 RPC** | `docs/allenhark_ah8_request.md` |
 | Gate G3 (latency) | ✅ MILP p99 = 11.6 ms on N = 500 candidates | `docs/p37b_bench_results.md` |
@@ -109,7 +110,11 @@ Remote : `https://github.com/matrixcube-1/solana-arb.git` (branche `main`, push 
 Recent commits (most recent first) :
 
 ```
-eacacdb (HEAD -> main, origin/main) [J1-E/M1] AltManager::real::ensure_alt_or_create async RPC primitive
+4317696 (HEAD -> main, origin/main) [J2-E/M3] register SolendProvider in main.rs FlashloanRouter
+d2b6862                              [J2-E/M2] activate solend branch in tx_compiler::real::plan_to_instructions
+77fbe82                              [J2-E/M1] solend_flash module: SolendFlashAccounts + real flash_borrow_ix / flash_repay_ix
+1e53735                              [docs]    J1-E/M1 and J1-E/M2 delivered; M3 blocked by J2-E shared threading
+eacacdb                              [J1-E/M1] AltManager::real::ensure_alt_or_create async RPC primitive
 cd3fd3a                              [J1-E/M2] compile_sign_encode_with_alts: ALT-aware V0 message compiler
 474b06c                              [docs]    session 24-04 recap: ROADMAP + STATUS + INDEX + README synced
 b5b6cb5                              [J0-M]    Slipstream cascade wired in main.rs + slipstream_leg_timeout_ms config
@@ -123,4 +128,6 @@ db03660                              [J1-M]    ALT warning observability + estim
 0d96100                              [Track 2] P3.3/3.5-bis/3.7-bis/3.8/3.8b + C1 buffer mpsc + 492 tests
 ```
 
-> **J1-E/M3** (wire `main.rs` hot loop → ALT threading → `compile_sign_encode_with_alts`) is deferred until **J2-E** lands, because the same threading plumbing (`kamino_accounts` + `swap_legs` + `tip_account` resolution + façade enrichment) is needed for both.
+> **J2-E is complete end-to-end** (module + dispatch + router registration). The invariant *Kamino wins unconditionally without live stats* is preserved — Solend only activates once `FlashloanRouter::update_stats` injects scoring data (Kamino reserve dry, success-rate drop, etc.).
+>
+> **J1-E/M3** (wire `main.rs` hot loop → `AltManager::ensure_alt_or_create` → `compile_sign_encode_with_alts`) is now unblocked but still gated by **`JX-main-integration`** — the shared threading of `kamino_accounts` / `solend_accounts` / `swap_legs` / `dex_router_swap_accounts` / `jito_tip_account` from the hot loop down to `tx_compiler::compile_and_sign`.
