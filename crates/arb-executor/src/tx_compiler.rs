@@ -144,6 +144,7 @@ pub mod stub {
 pub mod real {
     use super::*;
     use crate::kamino_flash::{self, KaminoFlashAccounts};
+    use crate::solend_flash::{self, SolendFlashAccounts};
     use crate::dex_router_cpi::{self, SwapLeg, DexRouterSwapAccounts};
     use crate::tx_builder::TxInstruction;
     use solana_sdk::{
@@ -194,12 +195,26 @@ pub mod real {
             .map_err(|e| TxCompileError::BlockhashFetch(e.to_string()))
     }
 
-    /// Convert a TxPlan to real Solana Instructions.
+    /// Convert a `TxPlan` to real Solana `Instruction`s.
     ///
-    /// Requires resolved account addresses for Kamino reserves and DEX pool vaults.
+    /// Requires resolved account addresses for every provider that the
+    /// plan references:
+    /// - `kamino_accounts`: mandatory whenever a `"kamino"` FlashBorrow/Repay
+    ///   appears in the plan (the legacy and current default path).
+    /// - `solend_accounts`: optional, must be `Some(..)` whenever a
+    ///   `"solend"` FlashBorrow/Repay appears. Missing = explicit error
+    ///   so a mis-routed plan never silently falls back to Kamino.
+    ///
+    /// # Evolution note (J2-E/M2, 2026-04-24)
+    ///
+    /// The signature gained the `solend_accounts` parameter. All call-sites
+    /// (none in production as of today — only tests + future J1-E/M3 wire)
+    /// must update. The Kamino-only path stays bit-identical when
+    /// `solend_accounts = None` AND the plan carries no `"solend"` tags.
     pub fn plan_to_instructions(
         plan: &TxPlan,
         kamino_accounts: &KaminoFlashAccounts,
+        solend_accounts: Option<&SolendFlashAccounts>,
         swap_legs: &[SwapLeg],
         swap_accts: &[DexRouterSwapAccounts],
         jito_tip_account: &str,
@@ -217,18 +232,32 @@ pub mod real {
                     ixs.push(ComputeBudgetInstruction::set_compute_unit_price(*price));
                 }
                 TxInstruction::FlashBorrow { amount_lamports, provider } => {
-                    // J2-M: dispatch on provider tag. Only "kamino" is wired today;
-                    // other providers (e.g. "solend") are rejected explicitly so a
-                    // mis-routed plan never reaches the chain.
+                    // J2-M / J2-E: dispatch on provider tag. `"kamino"` and
+                    // `"solend"` are the two wired providers today; any other
+                    // string is rejected explicitly so a mis-routed plan never
+                    // reaches the chain.
                     match provider.as_str() {
                         "kamino" => {
                             let ix = kamino_flash::real::flash_borrow_ix(kamino_accounts, *amount_lamports)
                                 .map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
                             ixs.push(ix);
                         }
+                        "solend" => {
+                            // J2-E/M2: activate Solend dispatch against the
+                            // just-landed solend_flash::real module.
+                            let accounts = solend_accounts.ok_or_else(|| {
+                                TxCompileError::CompileFailed(
+                                    "FlashBorrow provider 'solend' requires solend_accounts \
+                                     but caller passed None".into(),
+                                )
+                            })?;
+                            let ix = solend_flash::real::flash_borrow_ix(accounts, *amount_lamports)
+                                .map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
+                            ixs.push(ix);
+                        }
                         other => {
                             return Err(TxCompileError::CompileFailed(format!(
-                                "FlashBorrow provider '{}' is not wired yet (J2-E pending)",
+                                "FlashBorrow provider '{}' is not wired (only kamino and solend as of J2-E)",
                                 other
                             )));
                         }
@@ -248,8 +277,10 @@ pub mod real {
                     swap_idx += 1;
                 }
                 TxInstruction::FlashRepay { amount_lamports, provider } => {
-                    // J2-M: same dispatch rule as FlashBorrow. The builder
-                    // guarantees borrow/repay carry the same provider tag.
+                    // J2-M / J2-E: same dispatch rule as FlashBorrow. The
+                    // builder guarantees borrow/repay carry the same provider
+                    // tag so this branch and the FlashBorrow branch always
+                    // agree on the backend.
                     match provider.as_str() {
                         "kamino" => {
                             let ix = kamino_flash::real::flash_repay_ix(
@@ -259,9 +290,23 @@ pub mod real {
                             ).map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
                             ixs.push(ix);
                         }
+                        "solend" => {
+                            let accounts = solend_accounts.ok_or_else(|| {
+                                TxCompileError::CompileFailed(
+                                    "FlashRepay provider 'solend' requires solend_accounts \
+                                     but caller passed None".into(),
+                                )
+                            })?;
+                            let ix = solend_flash::real::flash_repay_ix(
+                                accounts,
+                                *amount_lamports,
+                                crate::tx_builder::KAMINO_BORROW_IX_INDEX,
+                            ).map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
+                            ixs.push(ix);
+                        }
                         other => {
                             return Err(TxCompileError::CompileFailed(format!(
-                                "FlashRepay provider '{}' is not wired yet (J2-E pending)",
+                                "FlashRepay provider '{}' is not wired (only kamino and solend as of J2-E)",
                                 other
                             )));
                         }
@@ -512,6 +557,111 @@ mod tests {
             result.num_accounts,
             1 + recipients.len() + 1,
             "empty-ALT path must keep all metas inline",
+        );
+    }
+
+    /// J2-E/M2: `plan_to_instructions` must dispatch a `"solend"`-tagged
+    /// FlashBorrow/FlashRepay to `solend_flash::real::flash_borrow_ix` /
+    /// `flash_repay_ix` when `solend_accounts = Some(..)`. Guards against:
+    /// - regressions in the `match provider.as_str()` arm ordering,
+    /// - silent fallback to Kamino when the caller forgets solend_accounts.
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_plan_to_instructions_dispatches_solend_branch() {
+        use crate::solend_flash::SolendFlashAccounts;
+        use crate::tx_builder::TxInstruction;
+        use crate::tx_builder::TxPlan;
+        use solana_sdk::{pubkey::Pubkey, signer::Signer};
+        use std::str::FromStr;
+
+        // Build a minimal TxPlan that exercises the solend branch WITHOUT
+        // any DexRouterSwap (which would need pool vaults we don't want to
+        // mock here). Shape: CU×2 + FlashBorrow(solend) + FlashRepay(solend) + JitoTip.
+        let plan = TxPlan {
+            instructions: vec![
+                TxInstruction::ComputeUnitLimit(800_000),
+                TxInstruction::ComputeUnitPrice(0),
+                TxInstruction::FlashBorrow {
+                    amount_lamports: 1_000_000_000,
+                    provider: "solend".into(),
+                },
+                TxInstruction::FlashRepay {
+                    amount_lamports: 1_003_000_000, // +30 bps Solend
+                    provider: "solend".into(),
+                },
+                TxInstruction::JitoTip {
+                    lamports: 10_000,
+                    tip_account: "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5".into(),
+                },
+            ],
+            flash_borrow_amount: 1_000_000_000,
+            flash_repay_amount: 1_003_000_000,
+            jito_tip_lamports: 10_000,
+            total_compute_units: 800_000,
+        };
+
+        // Kamino accounts are required by the function signature even
+        // though this plan never triggers the Kamino branch — use 32-byte
+        // filler pubkeys (all '1's) to keep parse_pk happy.
+        let kamino = crate::kamino_flash::KaminoFlashAccounts {
+            user_authority: "11111111111111111111111111111112".into(),
+            lending_market_authority: "11111111111111111111111111111113".into(),
+            lending_market: "11111111111111111111111111111114".into(),
+            reserve: "11111111111111111111111111111115".into(),
+            reserve_liquidity_mint: "11111111111111111111111111111116".into(),
+            reserve_source_liquidity: "11111111111111111111111111111117".into(),
+            user_destination_liquidity: "11111111111111111111111111111118".into(),
+            reserve_liquidity_fee_receiver: "11111111111111111111111111111119".into(),
+        };
+
+        let solend = SolendFlashAccounts {
+            user_authority: "1111111111111111111111111111111A".into(),
+            lending_market: "1111111111111111111111111111111B".into(),
+            lending_market_authority: "1111111111111111111111111111111C".into(),
+            reserve: "1111111111111111111111111111111D".into(),
+            reserve_source_liquidity: "1111111111111111111111111111111E".into(),
+            user_destination_liquidity: "1111111111111111111111111111111F".into(),
+            reserve_liquidity_fee_receiver: "1111111111111111111111111111111G".into(),
+            host_fee_receiver: "1111111111111111111111111111111H".into(),
+        };
+
+        let payer = j1e_test_kp(7).pubkey();
+
+        // Happy path: solend_accounts = Some → both solend ixs dispatch OK.
+        let result = real::plan_to_instructions(
+            &plan,
+            &kamino,
+            Some(&solend),
+            &[],
+            &[],
+            "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+            &payer,
+        )
+        .expect("solend dispatch must succeed with full accounts bundle");
+
+        // 2 CU + 1 borrow + 1 repay + 1 tip = 5 instructions
+        assert_eq!(result.len(), 5);
+        // Check the borrow and repay both target the Solend program id.
+        let solend_program = Pubkey::from_str(crate::solend_flash::SOLEND_PROGRAM).unwrap();
+        assert_eq!(result[2].program_id, solend_program, "borrow must hit Solend program");
+        assert_eq!(result[3].program_id, solend_program, "repay must hit Solend program");
+
+        // Unhappy path: solend_accounts = None → hard error (no silent fallback).
+        let err = real::plan_to_instructions(
+            &plan,
+            &kamino,
+            None,
+            &[],
+            &[],
+            "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+            &payer,
+        )
+        .expect_err("missing solend_accounts must error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("solend") && msg.contains("None"),
+            "error must mention the missing solend bundle: got {}",
+            msg
         );
     }
 
