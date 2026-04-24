@@ -34,7 +34,46 @@ pub struct SignedTxResult {
 }
 
 // ════════════════════════════════════════════════════════════
-// Stub mode (Windows)
+// Feature-dispatched facade
+// ════════════════════════════════════════════════════════════
+//
+// `compile_and_sign` is the single entry point used by the hot loop
+// in `src/main.rs`. Under default features, it forwards to the stub so
+// pipeline integration can be exercised without the full Solana SDK.
+// Under `--features solana`, the real on-chain pipeline is not yet
+// wired end-to-end from the hot loop (kamino accounts, swap legs, and
+// jito tip account are still being resolved at the call site), so the
+// facade returns a deterministic, inspectable error and the main loop's
+// existing `Err(e) => warn!(...)` branch cleanly surfaces it in logs.
+//
+// This avoids sprinkling `#[cfg]` branches in `src/main.rs` while
+// preserving the invariant that the binary compiles under every feature
+// combination (FX-MAIN-BIN-SOLANA-DISPATCH, 2026-04-24).
+pub fn compile_and_sign(
+    plan: &TxPlan,
+    keypair_path: &str,
+    rpc_url: &str,
+) -> Result<SignedTxResult, TxCompileError> {
+    #[cfg(not(feature = "solana"))]
+    {
+        stub::compile_and_sign(plan, keypair_path, rpc_url)
+    }
+    #[cfg(feature = "solana")]
+    {
+        let _ = (plan, keypair_path, rpc_url);
+        Err(TxCompileError::CompileFailed(
+            "real compile_and_sign pending J2-E wire-up: kamino_accounts / \
+             swap_legs / dex_router_swap_accounts / jito_tip_account are \
+             still resolved out-of-band and not yet threaded into the main \
+             loop; call tx_compiler::real::plan_to_instructions + \
+             compile_sign_encode directly once J2-E lands"
+                .into(),
+        ))
+    }
+}
+
+// ════════════════════════════════════════════════════════════
+// Stub mode (Windows / default features)
 // ════════════════════════════════════════════════════════════
 
 #[cfg(not(feature = "solana"))]

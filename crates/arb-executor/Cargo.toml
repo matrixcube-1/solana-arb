@@ -22,3 +22,11 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+
+# FX-EXAMPLE-SOLANA-FEATURE (2026-04-24): gate the Kamino flash-loan
+# end-to-end example behind `--features solana` so that
+# `cargo test --workspace` (default features) no longer tries to compile
+# an example that imports `solana_sdk`.
+[[example]]
+name = "p42_flash_test"
+required-features = ["solana"]

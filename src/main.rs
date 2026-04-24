@@ -519,8 +519,13 @@ async fn main() -> Result<()> {
             } else {
                 // F6 FIX: Real execution path (stub on Windows, real on RHEL with feature "solana")
                 // AH8: use the effective RPC URL (AllenHark whitelist when enabled).
+                // FX-MAIN-BIN-SOLANA-DISPATCH (2026-04-24): route through the
+                // feature-dispatched facade so the binary compiles under any
+                // feature combination. Under --features solana the facade
+                // returns an explicit "pending J2-E" error that is logged via
+                // the existing `Err(e) => warn!(...)` branch below.
                 let rpc_url = config.effective_rpc_url();
-                let signed = arb_executor::tx_compiler::stub::compile_and_sign(
+                let signed = arb_executor::tx_compiler::compile_and_sign(
                     &tx_plan, &kp_path, &rpc_url,
                 );
                 match signed {
