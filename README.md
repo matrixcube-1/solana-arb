@@ -11,7 +11,8 @@ the AllenHark Relay QUIC / HTTPS / Jito cascade.
 | Area | State | Reference |
 |---|---|---|
 | Workspace build | ✅ `cargo check --workspace` EXIT 0 | `STATUS.md` |
-| Tests | ✅ **492 PASS / 0 FAIL** (lib 338 + integ 154) | `STATUS.md` |
+| Tests | ✅ **501 PASS / 0 FAIL** (Frankfurt Ubuntu RT `6.8.1-1047-realtime`) | `STATUS.md` |
+| Binary with `--features solana` | ✅ `cargo check -p solana-arb --features arb-executor/solana` EXIT 0 (since FX `8bf0f62`) | `STATUS.md` |
 | P4.2 Kamino flash-loan localnet | ✅ 4 / 4 Kamino validation layers passed | `docs/p42_flash_loan_validation.md` |
 | P4.2 Kamino flash-loan mainnet sim | ⏳ **BLOCKED on AllenHark AH8 RPC** | `docs/allenhark_ah8_request.md` |
 | Gate G3 (latency) | ✅ MILP p99 = 11.6 ms on N = 500 candidates | `docs/p37b_bench_results.md` |
@@ -84,8 +85,9 @@ cargo build --release --workspace
 1. **AllenHark AH8 RPC endpoint** — blocking P4.2 mainnet simulation.
    Discord request template ready at `docs/allenhark_ah8_request.md`.
    Whitelist `18.199.22.32`, cost ≈ $49, IP-whitelisted (no API key).
-2. **Slipstream wiring in `main.rs`** — modules ready (`@c:/Workspace/solana-arb/crates/arb-network/src/slipstream.rs`) but main still uses `send_transaction` direct. Planned J0 tomorrow.
+2. ~~Slipstream wiring in `main.rs`~~ ✅ **LIVRÉ 24/04** (commit `b5b6cb5`) — `SlipstreamClient` cascade QUIC → HTTPS → Jito wiré au boot, `slipstream_leg_timeout_ms` config, fallback gracieux direct-Jito.
 
+Next: **J0-E** (live validation sous charge), **J2-E** (Solend flash module), **J1-E** (vrai ALT), **P7.1** (Token API POC).
 See `ROADMAP.md §Next 24 h` for detailed next steps.
 
 ## Core design invariants
@@ -101,15 +103,18 @@ See `ROADMAP.md §Next 24 h` for detailed next steps.
 
 ## Git
 
-Local-only repository (no remote yet). Two commits as of 2026-04-21:
+Remote : `https://github.com/matrixcube-1/solana-arb.git` (branche `main`, push 2026-04-24).
+
+Recent commits (most recent first) :
 
 ```
-5069608 (HEAD -> main) [Track 3] P3.7b bench + P4.6 cyclictest + STATUS/docs
-0d96100               [Track 2] P3.3/3.5-bis/3.7-bis/3.8/3.8b + C1 buffer mpsc + 492 tests
-```
-
-Add a remote when ready:
-```powershell
-git remote add origin <url>
-git push -u origin main
+b5b6cb5 (HEAD -> main, origin/main) [J0-M] Slipstream cascade wired in main.rs + slipstream_leg_timeout_ms config
+db03660                              [J1-M] ALT warning observability + estimate_unique_accounts/ix_data helpers
+8bf0f62                              [FX]   main.rs binary compiles under --features solana + p42 example gated
+7330af7                              [J2-M] Frankfurt validation 496/496 PASS
+5b155c8                              [J2-M] wire FlashloanRouter with Kamino forced + provider-tagged TxInstruction/InstructionDesc
+7fcb204                              [audit] The Graph ecosystem v4 + Token API REST discovery
+02dbd1a                              [session-close] README + docs/INDEX + WIRING_AUDIT + ROADMAP next-24h + lib.rs re-exports
+5069608                              [Track 3] P3.7b bench + P4.6 cyclictest + STATUS/docs
+0d96100                              [Track 2] P3.3/3.5-bis/3.7-bis/3.8/3.8b + C1 buffer mpsc + 492 tests
 ```

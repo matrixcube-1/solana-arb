@@ -1,50 +1,63 @@
 # 🗺️ ROADMAP INTÉGRALE — Solana DEX Arbitrage (Frankfurt RT + AllenHark)
 
-> **Dernière mise à jour** : 2026-04-24 13:00 UTC+02:00 — **Reprise après 2 j d'arrêt**. Audit transverse J0/J1/J2 livré (`docs/WIRING_PLAN_J0_J1_J2.md`), audit ultra profond Substreams livré (`docs/SUBSTREAMS_AUDIT.md`). **Priorité utilisateur réaffirmée** : J2-M FlashloanRouter wire-up + MAJ docs. **Discipline stricte** : robustesse > vitesse, zéro dégradation, aucune modif code sans validation explicite.
-> **Dernière session code** : 2026-04-21 23:55 — Tracks 2 & 3 LIVRÉS, **492 tests PASS**, Gates G3/G4 soft-RT PASS, binaire Frankfurt check EXIT 0.
+> **Dernière mise à jour** : 2026-04-24 15:40 UTC+02:00 — **Session longue de 5 commits livrés + push `origin/main` `matrixcube-1/solana-arb`**. Séquence complète : audit The Graph v4 → J2-M FlashloanRouter → FX (2 bugs pré-existants) → J1-M ALT warning → J0-M Slipstream cascade. **Frankfurt validé à chaque étape**, 492 → **501 PASS** / 0 FAIL. **Discipline maintenue** : robustesse > vitesse, zéro régression, commits atomiques, gates de non-régression respectés.
+> **Dernière session code** : 2026-04-24 15:35 — J0-M Slipstream wire-up, **501 tests PASS**, `cargo check --features arb-executor/solana` EXIT 0, binaire Frankfurt opérationnel.
 > **Source de vérité unique** : ce fichier. Autres `.md` datés → `docs/archive/2026-04-20/` (voir `docs/archive/README.md`).
 > **Index docs vivantes** : voir `@c:/Workspace/solana-arb/docs/INDEX.md`.
+> **Remote GitHub** : `https://github.com/matrixcube-1/solana-arb.git` (branche `main`).
 
 ---
 
-## Next 24 h — Reprise 24 avril 2026 ~12:00 UTC+02:00 (révisée)
+## Next 24 h — Reprise 24 avril 2026 ~12:00 UTC+02:00 (LIVRÉE)
 
 **Priorité utilisateur explicite** : *J2-M FlashloanRouter câblé + préparation Solend + MAJ STATUS.md + docs + roadmap.* Robustesse prioritaire sur la vitesse ; aucune action sans validation step-by-step.
 
-**Livrables session 24/04 (docs pures, 0 code Rust touché)** :
+**Livrables session 24/04 — 5 commits atomiques push `origin/main`** :
 
-- `@c:/Workspace/solana-arb/docs/WIRING_PLAN_J0_J1_J2.md` — audit transverse complet + diffs ligne-à-ligne + matrice risques + scope M vs E.
-- `@c:/Workspace/solana-arb/docs/THEGRAPH_ECOSYSTEM_AUDIT.md` — audit **v2** ultra profond de l'écosystème The Graph complet (7 produits, pas seulement Substreams) : offline 2.2 Mo + online `thegraph.com/docs/en/`. Verdicts : (1) **Substreams ≠ remplacement Yellowstone** (régression 50-100×, V4 batching inutile en live head confirmé), (2) **Token API REST = fruit bas immédiatement actionnable** (12 DEX protocoles Solana supportés, zéro Wasm, POC 2 h). Phase P7 restructurée : Token API d'abord, Substreams après si vraiment limitant.
+| Commit | Sujet | Tests | Frankfurt |
+|---|---|---|---|
+| `7fcb204` | `[audit]` The Graph ecosystem v4 + Token API REST discovery | — | n/a (doc) |
+| `5b155c8` | `[J2-M]` FlashloanRouter wired with Kamino forced + provider-tagged TxInstruction/InstructionDesc | +4 | **496 PASS** |
+| `7330af7` | `[J2-M]` Frankfurt validation 496/496 PASS | — | n/a (doc) |
+| `8bf0f62` | `[FX]` main.rs binary compiles under --features solana + p42 example gated | 0 régr. | 496 PASS |
+| `db03660` | `[J1-M]` ALT warning observability + `estimate_unique_accounts`/`estimate_ix_data` helpers | +2 | **498 PASS** |
+| `b5b6cb5` | `[J0-M]` Slipstream cascade wired in main.rs + `slipstream_leg_timeout_ms` config | +3 | **501 PASS** |
 
-**Premières actions au démarrage live** (dès que validation wire-up donnée) :
+**Docs livrées session 24/04** (toutes dans `@c:/Workspace/solana-arb/docs/`) :
 
-1. `aws ec2 start-instances --instance-ids i-0ecf43c3ededd255e --region eu-central-1` puis SSH `ubuntu@18.199.22.32`.
-2. `sudo rt-smoke.sh` (équiv) : confirmer `uname -r = 6.8.1-1047-realtime`, `isolcpus=1`, 4 × 1 GB hugepages.
-3. État demande **AllenHark AH8 RPC** :
-   - **Si répondu** → paiement ~$49 + whitelist IP, puis attaquer P4.2 mainnet-sim 10 loops.
-   - **Si pas répondu** → attaquer **J2-M en priorité** (voir plan ci-dessous), indépendant du réseau.
+- `WIRING_PLAN_J0_J1_J2.md` — audit transverse complet + diffs ligne-à-ligne + matrice risques + scope M vs E (session matin).
+- `THEGRAPH_ECOSYSTEM_AUDIT.md` — audit **v4** ultra profond écosystème The Graph (7 produits). Verdicts : Substreams non compétitif live (confirmé source officielle), Token API REST actionnable 3-4 h POC, Firehose self-hosted non rentable. Phase P7 restructurée → Token API d'abord.
+- `SUBSTREAMS_AUDIT.md` — pointeur.
 
-### Plan de câblage (révisé 24/04) — priorité J2-M
+**Prochaine session — priorités** (voir tableau plan ci-dessous) :
 
-Ordre d'exécution recommandé (réordonné selon priorité utilisateur) :
+1. **J0-E** (post-AH8 provisioning) : validation live du cascade Slipstream sous charge réelle, métriques leg latency, tuning `leg_timeout_ms` par quantile observé.
+2. **J2-E** : module `solend_flash.rs`, activation branche `"solend"` dans dispatch tx_compiler, stats live gRPC.
+3. **J1-E** : `AltManager::ensure_alt_or_create()`, `compile_sign_encode` consomme ALTs, gestion délai +1 slot.
+4. **P7.1** (parallèle dev) : Token API REST POC — endpoints SVM 12 DEX, auth JWT (3-4 h).
 
-| Step | Travail | Crate/fichier | Tests à ajouter | Durée | Risque |
-|---|---|---|---|---|:---:|
-| **J2-M** (**priorité**) | Enrichir `TxInstruction::FlashBorrow { amount, provider: String }`. `build_tx_plan(..., provider_name, fee_bps)`. `FlashloanRouter::new()` + `register(KaminoProvider)` au boot. Dispatch dans `tx_compiler::real::to_instructions`. Solend resté **inactif** par défaut (branche `"solend"` = erreur explicite jusqu'à J2-E). | `tx_builder.rs`, `tx_compiler.rs`, `lib.rs`, `main.rs` | +3 tests | ~2 h | ⚠️ moyen (breaking change enum ~20 match sites) |
-| **J0-M** | Wire `SlipstreamClient::submit()` dans `main.rs`. Remplacement direct de `arb_network::send_transaction` par cascade QUIC → HTTPS → Jito. Ajout `slipstream_leg_timeout_ms` à `NetworkConfig`. | `@c:/Workspace/solana-arb/src/main.rs:497-512` + `arb-config` | +3 tests intégration | ~2 h | ⚪ faible |
-| **J1-M** | Helpers `estimate_unique_accounts()` + `estimate_ix_data()` dans `solana_tx.rs`. Warning + métrique quand `should_use_alt() == true`, **sans** création d'ALT réel. | `crates/arb-executor/src/solana_tx.rs` + `main.rs:474` | +2 tests | ~40 min | ⚪ quasi-nul |
-| **J1-E** (futur) | Vrai ALT : `AltManager::ensure_alt_or_create()` (RPC `getProgramAccounts`), `compile_sign_encode` prend `&[AddressLookupTableAccount]` non-vide, gestion délai +1 slot. | idem + `tx_compiler.rs:225` | +4 tests (stub + real) | **~6-8 h** (ré-estimé vs 3 h initial) | 🔴 fort |
-| **J2-E** (futur, post-AH8) | Module `solend_flash.rs` (~150 lignes : `build_flash_borrow_instruction` + `build_flash_repay_instruction` + `SolendFlashAccounts`). Activation branche `"solend"` dans dispatch. Live stats gRPC (reserve_available_lamports). | `crates/arb-executor/src/solend_flash.rs` (nouveau) | +6 tests | ~6 h | 🔴 fort |
+### Plan de câblage — état post-session 24/04
+
+| Step | État | Travail | Livré (commit) |
+|---|---|---|---|
+| **J2-M** | ✅ **LIVRÉ** | `TxInstruction::FlashBorrow { provider: String }`, `build_tx_plan_for_provider`, `FlashloanRouter::new() + register(KaminoProvider)`, dispatch par provider dans `tx_compiler::real`, Solend rejet explicite. +4 tests. | `5b155c8` + `7330af7` |
+| **FX** | ✅ **LIVRÉ** | `FX-MAIN-BIN-SOLANA-DISPATCH` : façade `tx_compiler::compile_and_sign` dispatchée par feature. `FX-EXAMPLE-SOLANA-FEATURE` : `required-features=["solana"]` sur p42_flash_test. `cargo build --features solana` débloqué. | `8bf0f62` |
+| **J1-M** | ✅ **LIVRÉ** | Helpers `estimate_unique_accounts` + `estimate_ix_data` dans solana_tx.rs, warning `[ALT]` dans main.rs post-`build_tx_plan`, calibrés pour ALT_USEFUL_THRESHOLD=32. +2 tests. | `db03660` |
+| **J0-M** | ✅ **LIVRÉ** | `SlipstreamClient` instancié au boot (Arc), `with_leg_timeout_ms` + `with_jito`, dispatch main.rs avec fallback gracieux direct-Jito. `slipstream_leg_timeout_ms` dans AllenHarkConfig (default 50 ms). +3 tests. | `b5b6cb5` |
+| **J0-E** | 🟡 Next | Validation live cascade sous charge mainnet-sim (dès AH8 provisioning). Métriques leg histogrammes, tuning `leg_timeout_ms`, P3.5-ter tests charge multi-cycle. | — |
+| **J1-E** | 🔴 Futur | Vrai ALT : `AltManager::ensure_alt_or_create()` (RPC `getProgramAccounts`), `compile_sign_encode` consomme `&[AddressLookupTableAccount]`, gestion délai +1 slot entre create & consume. +4 tests. ~6-8 h. | — |
+| **J2-E** | 🔴 Futur (post-AH8) | `solend_flash.rs` (~150 l : `build_flash_borrow_instruction` + `build_flash_repay_instruction` + `SolendFlashAccounts`). Activation branche `"solend"` dans dispatch. Live stats gRPC (`reserve_available_lamports`). +6 tests. ~6 h. | — |
 
 ### Gates de non-régression par commit
 
 Chaque commit M doit passer obligatoirement :
 
-1. `cargo check --workspace` EXIT 0, **0 warning**.
-2. `cargo test --workspace --lib --tests` : 492 tests initiaux + nouveaux tous verts.
-3. `cargo build --release` (Windows stub) sans erreur.
+1. `cargo check --workspace` EXIT 0, **0 warning sur les crates modifiées**.
+2. `cargo test --workspace --lib --tests` : baseline actuelle **501 PASS / 0 FAIL / 0 IGN** (492 pré-J2-M + 4 J2-M + 2 J1-M + 3 J0-M). Tous nouveaux tests verts.
+3. `cargo check -p solana-arb --features arb-executor/solana` EXIT 0 (depuis FX `8bf0f62`, le binaire compile sous feature `solana` — 2 warnings `deprecated` pré-existants tolérés).
+4. Pas de secret dans le code (scanner `p14_no_api_keys_in_code` : pattern `api_key = "`, `x_token = "sk_`, `private_key = "`).
 
-Si l'un de ces 3 gates fail → **revert ou fix avant de toucher au J suivant**. Git : 1 commit atomique par J pour pouvoir `git revert` granulairement.
+Si l'un de ces 4 gates fail → **revert ou fix avant de toucher au J suivant**. Git : 1 commit atomique par J pour pouvoir `git revert` granulairement.
 
 ### Plan P4.2 mainnet-sim — dès que AH8 fourni
 

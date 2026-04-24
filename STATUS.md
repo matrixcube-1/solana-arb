@@ -3,6 +3,88 @@
 
 ---
 
+### 🕐 24 avril 2026 — 15:50 UTC+2 — **Session longue : audit + J2-M + FX + J1-M + J0-M livrés + push GitHub 🎯 501/501 PASS**
+
+**Résultat global** : **6 commits atomiques push `origin/main`** sur `https://github.com/matrixcube-1/solana-arb.git`, tous validés sur Frankfurt avec **zéro régression**.
+
+| # | Hash | Sujet | Tests post | Frankfurt |
+|---|---|---|---|---|
+| 1 | `7fcb204` | `[audit]` The Graph ecosystem v4 + Token API REST discovery | — | n/a (doc) |
+| 2 | `5b155c8` | `[J2-M]` FlashloanRouter wire-up + `TxInstruction::{FlashBorrow,FlashRepay}.provider` | +4 → 496 | ✅ `cargo test` + `cargo check --features solana --lib` EXIT 0 |
+| 3 | `7330af7` | `[J2-M]` Frankfurt validation recap | — | n/a (doc) |
+| 4 | `8bf0f62` | `[FX]` `tx_compiler::compile_and_sign` façade feature-dispatchée + p42 example `required-features=["solana"]` | 0 régr. | ✅ `cargo check -p solana-arb --features arb-executor/solana` EXIT 0 (débloque le binaire sous feature solana) |
+| 5 | `db03660` | `[J1-M]` ALT warning + `estimate_unique_accounts`/`estimate_ix_data` helpers | +2 → 498 | ✅ log `warn!` [ALT] déclenche à partir de 3-leg cycles |
+| 6 | `b5b6cb5` | `[J0-M]` `SlipstreamClient` cascade wiré main.rs + `slipstream_leg_timeout_ms` config (default 50 ms) | +3 → **501** | ✅ fallback gracieux direct-Jito quand AH off |
+
+**Baseline validation finale** :
+
+- `cargo test --workspace --lib --tests` → **501 PASS / 0 FAIL / 0 IGN** sur Frankfurt Ubuntu RT `6.8.1-1047-realtime`.
+- `cargo check --workspace` → EXIT 0, 0 warning.
+- `cargo check -p solana-arb --features arb-executor/solana` → EXIT 0 (2 warnings `deprecated` pré-existants sur `system_instruction` / `Keypair::from_bytes`, tolérés).
+- `cargo test -p arb-executor --features solana --lib` → 82 PASS / 0 FAIL (dispatch `tx_compiler::real::plan_to_instructions` validé contre `kamino_flash::real`).
+
+#### Détail technique J2-M (commits `5b155c8` + `7330af7`)
+
+Stratégie **additive non-destructive** :
+
+1. `TxInstruction::FlashBorrow`/`FlashRepay` gagnent un champ `provider: String`. Les 22 call-sites utilisant `matches!(ix, TxInstruction::FlashBorrow { .. })` restent valides grâce au wildcard `..`.
+2. Nouveau `build_tx_plan_for_provider(..., provider_name, fee_bps)` avec math entière (`(principal × fee_bps + 9_999) / 10_000`) byte-identique au calcul f64 legacy pour Kamino 9 bps.
+3. Ancien `build_tx_plan()` conservé comme wrapper 1-ligne → **zero call-site à modifier**.
+4. `tx_compiler::real::plan_to_instructions` dispatch par `provider.as_str()` : `"kamino"` → `kamino_flash::real::flash_borrow_ix/flash_repay_ix`, autre → `TxCompileError::CompileFailed("provider 'X' not wired yet (J2-E pending)")`.
+5. `main.rs` boot : `FlashloanRouter::new() + register(KaminoProvider)`. Hot loop : `flash_router.pick(borrow_lamports)` avec fallback explicite Kamino et `warn!` si None.
+
+#### Détail technique FX (commit `8bf0f62`)
+
+Deux bugs pré-existants révélés par `cargo check --features solana` lors de la validation Frankfurt J2-M :
+
+1. **FX-MAIN-BIN-SOLANA-DISPATCH** : `src/main.rs:523` appelait `tx_compiler::stub::compile_and_sign` unconditionnellement, alors que `stub` est gated `#[cfg(not(feature = "solana"))]`. Fix : façade top-level `pub fn tx_compiler::compile_and_sign` dispatchée par feature interne (stub sous default, `TxCompileError::CompileFailed("pending J2-E wire-up")` sous feature solana). Le binaire compile maintenant sous toutes les combinaisons de features.
+2. **FX-EXAMPLE-SOLANA-FEATURE** : `crates/arb-executor/examples/p42_flash_test.rs` importait `solana_sdk` sans que l'exemple soit gated. Fix : `[[example]] name = "p42_flash_test" required-features = ["solana"]` dans `arb-executor/Cargo.toml`.
+
+Ces deux bugs dataient du commit `0d96100` (Track 2 baseline 21/04). Ni l'un ni l'autre n'est une régression introduite par J2-M.
+
+#### Détail technique J1-M (commit `db03660`)
+
+Deux pure-helpers dans `@c:/Workspace/solana-arb/crates/arb-executor/src/solana_tx.rs` :
+
+- `estimate_unique_accounts(&TxPlan) -> usize` — upper bound conservatif des accounts uniques référencés par le plan une fois compilé en V0 VersionedMessage. Décomposition : 2 (payer + compute_budget) + 8 (FlashBorrow kamino) + 6/swap + 2 (FlashRepay) + 2 (JitoTip). Calibration : 2-leg = 26 (pas d'ALT), 3-leg = 32 (borderline), 4-leg = 38 (ALT requis).
+- `estimate_ix_data(&TxPlan) -> usize` — upper bound des bytes de données d'instructions (discriminators + args).
+
+Intégration `main.rs:509-529` : appel `arb_executor::should_use_alt(accounts, ix_data)` après `build_tx_plan_for_provider`, `warn!("[ALT] …")` quand retour `true`. **Pure observabilité** — aucun changement comportemental.
+
+#### Détail technique J0-M (commit `b5b6cb5`)
+
+`SlipstreamClient` (crates/arb-network/src/slipstream.rs, déjà existant AH13) wiré au boot de main.rs :
+
+1. `crates/arb-config/src/lib.rs` : nouveau champ `AllenHarkConfig.slipstream_leg_timeout_ms: u64` avec `default = 50` (match `DEFAULT_LEG_TIMEOUT_MS` de slipstream.rs). Helper serde dédié.
+2. `main.rs` boot (~ligne 82) : si `allenhark.enabled && slipstream_enabled` → `SlipstreamClient::build(cfg).await.with_leg_timeout_ms(t).with_jito(JitoLegConfig{...})`, wrappé dans `Arc`. Sinon `None` + log info.
+3. `main.rs` hot loop (~ligne 600) : `if let Some(ss) = &slipstream { ss.submit(tx).await } else { arb_network::send_transaction(...) }`. Both paths yield `(sig, Option<Leg>, elapsed)` triplet for unified success/failure arm. `NoLegs` error caught as defense-in-depth → fallback direct Jito.
+
+**Invariant préservé** : quand `allenhark.enabled = false` (état actuel), comportement bit-identique au pre-J0-M.
+
+#### État Frankfurt + infrastructure
+
+- Instance `i-0ecf43c3ededd255e` : `running` depuis 14:16 UTC+2 (~1h35, ~$0.25 accumulé), `InstStatus=ok/SysStatus=ok`.
+- Cache `target/` 9.3 GB warm → builds incrémentaux < 2 s.
+- AllenHark AH8 RPC : **toujours pending** (template Discord prêt, à envoyer par utilisateur).
+- GitHub remote `https://github.com/matrixcube-1/solana-arb.git` configuré et à jour.
+
+#### Discipline respectée cette session
+
+- ✅ Chaque wire-up (J2-M, FX, J1-M, J0-M) = **1 commit atomique** séparé → `git revert` granulaire possible.
+- ✅ 3 gates de non-régression validés avant chaque push : `cargo check --workspace`, `cargo test --workspace --lib --tests` baseline maintenue, `cargo check -p solana-arb --features arb-executor/solana`.
+- ✅ Zéro régression : 492 → 496 → 498 → 501 PASS monotone, 0 FAIL à chaque étape.
+- ✅ Frankfurt validé à chaque commit avant push (scp source → build → test → commit).
+- ✅ Stratégie additive : aucun call-site pré-existant cassé (provider String via wildcard `..`, `build_tx_plan` wrapper, Slipstream fallback gracieux).
+
+#### Prochaines priorités
+
+1. **J0-E** (dès que AH8 RPC provisioned) : validation live cascade sous charge mainnet-sim, métriques leg latency par quantile, tuning `leg_timeout_ms`.
+2. **J2-E** : `solend_flash.rs` + activation branche `"solend"` dans dispatch + live stats gRPC.
+3. **J1-E** : `AltManager::ensure_alt_or_create()` + `compile_sign_encode` consomme ALTs.
+4. **P7.1** : POC Token API REST (6 endpoints SVM, auth JWT, 3-4 h).
+
+---
+
 ### 🕐 24 avril 2026 — 12:50 UTC+2 — **Reprise + audit transverse J0/J1/J2 + audit ULTRA PROFOND Substreams — aucun code modifié**
 
 **Contexte reprise** (2 jours d'arrêt, Frankfurt `stopped` depuis 22:30 GMT 21 avril). **Aucun impact** : Elastic IP `18.199.22.32` persistée, Git local intact (3 commits `main`), backup Frankfurt 548 MB SHA256 `511D24FC…` disponible.

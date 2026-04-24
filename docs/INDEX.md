@@ -29,15 +29,15 @@ est actuel est dans la racine `docs/` + `STATUS.md` + `ROADMAP.md`.
 - `docs/<short>.md` → docs *actives* (vivantes). Peuvent être éditées.
 - `docs/archive/<date>/<FILE>.md` → docs *figées* (snapshots). Read-only.
 
-## Pour reprendre la session après 24 avril 2026
+## Pour reprendre la session après 24 avril 2026 — 15:50 UTC+2
 
-1. Lire la **première** entrée de `STATUS.md` (la plus récente — 24 avril 12:50 UTC+2).
-2. Lire la section `## Next 24 h` de `ROADMAP.md` (priorité J2-M).
-3. Lire **`WIRING_PLAN_J0_J1_J2.md`** pour comprendre les diffs exacts prévus avant toute modif de code.
-4. Si intérêt The Graph/analytics → lire `THEGRAPH_ECOSYSTEM_AUDIT.md` (v2, 7 produits, verdict : Token API REST = fruit bas 2 h POC ; Substreams uniquement si Token API limitant ; phase P7 offline, jamais dans le chemin critique live).
+1. Lire la **première** entrée de `STATUS.md` (la plus récente — 24 avril 15:50 UTC+2 : **J2-M + FX + J1-M + J0-M livrés, 501 PASS**).
+2. Lire la section `## Next 24 h` de `ROADMAP.md` (état post-session, priorités : **J0-E**, J2-E, J1-E, P7.1).
+3. Si besoin de comprendre la stratégie initiale → `WIRING_PLAN_J0_J1_J2.md` (scope M déjà livré, scope E à venir).
+4. Si intérêt The Graph/analytics → `THEGRAPH_ECOSYSTEM_AUDIT.md` (v4, 7 produits, verdict : Token API REST = fruit bas 3-4 h POC ; Substreams uniquement si Token API limitant).
 5. Vérifier l'état AllenHark AH8 (Discord + email) :
-   - Si répondu → payer $49, whitelist IP, lancer P4.2 mainnet-sim 10 loops.
-   - Sinon → attaquer **J2-M FlashloanRouter** (priorité utilisateur 24 avril) — voir section `Plan de câblage (révisé 24/04)` de `ROADMAP.md`.
+   - Si répondu → payer $49, whitelist IP, lancer P4.2 mainnet-sim 10 loops, puis **J0-E** (validation live cascade Slipstream sous charge).
+   - Sinon → attaquer **J2-E** (Solend flash loan module, ~6 h) ou **J1-E** (vrai ALT, ~6-8 h) ou **P7.1** (Token API POC, ~3-4 h).
 
 ## Règles de discipline (rappel permanent)
 
@@ -45,5 +45,7 @@ est actuel est dans la racine `docs/` + `STATUS.md` + `ROADMAP.md`.
 - **Aucune modif code** dans `crates/**/src/**.rs` ou `src/main.rs` sans :
   1. Lecture préalable du plan WIRING dans la doc correspondante.
   2. Validation explicite de l'utilisateur.
-  3. `cargo check --workspace` EXIT 0 + `cargo test --workspace` tous verts avant commit.
+  3. `cargo check --workspace` EXIT 0 + `cargo test --workspace --lib --tests` baseline maintenue avant commit.
+  4. `cargo check -p solana-arb --features arb-executor/solana` EXIT 0 (depuis FX `8bf0f62`).
+- **1 commit atomique par J** (pas plus, pas moins) → revert granulaire garanti.
 - **Phase P7 Substreams** : toujours en silo parallèle `backtest/` hors workspace prod. Jamais dans `[workspace]` Rust principal.
