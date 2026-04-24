@@ -9,8 +9,8 @@
 //! On RHEL (feature="solana"): derives real PDAs and fetches accounts via RPC.
 
 use crate::kamino_flash::KaminoFlashAccounts;
-use crate::dex_router_cpi::DexRouterSwapAccounts;
-use crate::tx_builder::{KAMINO_PROGRAM, KAMINO_MARKET};
+use crate::dex_router_cpi::{DexRouterSwapAccounts, DexType, SwapLeg};
+use crate::tx_builder::{KAMINO_PROGRAM, KAMINO_MARKET, TxInstruction, TxPlan};
 use thiserror::Error;
 
 #[cfg(test)]
@@ -161,6 +161,91 @@ pub struct PoolInfo {
 }
 
 // ════════════════════════════════════════════════════════════
+// JX/M2b (2026-04-24) — TxPlan ↔ SignContext adapter helpers
+// ════════════════════════════════════════════════════════════
+
+/// Parse a `TxInstruction::DexRouterSwap.dex_type` string into the typed
+/// [`DexType`] enum. Thin wrapper that delegates to [`DexType::from_str_name`]
+/// and re-maps the crate-local error into a [`ResolveError::PdaFailed`] so
+/// every adapter function in this module surfaces a single error type.
+///
+/// The canonical aliases live in `dex_router_cpi.rs` (so they stay in sync
+/// with the router's Borsh discriminants). Current coverage as of J2-E:
+/// SplTokenSwap / StableSwap / RaydiumSwap (alias `"RaydiumV4"`) /
+/// RaydiumClmmSwap (aliases `"RaydiumCLMM"`, `"RaydiumCPMM"`) / Whirlpool
+/// (alias `"Orca"`) / MeteoraDynamicpool (alias `"MeteoraPools"`) /
+/// MeteoraDlmm (alias `"MeteoraDLMM"`).
+pub fn parse_dex_type(s: &str) -> Result<DexType, ResolveError> {
+    DexType::from_str_name(s).map_err(|e| ResolveError::PdaFailed(format!(
+        "unsupported dex_type '{}': {}", s, e
+    )))
+}
+
+/// JX/M2b: extract the `Vec<SwapLeg>` + `Vec<DexRouterSwapAccounts>` pair
+/// that `tx_compiler::real::plan_to_instructions` (and therefore the
+/// JX/M1 `SignContext`) expects, starting from:
+/// - a plan built by `build_tx_plan_for_provider` (carries
+///   `TxInstruction::DexRouterSwap { input_mint, output_mint, amount_in,
+///   min_return, dex_type }` — everything SwapLeg needs *except* the
+///   on-chain accounts),
+/// - a previously-resolved [`ResolvedAccounts`] bundle (whose internal
+///   `swap_legs` field is actually `Vec<DexRouterSwapAccounts>` — the
+///   naming predates the SwapLeg type and stays for backward compat).
+///
+/// The returned vectors are **index-aligned by construction** so callers
+/// can pass them straight into `SignContext { swap_legs, swap_accts, .. }`.
+///
+/// # Errors
+///
+/// - `ResolveError::VaultNotFound` when the plan's DexRouterSwap count
+///   mismatches `resolved.swap_legs.len()`.
+/// - `ResolveError::PdaFailed` when a `dex_type` string is unknown.
+pub fn extract_swap_bundles_from_plan(
+    plan: &TxPlan,
+    resolved: &ResolvedAccounts,
+) -> Result<(Vec<SwapLeg>, Vec<DexRouterSwapAccounts>), ResolveError> {
+    // Collect DexRouterSwap instructions from the plan in order.
+    let swap_ixs: Vec<&TxInstruction> = plan
+        .instructions
+        .iter()
+        .filter(|ix| matches!(ix, TxInstruction::DexRouterSwap { .. }))
+        .collect();
+
+    if swap_ixs.len() != resolved.swap_legs.len() {
+        return Err(ResolveError::VaultNotFound(format!(
+            "plan has {} DexRouterSwap ixs but resolved bundle has {} account groups",
+            swap_ixs.len(),
+            resolved.swap_legs.len(),
+        )));
+    }
+
+    let mut legs = Vec::with_capacity(swap_ixs.len());
+    for (i, ix) in swap_ixs.iter().enumerate() {
+        let TxInstruction::DexRouterSwap {
+            input_mint,
+            output_mint,
+            amount_in,
+            min_return,
+            dex_type,
+            ..
+        } = ix
+        else {
+            unreachable!("filtered above");
+        };
+        legs.push(SwapLeg {
+            dex: parse_dex_type(dex_type)?,
+            pool_address: resolved.swap_legs[i].pool_account.clone(),
+            input_mint: input_mint.clone(),
+            output_mint: output_mint.clone(),
+            amount_in: *amount_in,
+            min_return: *min_return,
+        });
+    }
+
+    Ok((legs, resolved.swap_legs.clone()))
+}
+
+// ════════════════════════════════════════════════════════════
 // Feature "solana" — Real PDA derivation
 // ════════════════════════════════════════════════════════════
 
@@ -294,5 +379,137 @@ mod tests {
             &mints, &pool_infos, "tip",
         );
         assert!(result.is_err());
+    }
+
+    // ─── JX/M2b: TxPlan ↔ SignContext adapter helpers ─────────────
+
+    /// Every canonical dex name (and its aliases) must round-trip through
+    /// `parse_dex_type` → `DexType` via the shared `DexType::from_str_name`
+    /// dispatcher in `dex_router_cpi.rs`. Guards against adapter drift if
+    /// the router ever adds a new DEX without updating both sides.
+    #[test]
+    fn test_parse_dex_type_delegates_to_canonical_from_str_name() {
+        assert_eq!(parse_dex_type("SplTokenSwap").unwrap(), DexType::SplTokenSwap);
+        assert_eq!(parse_dex_type("StableSwap").unwrap(), DexType::StableSwap);
+        assert_eq!(parse_dex_type("RaydiumSwap").unwrap(), DexType::RaydiumSwap);
+        assert_eq!(parse_dex_type("RaydiumV4").unwrap(), DexType::RaydiumSwap);
+        assert_eq!(parse_dex_type("RaydiumClmmSwap").unwrap(), DexType::RaydiumClmmSwap);
+        assert_eq!(parse_dex_type("RaydiumCLMM").unwrap(), DexType::RaydiumClmmSwap);
+        assert_eq!(parse_dex_type("Whirlpool").unwrap(), DexType::Whirlpool);
+        assert_eq!(parse_dex_type("Orca").unwrap(), DexType::Whirlpool);
+        assert_eq!(parse_dex_type("MeteoraDlmm").unwrap(), DexType::MeteoraDlmm);
+        assert_eq!(parse_dex_type("MeteoraDLMM").unwrap(), DexType::MeteoraDlmm);
+        assert_eq!(parse_dex_type("MeteoraDynamicpool").unwrap(), DexType::MeteoraDynamicpool);
+    }
+
+    /// Unknown names must surface an error that mentions the offending
+    /// token so operators can see what string the parser rejected.
+    #[test]
+    fn test_parse_dex_type_rejects_unknown() {
+        let err = parse_dex_type("pump_fun").expect_err("pump_fun is not currently wired");
+        match err {
+            ResolveError::PdaFailed(s) => assert!(s.contains("pump_fun")),
+            other => panic!("expected PdaFailed with dex name, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_extract_swap_bundles_happy_path_two_leg() {
+        // Build a minimal TxPlan with 2 DexRouterSwap ixs matching the
+        // canonical 2-leg cycle SOL -> WIF -> SOL. The surrounding ixs
+        // (CU, FlashBorrow/Repay, JitoTip) must be ignored by the
+        // extractor — this test guards that invariant.
+        let plan = crate::tx_builder::build_tx_plan(
+            &[("SOL".into(), "WIF".into()), ("WIF".into(), "SOL".into())],
+            1_000_000_000,
+            10_000,
+            "TIP_ACCOUNT",
+            800_000,
+            0,
+        )
+        .unwrap();
+
+        let pool_infos = vec![
+            PoolInfo {
+                pool_address: "pool_SOL_WIF".into(),
+                pool_program: "ray".into(),
+                vault_a: "va1".into(),
+                vault_b: "vb1".into(),
+                pool_authority: "auth1".into(),
+                fee_account: None,
+            },
+            PoolInfo {
+                pool_address: "pool_WIF_SOL".into(),
+                pool_program: "orca".into(),
+                vault_a: "va2".into(),
+                vault_b: "vb2".into(),
+                pool_authority: "auth2".into(),
+                fee_account: Some("fee2".into()),
+            },
+        ];
+        let resolved = resolve_cycle_accounts(
+            "WALLET",
+            WSOL_MINT,
+            "RES",
+            "SUP",
+            "FEE",
+            &[("SOL".into(), "WIF".into()), ("WIF".into(), "SOL".into())],
+            &pool_infos,
+            "TIP_ACCOUNT",
+        )
+        .unwrap();
+
+        let (legs, accts) = extract_swap_bundles_from_plan(&plan, &resolved)
+            .expect("happy 2-leg path must extract both bundles");
+
+        assert_eq!(legs.len(), 2);
+        assert_eq!(accts.len(), 2);
+        assert_eq!(legs[0].input_mint, "SOL");
+        assert_eq!(legs[0].output_mint, "WIF");
+        assert_eq!(legs[0].pool_address, "pool_SOL_WIF");
+        assert_eq!(legs[1].input_mint, "WIF");
+        assert_eq!(legs[1].output_mint, "SOL");
+        assert_eq!(legs[1].pool_address, "pool_WIF_SOL");
+        // By construction index-aligned:
+        assert_eq!(legs[0].pool_address, accts[0].pool_account);
+        assert_eq!(legs[1].pool_address, accts[1].pool_account);
+    }
+
+    #[test]
+    fn test_extract_swap_bundles_count_mismatch_errors() {
+        // 2-leg plan but resolved bundle only has 1 swap_accts → error.
+        let plan = crate::tx_builder::build_tx_plan(
+            &[("A".into(), "B".into()), ("B".into(), "A".into())],
+            1_000_000_000,
+            10_000,
+            "TIP",
+            800_000,
+            0,
+        )
+        .unwrap();
+        let resolved = ResolvedAccounts {
+            kamino: resolve_kamino_accounts("W", "R", "S", "F", WSOL_MINT).unwrap(),
+            swap_legs: vec![DexRouterSwapAccounts {
+                user_authority: "W".into(),
+                user_source_token_account: "src".into(),
+                user_destination_token_account: "dst".into(),
+                pool_program: "ray".into(),
+                pool_account: "pool1".into(),
+                pool_source_vault: "va".into(),
+                pool_destination_vault: "vb".into(),
+                pool_authority: "auth".into(),
+                pool_fee_account: None,
+            }], // only 1 account group, plan has 2 swap ixs
+            jito_tip_account: "TIP".into(),
+        };
+
+        let err = extract_swap_bundles_from_plan(&plan, &resolved)
+            .expect_err("2-leg plan vs 1-leg resolved must error");
+        match err {
+            ResolveError::VaultNotFound(msg) => {
+                assert!(msg.contains("2") && msg.contains("1"));
+            }
+            other => panic!("expected VaultNotFound, got {:?}", other),
+        }
     }
 }

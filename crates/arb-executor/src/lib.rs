@@ -39,7 +39,10 @@ pub use kamino_flash::KaminoFlashAccounts;
 pub use solend_flash::{SolendFlashAccounts, SolendError, SOLEND_PROGRAM};
 pub use dex_router_cpi::{DexType, SwapLeg, DexRouterSwapAccounts};
 pub use tx_compiler::SignedTxResult;
-pub use account_resolver::{ResolvedAccounts, PoolInfo, resolve_cycle_accounts};
+pub use account_resolver::{
+    ResolvedAccounts, PoolInfo, ResolveError, resolve_cycle_accounts,
+    extract_swap_bundles_from_plan, parse_dex_type,
+};
 pub use alt_manager::{
     AltManager, AltRecord, AltError, should_use_alt, estimate_tx_size_no_alt,
     estimate_tx_size_with_alt, ADDRESS_LOOKUP_TABLE_PROGRAM_ID, ALT_MAX_ADDRESSES,
