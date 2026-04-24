@@ -3,6 +3,66 @@
 
 ---
 
+### 🕐 24 avril 2026 — 17:00 UTC+2 — **Session suite : J1-E/M1 + J1-E/M2 livrés. M3 différé vers J2-E. 502 PASS + 89 PASS --features solana**
+
+**Résultat continuation** : **2 commits atomiques supplémentaires** push `origin/main`, J1-E (vrai ALT) partiellement livré sous forme de **primitives async self-contained**, validés Frankfurt avec zéro régression.
+
+| Hash | Sujet | Tests ajoutés | Frankfurt |
+|---|---|---|---|
+| `cd3fd3a` | `[J1-E/M2]` `compile_sign_encode_with_alts` (additive, legacy wrapper 1-ligne, AddressLookupTableAccount) | +3 sous `feature solana` | ✅ 87 PASS `-p arb-executor --features solana --lib` |
+| `eacacdb` | `[J1-E/M1]` `AltManager::real::ensure_alt_or_create` async + create_new_alt + extend_alt_on_chain batches + `ALT_POST_CREATE_SETTLE_MS=450` + `AltError::{Rpc,Signing}` | +2 (1 error Display + 1 cache-hit canary `tokio::test`) | ✅ 89 PASS / 502 PASS workspace |
+
+**Baseline validée** : `cargo test --workspace --lib --tests` → **502 PASS / 0 FAIL / 0 IGN** (501 J0-M + 1 J1-E/M1 error Display platform-agnostic). `cargo test -p arb-executor --features solana --lib` → **89 PASS / 0 FAIL** (82 baseline + 5 J1-E/M2 + 2 J1-E/M1 gated). `cargo check --workspace` → EXIT 0. `cargo check -p solana-arb --features arb-executor/solana` → EXIT 0 (2 warnings `deprecated` pré-existants).
+
+#### Décomposition J1-E — scope révisé
+
+Le ROADMAP initial présentait J1-E comme un seul lot de 6-8 h ("AltManager::ensure_alt_or_create() + compile_sign_encode prend &[AddressLookupTableAccount]"). Le découpage en sous-étapes révèle une **dépendance architecturale** avec J2-E qui rend M3 impossible sans J2-E :
+
+- **M2** (`compile_sign_encode_with_alts`) : **self-contained**, pas de dépendance externe. ✅ livré.
+- **M1** (`ensure_alt_or_create`) : **self-contained** (RPC async, cache, create+extend+wait). ✅ livré.
+- **M3** (wire main.rs → thread ALT jusqu'à la compile) : **nécessite J2-E** car la façade `tx_compiler::compile_and_sign` doit être enrichie pour passer les ALTs à `real::plan_to_instructions` + `compile_sign_encode_with_alts`, ce qui implique de résoudre `kamino_accounts` + `swap_legs` + `tip_account` dans la hot loop — exactement le travail de J2-E. Tenter M3 sans J2-E signifierait dupliquer ce threading puis le jeter.
+
+**Conclusion** : M3 est correctement différé jusqu'à J2-E. Les primitives M1+M2 sont **réutilisables tel quel** quand J2-E arrivera : la signature `compile_sign_encode_with_alts(ixs, kp, bh, &[ALT])` accepte déjà les ALTs issus de `ensure_alt_or_create`.
+
+#### Détail technique J1-E/M2 (commit `cd3fd3a`)
+
+- Nouvelle fn `real::compile_sign_encode_with_alts(ixs, keypair, blockhash, lookup_tables)` dans `crates/arb-executor/src/tx_compiler.rs`.
+- Legacy `real::compile_sign_encode(ixs, kp, bh)` conservé comme wrapper 1-ligne déléguant avec `&[]` → bit-identique pour tous call-sites pré-J1-E.
+- `v0::Message::try_compile(payer, ixs, lookup_tables, blockhash)` du solana-sdk place le payer + signers en `account_keys` ; les accounts figurant dans n'importe quel `AddressLookupTableAccount.addresses` sont référencés par index 1-byte dans `address_table_lookups`.
+- +3 tests `cfg(feature=solana)` :
+  - `test_compile_sign_encode_legacy_wrapper_is_bit_identical` : le wrapper produit les mêmes `num_accounts`/`num_instructions`/`tx_size_bytes` que l'appel direct `_with_alts(..., &[])`.
+  - `test_compile_sign_encode_with_alts_empty_matches_no_alt_shape` : `&[]` → payer + N recipients + SystemProgram inline (6 accounts pour N=4).
+  - `test_compile_sign_encode_with_alts_moves_recipients_into_lookup` : ALT contenant les N recipients → `num_accounts` baisse exactement de N, `tx_size_bytes` strictement réduit.
+- Test helpers utilisent `solana_sdk::signer::keypair::keypair_from_seed(&[u8; 32])` car le scanner de sécurité `test_no_keypair_new_anywhere` interdit `Keypair::new()` partout sous `src/` (y compris dans `#[cfg(test)]`).
+
+#### Détail technique J1-E/M1 (commit `eacacdb`)
+
+- `AltError` gagne 2 variants : `Rpc(String)` (toute erreur `solana-client`) et `Signing(String)` (erreur keypair/bincode), préservant `#[derive(PartialEq, Eq)]`.
+- `real::ensure_alt_or_create(rpc: &NonblockingRpcClient, manager: &AltManager, authority: &Keypair, additional_addresses: &[Pubkey])` :
+  1. **Cache hit + room** → extend via `extend_alt_on_chain` (no-RPC si additional vide).
+  2. **Cache miss / cache full** → `create_new_alt` (get_slot + get_latest_blockhash + send_and_confirm CreateLookupTable), puis `tokio::sleep(450 ms)` pour visibilité slot+1, puis extend si besoin.
+- Manager passé en **`&` const-ref** (pas `&mut`) : fn async-cancellation-safe (l'abandon du future laisse le manager intact). Le caller doit `manager.insert(result)` après `.await`.
+- `extend_alt_on_chain` chunke par `EXTEND_BATCH_LIMIT=30` ; chaque batch = 1 TX signée + send_and_confirm.
+- Utilise `solana_client::nonblocking::rpc_client::RpcClient` (async-native, pas de `spawn_blocking`).
+- `ALT_POST_CREATE_SETTLE_MS=450` documenté : Solana publie le nouveau compte ALT au slot suivant la création (~400 ms) ; sans attente, le premier extend échouerait avec `InvalidAccountData`.
+- +2 tests :
+  - `test_alt_error_rpc_and_signing_variants_display` (platform-agnostic) : les deux variants préservent le message utilisateur via Display.
+  - `test_ensure_alt_or_create_cache_hit_no_extend_is_rpc_free` (`cfg(feature=solana)`, `#[tokio::test]`) : cache hit + additional=`&[]` retourne synchronement sans RPC — vérifié par canari RPC `http://127.0.0.1:1` sous `tokio::time::timeout(500ms)`.
+- **Paths live non testés end-to-end** (`create_new_alt`, `extend_alt_on_chain`) : compile + typecheck OK sur Frankfurt, mais validation on-chain reportée à une phase J1-E/M3-live avec `solana-test-validator` dans CI.
+
+#### État Frankfurt
+
+- Instance `i-0ecf43c3ededd255e` toujours running (~3h cumul session, ~$0.45 accumulé).
+- `target/` 9.3 GB cache warm, builds incrémentaux < 1 s pour les 3 derniers checks.
+
+#### Prochaines priorités
+
+1. **J2-E** (~6-8h) : `solend_flash.rs` + activation dispatch `"solend"`. **Débloque par ricochet J1-E/M3** (threading kamino/swap/tip partagé).
+2. **J0-E** (post-AH8) : validation live cascade Slipstream + métriques.
+3. **P7.1** (~3-4h, parallèle) : POC Token API REST (6 endpoints SVM).
+
+---
+
 ### 🕐 24 avril 2026 — 15:50 UTC+2 — **Session longue : audit + J2-M + FX + J1-M + J0-M livrés + push GitHub 🎯 501/501 PASS**
 
 **Résultat global** : **6 commits atomiques push `origin/main`** sur `https://github.com/matrixcube-1/solana-arb.git`, tous validés sur Frankfurt avec **zéro régression**.

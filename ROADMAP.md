@@ -45,15 +45,17 @@
 | **J1-M** | ✅ **LIVRÉ** | Helpers `estimate_unique_accounts` + `estimate_ix_data` dans solana_tx.rs, warning `[ALT]` dans main.rs post-`build_tx_plan`, calibrés pour ALT_USEFUL_THRESHOLD=32. +2 tests. | `db03660` |
 | **J0-M** | ✅ **LIVRÉ** | `SlipstreamClient` instancié au boot (Arc), `with_leg_timeout_ms` + `with_jito`, dispatch main.rs avec fallback gracieux direct-Jito. `slipstream_leg_timeout_ms` dans AllenHarkConfig (default 50 ms). +3 tests. | `b5b6cb5` |
 | **J0-E** | 🟡 Next | Validation live cascade sous charge mainnet-sim (dès AH8 provisioning). Métriques leg histogrammes, tuning `leg_timeout_ms`, P3.5-ter tests charge multi-cycle. | — |
-| **J1-E** | 🔴 Futur | Vrai ALT : `AltManager::ensure_alt_or_create()` (RPC `getProgramAccounts`), `compile_sign_encode` consomme `&[AddressLookupTableAccount]`, gestion délai +1 slot entre create & consume. +4 tests. ~6-8 h. | — |
-| **J2-E** | 🔴 Futur (post-AH8) | `solend_flash.rs` (~150 l : `build_flash_borrow_instruction` + `build_flash_repay_instruction` + `SolendFlashAccounts`). Activation branche `"solend"` dans dispatch. Live stats gRPC (`reserve_available_lamports`). +6 tests. ~6 h. | — |
+| **J1-E/M2** | ✅ **LIVRÉ** | `compile_sign_encode_with_alts(ixs, kp, blockhash, &[AddressLookupTableAccount])` dans `tx_compiler::real`. Legacy `compile_sign_encode` conservé comme wrapper 1-ligne (bit-identique pour `&[]`). +3 tests sous `feature solana`. | `cd3fd3a` |
+| **J1-E/M1** | ✅ **LIVRÉ** | `AltManager::real::ensure_alt_or_create(rpc, manager, authority, addrs)` async + cache-hit fast path + create_new_alt + extend_alt_on_chain (batch `EXTEND_BATCH_LIMIT`) + `ALT_POST_CREATE_SETTLE_MS=450`. `AltError::Rpc` + `Signing`. +2 tests (display + cache-hit canary). | `eacacdb` |
+| **J1-E/M3** | ⏸️ Bloqué par J2-E | Intégration `main.rs` hot loop : instancier `Arc<RwLock<AltManager>>` au boot, appeler `ensure_alt_or_create` avant `compile_sign_encode_with_alts`. **Nécessite J2-E converger** d'abord (la façade `tx_compiler::compile_and_sign` doit être enrichie pour passer les ALTs à `real::plan_to_instructions` + `compile_sign_encode_with_alts`, ce qui implique de résoudre `kamino_accounts`/`swap_legs`/`tip_account` dans la hot loop — même travail que J2-E). | — |
+| **J2-E** | 🔴 Futur (post-AH8, priorité suivante) | `solend_flash.rs` (~150 l : `build_flash_borrow_instruction` + `build_flash_repay_instruction` + `SolendFlashAccounts`). Activation branche `"solend"` dans dispatch. Live stats gRPC (`reserve_available_lamports`). +6 tests. Résout par ricochet le blocage J1-E/M3 (le threading kamino_accounts/swap_legs/tip_account est partagé). ~6-8 h. | — |
 
 ### Gates de non-régression par commit
 
 Chaque commit M doit passer obligatoirement :
 
 1. `cargo check --workspace` EXIT 0, **0 warning sur les crates modifiées**.
-2. `cargo test --workspace --lib --tests` : baseline actuelle **501 PASS / 0 FAIL / 0 IGN** (492 pré-J2-M + 4 J2-M + 2 J1-M + 3 J0-M). Tous nouveaux tests verts.
+2. `cargo test --workspace --lib --tests` : baseline actuelle **502 PASS / 0 FAIL / 0 IGN** (492 pré-J2-M + 4 J2-M + 2 J1-M + 3 J0-M + 1 J1-E/M1 `test_alt_error_rpc_and_signing_variants_display`). `cargo test -p arb-executor --features solana --lib` = **89 PASS** (82 + 5 J1-E/M2 + 2 J1-E/M1 `cfg(feature=solana)`). Tous nouveaux tests verts.
 3. `cargo check -p solana-arb --features arb-executor/solana` EXIT 0 (depuis FX `8bf0f62`, le binaire compile sous feature `solana` — 2 warnings `deprecated` pré-existants tolérés).
 4. Pas de secret dans le code (scanner `p14_no_api_keys_in_code` : pattern `api_key = "`, `x_token = "sk_`, `private_key = "`).
 

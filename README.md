@@ -11,7 +11,8 @@ the AllenHark Relay QUIC / HTTPS / Jito cascade.
 | Area | State | Reference |
 |---|---|---|
 | Workspace build | ✅ `cargo check --workspace` EXIT 0 | `STATUS.md` |
-| Tests | ✅ **501 PASS / 0 FAIL** (Frankfurt Ubuntu RT `6.8.1-1047-realtime`) | `STATUS.md` |
+| Tests (default features) | ✅ **502 PASS / 0 FAIL** (Frankfurt Ubuntu RT `6.8.1-1047-realtime`) | `STATUS.md` |
+| Tests (`-p arb-executor --features solana --lib`) | ✅ **89 PASS / 0 FAIL** (since J1-E/M1 `eacacdb`) | `STATUS.md` |
 | Binary with `--features solana` | ✅ `cargo check -p solana-arb --features arb-executor/solana` EXIT 0 (since FX `8bf0f62`) | `STATUS.md` |
 | P4.2 Kamino flash-loan localnet | ✅ 4 / 4 Kamino validation layers passed | `docs/p42_flash_loan_validation.md` |
 | P4.2 Kamino flash-loan mainnet sim | ⏳ **BLOCKED on AllenHark AH8 RPC** | `docs/allenhark_ah8_request.md` |
@@ -108,13 +109,18 @@ Remote : `https://github.com/matrixcube-1/solana-arb.git` (branche `main`, push 
 Recent commits (most recent first) :
 
 ```
-b5b6cb5 (HEAD -> main, origin/main) [J0-M] Slipstream cascade wired in main.rs + slipstream_leg_timeout_ms config
-db03660                              [J1-M] ALT warning observability + estimate_unique_accounts/ix_data helpers
-8bf0f62                              [FX]   main.rs binary compiles under --features solana + p42 example gated
-7330af7                              [J2-M] Frankfurt validation 496/496 PASS
-5b155c8                              [J2-M] wire FlashloanRouter with Kamino forced + provider-tagged TxInstruction/InstructionDesc
-7fcb204                              [audit] The Graph ecosystem v4 + Token API REST discovery
+eacacdb (HEAD -> main, origin/main) [J1-E/M1] AltManager::real::ensure_alt_or_create async RPC primitive
+cd3fd3a                              [J1-E/M2] compile_sign_encode_with_alts: ALT-aware V0 message compiler
+474b06c                              [docs]    session 24-04 recap: ROADMAP + STATUS + INDEX + README synced
+b5b6cb5                              [J0-M]    Slipstream cascade wired in main.rs + slipstream_leg_timeout_ms config
+db03660                              [J1-M]    ALT warning observability + estimate_unique_accounts/ix_data helpers
+8bf0f62                              [FX]      main.rs binary compiles under --features solana + p42 example gated
+7330af7                              [J2-M]    Frankfurt validation 496/496 PASS
+5b155c8                              [J2-M]    wire FlashloanRouter with Kamino forced + provider-tagged TxInstruction/InstructionDesc
+7fcb204                              [audit]   The Graph ecosystem v4 + Token API REST discovery
 02dbd1a                              [session-close] README + docs/INDEX + WIRING_AUDIT + ROADMAP next-24h + lib.rs re-exports
 5069608                              [Track 3] P3.7b bench + P4.6 cyclictest + STATUS/docs
 0d96100                              [Track 2] P3.3/3.5-bis/3.7-bis/3.8/3.8b + C1 buffer mpsc + 492 tests
 ```
+
+> **J1-E/M3** (wire `main.rs` hot loop → ALT threading → `compile_sign_encode_with_alts`) is deferred until **J2-E** lands, because the same threading plumbing (`kamino_accounts` + `swap_legs` + `tip_account` resolution + façade enrichment) is needed for both.
