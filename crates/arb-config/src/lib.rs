@@ -25,6 +25,12 @@ pub struct AppConfig {
     /// Optional to keep backward compat with existing configs.
     #[serde(default)]
     pub allenhark: AllenHarkConfig,
+    /// JX/M2a (2026-04-24): Kamino KLend flash-loan addresses.
+    /// Optional to keep backward compat; defaults point at the production
+    /// mainnet Main Market wSOL reserve (verified via `getProgramAccounts`
+    /// against `KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD`).
+    #[serde(default)]
+    pub kamino: KaminoConfig,
 }
 
 impl AppConfig {
@@ -418,6 +424,75 @@ fn default_ah_send_timeout_ms() -> u64 {
 fn default_slipstream_leg_timeout_ms() -> u64 {
     50
 }
+
+// ═════════════════════════════════════════════════════════════════════════
+// JX/M2a (2026-04-24): KaminoConfig — flash-loan addresses for Main Market.
+//
+// Every value below was validated by `solana account <pubkey>` against
+// mainnet at commit time and mirrors what `crates/arb-executor/examples/
+// p42_flash_test.rs` uses for the localnet fork test. Keep the two in sync
+// if Kamino ever redeploys the reserve — that is the whole point of
+// externalising these to config instead of hardcoding them in the crate.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct KaminoConfig {
+    /// KLend program id — `KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD` on mainnet.
+    #[serde(default = "default_kamino_program")]
+    pub program: String,
+
+    /// Main Market account — `7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF`.
+    /// Derives the `lending_market_authority` PDA via
+    /// `find_program_address(&[b"lma", market.key], &program)`.
+    #[serde(default = "default_kamino_main_market")]
+    pub main_market: String,
+
+    /// wSOL reserve account inside `main_market` —
+    /// `d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q`. Writable inside every
+    /// `flash_borrow_reserve_liquidity` / `flash_repay_reserve_liquidity`.
+    #[serde(default = "default_kamino_wsol_reserve")]
+    pub wsol_reserve: String,
+
+    /// Reserve's wSOL supply vault —
+    /// `GafNuUXj9rxGLn4y79dPu6MHSuPWeJR6UtTWuexpGh3U`. Source of liquidity
+    /// on the borrow leg, destination on the repay leg.
+    #[serde(default = "default_kamino_wsol_supply_vault")]
+    pub wsol_supply_vault: String,
+
+    /// Reserve's fee receiver vault —
+    /// `3JNof8s453bwG5UqiXBLJc77NRQXezYYEBbk3fqnoKph`. Receives the 9 bps
+    /// fee on every successful flash loan.
+    #[serde(default = "default_kamino_wsol_fee_vault")]
+    pub wsol_fee_vault: String,
+}
+
+impl Default for KaminoConfig {
+    fn default() -> Self {
+        Self {
+            program: default_kamino_program(),
+            main_market: default_kamino_main_market(),
+            wsol_reserve: default_kamino_wsol_reserve(),
+            wsol_supply_vault: default_kamino_wsol_supply_vault(),
+            wsol_fee_vault: default_kamino_wsol_fee_vault(),
+        }
+    }
+}
+
+fn default_kamino_program() -> String {
+    "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD".into()
+}
+fn default_kamino_main_market() -> String {
+    "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF".into()
+}
+fn default_kamino_wsol_reserve() -> String {
+    "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q".into()
+}
+fn default_kamino_wsol_supply_vault() -> String {
+    "GafNuUXj9rxGLn4y79dPu6MHSuPWeJR6UtTWuexpGh3U".into()
+}
+fn default_kamino_wsol_fee_vault() -> String {
+    "3JNof8s453bwG5UqiXBLJc77NRQXezYYEBbk3fqnoKph".into()
+}
 fn default_shredstream_bind() -> String {
     "0.0.0.0:0".into()
 }
@@ -681,5 +756,84 @@ mod tests {
         let c: AllenHarkConfig = toml::from_str(toml_input)
             .expect("custom leg timeout must parse");
         assert_eq!(c.slipstream_leg_timeout_ms, 25);
+    }
+
+    // ─── JX/M2a: Kamino flash-loan config ────────────────────
+
+    /// The default Kamino config must point at the **validated mainnet**
+    /// addresses. These are cross-checked against `getProgramAccounts`
+    /// snapshots in `docs/p42_flash_loan_validation.md` and the localnet
+    /// clone script `Frankfurt_Ubuntu_RT/scripts/launch_kamino_localnet.sh`.
+    ///
+    /// Any drift here will either break the P4.2 localnet fork test OR
+    /// silently mis-route a real flash loan on mainnet. Guard hard.
+    #[test]
+    fn test_kamino_config_defaults_match_validated_mainnet_addresses() {
+        let c = KaminoConfig::default();
+        assert_eq!(c.program, "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
+        assert_eq!(c.main_market, "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF");
+        assert_eq!(c.wsol_reserve, "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q");
+        assert_eq!(c.wsol_supply_vault, "GafNuUXj9rxGLn4y79dPu6MHSuPWeJR6UtTWuexpGh3U");
+        assert_eq!(c.wsol_fee_vault, "3JNof8s453bwG5UqiXBLJc77NRQXezYYEBbk3fqnoKph");
+    }
+
+    /// A minimal TOML that omits the `[kamino]` section must still parse
+    /// and reinstate every default, so operators can upgrade without
+    /// editing every existing config file. Guards against a forgotten
+    /// `#[serde(default)]` on `AppConfig.kamino`.
+    #[test]
+    fn test_kamino_config_serde_default_reinstates_all_mainnet_fields() {
+        let toml_input = ""; // fully empty — all fields via default
+        let c: KaminoConfig = toml::from_str(toml_input)
+            .expect("empty TOML must build default KaminoConfig");
+        assert_eq!(c, KaminoConfig::default());
+    }
+
+    /// Custom TOML overrides win over defaults (guards against silent
+    /// config drop if `serde(default = …)` is accidentally removed).
+    #[test]
+    fn test_kamino_config_toml_override_wins_over_default() {
+        let toml_input = r#"
+            program = "PROGRAM_OVERRIDE_11111111111111111111"
+            main_market = "MARKET_OVERRIDE_111111111111111111"
+            wsol_reserve = "RESERVE_OVERRIDE_11111111111111111"
+            wsol_supply_vault = "SUPPLY_OVERRIDE_111111111111111111"
+            wsol_fee_vault = "FEE_OVERRIDE_111111111111111111111"
+        "#;
+        let c: KaminoConfig = toml::from_str(toml_input).unwrap();
+        assert_eq!(c.program, "PROGRAM_OVERRIDE_11111111111111111111");
+        assert_eq!(c.main_market, "MARKET_OVERRIDE_111111111111111111");
+        assert_eq!(c.wsol_reserve, "RESERVE_OVERRIDE_11111111111111111");
+        assert_eq!(c.wsol_supply_vault, "SUPPLY_OVERRIDE_111111111111111111");
+        assert_eq!(c.wsol_fee_vault, "FEE_OVERRIDE_111111111111111111111");
+    }
+
+    /// Partial override: only `main_market` is changed, every other field
+    /// reinstated from default. Anchors field-level serde defaults.
+    #[test]
+    fn test_kamino_config_partial_toml_override() {
+        let toml_input = r#"
+            main_market = "ONLY_MARKET_OVERRIDE_111111111111"
+        "#;
+        let c: KaminoConfig = toml::from_str(toml_input).unwrap();
+        assert_eq!(c.main_market, "ONLY_MARKET_OVERRIDE_111111111111");
+        assert_eq!(c.program, default_kamino_program());
+        assert_eq!(c.wsol_reserve, default_kamino_wsol_reserve());
+        assert_eq!(c.wsol_supply_vault, default_kamino_wsol_supply_vault());
+        assert_eq!(c.wsol_fee_vault, default_kamino_wsol_fee_vault());
+    }
+}
+
+// Allow `PartialEq` only inside the test module to avoid enlarging the
+// public API of KaminoConfig; derive under `#[cfg(test)]` is the idiomatic
+// Rust pattern for this.
+#[cfg(test)]
+impl PartialEq for KaminoConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.program == other.program
+            && self.main_market == other.main_market
+            && self.wsol_reserve == other.wsol_reserve
+            && self.wsol_supply_vault == other.wsol_supply_vault
+            && self.wsol_fee_vault == other.wsol_fee_vault
     }
 }

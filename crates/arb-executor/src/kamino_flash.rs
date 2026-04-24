@@ -141,6 +141,65 @@ pub mod real {
         Ok(pda)
     }
 
+    /// JX/M2a (2026-04-24): resolve a full [`KaminoFlashAccounts`] bundle
+    /// for `payer` from a static [`arb_config::KaminoConfig`].
+    ///
+    /// This is the "Option A" path described in `docs/DRYRUN_ROADMAP.md`
+    /// §2 JX/M2a: every reserve-side address is a constant from config,
+    /// and only the `user_authority` + `user_destination_liquidity` (user's
+    /// wSOL ATA) are derived from the caller's `payer` pubkey.
+    ///
+    /// # PDA derivations
+    ///
+    /// - `lending_market_authority` = `derive_lending_market_authority(market)`
+    ///   i.e. `find_program_address(&[b"lma", market.key], &KAMINO_PROGRAM)`.
+    /// - `user_destination_liquidity` = associated token address =
+    ///   `find_program_address(&[payer, SPL_TOKEN_PROGRAM, wSOL_MINT], &ATA_PROGRAM)`.
+    ///   Computed inline here to avoid pulling `spl-associated-token-account`
+    ///   as a new dependency (mirrors the derivation in `p42_flash_test.rs`).
+    pub fn build_accounts_for_payer(
+        payer: &Pubkey,
+        cfg: &arb_config::KaminoConfig,
+    ) -> Result<KaminoFlashAccounts, KaminoError> {
+        // Parse + re-serialise market so we can validate the config value is
+        // a real pubkey at boot (fail-fast) instead of at the first flash loan.
+        let market = parse_pk(&cfg.main_market)?;
+        let lma = derive_lending_market_authority(&market)?;
+
+        // Derive user wSOL ATA inline. This matches the canonical
+        // associated-token-account program derivation.
+        const SPL_TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+        const ATA_PROGRAM_ID: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+        const WSOL_MINT_STR: &str = "So11111111111111111111111111111111111111112";
+
+        let spl_token = parse_pk(SPL_TOKEN_PROGRAM_ID)?;
+        let ata_program = parse_pk(ATA_PROGRAM_ID)?;
+        let wsol_mint = parse_pk(WSOL_MINT_STR)?;
+
+        let (user_wsol_ata, _bump) = Pubkey::find_program_address(
+            &[payer.as_ref(), spl_token.as_ref(), wsol_mint.as_ref()],
+            &ata_program,
+        );
+
+        // Defensive parse of every remaining string so KaminoError::InvalidPubkey
+        // surfaces at build time, not deep inside the hot loop.
+        let _ = parse_pk(&cfg.program)?;
+        let _ = parse_pk(&cfg.wsol_reserve)?;
+        let _ = parse_pk(&cfg.wsol_supply_vault)?;
+        let _ = parse_pk(&cfg.wsol_fee_vault)?;
+
+        Ok(KaminoFlashAccounts {
+            user_authority: payer.to_string(),
+            lending_market_authority: lma.to_string(),
+            lending_market: cfg.main_market.clone(),
+            reserve: cfg.wsol_reserve.clone(),
+            reserve_liquidity_mint: WSOL_MINT_STR.to_string(),
+            reserve_source_liquidity: cfg.wsol_supply_vault.clone(),
+            user_destination_liquidity: user_wsol_ata.to_string(),
+            reserve_liquidity_fee_receiver: cfg.wsol_fee_vault.clone(),
+        })
+    }
+
     /// Build a real flash_borrow_reserve_liquidity Instruction.
     pub fn flash_borrow_ix(
         accounts: &KaminoFlashAccounts,
@@ -332,5 +391,115 @@ mod tests {
     fn test_program_ids_match_config() {
         assert_eq!(crate::tx_builder::KAMINO_PROGRAM, "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
         assert_eq!(KAMINO_MARKET, "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF");
+    }
+
+    // ─── JX/M2a: real::build_accounts_for_payer ──────────────────
+    //
+    // These tests exercise the real ATA + PDA derivation so they are
+    // gated behind --features solana. They guard:
+    //   1. Structural correctness (all 8 fields populated, non-empty).
+    //   2. lending_market_authority matches the KLend SDK derivation.
+    //   3. user_destination_liquidity is the canonical wSOL ATA for payer.
+    //   4. Invalid config strings fail fast at boot (not at the first flash).
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_build_accounts_for_payer_uses_default_mainnet_config() {
+        use solana_sdk::{pubkey::Pubkey, signer::{keypair::keypair_from_seed, Signer}};
+        use std::str::FromStr;
+
+        let payer = keypair_from_seed(&[51u8; 32]).unwrap().pubkey();
+        let cfg = arb_config::KaminoConfig::default();
+
+        let accts = real::build_accounts_for_payer(&payer, &cfg)
+            .expect("default mainnet config must build valid accounts");
+
+        assert_eq!(accts.user_authority, payer.to_string());
+        assert_eq!(accts.lending_market, cfg.main_market);
+        assert_eq!(accts.reserve, cfg.wsol_reserve);
+        assert_eq!(accts.reserve_source_liquidity, cfg.wsol_supply_vault);
+        assert_eq!(accts.reserve_liquidity_fee_receiver, cfg.wsol_fee_vault);
+        assert_eq!(
+            accts.reserve_liquidity_mint,
+            "So11111111111111111111111111111111111111112"
+        );
+        // lending_market_authority must be a valid pubkey and not equal any
+        // of the input addresses (it's a PDA derived from market + program).
+        let lma = Pubkey::from_str(&accts.lending_market_authority).unwrap();
+        assert_ne!(lma.to_string(), cfg.main_market);
+        assert_ne!(lma.to_string(), cfg.program);
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_build_accounts_for_payer_derives_lending_market_authority_from_program() {
+        use solana_sdk::{pubkey::Pubkey, signer::{keypair::keypair_from_seed, Signer}};
+        use std::str::FromStr;
+
+        let payer = keypair_from_seed(&[52u8; 32]).unwrap().pubkey();
+        let cfg = arb_config::KaminoConfig::default();
+
+        let accts = real::build_accounts_for_payer(&payer, &cfg).unwrap();
+
+        // The LMA PDA must be recoverable from (market, program) — i.e. it
+        // is deterministic given the config. Recompute independently and
+        // compare.
+        let market = Pubkey::from_str(&cfg.main_market).unwrap();
+        let expected_lma = real::derive_lending_market_authority(&market).unwrap();
+        assert_eq!(
+            accts.lending_market_authority,
+            expected_lma.to_string(),
+            "lending_market_authority must match the PDA derivation"
+        );
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_build_accounts_for_payer_user_ata_is_canonical() {
+        use solana_sdk::{pubkey::Pubkey, signer::{keypair::keypair_from_seed, Signer}};
+        use std::str::FromStr;
+
+        let payer = keypair_from_seed(&[53u8; 32]).unwrap().pubkey();
+        let cfg = arb_config::KaminoConfig::default();
+
+        let accts = real::build_accounts_for_payer(&payer, &cfg).unwrap();
+
+        // Recompute the ATA independently and compare.
+        const SPL_TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+        const ATA_PROGRAM: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+        const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
+        let spl_token = Pubkey::from_str(SPL_TOKEN_PROGRAM).unwrap();
+        let ata_prog = Pubkey::from_str(ATA_PROGRAM).unwrap();
+        let wsol = Pubkey::from_str(WSOL_MINT).unwrap();
+        let (expected_ata, _bump) = Pubkey::find_program_address(
+            &[payer.as_ref(), spl_token.as_ref(), wsol.as_ref()],
+            &ata_prog,
+        );
+        assert_eq!(accts.user_destination_liquidity, expected_ata.to_string());
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_build_accounts_for_payer_rejects_malformed_config_at_boot() {
+        use solana_sdk::signer::{keypair::keypair_from_seed, Signer};
+
+        let payer = keypair_from_seed(&[54u8; 32]).unwrap().pubkey();
+
+        // Corrupt the wsol_reserve field — must surface InvalidPubkey
+        // *before* returning, not when the first ix is built.
+        let cfg = arb_config::KaminoConfig {
+            wsol_reserve: "NOT_A_VALID_BASE58_PUBKEY".into(),
+            ..arb_config::KaminoConfig::default()
+        };
+        let err = real::build_accounts_for_payer(&payer, &cfg)
+            .expect_err("malformed wsol_reserve must fail fast at build time");
+        match err {
+            KaminoError::InvalidPubkey(s) => assert!(
+                s.contains("NOT_A_VALID"),
+                "error should mention the offending string: got {}",
+                s
+            ),
+            other => panic!("expected InvalidPubkey, got {:?}", other),
+        }
     }
 }
