@@ -17,6 +17,7 @@ pub mod tx_builder;
 pub mod keypair;
 pub mod solana_tx;
 pub mod kamino_flash;
+pub mod solend_flash;
 pub mod dex_router_cpi;
 pub mod tx_compiler;
 pub mod account_resolver;
@@ -35,6 +36,7 @@ pub use solana_tx::{
     select_relay, RelayChoice, SandwichProtection, VaultAccounts, WsolWrapPlan, AtaCreatePlan,
 };
 pub use kamino_flash::KaminoFlashAccounts;
+pub use solend_flash::{SolendFlashAccounts, SolendError, SOLEND_PROGRAM};
 pub use dex_router_cpi::{DexType, SwapLeg, DexRouterSwapAccounts};
 pub use tx_compiler::SignedTxResult;
 pub use account_resolver::{ResolvedAccounts, PoolInfo, resolve_cycle_accounts};
