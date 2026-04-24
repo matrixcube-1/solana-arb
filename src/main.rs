@@ -53,15 +53,31 @@ async fn main() -> Result<()> {
     let kp_path = arb_executor::load_keypair_path(&config.wallet.keypair_path)?;
     info!("Keypair:   {}", kp_path);
 
-    // ── 2b. FlashloanRouter (J2-M: Kamino forced, Solend inactive until J2-E) ──
-    // Register only KaminoProvider — SolendProvider exists in the crate but
-    // the real-mode dispatch in `tx_compiler::real` returns a hard error for
-    // `provider != "kamino"`, so any future stats-based router decision
-    // cannot silently mis-route to an unwired backend.
+    // ── 2b. FlashloanRouter (J2-M: Kamino primary. J2-E/M3: Solend added) ──
+    //
+    // Both KaminoProvider (9 bps, always) and SolendProvider (30 bps, backup
+    // when a Kamino reserve is dry or paused) are registered. The router's
+    // `pick()` method scores them on live stats (reserve_available_lamports,
+    // recent fail rate, fee_bps) and returns the highest-scoring provider
+    // whose reserve has enough liquidity for the requested loan size.
+    //
+    // Solend was previously gated out of the router because the real-mode
+    // dispatch in `tx_compiler::real::plan_to_instructions` returned a hard
+    // error for `provider = "solend"`. Since J2-E/M1 + M2 (commits
+    // `77fbe82` + `d2b6862`) that branch is wired against
+    // `solend_flash::real::flash_borrow_ix` / `flash_repay_ix`, so it is
+    // now safe to let the router pick Solend whenever its score beats
+    // Kamino — the on-chain dispatch succeeds either way.
+    //
+    // Invariant preserved: when no live stats are present (current state,
+    // AH8 provisioning pending), the router's scoring favours the lower
+    // `fee_bps`, which means Kamino (9) wins over Solend (30) and the hot
+    // loop behaviour is bit-identical to pre-J2-E/M3.
     let mut flash_router = arb_executor::FlashloanRouter::new();
     flash_router.register(Box::new(arb_executor::KaminoProvider));
+    flash_router.register(Box::new(arb_executor::SolendProvider));
     info!(
-        "FlashLoan: router with {} provider(s) — Kamino forced",
+        "FlashLoan: router with {} provider(s) — Kamino (9 bps, primary) + Solend (30 bps, backup)",
         flash_router.len()
     );
 
