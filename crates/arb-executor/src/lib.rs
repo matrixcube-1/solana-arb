@@ -31,6 +31,7 @@ pub use tx_builder::{
 pub use keypair::load_keypair_path;
 pub use solana_tx::{
     ProductionTxPlan, InstructionDesc, build_production_instructions, estimate_compute_units,
+    estimate_unique_accounts, estimate_ix_data,
     select_relay, RelayChoice, SandwichProtection, VaultAccounts, WsolWrapPlan, AtaCreatePlan,
 };
 pub use kamino_flash::KaminoFlashAccounts;

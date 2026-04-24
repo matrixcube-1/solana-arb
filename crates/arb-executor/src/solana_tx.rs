@@ -296,6 +296,90 @@ impl ProductionTxPlan {
     }
 }
 
+// ════════════════════════════════════════════════════════════
+// J1-M: ALT decision helpers (2026-04-24)
+// ════════════════════════════════════════════════════════════
+//
+// These two helpers feed `crate::alt_manager::should_use_alt` so the
+// hot loop can emit a conservative warning *before* building a real TX
+// that would exceed the Solana 1232-byte limit. J1-E will consume the
+// same helpers to trigger the actual ALT creation path; for J1-M they
+// only drive an observability warning.
+//
+// Numbers are deliberately on the **high side** (over-estimate) so
+// false-positives trigger ALT early rather than letting real TXs hit
+// the size cap. They are calibrated against a 2-leg Kamino + DEX Router
+// cycle (~26 unique accounts, below the `ALT_USEFUL_THRESHOLD` of 32)
+// so that 3-leg+ cycles cross the threshold as intended.
+
+/// J1-M: conservative upper bound on the number of unique Solana
+/// accounts a `TxPlan` will reference once compiled into a V0
+/// `VersionedMessage`.
+///
+/// Breakdown (per instruction type):
+/// - Base: 2 shared accounts (payer + `ComputeBudget` program).
+/// - `ComputeUnitLimit` / `ComputeUnitPrice`: 0 extra (program already
+///   counted by the base).
+/// - `FlashBorrow { provider = "kamino" }`: 8 extra accounts
+///   (reserve liquidity + lending market + lending market authority +
+///   user destination ATA + fee receiver + referrer state + sysvar
+///   instructions + Kamino program). Payer is already in the base.
+/// - `DexRouterSwap`: 6 extra accounts per swap (pool + token_a_vault
+///   + token_b_vault + user src/dst ATA + dex router program). The
+///   estimate intentionally ignores account-sharing across consecutive
+///   swaps so the number grows linearly with cycle length.
+/// - `FlashRepay`: 2 extra (referrer token account + fee payer
+///   distinct from borrow; most accounts are already cached from the
+///   matching borrow).
+/// - `JitoTip`: 2 extra (tip account + `System` program).
+///
+/// For a 2-leg cycle: 2 + 8 + 6 + 6 + 2 + 2 = **26** (below ALT).
+/// For a 3-leg cycle: 2 + 8 + 6 * 3 + 2 + 2 = **32** (borderline).
+/// For a 4-leg cycle: 2 + 8 + 6 * 4 + 2 + 2 = **38** (needs ALT).
+pub fn estimate_unique_accounts(plan: &TxPlan) -> usize {
+    // Base: payer + ComputeBudget program are always present.
+    let mut count: usize = 2;
+
+    for ix in &plan.instructions {
+        count += match ix {
+            TxInstruction::ComputeUnitLimit(_) | TxInstruction::ComputeUnitPrice(_) => 0,
+            TxInstruction::FlashBorrow { .. } => 8,
+            TxInstruction::DexRouterSwap { .. } => 6,
+            TxInstruction::FlashRepay { .. } => 2,
+            TxInstruction::JitoTip { .. } => 2,
+        };
+    }
+
+    count
+}
+
+/// J1-M: conservative upper bound on total serialized instruction data
+/// bytes a `TxPlan` will emit (discriminators + packed args, excluding
+/// account metas which are accounted for separately by ALT sizing).
+///
+/// Per-instruction sizes:
+/// - `ComputeUnitLimit(u32)`: 1-byte discriminator + 4-byte u32 = 5.
+/// - `ComputeUnitPrice(u64)`: 1-byte discriminator + 8-byte u64 = 9.
+/// - `FlashBorrow`: 8-byte Anchor discriminator + 8-byte u64 = 16.
+/// - `DexRouterSwap`: 8-byte Anchor discriminator + ~16 bytes of
+///   (amount_in + min_return + flags) = 24.
+/// - `FlashRepay`: 16 (same layout as `FlashBorrow`).
+/// - `JitoTip`: `system_instruction::transfer` = 4-byte discriminator
+///   + 8-byte u64 = 12.
+pub fn estimate_ix_data(plan: &TxPlan) -> usize {
+    plan.instructions
+        .iter()
+        .map(|ix| match ix {
+            TxInstruction::ComputeUnitLimit(_) => 5,
+            TxInstruction::ComputeUnitPrice(_) => 9,
+            TxInstruction::FlashBorrow { .. } => 16,
+            TxInstruction::DexRouterSwap { .. } => 24,
+            TxInstruction::FlashRepay { .. } => 16,
+            TxInstruction::JitoTip { .. } => 12,
+        })
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,5 +514,54 @@ mod tests {
         });
         assert_eq!(borrow_s.as_deref(), Some("solend"));
         assert_eq!(repay_s.as_deref(), Some("solend"));
+    }
+
+    /// J1-M: for a classic 2-leg cycle the account estimate stays under
+    /// the `ALT_USEFUL_THRESHOLD` (32), so the ALT warning must **not**
+    /// fire. This anchors the calibration described in the function doc.
+    #[test]
+    fn test_estimate_unique_accounts_two_leg_below_alt_threshold() {
+        let pairs = vec![("A".into(), "B".into()), ("B".into(), "A".into())];
+        let plan = tx_builder::build_tx_plan(
+            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0,
+        ).unwrap();
+
+        let accounts = estimate_unique_accounts(&plan);
+        let ix_data = estimate_ix_data(&plan);
+
+        // 2 leg cycle: 2 (base) + 8 (borrow) + 6*2 (swaps) + 2 (repay) + 2 (tip) = 26
+        assert_eq!(accounts, 26, "2-leg cycle should estimate 26 unique accounts");
+        assert!(
+            !crate::alt_manager::should_use_alt(accounts, ix_data),
+            "2-leg cycle must not trigger ALT warning (accounts={}, ix_data={})",
+            accounts, ix_data,
+        );
+    }
+
+    /// J1-M: a 4-leg cycle crosses the `ALT_USEFUL_THRESHOLD`, so the
+    /// ALT warning must fire. This guards against future refactors that
+    /// might accidentally flatten the per-swap account cost to zero.
+    #[test]
+    fn test_estimate_unique_accounts_four_leg_triggers_alt() {
+        let pairs = vec![
+            ("A".into(), "B".into()),
+            ("B".into(), "C".into()),
+            ("C".into(), "D".into()),
+            ("D".into(), "A".into()),
+        ];
+        let plan = tx_builder::build_tx_plan(
+            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0,
+        ).unwrap();
+
+        let accounts = estimate_unique_accounts(&plan);
+        let ix_data = estimate_ix_data(&plan);
+
+        // 4-leg: 2 (base) + 8 (borrow) + 6*4 (swaps) + 2 (repay) + 2 (tip) = 38
+        assert_eq!(accounts, 38, "4-leg cycle should estimate 38 unique accounts");
+        assert!(
+            crate::alt_manager::should_use_alt(accounts, ix_data),
+            "4-leg cycle must trigger ALT warning (accounts={}, ix_data={})",
+            accounts, ix_data,
+        );
     }
 }

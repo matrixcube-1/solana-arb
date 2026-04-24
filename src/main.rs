@@ -506,6 +506,28 @@ async fn main() -> Result<()> {
                 }
             };
 
+            // J1-M (2026-04-24): ALT pre-flight observability. Once the plan
+            // crosses the `ALT_USEFUL_THRESHOLD` (32 accounts) or its plain
+            // serialized size would exceed `MAX_TX_SIZE` (1232 B), we log a
+            // single warn line per cycle so operations can track how often
+            // we're bumping into the limit *before* J1-E wires real ALTs.
+            // Pure observability — no behavior change.
+            let ix_accounts = arb_executor::estimate_unique_accounts(&tx_plan);
+            let ix_data_bytes = arb_executor::estimate_ix_data(&tx_plan);
+            if arb_executor::should_use_alt(ix_accounts, ix_data_bytes) {
+                let est_size = arb_executor::estimate_tx_size_no_alt(ix_accounts, ix_data_bytes);
+                warn!(
+                    "[ALT] tx_plan would benefit from an ALT: {} unique accounts, \
+                     {} ix data bytes, estimated no-ALT size = {} B (MAX = {} B, \
+                     threshold = {} accounts). Switch to ALT pending J1-E.",
+                    ix_accounts,
+                    ix_data_bytes,
+                    est_size,
+                    arb_executor::MAX_TX_SIZE,
+                    arb_executor::alt_manager::ALT_USEFUL_THRESHOLD,
+                );
+            }
+
             if config.execution.dry_run {
                 info!(
                     "[DRY] L={} | q={:.4} SOL | pnl={:+.6} SOL | {} ixs | flash_fee={} | tip={} lamports",
