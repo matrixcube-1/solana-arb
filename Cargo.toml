@@ -24,6 +24,14 @@ edition = "2021"
 name = "solana-arb"
 path = "src/main.rs"
 
+# JX/M2c (2026-04-24): forward the `solana` feature from the root package
+# to arb-executor so `cargo build --features solana` at the workspace root
+# enables the real on-chain path end-to-end. Also makes `#[cfg(feature =
+# "solana")]` evaluate correctly inside `src/main.rs`.
+[features]
+default = []
+solana = ["arb-executor/solana"]
+
 [dependencies]
 arb-config = { path = "crates/arb-config" }
 arb-math = { path = "crates/arb-math" }

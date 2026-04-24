@@ -81,6 +81,46 @@ async fn main() -> Result<()> {
         flash_router.len()
     );
 
+    // ── 2c-static. Kamino static accounts (JX/M2c scaffold, 2026-04-24) ──
+    //
+    // Under `--features solana` we pre-resolve every Kamino account once at
+    // boot by deriving the PDA + user wSOL ATA from the payer pubkey. This
+    // Arc is ready to feed into a future `SignContext.kamino_accounts` when
+    // the hot loop is fully wired (pending resolution of the snapshot_svc →
+    // PoolInfo path, tracked as JX/M2c-hot-loop).
+    //
+    // Without `--features solana` we skip this step — the stub path does
+    // not need resolved accounts (it produces a fake TX for pipeline tests).
+    #[cfg(feature = "solana")]
+    let kamino_static: Option<std::sync::Arc<arb_executor::KaminoFlashAccounts>> = {
+        let keypair = arb_executor::tx_compiler::real::load_keypair(&kp_path)
+            .map_err(|e| anyhow::anyhow!("keypair load at boot: {}", e))?;
+        use solana_sdk::signer::Signer;
+        let payer = keypair.pubkey();
+        match arb_executor::kamino_flash::real::build_accounts_for_payer(&payer, &config.kamino) {
+            Ok(accts) => {
+                info!(
+                    "[JX/M2c] Kamino static accounts resolved for payer={} market={} reserve={}",
+                    payer, accts.lending_market, accts.reserve,
+                );
+                Some(std::sync::Arc::new(accts))
+            }
+            Err(e) => {
+                warn!(
+                    "[JX/M2c] Failed to resolve Kamino static accounts: {}. \
+                     Hot loop will fall back to the stub tx_compiler path.",
+                    e
+                );
+                None
+            }
+        }
+    };
+    #[cfg(not(feature = "solana"))]
+    let kamino_static: Option<std::sync::Arc<arb_executor::KaminoFlashAccounts>> = None;
+    // Explicit silencing: `kamino_static` is consumed by future JX/M2c hot
+    // loop integration. For now we just log its readiness.
+    let _ = &kamino_static;
+
     // ── 3. Initialize components ──
     let (ys_tx, mut ys_rx) = mpsc::channel::<PoolUpdate>(config.yellowstone.buffer_capacity);
     let mut snapshot_svc = SnapshotService::new(config.scanner.max_tokens);
