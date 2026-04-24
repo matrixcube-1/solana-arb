@@ -249,12 +249,18 @@ pub mod stub {
 #[cfg(feature = "solana")]
 pub mod real {
     use super::*;
+    use solana_client::nonblocking::rpc_client::RpcClient as NonblockingRpcClient;
     use solana_sdk::{
         address_lookup_table::instruction as alt_ix,
         instruction::Instruction,
         pubkey::Pubkey,
+        signature::Keypair,
+        signer::Signer,
+        transaction::Transaction,
     };
     use std::str::FromStr;
+    use std::time::Duration;
+    use tracing::info;
 
     /// Build the instruction pair that **derives** a fresh ALT PDA and
     /// creates it on-chain. Returns `(create_ix, table_pubkey)`.
@@ -301,6 +307,192 @@ pub mod real {
         Pubkey::from_str(ADDRESS_LOOKUP_TABLE_PROGRAM_ID)
             .map_err(|_| AltError::InvalidPubkey(ADDRESS_LOOKUP_TABLE_PROGRAM_ID.into()))
     }
+
+    // ═══════════════════════════════════════════════════════════
+    // J1-E/M1 (2026-04-24) — async ALT provisioning
+    // ═══════════════════════════════════════════════════════════
+
+    /// Time we wait between `CreateLookupTable` and the first
+    /// `ExtendLookupTable` that references the new ALT. Solana guarantees
+    /// that a freshly created ALT becomes visible to validators in the
+    /// slot **after** its creation (~400 ms), so we wait a shade more to
+    /// account for the slot we're already in.
+    pub const ALT_POST_CREATE_SETTLE_MS: u64 = 450;
+
+    /// J1-E/M1: idempotent ALT provisioning primitive.
+    ///
+    /// Returns an [`AltRecord`] that the caller can pass to
+    /// [`crate::tx_compiler::real::compile_sign_encode_with_alts`] as the
+    /// resolved `AddressLookupTableAccount` source. Semantics:
+    ///
+    /// 1. **Cache hit + has room** — if an ALT is already cached for this
+    ///    `authority` and has room for `additional_addresses.len()` more
+    ///    entries, we extend it (zero RPC when `additional_addresses` is
+    ///    empty, batched [`ExtendLookupTable`] calls otherwise) and return
+    ///    the updated record.
+    /// 2. **Cache miss OR cached ALT full** — we derive a fresh PDA via
+    ///    [`create_lookup_table_ix`], submit the create TX via
+    ///    [`NonblockingRpcClient::send_and_confirm_transaction`], wait
+    ///    [`ALT_POST_CREATE_SETTLE_MS`] for the new ALT to propagate, then
+    ///    optionally extend with `additional_addresses`.
+    ///
+    /// ## Caller contract
+    ///
+    /// - The manager is passed by reference (not `&mut`): this function
+    ///   is async-cancellation-safe by leaving the manager untouched on
+    ///   cancellation. The caller is expected to `manager.insert(result)`
+    ///   synchronously **after** the await resolves.
+    /// - `additional_addresses` must exclude signers (including
+    ///   `authority.pubkey()`); those stay inline in every TX.
+    ///
+    /// ## Errors
+    ///
+    /// - [`AltError::Rpc`] on any RPC failure (get_slot, get_latest_blockhash,
+    ///   send_and_confirm_transaction).
+    /// - [`AltError::InvalidPubkey`] if a cached record carries a malformed
+    ///   `table_pubkey` (shouldn't happen in practice, but defensive).
+    /// - [`AltError::BatchTooLarge`] bubbled from `extend_ix` — impossible
+    ///   here because we chunk by `EXTEND_BATCH_LIMIT` ourselves.
+    pub async fn ensure_alt_or_create(
+        rpc: &NonblockingRpcClient,
+        manager: &AltManager,
+        authority: &Keypair,
+        additional_addresses: &[Pubkey],
+    ) -> Result<AltRecord, AltError> {
+        let auth_str = authority.pubkey().to_string();
+
+        // Cache hit with room → extend (or no-op) and return.
+        if let Some(rec) = manager.get(&auth_str) {
+            if rec.len.saturating_add(additional_addresses.len()) <= ALT_MAX_ADDRESSES {
+                if additional_addresses.is_empty() {
+                    return Ok(rec.clone());
+                }
+                return extend_alt_on_chain(rpc, authority, rec, additional_addresses).await;
+            }
+            // Cached ALT is too full for the new batch → fall through and
+            // provision a fresh one. Caller will overwrite the cache entry.
+        }
+
+        // Cache miss (or full) → create fresh ALT.
+        let fresh = create_new_alt(rpc, authority).await?;
+
+        // Wait one slot for the new ALT account to be visible on-chain.
+        // Without this delay the subsequent extend TX would hit
+        // `InvalidAccountData` because the ALT ownership check runs
+        // against the pre-commit state.
+        tokio::time::sleep(Duration::from_millis(ALT_POST_CREATE_SETTLE_MS)).await;
+
+        if additional_addresses.is_empty() {
+            return Ok(fresh);
+        }
+
+        extend_alt_on_chain(rpc, authority, &fresh, additional_addresses).await
+    }
+
+    /// Submit a `CreateLookupTable` transaction. Returns a `len=0` record.
+    async fn create_new_alt(
+        rpc: &NonblockingRpcClient,
+        authority: &Keypair,
+    ) -> Result<AltRecord, AltError> {
+        let recent_slot = rpc
+            .get_slot()
+            .await
+            .map_err(|e| AltError::Rpc(format!("get_slot: {}", e)))?;
+
+        let (create_ix, table_pk) =
+            create_lookup_table_ix(&authority.pubkey(), &authority.pubkey(), recent_slot);
+
+        let blockhash = rpc
+            .get_latest_blockhash()
+            .await
+            .map_err(|e| AltError::Rpc(format!("get_latest_blockhash (create): {}", e)))?;
+
+        let tx = Transaction::new_signed_with_payer(
+            &[create_ix],
+            Some(&authority.pubkey()),
+            &[authority],
+            blockhash,
+        );
+
+        let sig = rpc
+            .send_and_confirm_transaction(&tx)
+            .await
+            .map_err(|e| AltError::Rpc(format!("send_and_confirm_transaction (create): {}", e)))?;
+
+        info!(
+            "[ALT] Created new ALT: table={} recent_slot={} sig={}",
+            table_pk, recent_slot, sig
+        );
+
+        Ok(AltRecord {
+            table_pubkey: table_pk.to_string(),
+            authority: authority.pubkey().to_string(),
+            len: 0,
+            created_at_slot: recent_slot,
+        })
+    }
+
+    /// Submit one or more `ExtendLookupTable` transactions, batched by
+    /// [`EXTEND_BATCH_LIMIT`]. Returns an updated record with the new `len`.
+    async fn extend_alt_on_chain(
+        rpc: &NonblockingRpcClient,
+        authority: &Keypair,
+        record: &AltRecord,
+        new_addresses: &[Pubkey],
+    ) -> Result<AltRecord, AltError> {
+        if new_addresses.is_empty() {
+            return Ok(record.clone());
+        }
+
+        let table_pk = Pubkey::from_str(&record.table_pubkey)
+            .map_err(|_| AltError::InvalidPubkey(record.table_pubkey.clone()))?;
+
+        let mut running_len = record.len;
+
+        for batch in new_addresses.chunks(EXTEND_BATCH_LIMIT) {
+            let ix = extend_ix(
+                &table_pk,
+                &authority.pubkey(),
+                &authority.pubkey(),
+                batch.to_vec(),
+            )?;
+
+            let blockhash = rpc
+                .get_latest_blockhash()
+                .await
+                .map_err(|e| AltError::Rpc(format!("get_latest_blockhash (extend): {}", e)))?;
+
+            let tx = Transaction::new_signed_with_payer(
+                &[ix],
+                Some(&authority.pubkey()),
+                &[authority],
+                blockhash,
+            );
+
+            let sig = rpc
+                .send_and_confirm_transaction(&tx)
+                .await
+                .map_err(|e| {
+                    AltError::Rpc(format!("send_and_confirm_transaction (extend): {}", e))
+                })?;
+
+            running_len = running_len.saturating_add(batch.len()).min(ALT_MAX_ADDRESSES);
+            info!(
+                "[ALT] Extended {} with {} addrs, new_len={}, sig={}",
+                table_pk,
+                batch.len(),
+                running_len,
+                sig
+            );
+        }
+
+        Ok(AltRecord {
+            table_pubkey: record.table_pubkey.clone(),
+            authority: record.authority.clone(),
+            len: running_len,
+            created_at_slot: record.created_at_slot,
+        })
+    }
 }
 
 use thiserror::Error;
@@ -313,6 +505,14 @@ pub enum AltError {
     BatchTooLarge { got: usize, max: usize },
     #[error("ALT full: {current} addresses already, cannot add {additional}")]
     AltFull { current: usize, additional: usize },
+    /// J1-E/M1 (2026-04-24): RPC roundtrip failed (get_slot, get_latest_blockhash,
+    /// send_transaction, etc.). Surfaces the underlying solana-client message.
+    #[error("RPC error during ALT provisioning: {0}")]
+    Rpc(String),
+    /// J1-E/M1 (2026-04-24): transaction signing or serialisation failed.
+    /// Typically indicates a malformed `Keypair` or a bincode serialise error.
+    #[error("signing error during ALT provisioning: {0}")]
+    Signing(String),
 }
 
 // ════════════════════════════════════════════════════════════
@@ -473,5 +673,69 @@ mod tests {
         assert_eq!(ALT_MAX_ADDRESSES, 256);
         assert_eq!(EXTEND_BATCH_LIMIT, 30);
         assert_eq!(MAX_TX_SIZE, 1232);
+    }
+
+    // ─── J1-E/M1: ensure_alt_or_create async ─────────────────────
+
+    /// Pure-logic test: the new `AltError::Rpc` and `AltError::Signing`
+    /// variants must round-trip through `Display` and preserve the
+    /// caller-supplied message. Guards against accidental attribute drift
+    /// on the `thiserror` macro.
+    #[test]
+    fn test_alt_error_rpc_and_signing_variants_display() {
+        let rpc = AltError::Rpc("connection refused".into());
+        assert!(
+            rpc.to_string().contains("RPC error") && rpc.to_string().contains("connection refused"),
+            "Rpc variant must surface the inner message: got {:?}",
+            rpc
+        );
+        let sign = AltError::Signing("bad keypair".into());
+        assert!(
+            sign.to_string().contains("signing") && sign.to_string().contains("bad keypair"),
+            "Signing variant must surface the inner message: got {:?}",
+            sign
+        );
+    }
+
+    /// J1-E/M1 cache-hit fast path: when the manager already holds an ALT
+    /// for the authority AND no new addresses need to be added, the
+    /// function must return synchronously without any RPC call.
+    ///
+    /// This is testable without a live validator because the RPC handle is
+    /// only touched when either a create or an extend is needed. We use a
+    /// never-resolvable IPv4 (`127.0.0.1:1`) as a canary: if the code
+    /// regressed and started touching the network here, the test would
+    /// hang rather than fail silently.
+    #[cfg(feature = "solana")]
+    #[tokio::test]
+    async fn test_ensure_alt_or_create_cache_hit_no_extend_is_rpc_free() {
+        use solana_client::nonblocking::rpc_client::RpcClient as NonblockingRpcClient;
+        use solana_sdk::signer::{keypair::keypair_from_seed, Signer};
+        use std::time::Duration;
+
+        let rpc = NonblockingRpcClient::new("http://127.0.0.1:1".to_string());
+        let authority = keypair_from_seed(&[21u8; 32]).expect("valid seed");
+
+        let cached = AltRecord {
+            table_pubkey: "TABLE_CACHED".to_string(),
+            authority: authority.pubkey().to_string(),
+            len: 10,
+            created_at_slot: 1_000,
+        };
+        let mut manager = AltManager::new();
+        manager.insert(cached.clone());
+
+        // Tight budget: if the code hits the bogus RPC, this times out.
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            real::ensure_alt_or_create(&rpc, &manager, &authority, &[]),
+        )
+        .await
+        .expect("cache-hit path must not touch RPC (timed out)")
+        .expect("cache-hit path must not error");
+
+        assert_eq!(result.table_pubkey, cached.table_pubkey);
+        assert_eq!(result.len, cached.len);
+        assert_eq!(result.created_at_slot, cached.created_at_slot);
     }
 }
