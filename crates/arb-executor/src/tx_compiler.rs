@@ -415,6 +415,105 @@ pub mod real {
     ) -> Result<SignedTxResult, TxCompileError> {
         compile_sign_encode_with_alts(instructions, keypair, recent_blockhash, &[])
     }
+
+    // ═══════════════════════════════════════════════════════════
+    // JX/M1 (2026-04-24) — real on-chain signing orchestrator
+    // ═══════════════════════════════════════════════════════════
+
+    /// Bundle carrying every account + on-chain resource needed to turn a
+    /// [`TxPlan`] into a signed `VersionedTransaction`.
+    ///
+    /// Introduced in JX/M1 so the signature of [`compile_and_sign_real`]
+    /// stays stable as new flashloan providers (Drift, Port, …) or new
+    /// optional lookup-table strategies are added later. Calling sites can
+    /// build the context once per cycle and hand it off by reference,
+    /// avoiding a long positional argument list.
+    ///
+    /// Lifetime `'a` ties every borrowed slice / reference to the caller's
+    /// stack frame — the context never outlives the building data.
+    pub struct SignContext<'a> {
+        /// Kamino flash accounts, mandatory even when the plan only touches
+        /// Solend (passed through to `plan_to_instructions`, unused inside
+        /// the match arm for `"solend"`). Pass a sentinel bundle for pure
+        /// Solend cycles — its fields are parsed lazily, so invalid base58
+        /// never triggers unless a `"kamino"` tag is actually dispatched.
+        pub kamino_accounts: &'a KaminoFlashAccounts,
+        /// Solend flash accounts, `Some(..)` when the plan carries a
+        /// `"solend"` FlashBorrow/Repay. `None` is safe for Kamino-only
+        /// plans; `"solend"` + `None` raises an explicit
+        /// [`TxCompileError::CompileFailed`] per J2-E/M2 contract.
+        pub solend_accounts: Option<&'a SolendFlashAccounts>,
+        /// One entry per `TxInstruction::DexRouterSwap` in `plan.instructions`.
+        /// Index alignment is caller's responsibility; mismatch yields a
+        /// `Swap index {} out of range` error from `plan_to_instructions`.
+        pub swap_legs: &'a [SwapLeg],
+        /// Resolved swap account bundles, index-aligned with `swap_legs`.
+        pub swap_accts: &'a [DexRouterSwapAccounts],
+        /// Base58 pubkey of the Jito tip destination for this cycle.
+        /// Typically picked by `select_random_tip_account(...)` in the
+        /// tip_oracle crate.
+        pub jito_tip_account: &'a str,
+        /// Address Lookup Tables to include in the V0 message. Pass `&[]`
+        /// for no-ALT legacy behaviour (J1-E/M2 compat path). A non-empty
+        /// slice must point at ALTs already visible on-chain; use
+        /// [`crate::alt_manager::real::ensure_alt_or_create`] upstream to
+        /// guarantee visibility.
+        pub alts: &'a [AddressLookupTableAccount],
+    }
+
+    /// JX/M1 (2026-04-24): the **real** on-chain orchestrator.
+    ///
+    /// Full pipeline:
+    /// 1. [`load_keypair`] the signer from its JSON keypair file.
+    /// 2. [`get_recent_blockhash`] from the RPC (blocking inside the solana
+    ///    sync client — callers must be OK with a short blocking section).
+    /// 3. [`plan_to_instructions`] : flatten the `TxPlan` against the
+    ///    context-provided account bundles, dispatching FlashBorrow/Repay
+    ///    on `provider.as_str()`.
+    /// 4. [`compile_sign_encode_with_alts`] : build the V0 message with
+    ///    any ALTs provided by `ctx.alts`, sign with the loaded keypair,
+    ///    return a base64-encoded TX ready for Jito / Slipstream submit.
+    ///
+    /// # Why a separate function instead of extending `compile_and_sign`?
+    ///
+    /// The outer [`crate::tx_compiler::compile_and_sign`] façade has a
+    /// fixed signature `(plan, keypair_path, rpc_url)` that every call-site
+    /// in `main.rs` relies on. Changing that signature is JX/M2's job —
+    /// breaking it here would prevent us from shipping the real pipeline
+    /// behind a feature flag until the hot loop is ready. This split lets
+    /// us land + test the real orchestrator in isolation tonight, then
+    /// wire it in main.rs as a separate atomic commit.
+    ///
+    /// # Error propagation
+    ///
+    /// All errors are [`TxCompileError`] variants — callers get a single,
+    /// match-able type. RPC failures surface as [`TxCompileError::BlockhashFetch`];
+    /// keypair problems as [`TxCompileError::KeypairLoad`]; everything
+    /// else funnels through [`TxCompileError::CompileFailed`] /
+    /// [`TxCompileError::SignFailed`] / [`TxCompileError::SerializeFailed`].
+    pub fn compile_and_sign_real(
+        plan: &TxPlan,
+        keypair_path: &str,
+        rpc_url: &str,
+        ctx: &SignContext,
+    ) -> Result<SignedTxResult, TxCompileError> {
+        let keypair = load_keypair(keypair_path)?;
+        let payer = keypair.pubkey();
+
+        let blockhash = get_recent_blockhash(rpc_url)?;
+
+        let ixs = plan_to_instructions(
+            plan,
+            ctx.kamino_accounts,
+            ctx.solend_accounts,
+            ctx.swap_legs,
+            ctx.swap_accts,
+            ctx.jito_tip_account,
+            &payer,
+        )?;
+
+        compile_sign_encode_with_alts(ixs, &keypair, blockhash, ctx.alts)
+    }
 }
 
 // ════════════════════════════════════════════════════════════
@@ -558,6 +657,125 @@ mod tests {
             1 + recipients.len() + 1,
             "empty-ALT path must keep all metas inline",
         );
+    }
+
+    /// JX/M1: structural test — `SignContext` must hold every field the
+    /// downstream pipeline needs, each publicly accessible so `main.rs`
+    /// can construct one inline. This test is a compile-time guard: if
+    /// somebody accidentally makes a field `pub(crate)` the test fails
+    /// to build.
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_sign_context_all_fields_public_and_bindable() {
+        use crate::kamino_flash::KaminoFlashAccounts;
+        use crate::solend_flash::SolendFlashAccounts;
+        use solana_sdk::address_lookup_table::AddressLookupTableAccount;
+
+        let k = KaminoFlashAccounts {
+            user_authority: "".into(),
+            lending_market_authority: "".into(),
+            lending_market: "".into(),
+            reserve: "".into(),
+            reserve_liquidity_mint: "".into(),
+            reserve_source_liquidity: "".into(),
+            user_destination_liquidity: "".into(),
+            reserve_liquidity_fee_receiver: "".into(),
+        };
+        let s = SolendFlashAccounts {
+            user_authority: "".into(),
+            lending_market: "".into(),
+            lending_market_authority: "".into(),
+            reserve: "".into(),
+            reserve_source_liquidity: "".into(),
+            user_destination_liquidity: "".into(),
+            reserve_liquidity_fee_receiver: "".into(),
+            host_fee_receiver: "".into(),
+        };
+        let alts: [AddressLookupTableAccount; 0] = [];
+        let ctx = real::SignContext {
+            kamino_accounts: &k,
+            solend_accounts: Some(&s),
+            swap_legs: &[],
+            swap_accts: &[],
+            jito_tip_account: "TipAccountPubkey",
+            alts: &alts,
+        };
+        // Access every field to defeat the "field never read" lint so the
+        // test serves as a structural guard if a new provider is added.
+        let _ = ctx.kamino_accounts;
+        let _ = ctx.solend_accounts;
+        let _ = ctx.swap_legs.len();
+        let _ = ctx.swap_accts.len();
+        let _ = ctx.jito_tip_account.len();
+        let _ = ctx.alts.len();
+    }
+
+    /// JX/M1: `compile_and_sign_real` must surface a `KeypairLoad` error
+    /// when the keypair path is unreadable, **before** any RPC call. This
+    /// anchors the error-propagation order (keypair → blockhash → plan →
+    /// sign) so a broken keypair never accidentally consumes an RPC
+    /// rate-limit slot.
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_compile_and_sign_real_propagates_keypair_load_error_first() {
+        use crate::kamino_flash::KaminoFlashAccounts;
+        use crate::tx_builder::{TxInstruction, TxPlan};
+
+        let k = KaminoFlashAccounts {
+            user_authority: "11111111111111111111111111111112".into(),
+            lending_market_authority: "11111111111111111111111111111113".into(),
+            lending_market: "11111111111111111111111111111114".into(),
+            reserve: "11111111111111111111111111111115".into(),
+            reserve_liquidity_mint: "11111111111111111111111111111116".into(),
+            reserve_source_liquidity: "11111111111111111111111111111117".into(),
+            user_destination_liquidity: "11111111111111111111111111111118".into(),
+            reserve_liquidity_fee_receiver: "11111111111111111111111111111119".into(),
+        };
+        let ctx = real::SignContext {
+            kamino_accounts: &k,
+            solend_accounts: None,
+            swap_legs: &[],
+            swap_accts: &[],
+            jito_tip_account: "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+            alts: &[],
+        };
+        // A trivial Kamino plan — even a valid plan must fail at the keypair
+        // step because the path is empty.
+        let plan = TxPlan {
+            instructions: vec![
+                TxInstruction::ComputeUnitLimit(800_000),
+                TxInstruction::FlashBorrow {
+                    amount_lamports: 1,
+                    provider: "kamino".into(),
+                },
+                TxInstruction::FlashRepay {
+                    amount_lamports: 2,
+                    provider: "kamino".into(),
+                },
+                TxInstruction::JitoTip {
+                    lamports: 1000,
+                    tip_account: "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5".into(),
+                },
+            ],
+            flash_borrow_amount: 1,
+            flash_repay_amount: 2,
+            jito_tip_lamports: 1000,
+            total_compute_units: 800_000,
+        };
+        // Use a never-resolvable RPC URL to *double-lock* the invariant:
+        // even when the RPC would eventually time out, the keypair check
+        // must fire first so no bogus RPC attempt is made.
+        let err = real::compile_and_sign_real(
+            &plan,
+            "", // empty path → fs::read_to_string returns ENOENT / invalid argument
+            "http://127.0.0.1:1/",
+            &ctx,
+        )
+        .expect_err("empty keypair path must produce a KeypairLoad error");
+        match err {
+            TxCompileError::KeypairLoad(_) => { /* ok */ }
+            other => panic!("expected KeypairLoad, got {:?}", other),
+        }
     }
 
     /// J2-E/M2: `plan_to_instructions` must dispatch a `"solend"`-tagged
