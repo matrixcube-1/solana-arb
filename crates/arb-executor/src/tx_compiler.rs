@@ -176,10 +176,23 @@ pub mod real {
                 TxInstruction::ComputeUnitPrice(price) => {
                     ixs.push(ComputeBudgetInstruction::set_compute_unit_price(*price));
                 }
-                TxInstruction::FlashBorrow { amount_lamports } => {
-                    let ix = kamino_flash::real::flash_borrow_ix(kamino_accounts, *amount_lamports)
-                        .map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
-                    ixs.push(ix);
+                TxInstruction::FlashBorrow { amount_lamports, provider } => {
+                    // J2-M: dispatch on provider tag. Only "kamino" is wired today;
+                    // other providers (e.g. "solend") are rejected explicitly so a
+                    // mis-routed plan never reaches the chain.
+                    match provider.as_str() {
+                        "kamino" => {
+                            let ix = kamino_flash::real::flash_borrow_ix(kamino_accounts, *amount_lamports)
+                                .map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
+                            ixs.push(ix);
+                        }
+                        other => {
+                            return Err(TxCompileError::CompileFailed(format!(
+                                "FlashBorrow provider '{}' is not wired yet (J2-E pending)",
+                                other
+                            )));
+                        }
+                    }
                 }
                 TxInstruction::DexRouterSwap { .. } => {
                     if swap_idx >= swap_legs.len() || swap_idx >= swap_accts.len() {
@@ -194,13 +207,25 @@ pub mod real {
                     ixs.push(ix);
                     swap_idx += 1;
                 }
-                TxInstruction::FlashRepay { amount_lamports } => {
-                    let ix = kamino_flash::real::flash_repay_ix(
-                        kamino_accounts,
-                        *amount_lamports,
-                        crate::tx_builder::KAMINO_BORROW_IX_INDEX,
-                    ).map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
-                    ixs.push(ix);
+                TxInstruction::FlashRepay { amount_lamports, provider } => {
+                    // J2-M: same dispatch rule as FlashBorrow. The builder
+                    // guarantees borrow/repay carry the same provider tag.
+                    match provider.as_str() {
+                        "kamino" => {
+                            let ix = kamino_flash::real::flash_repay_ix(
+                                kamino_accounts,
+                                *amount_lamports,
+                                crate::tx_builder::KAMINO_BORROW_IX_INDEX,
+                            ).map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
+                            ixs.push(ix);
+                        }
+                        other => {
+                            return Err(TxCompileError::CompileFailed(format!(
+                                "FlashRepay provider '{}' is not wired yet (J2-E pending)",
+                                other
+                            )));
+                        }
+                    }
                 }
                 TxInstruction::JitoTip { lamports, .. } => {
                     let tip_pk = Pubkey::from_str(jito_tip_account)

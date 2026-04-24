@@ -53,6 +53,18 @@ async fn main() -> Result<()> {
     let kp_path = arb_executor::load_keypair_path(&config.wallet.keypair_path)?;
     info!("Keypair:   {}", kp_path);
 
+    // ── 2b. FlashloanRouter (J2-M: Kamino forced, Solend inactive until J2-E) ──
+    // Register only KaminoProvider — SolendProvider exists in the crate but
+    // the real-mode dispatch in `tx_compiler::real` returns a hard error for
+    // `provider != "kamino"`, so any future stats-based router decision
+    // cannot silently mis-route to an unwired backend.
+    let mut flash_router = arb_executor::FlashloanRouter::new();
+    flash_router.register(Box::new(arb_executor::KaminoProvider));
+    info!(
+        "FlashLoan: router with {} provider(s) — Kamino forced",
+        flash_router.len()
+    );
+
     // ── 3. Initialize components ──
     let (ys_tx, mut ys_rx) = mpsc::channel::<PoolUpdate>(config.yellowstone.buffer_capacity);
     let mut snapshot_svc = SnapshotService::new(config.scanner.max_tokens);
@@ -458,13 +470,34 @@ async fn main() -> Result<()> {
                 min_tip_lamports,
             );
 
-            let tx_plan = match arb_executor::build_tx_plan(
+            // J2-M: let the FlashloanRouter pick the provider for this loan.
+            // Today only Kamino is registered, so `pick` can only return Kamino
+            // when reserves allow. If the router can't find a candidate (empty
+            // or all disabled) we fall back to Kamino defaults with a WARN so
+            // operations are visible, and we NEVER default to an unwired backend.
+            let (flash_provider_name, flash_fee_bps) = match flash_router.pick(borrow_lamports) {
+                Some(p) => (p.name().to_string(), p.fee_bps()),
+                None => {
+                    warn!(
+                        "[FLASH] Router returned no provider for {} lamports; defaulting to Kamino {} bps",
+                        borrow_lamports, arb_executor::KAMINO_FEE_BPS
+                    );
+                    (
+                        arb_executor::KAMINO_PROVIDER_NAME.to_string(),
+                        arb_executor::KAMINO_FEE_BPS,
+                    )
+                }
+            };
+
+            let tx_plan = match arb_executor::build_tx_plan_for_provider(
                 &swap_pairs,
                 borrow_lamports,
                 dynamic_tip,
                 tip_account,
                 config.execution.compute_unit_limit,
                 config.fees.priority_fee_lamports,
+                &flash_provider_name,
+                flash_fee_bps,
             ) {
                 Ok(plan) => plan,
                 Err(e) => {

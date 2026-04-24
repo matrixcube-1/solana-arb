@@ -153,6 +153,12 @@ pub fn build_production_instructions(
 
 /// M11: Platform-independent instruction description.
 /// Converts to real solana_sdk::Instruction on RHEL via tx_compiler.
+///
+/// J2-M (2026-04-24): `FlashBorrow`/`FlashRepay` carry the flashloan
+/// `provider` tag so that any consumer inspecting this flattened
+/// descriptor list (metrics, dry-run logs, debug tooling) stays consistent
+/// with the underlying `TxInstruction` variants. Values are copied from
+/// the first `TxInstruction::FlashBorrow` found in `ProductionTxPlan::original_plan`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InstructionDesc {
     ComputeLimit(u32),
@@ -160,9 +166,9 @@ pub enum InstructionDesc {
     CreateAta { mint: String, owner: String },
     WsolTransfer { amount_lamports: u64, user_wsol_ata: String },
     SyncNative { user_wsol_ata: String },
-    FlashBorrow { amount_lamports: u64 },
+    FlashBorrow { amount_lamports: u64, provider: String },
     Swap { program_id: String, input_mint: String, output_mint: String, amount_in: u64, min_return: u64, dex_type: String },
-    FlashRepay { amount_lamports: u64 },
+    FlashRepay { amount_lamports: u64, provider: String },
     JitoTip { lamports: u64 },
 }
 
@@ -200,6 +206,21 @@ impl ProductionTxPlan {
     pub fn to_instruction_sequence(&self) -> Vec<InstructionDesc> {
         let mut ixs = Vec::with_capacity(self.total_instructions());
 
+        // J2-M: recover the flashloan provider tag from the plan so the
+        // descriptor stays coherent with the real dispatch path. The builder
+        // always emits exactly one `FlashBorrow` so `find_map` is sufficient.
+        // Fallback = Kamino (matches `build_tx_plan` legacy default) — ensures
+        // older paths that somehow skip `build_tx_plan_for_provider` still
+        // produce a well-formed descriptor.
+        let flash_provider = self
+            .original_plan
+            .iter()
+            .find_map(|ix| match ix {
+                TxInstruction::FlashBorrow { provider, .. } => Some(provider.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| crate::tx_builder::KAMINO_PROVIDER_NAME.to_string());
+
         // 1. Compute budget
         ixs.push(InstructionDesc::ComputeLimit(self.compute_unit_limit));
         ixs.push(InstructionDesc::ComputePrice(0)); // C5: 0 for bundles
@@ -223,9 +244,10 @@ impl ProductionTxPlan {
             });
         }
 
-        // 4. Flash borrow
+        // 4. Flash borrow (J2-M: provider tag)
         ixs.push(InstructionDesc::FlashBorrow {
             amount_lamports: self.flash_borrow_amount,
+            provider: flash_provider.clone(),
         });
 
         // 5. Swaps
@@ -242,9 +264,10 @@ impl ProductionTxPlan {
             }
         }
 
-        // 6. Flash repay
+        // 6. Flash repay (J2-M: same provider tag as the borrow)
         ixs.push(InstructionDesc::FlashRepay {
             amount_lamports: self.flash_repay_amount,
+            provider: flash_provider,
         });
 
         // 7. Jito tip
@@ -359,5 +382,53 @@ mod tests {
         let plan = tx_builder::build_tx_plan(&pairs, 1_000_000, 10_000, "TIP", 800_000, 0).unwrap();
         let prod = build_production_instructions(&plan, "W", &[], &SandwichProtection::default());
         assert!(prod.ata_creates.iter().any(|a| a.mint == WSOL_MINT), "wSOL ATA must always be created");
+    }
+
+    /// J2-M: the descriptor list produced by `to_instruction_sequence()`
+    /// carries the flashloan provider tag on both `FlashBorrow` and
+    /// `FlashRepay`, recovered from the original `TxPlan`. This keeps
+    /// dry-run logs, metrics and debug tooling consistent with the real
+    /// dispatch performed by `tx_compiler::real::plan_to_instructions`.
+    #[test]
+    fn test_instruction_desc_carries_provider_from_original_plan() {
+        let pairs = vec![("A".into(), "B".into())];
+
+        // Default (Kamino) path
+        let plan_k = tx_builder::build_tx_plan(
+            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0,
+        ).unwrap();
+        let prod_k = build_production_instructions(
+            &plan_k, "W", &[], &SandwichProtection::default(),
+        );
+        let seq_k = prod_k.to_instruction_sequence();
+        let borrow_k = seq_k.iter().find_map(|d| match d {
+            InstructionDesc::FlashBorrow { provider, .. } => Some(provider.clone()),
+            _ => None,
+        });
+        let repay_k = seq_k.iter().find_map(|d| match d {
+            InstructionDesc::FlashRepay { provider, .. } => Some(provider.clone()),
+            _ => None,
+        });
+        assert_eq!(borrow_k.as_deref(), Some("kamino"));
+        assert_eq!(repay_k.as_deref(), Some("kamino"));
+
+        // Explicit provider path (using build_tx_plan_for_provider with Solend fee)
+        let plan_s = tx_builder::build_tx_plan_for_provider(
+            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0, "solend", 30,
+        ).unwrap();
+        let prod_s = build_production_instructions(
+            &plan_s, "W", &[], &SandwichProtection::default(),
+        );
+        let seq_s = prod_s.to_instruction_sequence();
+        let borrow_s = seq_s.iter().find_map(|d| match d {
+            InstructionDesc::FlashBorrow { provider, .. } => Some(provider.clone()),
+            _ => None,
+        });
+        let repay_s = seq_s.iter().find_map(|d| match d {
+            InstructionDesc::FlashRepay { provider, .. } => Some(provider.clone()),
+            _ => None,
+        });
+        assert_eq!(borrow_s.as_deref(), Some("solend"));
+        assert_eq!(repay_s.as_deref(), Some("solend"));
     }
 }

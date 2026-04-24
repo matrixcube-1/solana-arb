@@ -23,6 +23,12 @@ pub const KAMINO_PROGRAM: &str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD";
 pub const KAMINO_MARKET: &str = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF";
 pub const KAMINO_BORROW_IX_INDEX: u8 = 2; // After ix[0] compute_limit + ix[1] compute_price
 
+/// J2-M: Default provider name (keeps backwards-compat with pre-router callers).
+/// Downstream dispatch in `tx_compiler::real::plan_to_instructions` matches on this.
+pub const KAMINO_PROVIDER_NAME: &str = "kamino";
+/// J2-M: Default fee bps for Kamino (matches `FlashloanProvider::fee_bps` for `KaminoProvider`).
+pub const KAMINO_FEE_BPS: u16 = 9;
+
 #[derive(Error, Debug)]
 pub enum TxBuildError {
     #[error("Empty swap route")]
@@ -31,14 +37,29 @@ pub enum TxBuildError {
     InvalidAmount,
     #[error("Tip account required")]
     NoTipAccount,
+    #[error("Invalid fee_bps: {0} (must be between 1 and 1000)")]
+    InvalidFeeBps(u16),
+    #[error("Empty provider name")]
+    EmptyProvider,
 }
 
 /// Instruction type in the atomic TX plan.
+///
+/// J2-M (2026-04-24): `FlashBorrow` and `FlashRepay` carry a `provider` tag so
+/// the downstream compiler can dispatch to the correct on-chain program
+/// (Kamino today, Solend at J2-E). `matches!(ix, TxInstruction::FlashBorrow { .. })`
+/// patterns remain valid thanks to the `..` rest wildcard — no existing test
+/// needs to be updated.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TxInstruction {
     ComputeUnitLimit(u32),
     ComputeUnitPrice(u64),
-    FlashBorrow { amount_lamports: u64 },
+    FlashBorrow {
+        amount_lamports: u64,
+        /// Provider tag (e.g. `"kamino"`). Consumed by `tx_compiler::real` to
+        /// build the correct program instruction.
+        provider: String,
+    },
     DexRouterSwap {
         program_id: String,    // 6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma
         input_mint: String,
@@ -47,7 +68,11 @@ pub enum TxInstruction {
         min_return: u64,       // slippage protection
         dex_type: String,      // "RaydiumSwap", "Whirlpool", etc.
     },
-    FlashRepay { amount_lamports: u64 },
+    FlashRepay {
+        amount_lamports: u64,
+        /// Must match the borrow's `provider` — enforced by `build_tx_plan_for_provider`.
+        provider: String,
+    },
     JitoTip { lamports: u64, tip_account: String },
 }
 
@@ -61,16 +86,61 @@ pub struct TxPlan {
     pub total_compute_units: u32,
 }
 
-/// Build an atomic TX plan from swap pairs.
+/// Build an atomic TX plan from swap pairs, **hard-coded to Kamino 9 bps**.
 ///
-/// Kamino flash fee = 9 bps (0.09%)
+/// This is the legacy entry point kept for backwards compatibility with
+/// all existing callers (main.rs pre-J2-M, 22 test call-sites). It
+/// delegates to [`build_tx_plan_for_provider`] with `"kamino"` / 9 bps.
+///
+/// New callers aware of the [`FlashloanRouter`](crate::flashloan::FlashloanRouter)
+/// should use [`build_tx_plan_for_provider`] directly.
 pub fn build_tx_plan(
     swap_pairs: &[(String, String)],
     borrow_lamports: u64,
     jito_tip_lamports: u64,
     tip_account: &str,
     compute_unit_limit: u32,
+    priority_fee_micro_lamports: u64,
+) -> Result<TxPlan, TxBuildError> {
+    build_tx_plan_for_provider(
+        swap_pairs,
+        borrow_lamports,
+        jito_tip_lamports,
+        tip_account,
+        compute_unit_limit,
+        priority_fee_micro_lamports,
+        KAMINO_PROVIDER_NAME,
+        KAMINO_FEE_BPS,
+    )
+}
+
+/// J2-M: build an atomic TX plan parameterised by flashloan provider.
+///
+/// * `provider_name` — short tag (`"kamino"`, `"solend"`) recorded on the
+///   `FlashBorrow`/`FlashRepay` instructions so `tx_compiler::real` knows
+///   which program to invoke.
+/// * `fee_bps` — provider's flash-loan fee in basis points. Kamino = 9,
+///   Solend ≈ 30. The caller typically reads this from
+///   `FlashloanProvider::fee_bps()` after the router has picked a backend.
+///
+/// Validation :
+/// * `fee_bps` must be `1..=1000` (0.01 % – 10 %). 0 is invalid because
+///   flashloans always have a fee; values above 10 % suggest a misconfig.
+/// * `provider_name` must be non-empty.
+///
+/// Fee math uses integer ceiling: `(principal * fee_bps + 9_999) / 10_000`.
+/// This preserves the current 9 bps → `(1 SOL * 9) / 10_000 = 900_000`
+/// result byte-for-byte with the legacy `(principal as f64 * 0.0009).ceil()`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tx_plan_for_provider(
+    swap_pairs: &[(String, String)],
+    borrow_lamports: u64,
+    jito_tip_lamports: u64,
+    tip_account: &str,
+    compute_unit_limit: u32,
     _priority_fee_micro_lamports: u64,
+    provider_name: &str,
+    fee_bps: u16,
 ) -> Result<TxPlan, TxBuildError> {
     if swap_pairs.is_empty() {
         return Err(TxBuildError::EmptyRoute);
@@ -81,10 +151,18 @@ pub fn build_tx_plan(
     if tip_account.is_empty() {
         return Err(TxBuildError::NoTipAccount);
     }
+    if provider_name.is_empty() {
+        return Err(TxBuildError::EmptyProvider);
+    }
+    // 1 bps = 0.01 %, 1000 bps = 10 %. Reject 0 and anything unrealistic.
+    if fee_bps == 0 || fee_bps > 1000 {
+        return Err(TxBuildError::InvalidFeeBps(fee_bps));
+    }
 
-    // Kamino flash fee: 9 bps = 0.0009
-    let flash_fee = (borrow_lamports as f64 * 0.0009).ceil() as u64;
-    let repay_amount = borrow_lamports + flash_fee;
+    // Integer-ceiling fee math: equivalent to (borrow * fee_bps as f64 / 10_000).ceil()
+    // but avoids FP rounding quirks for very large principals.
+    let flash_fee = ((borrow_lamports as u128 * fee_bps as u128 + 9_999) / 10_000) as u64;
+    let repay_amount = borrow_lamports.saturating_add(flash_fee);
 
     let mut instructions = Vec::with_capacity(swap_pairs.len() + 5);
 
@@ -92,9 +170,10 @@ pub fn build_tx_plan(
     instructions.push(TxInstruction::ComputeUnitLimit(compute_unit_limit));
     instructions.push(TxInstruction::ComputeUnitPrice(0)); // C5: always 0 for bundles
 
-    // 2. Flash borrow
+    // 2. Flash borrow (J2-M: provider tag carried downstream)
     instructions.push(TxInstruction::FlashBorrow {
         amount_lamports: borrow_lamports,
+        provider: provider_name.to_string(),
     });
 
     // 3. Swaps via CPI to DEX-Router on-chain (C1: not HTTP, direct CPI)
@@ -117,9 +196,10 @@ pub fn build_tx_plan(
         });
     }
 
-    // 4. Flash repay
+    // 4. Flash repay (J2-M: same provider tag as the borrow)
     instructions.push(TxInstruction::FlashRepay {
         amount_lamports: repay_amount,
+        provider: provider_name.to_string(),
     });
 
     // 5. Jito tip
@@ -201,5 +281,88 @@ mod tests {
         assert_eq!(plan.jito_tip_lamports, 1_000_000);
         assert_eq!(plan.total_compute_units, 400_000);
         assert!(plan.flash_repay_amount > plan.flash_borrow_amount);
+    }
+
+    // ─── J2-M: FlashloanRouter wire-up — new test coverage ─────────────
+
+    /// J2-M regression: the legacy `build_tx_plan` entry must still tag
+    /// borrow / repay instructions with `provider = "kamino"` so that the
+    /// downstream `tx_compiler::real` dispatch invokes Kamino unchanged.
+    #[test]
+    fn test_default_build_tx_plan_tags_provider_kamino() {
+        let pairs = vec![("A".into(), "B".into()), ("B".into(), "A".into())];
+        let plan = build_tx_plan(&pairs, 1_000_000_000, 10_000, "TIP", 800_000, 0).unwrap();
+
+        let mut found_borrow_provider = false;
+        let mut found_repay_provider = false;
+        for ix in &plan.instructions {
+            match ix {
+                TxInstruction::FlashBorrow { provider, .. } => {
+                    assert_eq!(provider, KAMINO_PROVIDER_NAME);
+                    found_borrow_provider = true;
+                }
+                TxInstruction::FlashRepay { provider, .. } => {
+                    assert_eq!(provider, KAMINO_PROVIDER_NAME);
+                    found_repay_provider = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(found_borrow_provider && found_repay_provider,
+            "Both borrow and repay must carry the provider tag");
+    }
+
+    /// J2-M: `build_tx_plan_for_provider` honours the provided `fee_bps`
+    /// independently of the provider tag. This proves that the router can
+    /// in the future pass Solend's 30 bps without re-writing the builder.
+    #[test]
+    fn test_build_tx_plan_for_provider_uses_custom_fee_bps() {
+        let pairs = vec![("A".into(), "B".into())];
+
+        // 9 bps baseline (Kamino)
+        let plan_9 = build_tx_plan_for_provider(
+            &pairs, 1_000_000_000, 10_000, "TIP", 800_000, 0, "kamino", 9,
+        ).unwrap();
+        let fee_9 = plan_9.flash_repay_amount - plan_9.flash_borrow_amount;
+        assert_eq!(fee_9, 900_000, "Kamino 9 bps on 1 SOL = 900_000 lamports");
+
+        // 30 bps (Solend mainnet reference)
+        let plan_30 = build_tx_plan_for_provider(
+            &pairs, 1_000_000_000, 10_000, "TIP", 800_000, 0, "solend", 30,
+        ).unwrap();
+        let fee_30 = plan_30.flash_repay_amount - plan_30.flash_borrow_amount;
+        assert_eq!(fee_30, 3_000_000, "Solend 30 bps on 1 SOL = 3_000_000 lamports");
+
+        // Repay carries the provider tag ("solend"), not a stale "kamino".
+        let repay_provider = plan_30.instructions.iter().find_map(|ix| match ix {
+            TxInstruction::FlashRepay { provider, .. } => Some(provider.clone()),
+            _ => None,
+        });
+        assert_eq!(repay_provider.as_deref(), Some("solend"));
+    }
+
+    /// J2-M: `build_tx_plan_for_provider` rejects invalid fee_bps and
+    /// empty provider names to prevent silent mis-dispatch on-chain.
+    #[test]
+    fn test_build_tx_plan_for_provider_rejects_invalid_inputs() {
+        let pairs = vec![("A".into(), "B".into())];
+
+        // fee_bps = 0 → invalid (flashloans always have a fee).
+        let err = build_tx_plan_for_provider(
+            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0, "kamino", 0,
+        ).unwrap_err();
+        assert!(matches!(err, TxBuildError::InvalidFeeBps(0)));
+
+        // fee_bps > 1000 (> 10 %) → reject as misconfig.
+        let err = build_tx_plan_for_provider(
+            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0, "kamino", 5_000,
+        ).unwrap_err();
+        assert!(matches!(err, TxBuildError::InvalidFeeBps(5_000)));
+
+        // Empty provider name → reject (would silently skip dispatch downstream).
+        let err = build_tx_plan_for_provider(
+            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0, "", 9,
+        ).unwrap_err();
+        assert!(matches!(err, TxBuildError::EmptyProvider));
     }
 }

@@ -24,7 +24,10 @@ pub mod alt_manager;
 pub mod flashloan;
 
 pub use route_mapper::RouteMapper;
-pub use tx_builder::{TxPlan, build_tx_plan};
+pub use tx_builder::{
+    TxPlan, TxInstruction, TxBuildError, build_tx_plan, build_tx_plan_for_provider,
+    KAMINO_PROVIDER_NAME, KAMINO_FEE_BPS,
+};
 pub use keypair::load_keypair_path;
 pub use solana_tx::{
     ProductionTxPlan, InstructionDesc, build_production_instructions, estimate_compute_units,
