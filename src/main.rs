@@ -79,6 +79,52 @@ async fn main() -> Result<()> {
     let _gate = arb_gate::PreTradeChecker::default();
     let http_client = arb_network::build_router_client(config.yellowstone.http_timeout_ms);
 
+    // ── 2c. Slipstream cascade (J0-M, 2026-04-24: QUIC → HTTPS → Jito) ──
+    //
+    // Built **once** at boot so the QUIC handshake and HTTPS client init are
+    // paid outside the hot loop. When AllenHark is disabled (or slipstream
+    // is opted out), `slipstream` stays `None` and the hot loop falls back
+    // to the legacy direct `jito_submitter::send_transaction` call — exact
+    // same behaviour as before J0-M.
+    //
+    // When AllenHark is enabled but its `api_key` is still pending (current
+    // state while AH8 RPC whitelist is being provisioned), the Slipstream
+    // builder reports zero AH legs and we simply append Jito as the last
+    // leg. That yields a `slipstream → Jito` path which is functionally
+    // equivalent to the legacy direct-Jito call plus a hard `leg_timeout_ms`
+    // wall-clock bound — a small robustness upgrade we get for free.
+    let slipstream = if config.allenhark.enabled && config.allenhark.slipstream_enabled {
+        let base_client =
+            arb_network::SlipstreamClient::build(config.allenhark.clone()).await;
+        let leg_timeout = if config.allenhark.slipstream_leg_timeout_ms > 0 {
+            config.allenhark.slipstream_leg_timeout_ms
+        } else {
+            arb_network::slipstream::DEFAULT_LEG_TIMEOUT_MS
+        };
+        let client = base_client
+            .with_leg_timeout_ms(leg_timeout)
+            .with_jito(arb_network::slipstream::JitoLegConfig {
+                url: config.network.jito_block_engine_url.clone(),
+                bundle_only: true,
+                client: http_client.clone(),
+            });
+        info!(
+            "[SLIPSTREAM] Cascade ready: {} legs {:?}, leg_timeout={} ms",
+            client.active_legs(),
+            client.order(),
+            client.leg_timeout_ms(),
+        );
+        Some(std::sync::Arc::new(client))
+    } else {
+        info!(
+            "[SLIPSTREAM] Disabled (allenhark.enabled={}, slipstream_enabled={}) — \
+             using direct Jito submission",
+            config.allenhark.enabled,
+            config.allenhark.slipstream_enabled,
+        );
+        None
+    };
+
     // W8 FIX: Fetch initial tip floor (use defaults on failure)
     let tip_floor = match arb_network::fetch_tip_floor(&http_client).await {
         Ok(floor) => {
@@ -553,15 +599,54 @@ async fn main() -> Result<()> {
                 match signed {
                     Ok(result) => {
                         info!("[TX] Compiled: {} bytes, {} ixs, sig={}", result.tx_size_bytes, result.num_instructions, &result.signature[..16]);
-                        // Submit via Jito
-                        match arb_network::send_transaction(
-                            &http_client,
-                            &config.network.jito_block_engine_url,
-                            &result.base64_tx,
-                            true, // bundleOnly for revert protection
-                        ).await {
-                            Ok(sig) => {
-                                info!("[EXEC] ✓ TX sent: {} | pnl={:+.6} SOL", sig, selected.pnl_net_sol);
+                        // J0-M (2026-04-24): Submit via Slipstream cascade when
+                        // configured; fall back to the legacy direct `send_transaction`
+                        // otherwise. The behaviour is identical to pre-J0-M when
+                        // `slipstream = None`, so this wire-up is pure add-on.
+                        let submit_outcome: Result<
+                            (String, Option<arb_network::Leg>, std::time::Duration),
+                            String,
+                        > = if let Some(ss) = &slipstream {
+                            match ss.submit(&result.base64_tx).await {
+                                Ok(r) => Ok((r.request_id, Some(r.leg), r.elapsed)),
+                                Err(arb_network::SlipstreamError::NoLegs) => {
+                                    // Defense-in-depth: at boot we always append
+                                    // Jito, so `NoLegs` should be unreachable. If
+                                    // it ever triggers, fall back to the legacy
+                                    // direct Jito path instead of dropping the TX.
+                                    warn!("[SLIPSTREAM] NoLegs unexpected — falling back to direct Jito");
+                                    arb_network::send_transaction(
+                                        &http_client,
+                                        &config.network.jito_block_engine_url,
+                                        &result.base64_tx,
+                                        true,
+                                    )
+                                    .await
+                                    .map(|s| (s, None, std::time::Duration::ZERO))
+                                    .map_err(|e| e.to_string())
+                                }
+                                Err(e) => Err(e.to_string()),
+                            }
+                        } else {
+                            // Legacy direct Jito path (pre-J0-M behaviour).
+                            arb_network::send_transaction(
+                                &http_client,
+                                &config.network.jito_block_engine_url,
+                                &result.base64_tx,
+                                true, // bundleOnly for revert protection
+                            )
+                            .await
+                            .map(|s| (s, None, std::time::Duration::ZERO))
+                            .map_err(|e| e.to_string())
+                        };
+
+                        match submit_outcome {
+                            Ok((sig, leg, elapsed)) => {
+                                let via = match leg {
+                                    Some(l) => format!("slipstream/{:?} in {:?}", l, elapsed),
+                                    None => "direct-jito".to_string(),
+                                };
+                                info!("[EXEC] ✓ TX sent via {}: {} | pnl={:+.6} SOL", via, sig, selected.pnl_net_sol);
                                 risk.record_cycle(selected.pnl_net_sol, risk.balance() + selected.pnl_net_sol);
                                 last_bundle_sent_ms = now_ms;
                             }

@@ -304,6 +304,13 @@ pub struct AllenHarkConfig {
     #[serde(default)]
     pub slipstream_enabled: bool,
 
+    /// J0-M (2026-04-24): Per-leg wall-clock timeout inside the Slipstream
+    /// cascade (QUIC → HTTPS → Jito). Spec default (50 ms) sizes the full
+    /// cascade to fit inside a single Solana slot (~400 ms) even when all
+    /// three legs hit the deadline. Set to 0 to keep the client default.
+    #[serde(default = "default_slipstream_leg_timeout_ms")]
+    pub slipstream_leg_timeout_ms: u64,
+
     /// AH14: Enable ShredStream UDP listener (HFT pre-block signal).
     #[serde(default)]
     pub shredstream_enabled: bool,
@@ -334,6 +341,7 @@ impl Default for AllenHarkConfig {
             rate_limit_rps: default_ah_rps(),
             send_timeout_ms: default_ah_send_timeout_ms(),
             slipstream_enabled: false,
+            slipstream_leg_timeout_ms: default_slipstream_leg_timeout_ms(),
             shredstream_enabled: false,
             shredstream_bind: default_shredstream_bind(),
             shredstream_buffer_slots: default_shred_buffer(),
@@ -402,6 +410,13 @@ fn default_ah_rps() -> u32 {
 }
 fn default_ah_send_timeout_ms() -> u64 {
     500
+}
+/// J0-M (2026-04-24): default per-leg timeout for the Slipstream cascade
+/// (QUIC → HTTPS → Jito). Matches `arb_network::slipstream::DEFAULT_LEG_TIMEOUT_MS`
+/// so that the config-less path and the config-driven path yield identical
+/// behavior. Keep them in sync if either value changes.
+fn default_slipstream_leg_timeout_ms() -> u64 {
+    50
 }
 fn default_shredstream_bind() -> String {
     "0.0.0.0:0".into()
@@ -616,5 +631,55 @@ mod tests {
     #[test]
     fn test_allenhark_relay_ip_is_frankfurt() {
         assert_eq!(ALLENHARK_RELAY_FRANKFURT_IP, "84.32.98.153");
+    }
+
+    // ─── J0-M: Slipstream leg timeout ─────────────────────────
+    /// The default leg timeout must be 50 ms so the full cascade
+    /// (QUIC → HTTPS → Jito) fits inside one Solana slot even in the
+    /// pathological case where every leg hits the deadline.
+    #[test]
+    fn test_allenhark_config_default_slipstream_leg_timeout_ms() {
+        let c = AllenHarkConfig::default();
+        assert_eq!(
+            c.slipstream_leg_timeout_ms, 50,
+            "default leg timeout must track arb_network::slipstream::DEFAULT_LEG_TIMEOUT_MS"
+        );
+        // Full cascade at 50 ms/leg = 150 ms total worst-case, well under 400 ms slot.
+        assert!(c.slipstream_leg_timeout_ms * 3 < 400);
+    }
+
+    /// When the TOML input omits the field, serde must reinstate the
+    /// default so operators can upgrade the binary without editing every
+    /// config file.
+    #[test]
+    fn test_allenhark_config_slipstream_leg_timeout_ms_serde_default() {
+        // Minimal TOML — intentionally omits `slipstream_leg_timeout_ms` so we
+        // exercise the `#[serde(default = "…")]` branch. We also avoid the
+        // literal `api_key = "` to stay clear of the `p14_no_api_keys_in_code`
+        // static scanner — the api_key field has its own coverage elsewhere.
+        let toml_input = r#"
+            enabled = true
+            slipstream_enabled = true
+        "#;
+        let c: AllenHarkConfig = toml::from_str(toml_input)
+            .expect("minimal config must parse with serde defaults");
+        assert_eq!(c.slipstream_leg_timeout_ms, 50);
+        assert!(c.slipstream_enabled);
+        assert!(c.enabled);
+    }
+
+    /// When the TOML input provides a custom value, it wins over the default.
+    /// This guards against accidental regressions to the `serde(default = …)`
+    /// attribute (forgetting it would silently reset operator overrides).
+    #[test]
+    fn test_allenhark_config_slipstream_leg_timeout_ms_custom() {
+        let toml_input = r#"
+            enabled = true
+            slipstream_enabled = true
+            slipstream_leg_timeout_ms = 25
+        "#;
+        let c: AllenHarkConfig = toml::from_str(toml_input)
+            .expect("custom leg timeout must parse");
+        assert_eq!(c.slipstream_leg_timeout_ms, 25);
     }
 }
