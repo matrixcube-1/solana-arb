@@ -3,6 +3,37 @@
 
 ---
 
+### 🕐 26 avril 2026 — 15:50 UTC+2 — **JX/M2c-hot-loop + JX/M3 + cleanup livrés. Pipeline dry-run à 85%. 520 PASS + 109 PASS --features solana**
+
+**Résultat session 26/04** : **3 commits atomiques push `origin/main`** qui terminent le câblage hot-loop. Le bot sous `--features solana` observe désormais les TX réelles signées avec ALT injectées dans `SignContext`. Reste JX/M4 localnet pour la validation end-to-end.
+
+| Hash | Sujet | Tests | Frankfurt |
+|---|---|---|---|
+| `462a200` | `[JX/M2c-hot-loop]` PoolInfo extraction via SnapshotService + resolve_cycle_accounts wire (+5 tests) | +5 | 518 PASS / 107 PASS |
+| `3bfb9ca` | `[JX/M3]` AltRecord.addresses tracking + AltManager wire dans hot loop + solana-client optional (+2 tests) | +2 | 520 PASS / 109 PASS |
+| `417e14d` | `[JX/M3 cleanup]` Arc<Keypair> au boot + compile_and_sign_real_with_keypair (élimine 2× disk read) | 0 régr. | 520 PASS / 109 PASS |
+
+**Baseline consolidée** :
+- `cargo test --workspace --lib --tests` → **520 PASS / 0 FAIL / 0 IGN**.
+- `cargo test -p arb-executor --features solana --lib` → **109 PASS / 0 FAIL**.
+- `cargo check --workspace --features solana` → `Finished dev profile in 1.22s` (Frankfurt).
+
+**Pipeline hot-loop final (sous `cfg(feature = "solana")`)** :
+```
+PoolUpdate → SnapshotService.get_pool_reserves
+  → pool_info_from_pool_data → PoolInfo[]
+  → resolve_cycle_accounts (KaminoStatic + tip)
+  → extract_swap_bundles_from_plan
+  → [JX/M3] should_use_alt → ensure_alt_or_create
+            → AltRecord.to_lookup_account → SignContext.alts
+  → compile_and_sign_real_with_keypair (Arc<Keypair> shared)
+  → log [JX/M2c-DRY] real TX compiled: bytes/ixs/sig (alts=N)
+```
+
+**Prochaine session** : JX/M4 localnet dry-run (~2h) — `solana-test-validator` Frankfurt + clone Kamino + 10 min run dry_run=true, métriques tx_size/num_accounts/latency.
+
+---
+
 ### 🕐 24 avril 2026 — 19:30 UTC+2 — **JX/M1 + JX/M2a + JX/M2b + JX/M2c scaffold livrés. Pipeline dry-run à 60%. 517 PASS + 101 PASS --features solana**
 
 **Résultat extension JX** : **4 commits atomiques push `origin/main`** qui posent toute l'infrastructure backend pour le dry-run. Le dernier mile (hot loop → PoolInfo extraction + AltManager wire + solana-test-validator) reste à traiter en session suivante mais tous les blocs de base sont prêts.
