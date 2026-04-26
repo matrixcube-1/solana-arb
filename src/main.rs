@@ -763,6 +763,13 @@ async fn main() -> Result<()> {
                             // pubkey parse, keypair) falls back to an
                             // empty `alts_vec` → SignContext.alts: &[]
                             // → bit-identical to JX/M2c-hot-loop.
+                            // JX/M3 observability (2026-04-26): emit a summary
+                            // line per cycle indicating whether we entered the
+                            // ALT path and, if not, why. The hot loop is
+                            // expected to be very chatty here during the
+                            // localnet dry-run; downstream tooling parses
+                            // these lines to compute cache-hit ratios and
+                            // bytes-saved histograms.
                             let alts_vec: Vec<solana_sdk::address_lookup_table::AddressLookupTableAccount> =
                                 if arb_executor::should_use_alt(ix_accounts, ix_data_bytes) {
                                     use solana_sdk::pubkey::Pubkey;
@@ -824,11 +831,37 @@ async fn main() -> Result<()> {
                                                     }
                                                     match updated.to_lookup_account() {
                                                         Ok(acct) => {
+                                                            // JX/M3 observability:
+                                                            // estimate the bytes
+                                                            // we save vs the
+                                                            // no-ALT layout.
+                                                            // `accounts_via_alt`
+                                                            // is clamped to the
+                                                            // total unique
+                                                            // accounts inside
+                                                            // estimate_tx_size_with_alt,
+                                                            // so passing the
+                                                            // full ALT len is
+                                                            // safe.
+                                                            let bytes_no_alt = arb_executor::estimate_tx_size_no_alt(
+                                                                ix_accounts, ix_data_bytes,
+                                                            );
+                                                            let bytes_with_alt = arb_executor::estimate_tx_size_with_alt(
+                                                                ix_accounts, updated.len, ix_data_bytes,
+                                                            );
+                                                            let bytes_saved = bytes_no_alt
+                                                                .saturating_sub(bytes_with_alt);
+                                                            let cache_hit = to_extend.is_empty();
                                                             info!(
-                                                                "[JX/M3] ALT ready: table={} len={} (extended_by={})",
+                                                                "[JX/M3] ALT ready: table={} len={} candidates={} extended_by={} cache_hit={} bytes_no_alt={} bytes_with_alt={} bytes_saved={}",
                                                                 updated.table_pubkey,
                                                                 updated.len,
+                                                                candidates.len(),
                                                                 to_extend.len(),
+                                                                cache_hit,
+                                                                bytes_no_alt,
+                                                                bytes_with_alt,
+                                                                bytes_saved,
                                                             );
                                                             vec![acct]
                                                         }
@@ -851,6 +884,17 @@ async fn main() -> Result<()> {
                                         }
                                     }
                                 } else {
+                                    // JX/M3 observability: log the no-ALT
+                                    // path so the dry-run analysis can
+                                    // confirm the heuristic threshold is
+                                    // calibrated correctly. Demoted to
+                                    // `debug!` so production runs stay
+                                    // quiet at INFO level.
+                                    tracing::debug!(
+                                        "[JX/M3] no-alt path: ix_accounts={} ix_data_bytes={} (should_use_alt=false)",
+                                        ix_accounts,
+                                        ix_data_bytes,
+                                    );
                                     Vec::new()
                                 };
 
