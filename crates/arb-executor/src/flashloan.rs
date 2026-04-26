@@ -583,11 +583,19 @@ mod tests {
 
     #[test]
     fn test_router_picks_cheaper_provider_when_stats_equal() {
-        // With default stats (both reliable, same latency), Kamino must
-        // win because 9 bps < 30 bps.
+        // [JX/M5 PROD 2026-04-27] FL4 update: default reserve is now 0
+        // (failover-safe), so we must explicitly update both providers
+        // with sufficient reserve before they can be picked. With equal
+        // reserves, Kamino still wins because 9 bps < 30 bps.
         let mut router = FlashloanRouter::new();
         router.register(Box::new(KaminoProvider));
         router.register(Box::new(SolendProvider));
+        let plenty = ProviderStats {
+            reserve_available_lamports: 100_000_000_000, // 100 SOL
+            ..ProviderStats::default()
+        };
+        router.update_stats("kamino", plenty.clone());
+        router.update_stats("solend", plenty);
         let p = router.pick(1_000_000_000).unwrap();
         assert_eq!(p.name(), "kamino");
     }
@@ -596,13 +604,22 @@ mod tests {
     fn test_router_falls_back_when_kamino_reserve_dry() {
         // Kamino has only 0.5 SOL liquidity, Solend has plenty. Router
         // must choose Solend even though the fee is higher.
+        // [JX/M5 PROD 2026-04-27] FL4 update: must explicitly seed Solend
+        // reserve since default is now 0 (failover-safe).
         let mut router = FlashloanRouter::new();
         router.register(Box::new(KaminoProvider));
         router.register(Box::new(SolendProvider));
         router.update_stats(
             "kamino",
             ProviderStats {
-                reserve_available_lamports: 500_000_000,
+                reserve_available_lamports: 500_000_000, // 0.5 SOL — too small
+                ..ProviderStats::default()
+            },
+        );
+        router.update_stats(
+            "solend",
+            ProviderStats {
+                reserve_available_lamports: 100_000_000_000, // 100 SOL — plenty
                 ..ProviderStats::default()
             },
         );
@@ -612,6 +629,8 @@ mod tests {
 
     #[test]
     fn test_router_skips_disabled_provider() {
+        // [JX/M5 PROD 2026-04-27] FL4 update: must seed Solend reserve
+        // since default is now 0 (failover-safe). Kamino is disabled.
         let mut router = FlashloanRouter::new();
         router.register(Box::new(KaminoProvider));
         router.register(Box::new(SolendProvider));
@@ -619,6 +638,14 @@ mod tests {
             "kamino",
             ProviderStats {
                 disabled: true,
+                reserve_available_lamports: 100_000_000_000,
+                ..ProviderStats::default()
+            },
+        );
+        router.update_stats(
+            "solend",
+            ProviderStats {
+                reserve_available_lamports: 100_000_000_000,
                 ..ProviderStats::default()
             },
         );
@@ -644,6 +671,8 @@ mod tests {
     fn test_router_weights_can_flip_choice() {
         // If we weight latency heavily, Solend's lower latency wins over
         // Kamino's cheaper fee.
+        // [JX/M5 PROD 2026-04-27] FL4 update: must seed reserves since
+        // default is now 0 (failover-safe).
         let weights = ScoreWeights {
             fee: 1.0,
             success: 0.0,
@@ -655,6 +684,7 @@ mod tests {
         router.update_stats(
             "kamino",
             ProviderStats {
+                reserve_available_lamports: 100_000_000_000,
                 recent_latency_us: 5_000,
                 ..ProviderStats::default()
             },
@@ -662,6 +692,7 @@ mod tests {
         router.update_stats(
             "solend",
             ProviderStats {
+                reserve_available_lamports: 100_000_000_000,
                 recent_latency_us: 10, // way faster
                 ..ProviderStats::default()
             },

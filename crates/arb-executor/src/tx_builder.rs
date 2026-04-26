@@ -178,20 +178,49 @@ pub fn build_tx_plan_for_provider(
 
     // 3. Swaps via CPI to DEX-Router on-chain (C1: not HTTP, direct CPI)
     // M10 FIX: First swap uses borrow amount, subsequent swaps use 0 (= full output of previous)
-    for (i, (input, output)) in swap_pairs.iter().enumerate() {
-        let swap_amount = if i == 0 { borrow_lamports } else { 0 }; // 0 = use all output from previous
-        let min_ret = if swap_amount > 0 {
-            // Apply slippage tolerance (e.g., 50 bps = 0.5% loss tolerated)
-            (swap_amount as f64 * 0.995) as u64 // conservative 50 bps
+    //
+    // [JX/M5 PROD 2026-04-27] TB1+TB2 fix: per-leg min_return semantics.
+    //
+    // Previous code computed `min_return = swap_amount × 0.995` for the
+    // first leg, which is **dimensionally wrong**: `min_return` is an
+    // output quantity (in the OUTPUT mint's decimals), but the formula
+    // treats it as if it were the input. The "50 bps slippage tolerance"
+    // it claimed to provide was therefore vacuous.
+    //
+    // The CORRECT design relies on Solana's atomicity invariant: if any
+    // step in the cycle (including the final flash_repay) fails the
+    // budget check, the ENTIRE transaction reverts atomically. We pay
+    // gas + tip on revert but never lose principal. So `min_return = 1`
+    // (just enough to refuse a literally zero output) is the safest
+    // conservative default. True slippage protection is enforced at:
+    //   1. MILP input stage (alpha cap = 0.20, fees in beta, gamma).
+    //   2. Flash_repay sanity check on-chain (atomic revert if balance
+    //      insufficient after the final swap).
+    //
+    // For tighter per-leg slippage (e.g. to prevent sandwich attacks
+    // when a single mempool watcher front-runs us), pass a non-default
+    // `min_return_per_leg` via a future overload — out of scope here.
+    for (input, output) in swap_pairs.iter() {
+        // M10: amount_in=0 means "use full balance from previous swap".
+        // First leg gets the borrowed amount; rest cascade via balance.
+        let amount_in = if instructions
+            .iter()
+            .filter(|ix| matches!(ix, TxInstruction::DexRouterSwap { .. }))
+            .count()
+            == 0
+        {
+            borrow_lamports
         } else {
-            1 // minimum 1 lamport to prevent zero-output swaps
+            0
         };
         instructions.push(TxInstruction::DexRouterSwap {
             program_id: DEX_ROUTER_PROGRAM.to_string(),
             input_mint: input.clone(),
             output_mint: output.clone(),
-            amount_in: swap_amount,
-            min_return: min_ret,
+            amount_in,
+            // TB2 fix: see header comment. 1 lamport floor; real slippage
+            // protection is at MILP + flash_repay atomicity layer.
+            min_return: 1,
             dex_type: "RaydiumSwap".to_string(), // default, refined by route optimizer
         });
     }

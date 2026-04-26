@@ -275,9 +275,50 @@ async fn main() -> Result<()> {
         // AllenHark IP whitelist: no x-token.
         ys_config.x_token = String::new();
     }
+    // [JX/M5 PROD 2026-04-27] M4 fix: gRPC watchdog with auto-reconnect.
+    // The previous spawn would log + die silently if the stream crashed,
+    // leaving the bot to operate on stale snapshot data forever (we
+    // observed exactly this 2026-04-26 19:24 with `cycles_selected=0`
+    // for 30 minutes). Now we wrap in `loop { run; sleep_with_backoff; }`
+    // so transient gRPC failures (network blip, AH endpoint restart,
+    // etc.) are recovered automatically.
+    let last_grpc_event_ms: std::sync::Arc<std::sync::atomic::AtomicI64> =
+        std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let last_grpc_event_ms_for_stream = last_grpc_event_ms.clone();
+    let ys_tx_for_watchdog = ys_tx.clone();
+    drop(ys_tx); // we keep only the watchdog clone — drop the local handle.
     tokio::spawn(async move {
-        if let Err(e) = arb_network::run_yellowstone_stream(&ys_config, ys_tx).await {
-            error!("[MAIN] Yellowstone stream failed: {}", e);
+        let mut backoff_ms: u64 = 500;
+        const BACKOFF_MAX_MS: u64 = 30_000;
+        loop {
+            let tx_clone = ys_tx_for_watchdog.clone();
+            let cfg_clone = ys_config.clone();
+            // Stamp a "stream-live" sentinel so the watchdog observer in
+            // the hot loop knows the watcher itself is at least running
+            // (even if no events have arrived yet).
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            last_grpc_event_ms_for_stream.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+
+            match arb_network::run_yellowstone_stream(&cfg_clone, tx_clone).await {
+                Ok(()) => {
+                    error!(
+                        "[MAIN] Yellowstone stream returned cleanly — restarting in {} ms",
+                        backoff_ms
+                    );
+                }
+                Err(e) => {
+                    error!(
+                        "[MAIN] Yellowstone stream failed: {} — restarting in {} ms",
+                        e, backoff_ms
+                    );
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            // Exponential backoff with cap.
+            backoff_ms = (backoff_ms * 2).min(BACKOFF_MAX_MS);
         }
     });
 
@@ -494,8 +535,40 @@ async fn main() -> Result<()> {
         }
 
         // 5a. Drain Yellowstone updates (non-blocking)
+        // [JX/M5 PROD 2026-04-27] M4 fix: stamp last_grpc_event_ms on every
+        // PoolUpdate consumed so the watchdog observer can detect a stalled
+        // (but still-spawned) stream.
+        let mut updates_this_tick = 0u32;
         while let Ok(update) = ys_rx.try_recv() {
             snapshot_svc.apply_update(&update);
+            updates_this_tick += 1;
+        }
+        if updates_this_tick > 0 {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            last_grpc_event_ms.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            // [JX/M5 PROD 2026-04-27] M4 fix: stale-stream warning. If
+            // we've gone >30 s without a single PoolUpdate AND the watcher
+            // has reported the stream is up (last_grpc_event_ms > 0), the
+            // stream is stalled. Log a warning every ~30 s tick so the
+            // operator notices.
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let last_ms = last_grpc_event_ms.load(std::sync::atomic::Ordering::Relaxed);
+            if last_ms > 0
+                && now_ms - last_ms > 30_000
+                && tick_count % 150 == 0  // ~30 s @ 200 ms tick = log every 150 ticks
+            {
+                warn!(
+                    "[WATCHDOG] No PoolUpdate received for {} s — stream may be stalled",
+                    (now_ms - last_ms) / 1000
+                );
+            }
         }
 
         // 5b. Check snapshot size (M6 FIX: use ref accessors, no clone)

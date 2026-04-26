@@ -295,6 +295,16 @@ pub mod real {
                     swap_idx += 1;
                 }
                 TxInstruction::FlashRepay { amount_lamports, provider } => {
+                    // [JX/M5 PROD 2026-04-27] KF3 fix: use the actual borrow
+                    // ix index captured during the matching FlashBorrow
+                    // instead of the static KAMINO_BORROW_IX_INDEX const.
+                    // Repay without preceding borrow is a hard error.
+                    let borrow_idx = borrow_position_in_ixs.ok_or_else(|| {
+                        TxCompileError::CompileFailed(
+                            "FlashRepay encountered without a preceding FlashBorrow; \
+                             plan layout is invalid".into(),
+                        )
+                    })?;
                     // J2-M / J2-E: same dispatch rule as FlashBorrow. The
                     // builder guarantees borrow/repay carry the same provider
                     // tag so this branch and the FlashBorrow branch always
@@ -304,7 +314,7 @@ pub mod real {
                             let ix = kamino_flash::real::flash_repay_ix(
                                 kamino_accounts,
                                 *amount_lamports,
-                                crate::tx_builder::KAMINO_BORROW_IX_INDEX,
+                                borrow_idx,
                             ).map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
                             ixs.push(ix);
                         }
@@ -318,7 +328,7 @@ pub mod real {
                             let ix = solend_flash::real::flash_repay_ix(
                                 accounts,
                                 *amount_lamports,
-                                crate::tx_builder::KAMINO_BORROW_IX_INDEX,
+                                borrow_idx,
                             ).map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
                             ixs.push(ix);
                         }
