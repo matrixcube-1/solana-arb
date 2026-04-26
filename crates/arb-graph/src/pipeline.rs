@@ -103,8 +103,19 @@ pub fn candidates_to_solver_inputs(
             let beta = default_fee_rate * n_txs as f64 + kamino_flash_fee_rate;
 
             // Gamma: fixed costs per cycle
-            // F2 FIX: use higher tip estimate (50% of alpha as dynamic tip floor)
-            let estimated_tip = (alpha * 0.5).max(jito_tip_sol);
+            // F2 FIX: use higher tip estimate (50% of alpha as dynamic tip floor).
+            // [JX/M4 HOTFIX 2026-04-26] Clamp estimated_tip to [jito_tip_sol, 100×jito_tip_sol].
+            // Rationale: `alpha` is a per-unit profit RATE (not an absolute SOL amount).
+            // During cold-start, pools with tiny-but-nonzero reserves produce log_profit→∞
+            // → alpha ≈ 1e8+ → `alpha * 0.5` ≈ 5e7 SOL of "estimated tip" → gamma dominates
+            // the objective → MILP optimally sets z_i=0 for ALL cycles (observed
+            // `cycles_selected=0` despite 30 solver_inputs in run 2026-04-26 19:24).
+            // The real tip is resolved ex-post in main.rs via `min_tip_lamports` (fixed
+            // floor) + dynamic `tip_profit_share_pct` (in network layer), so this estimate
+            // only needs to be a reasonable upper bound for MILP inclusion decisions.
+            // Cap 100×jito_tip_sol ≈ 0.004 SOL ≈ $0.60 is above any realistic tip.
+            let tip_cap = jito_tip_sol * 100.0;
+            let estimated_tip = (alpha * 0.5).max(jito_tip_sol).min(tip_cap);
             let gamma = base_tx_fee_sol * n_txs as f64 + estimated_tip;
 
             // Depth: min reserve across all edges in the path
