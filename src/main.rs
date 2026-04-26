@@ -600,9 +600,21 @@ async fn main() -> Result<()> {
                 max_slippage_bps: 500.0, // wider for AMM (CPMM slippage handled separately)
                 ..arb_gate::PreTradeChecker::default()
             };
+            // [JX/M4 FIX 2026-04-26] FlashloanRouter mode: our capital risk is
+            // gas+tip (≈ 0.001 SOL ≈ $0.15), NOT the borrowed quantity. The
+            // default INSUFFICIENT_MARGIN check (notional/portfolio > 0.5) was
+            // rejecting every flashloan candidate because
+            // `borrowed_qty (10 SOL) / our_balance (10 SOL) = 100%` → reject.
+            // In flashloan mode, our portfolio remains untouched until repay;
+            // the only risk is the gas + tip we lose on revert. Pass actual
+            // risk capital to the gate. Observed live 2026-04-26 21:42 on
+            // Frankfurt localnet: 276 cycles HOT_LOOP_ENTER → 276 NOGO before
+            // this fix, expected ≈ 100% pass after.
+            let flash_risk_sol = config.fees.jito_tip_sol
+                + config.fees.base_tx_fee_sol * 10.0;
             let gate_result = amm_gate.check(
                 selected.quantity_sol,
-                selected.quantity_sol * 150.0,
+                flash_risk_sol * 150.0,    // notional_usd = risk capital, not borrowed
                 0.0,
                 risk.balance() * 150.0,
                 1.0, // best_price (AMM: mid price)

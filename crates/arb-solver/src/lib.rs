@@ -128,11 +128,22 @@ pub fn solve_mip(
             let mut cycles = Vec::new();
             let mut total_allocated = 0.0_f64;
             for (i, c) in candidates.iter().enumerate() {
-                let z_val = sol.value(z_vars[i]);
+                let _z_val = sol.value(z_vars[i]);
                 let q_val = sol.value(q_vars[i]);
-                // M1 FIX: Round z to binary (minilp gives continuous [0,1])
-                if z_val > 0.5 && q_val > 1e-6 {
-                    // Re-optimize q for z=1: cap at min(depth, remaining_budget)
+                // [JX/M4 FIX 2026-04-26] Drop `z_val > 0.5` rounding criterion.
+                // good_lp's default_solver does NOT enforce binary z (M1 comment
+                // confirms "minilp gives continuous [0,1]"). With the C2 coupling
+                // q ≤ depth·z and depth >> budget (real pools have 1e3-1e6 SOL
+                // depth, budget is 10 SOL), the LP optimum has q ≈ budget but
+                // z = q/depth ≈ 1e-6 — far below the 0.5 threshold. The previous
+                // post-filter rejected ALL cycles whenever pool depth exceeded
+                // ~2× budget, observed live 2026-04-26 (`cycles_selected=0`
+                // despite expected_pnl=+9.69 SOL on Frankfurt localnet).
+                // The downstream `q_optimal < 1e-6` and `pnl <= 0.0` checks are
+                // sufficient to filter out non-selected cycles. Constraint C3
+                // (Σz ≤ max_simul) is enforced by the LP itself, not by this
+                // post-filter.
+                if q_val > 1e-6 {
                     let remaining = budget - total_allocated;
                     let q_optimal = q_val.min(c.depth).min(remaining).max(0.0);
                     if q_optimal < 1e-6 { continue; }
@@ -147,11 +158,16 @@ pub fn solve_mip(
                     });
                 }
             }
+            // [JX/M4 FIX 2026-04-26] Cap selection at max_simul cycles by PnL
+            // descending. LP relaxation can return many cycles with small q,
+            // each individually profitable; we only want the top N for
+            // execution-budget reasons.
             cycles.sort_by(|a, b| {
                 b.pnl_net_sol
                     .partial_cmp(&a.pnl_net_sol)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+            cycles.truncate(max_simul);
 
             SolverResult {
                 cycles,
@@ -400,6 +416,43 @@ mod tests {
         let result = solve_mip(&candidates, 5.0, 1, 0.0001, 10.0);
         assert_eq!(result.cycles.len(), 1);
         assert_eq!(result.cycles[0].id, 1, "Should select the 8% cycle");
+    }
+
+    #[test]
+    fn test_jx_m4_huge_depth_relative_to_budget() {
+        // [JX/M4 REGRESSION 2026-04-26] Reproduce the live failure observed
+        // on Frankfurt localnet: pools have depth ≈ 6.77e6 SOL while the
+        // arbitrage budget is only 10 SOL. Before the fix, LP relaxation
+        // returned z ≈ q/depth ≈ 1.5e-6 < 0.5 → all cycles silently
+        // dropped despite expected_pnl=+9.69 SOL. After the fix the cycle
+        // must be selected.
+        let candidates = vec![CycleInput {
+            id: 42,
+            alpha: 1.0,        // capped (HOTFIX v2 in pipeline.rs)
+            beta: 0.0309,      // 3 swaps × 0.003 + 9 bps Kamino + ε
+            gamma: 0.00405,    // base_tx + estimated_tip
+            depth: 6.774_577e6, // observed live, 6.77M SOL pool reserves
+            latency_ms: 1.2,
+            path: vec![0, 1, 2, 0],
+        }];
+        let result = solve_mip(&candidates, 10.0, 5, 0.0001, 10.0);
+        assert_eq!(result.status, "optimal");
+        assert_eq!(
+            result.cycles.len(),
+            1,
+            "JX/M4 fix must select the cycle even with depth >> budget"
+        );
+        let sel = &result.cycles[0];
+        assert!(
+            sel.quantity_sol > 9.0 && sel.quantity_sol <= 10.0,
+            "q_optimal should be near budget (10 SOL), got {}",
+            sel.quantity_sol
+        );
+        assert!(
+            sel.pnl_net_sol > 9.0,
+            "pnl_net should be ≈ 9.69 SOL, got {}",
+            sel.pnl_net_sol
+        );
     }
 
     #[test]
