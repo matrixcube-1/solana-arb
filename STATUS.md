@@ -3,6 +3,78 @@
 
 ---
 
+### 🕐 24 avril 2026 — 19:30 UTC+2 — **JX/M1 + JX/M2a + JX/M2b + JX/M2c scaffold livrés. Pipeline dry-run à 60%. 517 PASS + 101 PASS --features solana**
+
+**Résultat extension JX** : **4 commits atomiques push `origin/main`** qui posent toute l'infrastructure backend pour le dry-run. Le dernier mile (hot loop → PoolInfo extraction + AltManager wire + solana-test-validator) reste à traiter en session suivante mais tous les blocs de base sont prêts.
+
+| Hash | Sujet | Tests | Frankfurt |
+|---|---|---|---|
+| `31095e3` | `[JX/M1]` `SignContext` bundle + `compile_and_sign_real` orchestrator (self-contained, 2 tests) | +2 | 509 PASS / 97 PASS --features solana |
+| `67ad794` | `[docs]` Complete dryrun roadmap JX/M1 → first end-to-end dry-run | — | n/a |
+| `b7c409b` | `[JX/M2a]` `KaminoConfig` TOML + `build_accounts_for_payer` helper (+4 tests arb-config, +4 arb-executor) | +4/+4 | 513 PASS / 101 PASS |
+| `3f711f4` | `[JX/M2b]` `parse_dex_type` + `extract_swap_bundles_from_plan` adapter helpers (+4 tests) | +4 | 517 PASS / 101 PASS |
+| `3f7b5f1` | `[JX/M2c]` Scaffold : `kamino_static` Arc au boot + feature forwarding racine `[features] solana = arb-executor/solana` | 0 | 517 PASS / 101 PASS (unchanged, scaffold) |
+
+**Baseline consolidée** :
+- `cargo test --workspace --lib --tests` → **517 PASS / 0 FAIL / 0 IGN** (492 baseline + 25 nouveaux depuis J2-M).
+- `cargo test -p arb-executor --features solana --lib` → **101 PASS / 0 FAIL**.
+- `cargo check --workspace` → EXIT 0.
+- `cargo check -p solana-arb --features solana` → EXIT 0 (commande simplifiée grâce à `3f7b5f1`).
+
+#### Architecture dry-run — état des blocs
+
+Pipeline cible documenté dans `docs/DRYRUN_ROADMAP.md` :
+
+```
+Boot:
+├─ ✅ config load (JX/M2a KaminoConfig externalisé)
+├─ ✅ keypair load sous feature solana (JX/M2c boot section)
+├─ ✅ kamino_static via build_accounts_for_payer (JX/M2c)
+├─ ✅ FlashloanRouter Kamino+Solend (J2-M + J2-E/M3)
+├─ ✅ SlipstreamClient cascade (J0-M)
+└─ 🔴 JX/M3 : AltManager boot (J1-E/M1 primitive ready, wire pending)
+
+Hot loop:
+├─ ✅ candidate → pick provider → build_tx_plan (J2-M)
+├─ ✅ estimate_unique_accounts + [ALT] warn (J1-M)
+├─ 🔴 JX/M2c-hot-loop : snapshot_svc → PoolInfo extraction
+├─ 🔴 resolve_cycle_accounts call (existe mais jamais appelé)
+├─ ✅ extract_swap_bundles_from_plan helper (JX/M2b)
+├─ ✅ SignContext construction (JX/M1, types posés)
+├─ 🔴 JX/M3 : AltManager.ensure_alt_or_create wire
+├─ ✅ compile_and_sign_real (JX/M1, fonction prête)
+└─ ✅ Slipstream submit (J0-M)
+```
+
+**Points résiduels** :
+1. **PoolInfo extraction** — le `snapshot_svc` ne fournit pas aujourd'hui le format `PoolInfo { pool_address, pool_program, vault_a, vault_b, pool_authority, fee_account }` attendu par `resolve_cycle_accounts`. Il faut soit enrichir `snapshot_svc::get_pool_data()`, soit ajouter un resolver intermédiaire qui parse les `ParsedPool` en `PoolInfo`. ~2-3h de travail.
+2. **`AltManager` wire (J1-E/M3 / JX/M3)** — `ensure_alt_or_create` existe (commit `eacacdb`) mais n'est jamais appelé. Ajout de ~20 lignes dans main.rs + 1-2 tests. ~1h.
+3. **`solana-test-validator`** — non installé sur Frankfurt à l'heure actuelle. Setup + seed keypair + clone Kamino accounts (via `launch_kamino_localnet.sh` déjà scriptée) = ~30 min.
+
+#### Détails techniques par commit JX
+
+**`31095e3` JX/M1** : dans `tx_compiler::real`, nouvelle struct `SignContext<'a>` portant `kamino_accounts + solend_accounts (Option) + swap_legs + swap_accts + jito_tip_account + alts`. Nouvelle fn `compile_and_sign_real(plan, keypair_path, rpc_url, ctx)` qui chaîne `load_keypair → get_recent_blockhash → plan_to_instructions → compile_sign_encode_with_alts`. +2 tests (structural + KeypairLoad propagation).
+
+**`b7c409b` JX/M2a** : nouvelle struct `KaminoConfig` dans `arb-config` avec 5 champs (program/main_market/wsol_reserve/wsol_supply_vault/wsol_fee_vault) par défaut égaux aux adresses mainnet vérifiées (cross-référencées avec `docs/p42_flash_loan_validation.md`). Helper `kamino_flash::real::build_accounts_for_payer(payer, cfg)` dérive `KaminoFlashAccounts` complet (PDA LMA + ATA canonique). +4 tests arb-config (defaults/serde/override/partial) + 4 tests arb-executor (happy/lma/ata/malformed).
+
+**`3f711f4` JX/M2b** : `parse_dex_type(s)` délègue à `DexType::from_str_name` (déjà dans `dex_router_cpi.rs`). `extract_swap_bundles_from_plan(plan, resolved)` retourne `(Vec<SwapLeg>, Vec<DexRouterSwapAccounts>)` index-alignés à partir d'un `TxPlan` + `ResolvedAccounts`. Ces deux helpers forment le pont `TxPlan → SignContext`. +4 tests (happy/mismatch/aliases/unknown).
+
+**`3f7b5f1` JX/M2c scaffold** : 2 petites plomberies cruciales : `Cargo.toml` racine gagne `[features] solana = [arb-executor/solana]` (sans cela, `cfg(feature=solana)` dans `src/main.rs` était toujours faux) ; `src/main.rs` au boot résout un `Arc<KaminoFlashAccounts>` via `build_accounts_for_payer` (sous feature solana), prêt à être consommé par le futur wire hot loop. Sous default features, `kamino_static = None` → path stub inchangé (invariant no-dégradation préservé).
+
+#### État Frankfurt
+
+- Instance `i-0ecf43c3ededd255e` running depuis 14:16 UTC+2 (~5h15, ~$0.85 accumulé).
+- `target/` 9.3 GB cache warm, builds incrémentaux < 2 s sur toutes les crates modifiées.
+- 20 commits push cette session (7fcb204 → 3f7b5f1).
+
+#### Recommandations pour la prochaine session
+
+1. **Session 1 (demain)** : `JX/M2c-hot-loop` — snapshot_svc `PoolInfo` exposure + hot loop wiring `compile_and_sign_real` (avec fallback gracieux vers stub si PoolInfo manquant). ~3-4h.
+2. **Session 2** : `JX/M3` (AltManager wire, ~1h) + `JX/M4` (solana-test-validator setup + 10-min dry-run test, ~2h).
+3. **Session 3 (post-AH8)** : mainnet dry-run via AllenHark RPC whitelist. Required demande Discord template `docs/allenhark_ah8_request.md`.
+
+---
+
 ### 🕐 24 avril 2026 — 18:15 UTC+2 — **J2-E COMPLET (M1+M2+M3) livré + push. Solend Protocol v2 wired end-to-end. 509 PASS + 95 PASS --features solana**
 
 **Résultat J2-E** : **3 commits atomiques supplémentaires** push `origin/main`, Solend Protocol v2 entièrement wiré (module `solend_flash` + dispatch `tx_compiler::real` + registration FlashloanRouter), validés Frankfurt avec zéro régression.

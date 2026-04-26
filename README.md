@@ -11,10 +11,11 @@ the AllenHark Relay QUIC / HTTPS / Jito cascade.
 | Area | State | Reference |
 |---|---|---|
 | Workspace build | ✅ `cargo check --workspace` EXIT 0 | `STATUS.md` |
-| Tests (default features) | ✅ **509 PASS / 0 FAIL** (Frankfurt Ubuntu RT `6.8.1-1047-realtime`) | `STATUS.md` |
-| Tests (`-p arb-executor --features solana --lib`) | ✅ **95 PASS / 0 FAIL** (since J2-E/M2 `d2b6862`) | `STATUS.md` |
-| Binary with `--features solana` | ✅ `cargo check -p solana-arb --features arb-executor/solana` EXIT 0 (since FX `8bf0f62`) | `STATUS.md` |
+| Tests (default features) | ✅ **517 PASS / 0 FAIL** (Frankfurt Ubuntu RT `6.8.1-1047-realtime`) | `STATUS.md` |
+| Tests (`-p arb-executor --features solana --lib`) | ✅ **101 PASS / 0 FAIL** (since JX/M2a `b7c409b`) | `STATUS.md` |
+| Binary with `--features solana` | ✅ `cargo check -p solana-arb --features solana` EXIT 0 (simplified in JX/M2c `3f7b5f1`) | `STATUS.md` |
 | Flash-loan providers wired | ✅ Kamino (9 bps, J2-M `5b155c8`) + Solend (30 bps, J2-E `4317696`) dual-provider in router | `STATUS.md` |
+| Dry-run pipeline progress | 🟡 ~60% — boot scaffold ready (JX/M2c `3f7b5f1`), hot-loop wire pending (JX/M2c-hot-loop) | `docs/DRYRUN_ROADMAP.md` |
 | P4.2 Kamino flash-loan localnet | ✅ 4 / 4 Kamino validation layers passed | `docs/p42_flash_loan_validation.md` |
 | P4.2 Kamino flash-loan mainnet sim | ⏳ **BLOCKED on AllenHark AH8 RPC** | `docs/allenhark_ah8_request.md` |
 | Gate G3 (latency) | ✅ MILP p99 = 11.6 ms on N = 500 candidates | `docs/p37b_bench_results.md` |
@@ -110,24 +111,34 @@ Remote : `https://github.com/matrixcube-1/solana-arb.git` (branche `main`, push 
 Recent commits (most recent first) :
 
 ```
-4317696 (HEAD -> main, origin/main) [J2-E/M3] register SolendProvider in main.rs FlashloanRouter
+3f7b5f1 (HEAD -> main, origin/main) [JX/M2c] scaffold: kamino_static at boot + root feature forwarding
+3f711f4                              [JX/M2b] account_resolver adapter helpers: TxPlan -> SignContext bundles
+b7c409b                              [JX/M2a] KaminoConfig + build_accounts_for_payer helper
+67ad794                              [docs]   Complete dryrun roadmap JX/M1 -> first end-to-end dry-run
+31095e3                              [JX/M1]  SignContext bundle + compile_and_sign_real orchestrator
+c927bcc                              [docs]   J2-E end-to-end delivered. Baseline 509/95
+4317696                              [J2-E/M3] register SolendProvider in main.rs FlashloanRouter
 d2b6862                              [J2-E/M2] activate solend branch in tx_compiler::real::plan_to_instructions
-77fbe82                              [J2-E/M1] solend_flash module: SolendFlashAccounts + real flash_borrow_ix / flash_repay_ix
-1e53735                              [docs]    J1-E/M1 and J1-E/M2 delivered; M3 blocked by J2-E shared threading
-eacacdb                              [J1-E/M1] AltManager::real::ensure_alt_or_create async RPC primitive
-cd3fd3a                              [J1-E/M2] compile_sign_encode_with_alts: ALT-aware V0 message compiler
-474b06c                              [docs]    session 24-04 recap: ROADMAP + STATUS + INDEX + README synced
-b5b6cb5                              [J0-M]    Slipstream cascade wired in main.rs + slipstream_leg_timeout_ms config
-db03660                              [J1-M]    ALT warning observability + estimate_unique_accounts/ix_data helpers
-8bf0f62                              [FX]      main.rs binary compiles under --features solana + p42 example gated
-7330af7                              [J2-M]    Frankfurt validation 496/496 PASS
-5b155c8                              [J2-M]    wire FlashloanRouter with Kamino forced + provider-tagged TxInstruction/InstructionDesc
-7fcb204                              [audit]   The Graph ecosystem v4 + Token API REST discovery
-02dbd1a                              [session-close] README + docs/INDEX + WIRING_AUDIT + ROADMAP next-24h + lib.rs re-exports
-5069608                              [Track 3] P3.7b bench + P4.6 cyclictest + STATUS/docs
-0d96100                              [Track 2] P3.3/3.5-bis/3.7-bis/3.8/3.8b + C1 buffer mpsc + 492 tests
+77fbe82                              [J2-E/M1] solend_flash module
+1e53735                              [docs]   J1-E/M1+M2 delivered
+eacacdb                              [J1-E/M1] AltManager::real::ensure_alt_or_create async
+cd3fd3a                              [J1-E/M2] compile_sign_encode_with_alts
+474b06c                              [docs]   session 24-04 recap
+b5b6cb5                              [J0-M]   Slipstream cascade wired
+db03660                              [J1-M]   ALT warning observability
+8bf0f62                              [FX]     main.rs compiles --features solana + p42 gated
+7330af7                              [J2-M]   Frankfurt validation 496/496 PASS
+5b155c8                              [J2-M]   wire FlashloanRouter with Kamino forced
+7fcb204                              [audit]  The Graph ecosystem v4
+02dbd1a                              [session-close] 21/04 baseline
+5069608                              [Track 3] P3.7b bench + P4.6 cyclictest
+0d96100                              [Track 2] 492 tests baseline
 ```
 
-> **J2-E is complete end-to-end** (module + dispatch + router registration). The invariant *Kamino wins unconditionally without live stats* is preserved — Solend only activates once `FlashloanRouter::update_stats` injects scoring data (Kamino reserve dry, success-rate drop, etc.).
+> **Dry-run pipeline is ~60% wired** as of `3f7b5f1`. All primitive helpers exist and are tested: `SignContext`, `compile_and_sign_real`, `KaminoConfig` + `build_accounts_for_payer`, `parse_dex_type`, `extract_swap_bundles_from_plan`, `AltManager::ensure_alt_or_create`, `SolendFlashAccounts`. The boot section of `src/main.rs` already resolves a static `Arc<KaminoFlashAccounts>` under `--features solana`.
 >
-> **J1-E/M3** (wire `main.rs` hot loop → `AltManager::ensure_alt_or_create` → `compile_sign_encode_with_alts`) is now unblocked but still gated by **`JX-main-integration`** — the shared threading of `kamino_accounts` / `solend_accounts` / `swap_legs` / `dex_router_swap_accounts` / `jito_tip_account` from the hot loop down to `tx_compiler::compile_and_sign`.
+> **Remaining work** (tracked in `docs/DRYRUN_ROADMAP.md`) :
+> - **JX/M2c-hot-loop** (~3-4 h) — expose `PoolInfo` from `snapshot_svc` + call `resolve_cycle_accounts` + build `SignContext` per cycle + dispatch `compile_and_sign_real`.
+> - **JX/M3** (~1 h) — wire `AltManager::ensure_alt_or_create` in the hot loop.
+> - **JX/M4** (~2 h) — `solana-test-validator` on Frankfurt + 10-min localnet dry-run.
+> - **Post-AH8** — mainnet dry-run once AllenHark whitelist RPC is provisioned.

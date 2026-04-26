@@ -52,9 +52,9 @@ main() async
 │   ├─ load Keypair from config.wallet.keypair_path
 │   ├─ build Arc<AllenHarkConfig> + SlipstreamClient (J0-M ✅)
 │   ├─ build FlashloanRouter { Kamino, Solend } (J2-M, J2-E/M3 ✅)
-│   ├─ build Arc<KaminoStaticAccounts> from config.kamino (JX/M2a 🔴)
-│   ├─ build Arc<RwLock<AltManager>> (J1-E/M3 🔴)
-│   ├─ build Arc<AccountResolverCache> (JX/M2b 🔴)
+│   ├─ build Arc<KaminoStaticAccounts> from config.kamino (JX/M2a ✅ b7c409b + JX/M2c scaffold ✅ 3f7b5f1)
+│   ├─ build Arc<RwLock<AltManager>> (J1-E/M3 🔴 blocked by JX/M2c-hot-loop)
+│   ├─ build Arc<AccountResolverCache> (JX/M2b ✅ 3f711f4 — helpers ready, cache wiring pending)
 │   └─ spawn Yellowstone stream + snapshot service (✅ existant)
 │
 ├─ 2. Hot loop (per tick, ~100 ms)
@@ -63,10 +63,10 @@ main() async
 │   │   ├─ flash_router.pick(borrow_lamports) → (provider_name, fee_bps)
 │   │   ├─ build_tx_plan_for_provider(..., provider_name, fee_bps) → TxPlan (J2-M ✅)
 │   │   ├─ estimate_unique_accounts + warn if >32 (J1-M ✅)
-│   │   ├─ **[JX/M2b 🔴] account_resolver.resolve_cycle_accounts(candidate) → (SwapLeg[], DexRouterSwapAccounts[])**
-│   │   ├─ **[JX/M2c 🔴] build SignContext { kamino, solend: None, swap_legs, swap_accts, tip, alts: &[] }**
+│   │   ├─ **[JX/M2b ✅ helpers] extract_swap_bundles_from_plan(plan, resolved) → (Vec<SwapLeg>, Vec<DexRouterSwapAccounts>)**
+│   │   ├─ **[JX/M2c-hot-loop 🔴] build SignContext { kamino, solend: None, swap_legs, swap_accts, tip, alts: &[] } — pending snapshot_svc PoolInfo exposure**
 │   │   ├─ if config.execution.dry_run:
-│   │   │   ├─ **[JX/M2c 🔴] compile_and_sign_real(plan, kp_path, rpc_url, &ctx) → SignedTxResult**
+│   │   │   ├─ **[JX/M1 ✅ 31095e3] compile_and_sign_real(plan, kp_path, rpc_url, &ctx) → SignedTxResult (helper ready, invocation pending)**
 │   │   │   ├─ log "[DRY] TX compiled: {size} bytes, {accs} accounts, sig={sig}"
 │   │   │   └─ DO NOT submit
 │   │   └─ else:
@@ -81,7 +81,7 @@ main() async
 
 ## 2. Plan détaillé — 5 sous-étapes pour atteindre dry-run
 
-### JX/M2a — Configuration statique Kamino (~1h30, faible risque)
+### JX/M2a — Configuration statique Kamino ✅ **LIVRÉ** (`b7c409b`, 2026-04-24)
 
 **But** : externaliser les adresses Kamino mainnet dans `config.toml` pour que `KaminoFlashAccounts` puisse être construit au boot sans RPC.
 
@@ -134,7 +134,13 @@ pub fn build_accounts_for_payer(
 
 ---
 
-### JX/M2b — Wire `account_resolver` dans hot loop (~2-3h, risque moyen)
+### JX/M2b — Adapter helpers TxPlan → SignContext ✅ **LIVRÉ** (`3f711f4`, 2026-04-24)
+
+Helpers purs livrés (`parse_dex_type`, `extract_swap_bundles_from_plan`). Wire réel dans hot loop = JX/M2c-hot-loop ci-dessous.
+
+---
+
+### JX/M2c-hot-loop — Wire dans main.rs (~3-4h, risque moyen) 🔴 **PROCHAINE PRIORITÉ**
 
 **But** : résoudre dynamiquement les `SwapLeg[]` et `DexRouterSwapAccounts[]` pour chaque candidate.
 
@@ -178,7 +184,13 @@ pub struct AccountResolverCache {
 
 ---
 
-### JX/M2c — Wire `compile_and_sign_real` dans hot loop (~1h, faible risque)
+### JX/M2c scaffold — Boot resolution ✅ **LIVRÉ** (`3f7b5f1`, 2026-04-24)
+
+Racine `Cargo.toml` : `[features] solana = ["arb-executor/solana"]`. Boot resolve `Arc<KaminoFlashAccounts>`.
+
+---
+
+### JX/M2c hot-loop (suite) — Wire `compile_and_sign_real` dans hot loop (~1h, faible risque)
 
 **But** : remplacer l'appel à la façade stub par `compile_and_sign_real` sous `feature solana`, en gardant la façade pour default features.
 
