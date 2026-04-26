@@ -122,6 +122,18 @@ pub struct FeesConfig {
     pub jito_tip_sol: f64,
     pub default_pool_fee_rate: f64,
     pub kamino_flash_fee_bps: f64,
+    /// [JX/M5 PROD 2026-04-27] M1 fix: configurable tip / profit share.
+    /// Was hardcoded to 50.0 in main.rs even though every config file
+    /// already had this field (silently dropped by serde because it
+    /// wasn't declared here). Range: 30-70%. Higher = more competitive
+    /// for landing slot, lower = keep more profit. RPCFast checklist
+    /// recommends 50-60% for HFT.
+    #[serde(default = "default_tip_profit_share_pct")]
+    pub tip_profit_share_pct: f64,
+}
+
+fn default_tip_profit_share_pct() -> f64 {
+    50.0
 }
 
 #[derive(Debug, Clone, Deserialize)]

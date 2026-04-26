@@ -191,11 +191,25 @@ pub mod real {
             .map_err(|e| TxCompileError::KeypairLoad(format!("Invalid keypair: {}", e)))
     }
 
-    /// Fetch the latest blockhash from an RPC node.
+    /// Fetch the latest blockhash from an RPC node (legacy, builds a
+    /// fresh client per call). Prefer [`get_recent_blockhash_with_client`]
+    /// when a shared `Arc<RpcClient>` is available at the call site.
     pub fn get_recent_blockhash(rpc_url: &str) -> Result<Hash, TxCompileError> {
         let client = RpcClient::new(rpc_url.to_string());
         client
             .get_latest_blockhash()
+            .map_err(|e| TxCompileError::BlockhashFetch(e.to_string()))
+    }
+
+    /// [JX/M5 PROD 2026-04-27] TC1 fix: blockhash fetch reusing a shared
+    /// `RpcClient`. Saves the per-call client construction (~50-200 ms
+    /// HTTPS+TLS handshake on cold connection) on the hot path. Pair with
+    /// [`compile_and_sign_real_with_keypair_and_rpc`] below for an
+    /// allocation-free signing pipeline.
+    pub fn get_recent_blockhash_with_client(
+        rpc: &RpcClient,
+    ) -> Result<Hash, TxCompileError> {
+        rpc.get_latest_blockhash()
             .map_err(|e| TxCompileError::BlockhashFetch(e.to_string()))
     }
 
@@ -532,6 +546,37 @@ pub mod real {
         let payer = keypair.pubkey();
 
         let blockhash = get_recent_blockhash(rpc_url)?;
+
+        let ixs = plan_to_instructions(
+            plan,
+            ctx.kamino_accounts,
+            ctx.solend_accounts,
+            ctx.swap_legs,
+            ctx.swap_accts,
+            ctx.jito_tip_account,
+            &payer,
+        )?;
+
+        compile_sign_encode_with_alts(ixs, keypair, blockhash, ctx.alts)
+    }
+
+    /// [JX/M5 PROD 2026-04-27] TC1 fix: full pipeline reusing a shared
+    /// [`RpcClient`] instead of constructing one per cycle. This is the
+    /// preferred entry point for the JX/M3 hot loop where the bot owns an
+    /// `Arc<RpcClient>` from boot.
+    ///
+    /// Saves 50-200 ms per cycle on cold connection (TLS handshake +
+    /// pooled keep-alive). Functionally equivalent to
+    /// [`compile_and_sign_real_with_keypair`].
+    pub fn compile_and_sign_real_with_keypair_and_rpc(
+        plan: &TxPlan,
+        keypair: &Keypair,
+        rpc: &RpcClient,
+        ctx: &SignContext,
+    ) -> Result<SignedTxResult, TxCompileError> {
+        let payer = keypair.pubkey();
+
+        let blockhash = get_recent_blockhash_with_client(rpc)?;
 
         let ixs = plan_to_instructions(
             plan,

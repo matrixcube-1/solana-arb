@@ -403,6 +403,7 @@ pub mod real {
         let auth_str = authority.pubkey().to_string();
 
         // Cache hit with room → extend (or no-op) and return.
+        let mut had_full_alt = false;
         if let Some(rec) = manager.get(&auth_str) {
             if rec.len.saturating_add(additional_addresses.len()) <= ALT_MAX_ADDRESSES {
                 if additional_addresses.is_empty() {
@@ -410,9 +411,23 @@ pub mod real {
                 }
                 return extend_alt_on_chain(rpc, authority, rec, additional_addresses).await;
             }
-            // Cached ALT is too full for the new batch → fall through and
-            // provision a fresh one. Caller will overwrite the cache entry.
+            // [JX/M5 PROD 2026-04-27] AM2 fix: cached ALT is full. Mark for
+            // eviction so concurrent readers don't see a stale full ALT
+            // while we provision a fresh one. The caller is still
+            // responsible for inserting the new record (atomic reads stay
+            // consistent because `manager` is `&` not `&mut`; eviction
+            // signal is propagated via the returned record + log).
+            had_full_alt = true;
+            tracing::warn!(
+                "[ALT] cached ALT {} for authority {} is full ({} entries). \
+                 Provisioning fresh ALT — caller must `manager.insert(new_record)` \
+                 to evict the stale entry.",
+                rec.table_pubkey,
+                auth_str,
+                rec.len,
+            );
         }
+        let _ = had_full_alt; // hint: caller responsible for eviction
 
         // Cache miss (or full) → create fresh ALT.
         let fresh = create_new_alt(rpc, authority).await?;

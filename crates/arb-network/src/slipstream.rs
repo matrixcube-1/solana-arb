@@ -96,12 +96,31 @@ pub struct SlipstreamClient {
     /// through to the next leg. Default: 50 ms (one Solana slot is 400 ms,
     /// so spending >50 ms per relay means we've already lost the slot).
     leg_timeout_ms: u64,
+    /// [JX/M5 PROD 2026-04-27] SS4 fix: simple circuit breaker.
+    /// When ALL legs failed, store the wall-clock millisecond timestamp.
+    /// The next `submit()` call checks if `now - last_all_failed_at_ms <
+    /// breaker_cooldown_ms` and short-circuits with `AllFailed` so we
+    /// don't burn 150 ms RTT/cycle into known-down endpoints. Reset to 0
+    /// after a successful submit. `0` means "no recent failure".
+    last_all_failed_at_ms: std::sync::atomic::AtomicI64,
+    /// [JX/M5 PROD 2026-04-27] SS4 fix: cooldown duration in ms.
+    /// 0 disables the circuit breaker (legacy behaviour). Default 1000 ms
+    /// matches the average Solana confirmation time and gives endpoints
+    /// time to recover before the next probe.
+    breaker_cooldown_ms: u64,
 }
 
 /// P3.5 default per-leg timeout. Chosen so the full cascade (QUIC → HTTPS
 /// → hypothetical Jito) fits comfortably inside one Solana slot (400 ms)
 /// even in the worst case where all legs hit the full deadline.
 pub const DEFAULT_LEG_TIMEOUT_MS: u64 = 50;
+
+/// [JX/M5 PROD 2026-04-27] SS4 fix: default circuit breaker cooldown.
+/// When all legs fail simultaneously we suppress further probes for this
+/// many milliseconds. 1000 ms = ~2.5 Solana slots — long enough for
+/// transient endpoint failures to clear, short enough that recovery is
+/// near-instant once endpoints come back.
+pub const DEFAULT_BREAKER_COOLDOWN_MS: u64 = 1000;
 
 impl SlipstreamClient {
     /// Build a client from a single AllenHark configuration.
@@ -154,7 +173,22 @@ impl SlipstreamClient {
             jito: None,
             order,
             leg_timeout_ms: DEFAULT_LEG_TIMEOUT_MS,
+            last_all_failed_at_ms: std::sync::atomic::AtomicI64::new(0),
+            breaker_cooldown_ms: DEFAULT_BREAKER_COOLDOWN_MS,
         }
+    }
+
+    /// [JX/M5 PROD 2026-04-27] SS4 fix: override the circuit breaker
+    /// cooldown. Set to 0 to disable. Returns `self` so the call can be
+    /// chained after `build`.
+    pub fn with_breaker_cooldown_ms(mut self, ms: u64) -> Self {
+        self.breaker_cooldown_ms = ms;
+        self
+    }
+
+    /// [JX/M5 PROD 2026-04-27] SS4: current breaker cooldown in ms.
+    pub fn breaker_cooldown_ms(&self) -> u64 {
+        self.breaker_cooldown_ms
     }
 
     /// P3.5-bis — attach a Jito `sendTransaction` fallback as the 3rd leg.
@@ -201,6 +235,30 @@ impl SlipstreamClient {
     ) -> Result<SlipstreamResult, SlipstreamError> {
         if self.order.is_empty() {
             return Err(SlipstreamError::NoLegs);
+        }
+
+        // [JX/M5 PROD 2026-04-27] SS4 fix: circuit breaker probe. When all
+        // legs failed recently, short-circuit to avoid burning 150 ms RTT
+        // into known-down endpoints on every cycle.
+        if self.breaker_cooldown_ms > 0 {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let last_fail_ms = self
+                .last_all_failed_at_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if last_fail_ms > 0 && now_ms - last_fail_ms < self.breaker_cooldown_ms as i64 {
+                debug!(
+                    "[SLIPSTREAM] circuit breaker open ({} ms remaining); skipping probe",
+                    self.breaker_cooldown_ms as i64 - (now_ms - last_fail_ms)
+                );
+                return Err(SlipstreamError::AllFailed {
+                    quic: Some("breaker_open".into()),
+                    https: Some("breaker_open".into()),
+                    jito: Some("breaker_open".into()),
+                });
+            }
         }
 
         // Without the `quic` feature the variable is never mutated.
@@ -335,6 +393,23 @@ impl SlipstreamClient {
                 "[SLIPSTREAM] leg {:?} exhausted after {:?}",
                 leg,
                 leg_start.elapsed()
+            );
+        }
+
+        // [JX/M5 PROD 2026-04-27] SS4 fix: arm the circuit breaker on
+        // total failure. The next `submit()` within `breaker_cooldown_ms`
+        // will short-circuit immediately.
+        if self.breaker_cooldown_ms > 0 {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            self.last_all_failed_at_ms
+                .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+            warn!(
+                "[SLIPSTREAM] all {} legs failed; circuit breaker open for {} ms",
+                self.order.len(),
+                self.breaker_cooldown_ms
             );
         }
 

@@ -292,19 +292,48 @@ pub mod real {
         Ok(pda.to_string())
     }
 
+    // [JX/M5 PROD 2026-04-27] AR6 fix: cache the ATA / Token program
+    // pubkey parses behind a `OnceLock`. Previously each `derive_ata_real`
+    // call paid two `Pubkey::from_str` parses (~1µs each). With 4-leg
+    // cycles at 5 ticks/sec → 40 µs/sec wasted. Now: parsed once, reused
+    // forever. `OnceLock::get_or_init` is lock-free after the first call.
+    use std::sync::OnceLock;
+    static ATA_PROGRAM_PK: OnceLock<Pubkey> = OnceLock::new();
+    static TOKEN_PROGRAM_PK: OnceLock<Pubkey> = OnceLock::new();
+
+    fn ata_program_cached() -> Result<&'static Pubkey, ResolveError> {
+        if let Some(pk) = ATA_PROGRAM_PK.get() {
+            return Ok(pk);
+        }
+        let parsed = Pubkey::from_str("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+            .map_err(|e| ResolveError::PdaFailed(format!("ata_program: {}", e)))?;
+        let _ = ATA_PROGRAM_PK.set(parsed);
+        Ok(ATA_PROGRAM_PK.get().expect("just set"))
+    }
+
+    fn token_program_cached() -> Result<&'static Pubkey, ResolveError> {
+        if let Some(pk) = TOKEN_PROGRAM_PK.get() {
+            return Ok(pk);
+        }
+        let parsed = Pubkey::from_str("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
+            .map_err(|e| ResolveError::PdaFailed(format!("token_program: {}", e)))?;
+        let _ = TOKEN_PROGRAM_PK.set(parsed);
+        Ok(TOKEN_PROGRAM_PK.get().expect("just set"))
+    }
+
     /// Derive real ATA address.
     pub fn derive_ata_real(wallet: &str, mint: &str) -> Result<String, ResolveError> {
         let wallet_pk = Pubkey::from_str(wallet)
             .map_err(|e| ResolveError::PdaFailed(format!("wallet: {}", e)))?;
         let mint_pk = Pubkey::from_str(mint)
             .map_err(|e| ResolveError::PdaFailed(format!("mint: {}", e)))?;
-        let ata_program = Pubkey::from_str("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
-            .map_err(|e| ResolveError::PdaFailed(format!("ata_program: {}", e)))?;
-        let token_program = Pubkey::from_str("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
-            .map_err(|e| ResolveError::PdaFailed(format!("token_program: {}", e)))?;
+        // [JX/M5 PROD 2026-04-27] AR6 fix: cached pubkey parses (lock-free
+        // after the first call) instead of re-parsing on every cycle.
+        let ata_program = ata_program_cached()?;
+        let token_program = token_program_cached()?;
         let (ata, _bump) = Pubkey::find_program_address(
             &[wallet_pk.as_ref(), token_program.as_ref(), mint_pk.as_ref()],
-            &ata_program,
+            ata_program,
         );
         Ok(ata.to_string())
     }

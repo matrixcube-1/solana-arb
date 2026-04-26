@@ -249,8 +249,16 @@ pub struct ProviderStats {
 
 impl Default for ProviderStats {
     fn default() -> Self {
+        // [JX/M5 PROD 2026-04-27] FL4 fix: failover-safe defaults.
+        // Previous default `reserve_available_lamports = u64::MAX` made
+        // the router accept ANY borrow size before live stats arrived,
+        // causing on-chain reverts when the actual reserve was empty.
+        // Default 0 forces explicit `update_stats(...)` from the caller
+        // before the provider can be picked, preventing first-run reverts.
+        // `recent_success_rate = 1.0` stays optimistic so a freshly
+        // updated provider isn't unfairly penalized.
         Self {
-            reserve_available_lamports: u64::MAX,
+            reserve_available_lamports: 0,
             recent_success_rate: 1.0,
             recent_latency_us: 0,
             disabled: false,

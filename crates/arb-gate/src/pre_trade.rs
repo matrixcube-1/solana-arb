@@ -35,6 +35,18 @@ pub struct PreTradeChecker {
     pub max_slippage_bps: f64,
     pub min_levels: usize,
     pub impact_k: f64,
+    /// [JX/M5 PROD 2026-04-27] PT7 fix: flashloan mode flag.
+    /// When `true`, the INSUFFICIENT_MARGIN check (notional/portfolio > 0.5)
+    /// is skipped because in flashloan mode our portfolio is untouched
+    /// until repay — only gas+tip is at risk. The borrowed quantity ÷
+    /// our balance ratio is meaningless. Defaults to `false` for legacy
+    /// spot-trading callers.
+    pub flashloan_mode: bool,
+    /// [JX/M5 PROD 2026-04-27] PT7 fix: configurable margin ratio threshold
+    /// for non-flashloan mode. Was hardcoded to 0.5 (50% of portfolio).
+    /// Kept at 0.5 for back-compat; operators can tighten to 0.3 or
+    /// loosen to 0.7 depending on risk appetite.
+    pub max_margin_ratio: f64,
 }
 
 impl Default for PreTradeChecker {
@@ -50,6 +62,8 @@ impl Default for PreTradeChecker {
             max_slippage_bps: 80.0,
             min_levels: 1,
             impact_k: 0.01,
+            flashloan_mode: false,
+            max_margin_ratio: 0.5,
         }
     }
 }
@@ -84,9 +98,12 @@ impl PreTradeChecker {
             return CheckResult::reject("EXPOSURE_PORTFOLIO");
         }
         // Check 5: Insufficient margin (W5 FIX: was missing)
-        if notional_usd > 0.0 && portfolio_usd > 0.0 {
+        // [JX/M5 PROD 2026-04-27] PT7 fix: skip in flashloan mode where
+        // portfolio is untouched until repay. Use configurable threshold
+        // for spot-trading mode.
+        if !self.flashloan_mode && notional_usd > 0.0 && portfolio_usd > 0.0 {
             let margin_ratio = notional_usd / portfolio_usd;
-            if margin_ratio > 0.5 {
+            if margin_ratio > self.max_margin_ratio {
                 return CheckResult::reject("INSUFFICIENT_MARGIN");
             }
         }

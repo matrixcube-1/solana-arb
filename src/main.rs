@@ -192,10 +192,15 @@ async fn main() -> Result<()> {
     // [JX/M5 PROD 2026-04-27] M5 fix: hoist AMM gate construction OUT of the
     // hot loop. PreTradeChecker is a stateless config struct — building it
     // per cycle (5 ticks/sec × N cycles) was a P1 perf smell.
+    // [JX/M5 PROD 2026-04-27] PT7 fix: flashloan_mode = true so the gate
+    // skips the INSUFFICIENT_MARGIN check (which compared notional /
+    // portfolio with a 0.5 threshold — meaningless in flashloan context
+    // because portfolio is untouched until repay).
     let amm_gate: arb_gate::PreTradeChecker = arb_gate::PreTradeChecker {
         min_levels: 0,
         min_wall_usd: 0.0, // AMM pools: no orderbook wall
         max_slippage_bps: 500.0, // wider for AMM (CPMM slippage handled separately)
+        flashloan_mode: true, // PT7: skip margin check in flashloan mode
         ..arb_gate::PreTradeChecker::default()
     };
 
@@ -719,9 +724,14 @@ async fn main() -> Result<()> {
             } else {
                 (config.fees.jito_tip_sol * 1_000_000_000.0) as u64
             };
+            // [JX/M5 PROD 2026-04-27] M1 fix: configurable tip share.
+            // Was hardcoded to 50.0; now flows from `config.fees.tip_profit_share_pct`
+            // (default 50%). Operator can dial up to 60-70% during periods
+            // of fierce MEV competition or down to 30-40% when slots are
+            // cheap.
             let dynamic_tip = arb_network::calculate_dynamic_tip(
                 selected.pnl_net_sol,
-                50.0, // tip_profit_share_pct
+                config.fees.tip_profit_share_pct,
                 &tip_floor,
                 min_tip_lamports,
             );
