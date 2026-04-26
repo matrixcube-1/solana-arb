@@ -87,14 +87,24 @@ pub fn candidates_to_solver_inputs(
         .enumerate()
         .filter_map(|(idx, c)| {
             // Alpha: gross profit rate
-            let alpha = if c.log_profit > -10.0 {
+            let raw_alpha = if c.log_profit > -10.0 {
                 c.log_profit.exp() - 1.0
             } else {
                 0.0
             };
-            if alpha <= 0.0 {
+            if raw_alpha <= 0.0 {
                 return None;
             }
+            // [JX/M4 HOTFIX v2 2026-04-26] Cap alpha at 1.0 (100% ROI per cycle).
+            // Real arbitrage has alpha 0.001-0.05 (0.1-5%). Values above 1.0 are
+            // mathematically cold-start artifacts: pools with tiny-but-nonzero
+            // reserves produce log_profit→∞. These cycles ALWAYS pair with tiny
+            // `depth` (same starved pools), so even if MILP selected them the
+            // solver post-filter `q_optimal < 1e-6` would drop them silently.
+            // Capping alpha here makes cold-start cycles ineligible at MILP
+            // input stage (gamma=0.004 > alpha*depth when depth<0.004/1.0),
+            // letting legitimate smaller-alpha cycles win the selection.
+            let alpha = raw_alpha.min(1.0);
 
             // Count transactions (hub edges = 2 tx, direct = 1 tx)
             let n_txs = count_path_transactions(&c.path, edge_types, n);

@@ -536,6 +536,20 @@ async fn main() -> Result<()> {
             continue;
         }
 
+        // [JX/M4-DBG] Dump first candidate's MILP inputs for root-cause analysis.
+        // Expected after hotfix: alpha ≤ 1.0, gamma ≤ 0.004, depth > 0.
+        // If depth < 1e-6 → solver post-filter `q_optimal < 1e-6` will drop it
+        // even if MILP picks z=1 (see crates/arb-solver/src/lib.rs:138).
+        if let Some(c0) = solver_inputs.first() {
+            let net_rate = c0.alpha - c0.beta;
+            let q_max = c0.depth.min(config.brain.budget_sol);
+            let expected_pnl = net_rate * q_max - c0.gamma;
+            info!(
+                "[BRAIN] DBG cycle[0] alpha={:.6} beta={:.6} gamma={:.6} depth={:.6e} q_max={:.6e} expected_pnl={:+.6}",
+                c0.alpha, c0.beta, c0.gamma, c0.depth, q_max, expected_pnl
+            );
+        }
+
         // 5g. MILP solve — P3.7-bis wired: enforce absolute deadline from config.
         // `config.solver.mip_time_limit` is in seconds (HiGHS native); convert to ms
         // for `solve_mip_with_timeout`. On timeout → tropical top-1 fallback so we
