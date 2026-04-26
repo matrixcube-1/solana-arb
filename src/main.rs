@@ -454,9 +454,29 @@ async fn main() -> Result<()> {
     let mut total_executed = 0u64;
     let mut last_bundle_sent_ms: i64 = 0; // F5 FIX: rate limit tracking
 
+    // [JX/M4 KILL_SWITCH 2026-04-26] Operator-controlled graceful shutdown.
+    // Touch `/opt/solana-arb/stop.txt` (or whatever path is configured) to
+    // stop the main loop at the next tick boundary. The bot exits cleanly:
+    // it stops emitting new TX, lets in-flight cycles complete, drops Jito
+    // bundles, releases the QUIC sockets, and leaves CPU 1 free. Designed
+    // for production fire drills (PnL goes negative, oracle stale, etc.).
+    let kill_switch_path = std::path::PathBuf::from("/opt/solana-arb/stop.txt");
+
     loop {
         let t0 = Instant::now();
         tick_count += 1;
+
+        // [JX/M4 KILL_SWITCH] Check operator stop flag at every tick boundary.
+        // Cheap (one stat()) — runs only every poll_interval_ms (200 ms by
+        // default) so it costs ~5 stat()/s on the housekeeping core.
+        if kill_switch_path.exists() {
+            info!(
+                "[KILL_SWITCH] {} detected — graceful shutdown after tick {}",
+                kill_switch_path.display(),
+                tick_count
+            );
+            break;
+        }
 
         // 5a. Drain Yellowstone updates (non-blocking)
         while let Ok(update) = ys_rx.try_recv() {
@@ -1007,12 +1027,40 @@ async fn main() -> Result<()> {
             }
 
             if config.execution.dry_run {
+                // [JX/M4 2026-04-26] Enriched DRY log with tx_size predictions.
+                // Pre-fix the log only carried `ixs` count, which masked the
+                // critical fact that L≥3 cycles already overflow the 1232-byte
+                // Solana TX limit (observed live: L=3 → 1397 B, L=6 → 2081 B).
+                // We now report:
+                //   • accounts        : unique writable+readonly accounts
+                //   • tx_size_no_alt  : estimated bytes if compiled without ALT
+                //   • tx_size_with_alt: estimated bytes if compiled with an ALT
+                //                        covering all but ~4 must-be-explicit
+                //                        signers/writables
+                //   • fits_no_alt / fits_with_alt: bool gates against MAX_TX_SIZE
+                // This lets ops verify ALT is necessary BEFORE we wire the
+                // real-compile path (which is gated on PoolInfo resolution).
+                let dry_no_alt = arb_executor::estimate_tx_size_no_alt(
+                    ix_accounts, ix_data_bytes,
+                );
+                let alt_coverable = ix_accounts.saturating_sub(4);
+                let dry_with_alt = arb_executor::estimate_tx_size_with_alt(
+                    ix_accounts, alt_coverable, ix_data_bytes,
+                );
                 info!(
-                    "[DRY] L={} | q={:.4} SOL | pnl={:+.6} SOL | {} ixs | flash_fee={} | tip={} lamports",
+                    "[DRY] L={} | q={:.4} SOL | pnl={:+.6} SOL | ixs={} | accounts={} | \
+                     flash_fee={} lamports | tip={} lamports | \
+                     tx_size: no_alt={}B with_alt={}B max={}B fits_no_alt={} fits_with_alt={}",
                     this_l, selected.quantity_sol, selected.pnl_net_sol,
                     tx_plan.instructions.len(),
+                    ix_accounts,
                     tx_plan.flash_repay_amount - tx_plan.flash_borrow_amount,
                     dynamic_tip,
+                    dry_no_alt,
+                    dry_with_alt,
+                    arb_executor::MAX_TX_SIZE,
+                    dry_no_alt <= arb_executor::MAX_TX_SIZE,
+                    dry_with_alt <= arb_executor::MAX_TX_SIZE,
                 );
                 risk.record_cycle(selected.pnl_net_sol, risk.balance() + selected.pnl_net_sol);
                 last_bundle_sent_ms = now_ms;
@@ -1114,6 +1162,11 @@ async fn main() -> Result<()> {
 
         sleep_remaining(t0, interval).await;
     }
+
+    // [JX/M4 KILL_SWITCH 2026-04-26] `break` above turned the `loop` from
+    // type `!` (diverging) into type `()`, so we need an explicit success
+    // return to satisfy `main() -> Result<(), anyhow::Error>`.
+    Ok(())
 }
 
 async fn sleep_remaining(t0: Instant, interval: std::time::Duration) {
