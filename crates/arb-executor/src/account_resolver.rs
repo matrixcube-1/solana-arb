@@ -287,6 +287,49 @@ pub mod real {
 }
 
 // ════════════════════════════════════════════════════════════
+// JX/M2c-hot-loop (2026-04-26) — PoolInfo construction helper
+// ════════════════════════════════════════════════════════════
+
+/// JX/M2c-hot-loop: build a [`PoolInfo`] from the minimal fields the
+/// `SnapshotService` already persists per `PoolReserves`, **without**
+/// pulling `arb-graph` into `arb-executor` as a dependency.
+///
+/// Callers (typically `src/main.rs`) own the `arb-graph::PoolReserves`
+/// reference and pass its individual fields here, isolating the
+/// conversion logic behind a single tested entry point.
+///
+/// # Notes on partial fields
+///
+/// - `vault_a` / `vault_b`: when the upstream parser does not surface a
+///   vault (CLMM/DLMM cases), the returned `PoolInfo` carries the empty
+///   string for that side. Downstream `resolve_swap_accounts` will then
+///   produce a `DexRouterSwapAccounts` with empty vault fields — the TX
+///   will be compilable but `simulateTransaction` will reject it with a
+///   clear "InvalidAccountData" / missing-vault error. Acceptable for
+///   dry-run observability (JX/M4) where we only validate that the
+///   pipeline reaches the signing stage; swap-side correctness will be
+///   tightened in a follow-up once a CLMM vault resolver lands.
+/// - `pool_authority`: not part of the snapshot (different PDA seeds per
+///   DEX). For now the field is set to the empty string — same dry-run
+///   tradeoff. Tightening will happen in a dedicated milestone.
+/// - `fee_account`: always `None` here — same rationale.
+pub fn pool_info_from_pool_data(
+    pool_address: &str,
+    pool_program: &str,
+    vault_a: Option<&str>,
+    vault_b: Option<&str>,
+) -> PoolInfo {
+    PoolInfo {
+        pool_address: pool_address.to_string(),
+        pool_program: pool_program.to_string(),
+        vault_a: vault_a.unwrap_or("").to_string(),
+        vault_b: vault_b.unwrap_or("").to_string(),
+        pool_authority: String::new(),
+        fee_account: None,
+    }
+}
+
+// ════════════════════════════════════════════════════════════
 // Tests
 // ════════════════════════════════════════════════════════════
 
@@ -511,5 +554,44 @@ mod tests {
             }
             other => panic!("expected VaultNotFound, got {:?}", other),
         }
+    }
+
+    // ────────────────────────────────────────────────────────────
+    // JX/M2c-hot-loop tests for `pool_info_from_pool_data`
+    // ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_pool_info_from_pool_data_full_fields() {
+        // Happy path: parser surfaced both vaults + program.
+        let pi = pool_info_from_pool_data(
+            "PoolAddr111",
+            "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+            Some("VaultA222"),
+            Some("VaultB333"),
+        );
+        assert_eq!(pi.pool_address, "PoolAddr111");
+        assert_eq!(pi.pool_program, "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
+        assert_eq!(pi.vault_a, "VaultA222");
+        assert_eq!(pi.vault_b, "VaultB333");
+        // pool_authority + fee_account are intentionally empty/None until
+        // a per-DEX PDA derivation pass lands.
+        assert_eq!(pi.pool_authority, "");
+        assert!(pi.fee_account.is_none());
+    }
+
+    #[test]
+    fn test_pool_info_from_pool_data_missing_vaults_yield_empty_strings() {
+        // CLMM/DLMM case: parser did not surface vaults → empty strings,
+        // not panic. The downstream simulateTransaction will reject with
+        // a clear error during JX/M4 dry-run, which is acceptable.
+        let pi = pool_info_from_pool_data(
+            "ClmmPool",
+            "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",
+            None,
+            None,
+        );
+        assert_eq!(pi.vault_a, "");
+        assert_eq!(pi.vault_b, "");
+        assert_eq!(pi.pool_program, "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK");
     }
 }

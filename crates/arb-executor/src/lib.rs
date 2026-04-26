@@ -41,7 +41,7 @@ pub use dex_router_cpi::{DexType, SwapLeg, DexRouterSwapAccounts};
 pub use tx_compiler::SignedTxResult;
 pub use account_resolver::{
     ResolvedAccounts, PoolInfo, ResolveError, resolve_cycle_accounts,
-    extract_swap_bundles_from_plan, parse_dex_type,
+    extract_swap_bundles_from_plan, parse_dex_type, pool_info_from_pool_data,
 };
 pub use alt_manager::{
     AltManager, AltRecord, AltError, should_use_alt, estimate_tx_size_no_alt,

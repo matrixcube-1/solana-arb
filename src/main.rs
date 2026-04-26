@@ -117,8 +117,10 @@ async fn main() -> Result<()> {
     };
     #[cfg(not(feature = "solana"))]
     let kamino_static: Option<std::sync::Arc<arb_executor::KaminoFlashAccounts>> = None;
-    // Explicit silencing: `kamino_static` is consumed by future JX/M2c hot
-    // loop integration. For now we just log its readiness.
+    // Under default features `kamino_static` stays `None` and is not used
+    // by the hot loop (the JX/M2c-hot-loop block is feature-gated). The
+    // explicit binding keeps clippy/dead_code quiet for both feature
+    // matrices.
     let _ = &kamino_static;
 
     // ── 3. Initialize components ──
@@ -628,6 +630,110 @@ async fn main() -> Result<()> {
                     arb_executor::MAX_TX_SIZE,
                     arb_executor::alt_manager::ALT_USEFUL_THRESHOLD,
                 );
+            }
+
+            // ── JX/M2c-hot-loop (2026-04-26) ─────────────────────────
+            // Under `--features solana`, attempt the real on-chain TX
+            // compilation pipeline:
+            //
+            //   selected.path + edge_info → pool addresses
+            //   pool addresses + snapshot → PoolInfo[]
+            //   resolve_cycle_accounts(...) → ResolvedAccounts
+            //   extract_swap_bundles_from_plan(plan, &resolved)
+            //         → (Vec<SwapLeg>, Vec<DexRouterSwapAccounts>)
+            //   SignContext { kamino_static, swap_legs, swap_accts, .. }
+            //   compile_and_sign_real(plan, kp, rpc, &ctx) → SignedTxResult
+            //
+            // Runs in **observation mode** (logs only, no `continue`/
+            // `break`) so the existing dry_run / submit branches below
+            // remain bit-identical to pre-JX/M2c-hot-loop. A `None`
+            // anywhere in the resolution chain falls back to the stub
+            // path silently — the hot loop is therefore safe to enable
+            // by default under `--features solana`.
+            //
+            // Default features: this whole block is compiled out;
+            // behaviour is unchanged.
+            #[cfg(feature = "solana")]
+            if let Some(ref kamino_arc) = kamino_static {
+                let mut pool_infos: Vec<arb_executor::PoolInfo> =
+                    Vec::with_capacity(swap_pairs.len());
+                let mut all_resolved = true;
+                for i in 0..selected.path.len().saturating_sub(1) {
+                    let from = selected.path[i] as usize;
+                    let to = selected.path[i + 1] as usize;
+                    let pool_ref = match graph.edge_info.get(&(from, to)) {
+                        Some(ei) => ei.pool_ref.clone(),
+                        None => { all_resolved = false; break; }
+                    };
+                    match snapshot_svc.get_pool_reserves(&pool_ref) {
+                        Some(pr) => {
+                            pool_infos.push(arb_executor::pool_info_from_pool_data(
+                                &pr.pool_address,
+                                &pr.pool_program,
+                                pr.vault_a.as_deref(),
+                                pr.vault_b.as_deref(),
+                            ));
+                        }
+                        None => { all_resolved = false; break; }
+                    }
+                }
+
+                if all_resolved && pool_infos.len() == swap_pairs.len() {
+                    // Re-derive PoolInfo bundle into ResolvedAccounts.
+                    // We pass the kamino_static fields directly so the
+                    // resolver does not re-derive PDAs.
+                    let resolved = arb_executor::resolve_cycle_accounts(
+                        &kamino_arc.user_authority,
+                        &kamino_arc.reserve_liquidity_mint,
+                        &kamino_arc.reserve,
+                        &kamino_arc.reserve_source_liquidity,
+                        &kamino_arc.reserve_liquidity_fee_receiver,
+                        &swap_pairs,
+                        &pool_infos,
+                        tip_account,
+                    );
+
+                    match resolved.and_then(|r| {
+                        arb_executor::extract_swap_bundles_from_plan(&tx_plan, &r)
+                            .map(|(legs, accts)| (r, legs, accts))
+                    }) {
+                        Ok((resolved, swap_legs, swap_accts)) => {
+                            let ctx = arb_executor::tx_compiler::real::SignContext {
+                                kamino_accounts: &resolved.kamino,
+                                solend_accounts: None,
+                                swap_legs: &swap_legs,
+                                swap_accts: &swap_accts,
+                                jito_tip_account: tip_account,
+                                alts: &[],
+                            };
+                            let rpc_url = config.effective_rpc_url();
+                            match arb_executor::tx_compiler::real::compile_and_sign_real(
+                                &tx_plan, &kp_path, &rpc_url, &ctx,
+                            ) {
+                                Ok(r) => info!(
+                                    "[JX/M2c-DRY] real TX compiled: \
+                                     {} bytes, {} ixs, sig={}",
+                                    r.tx_size_bytes,
+                                    r.num_instructions,
+                                    &r.signature[..r.signature.len().min(16)],
+                                ),
+                                Err(e) => warn!(
+                                    "[JX/M2c-DRY] compile_and_sign_real failed: {}", e
+                                ),
+                            }
+                        }
+                        Err(e) => warn!(
+                            "[JX/M2c-DRY] resolve/extract failed: {}", e
+                        ),
+                    }
+                } else {
+                    warn!(
+                        "[JX/M2c-DRY] partial PoolInfo resolution ({}/{} legs); \
+                         skipping real compile, falling back to stub façade",
+                        pool_infos.len(),
+                        swap_pairs.len(),
+                    );
+                }
             }
 
             if config.execution.dry_run {

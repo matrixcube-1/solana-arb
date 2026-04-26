@@ -203,6 +203,13 @@ async fn connect_and_stream(
                             sqrt_price_x64: parsed.sqrt_price_x64,
                             liquidity: parsed.liquidity,
                             pool_type: pool_type_u8,
+                            // JX/M2c-hot-loop: forward the parsed account
+                            // owner (= DEX program ID) and pool vaults
+                            // through to the SnapshotService so that the
+                            // hot loop can build PoolInfo without re-RPC.
+                            pool_program: owner.clone(),
+                            vault_a: parsed.vault_a,
+                            vault_b: parsed.vault_b,
                         };
 
                         parse_count += 1;

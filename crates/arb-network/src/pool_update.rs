@@ -14,6 +14,17 @@ pub struct PoolUpdate {
     pub sqrt_price_x64: Option<u128>, // B1: CLMM only
     pub liquidity: Option<u128>,      // B1: CLMM only
     pub pool_type: u8,                // B1: 0=CPMM, 1=CLMM, 2=DLMM
+    /// JX/M2c-hot-loop: owner program of the pool account (e.g.
+    /// RAYDIUM_V4_PROGRAM, ORCA_WHIRLPOOL_PROGRAM). Empty string when
+    /// unknown (e.g. legacy test fixtures or stub paths).
+    pub pool_program: String,
+    /// JX/M2c-hot-loop: pool source vault for token_a, propagated from
+    /// `ParsedPool::vault_a`. `None` when the parser has not surfaced it
+    /// (e.g. CLMM/DLMM where vaults are derived elsewhere).
+    pub vault_a: Option<String>,
+    /// JX/M2c-hot-loop: pool destination vault for token_b. Same
+    /// semantics as `vault_a`.
+    pub vault_b: Option<String>,
 }
 
 impl PoolUpdate {
@@ -41,6 +52,7 @@ mod tests {
             slot: 100,
             timestamp_ms: 1000,
             sqrt_price_x64: None, liquidity: None, pool_type: 0,
+            pool_program: String::new(), vault_a: None, vault_b: None,
         };
         assert!(pu.is_valid());
     }
@@ -58,6 +70,7 @@ mod tests {
             slot: 100,
             timestamp_ms: 1000,
             sqrt_price_x64: None, liquidity: None, pool_type: 0,
+            pool_program: String::new(), vault_a: None, vault_b: None,
         };
         assert!(!pu.is_valid());
     }

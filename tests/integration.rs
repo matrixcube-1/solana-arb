@@ -55,6 +55,7 @@ fn n2_full_pipeline_profitable() {
         token_a_mint: "SOL".into(), token_b_mint: "A".into(),
         reserve_a: 1000, reserve_b: 50000, fee_rate: 0.001, liquidity_usd: 100000.0,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
+        pool_program: String::new(), vault_a: None, vault_b: None,
     }]);
     // A(1)→B(2): rate = 0.5 (2 A buys 1 B)
     pools.insert("A-B".into(), vec![arb_graph::PoolReserves {
@@ -62,6 +63,7 @@ fn n2_full_pipeline_profitable() {
         token_a_mint: "A".into(), token_b_mint: "B".into(),
         reserve_a: 50000, reserve_b: 25000, fee_rate: 0.001, liquidity_usd: 80000.0,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
+        pool_program: String::new(), vault_a: None, vault_b: None,
     }]);
     // B(2)→SOL(0): rate = 0.042 (1 B buys 0.042 SOL) → total: 50*0.5*0.042 = 1.05 > 1.0
     pools.insert("B-SOL".into(), vec![arb_graph::PoolReserves {
@@ -69,6 +71,7 @@ fn n2_full_pipeline_profitable() {
         token_a_mint: "B".into(), token_b_mint: "SOL".into(),
         reserve_a: 25000, reserve_b: 1050, fee_rate: 0.001, liquidity_usd: 90000.0,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
+        pool_program: String::new(), vault_a: None, vault_b: None,
     }]);
 
     let mints = vec!["SOL".into(), "A".into(), "B".into()];
@@ -89,12 +92,14 @@ fn n2_full_pipeline_no_opportunity() {
         token_a_mint: "SOL".into(), token_b_mint: "A".into(),
         reserve_a: 1000, reserve_b: 1000, fee_rate: 0.01, liquidity_usd: 10000.0,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
+        pool_program: String::new(), vault_a: None, vault_b: None,
     }]);
     pools.insert("A-SOL".into(), vec![arb_graph::PoolReserves {
         pool_address: "p2".into(), dex: "orca".into(),
         token_a_mint: "A".into(), token_b_mint: "SOL".into(),
         reserve_a: 1000, reserve_b: 1000, fee_rate: 0.01, liquidity_usd: 10000.0,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
+        pool_program: String::new(), vault_a: None, vault_b: None,
     }]);
 
     let mints = vec!["SOL".into(), "A".into()];
@@ -128,6 +133,7 @@ fn n2_snapshot_to_graph_pipeline() {
         token_a_mint: arb_config::SOL_MINT.into(), token_b_mint: "FAKE_A".into(),
         reserve_a: 1000, reserve_b: 50000, fee_rate: 0.003, slot: 100, timestamp_ms: 1000,
         sqrt_price_x64: None, liquidity: None, pool_type: 0,
+        pool_program: String::new(), vault_a: None, vault_b: None,
     });
 
     let snap = svc.build_snapshot();
@@ -165,6 +171,7 @@ fn n3_single_pool_no_cycle() {
         token_a_mint: "SOL".into(), token_b_mint: "A".into(),
         reserve_a: 1000, reserve_b: 50000, fee_rate: 0.003, liquidity_usd: 100000.0,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
+        pool_program: String::new(), vault_a: None, vault_b: None,
     }]);
     let mints = vec!["SOL".into(), "A".into()];
     let graph = arb_graph::build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025);

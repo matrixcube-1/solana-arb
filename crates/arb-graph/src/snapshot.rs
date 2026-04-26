@@ -115,6 +115,11 @@ impl SnapshotService {
             pool_math,
             sqrt_price_x64: update.sqrt_price_x64,
             liquidity: update.liquidity,
+            // JX/M2c-hot-loop: persist program/vaults so callers can
+            // build a `PoolInfo` later without re-parsing the account.
+            pool_program: update.pool_program.clone(),
+            vault_a: update.vault_a.clone(),
+            vault_b: update.vault_b.clone(),
         };
 
         // Replace or insert pool (keep latest per pool_address within same pair)
@@ -163,6 +168,24 @@ impl SnapshotService {
     pub fn last_slot(&self) -> u64 {
         self.last_slot
     }
+
+    /// JX/M2c-hot-loop: lookup a `PoolReserves` entry by `pool_address`.
+    ///
+    /// Returns the **first** match across all token-pair buckets, so the
+    /// caller does not need to know which bucket key was used during
+    /// `apply_update`. Returns `None` when the pool has not yet been
+    /// observed, allowing the hot loop to gracefully fall back to the
+    /// stub path for that candidate.
+    ///
+    /// Used by `src/main.rs` to convert a candidate cycle's pool
+    /// addresses into the `PoolInfo` slice required by
+    /// `account_resolver::resolve_cycle_accounts`.
+    pub fn get_pool_reserves(&self, pool_address: &str) -> Option<&PoolReserves> {
+        self.pools
+            .values()
+            .flat_map(|v| v.iter())
+            .find(|p| p.pool_address == pool_address)
+    }
 }
 
 /// Abbreviate a mint address to a short symbol (first 4 + last 2 chars).
@@ -190,6 +213,31 @@ mod tests {
             slot: 100,
             timestamp_ms: 1000,
             sqrt_price_x64: None, liquidity: None, pool_type: 0,
+            pool_program: String::new(), vault_a: None, vault_b: None,
+        }
+    }
+
+    fn make_update_full(
+        pool: &str,
+        dex: &str,
+        mint_a: &str,
+        mint_b: &str,
+        program: &str,
+        va: &str,
+        vb: &str,
+    ) -> PoolUpdate {
+        PoolUpdate {
+            pool_address: pool.into(),
+            dex: dex.into(),
+            token_a_mint: mint_a.into(),
+            token_b_mint: mint_b.into(),
+            reserve_a: 1000, reserve_b: 5000,
+            fee_rate: 0.003,
+            slot: 100, timestamp_ms: 1000,
+            sqrt_price_x64: None, liquidity: None, pool_type: 0,
+            pool_program: program.into(),
+            vault_a: Some(va.into()),
+            vault_b: Some(vb.into()),
         }
     }
 
@@ -254,6 +302,40 @@ mod tests {
         assert_eq!(snap.mints.len(), 4);
         assert!(!snap.pools.is_empty());
         assert_eq!(snap.sol_price_usd, 150.0);
+    }
+
+    #[test]
+    fn test_get_pool_reserves_returns_none_when_unknown() {
+        let ss = SnapshotService::new(100);
+        assert!(ss.get_pool_reserves("missing_pool_addr").is_none());
+    }
+
+    #[test]
+    fn test_get_pool_reserves_returns_persisted_program_and_vaults() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_update_full(
+            "pool_addr_1", "raydium_v4", "MINT_A", "MINT_B",
+            "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+            "vault_A_addr", "vault_B_addr",
+        ));
+        let pr = ss.get_pool_reserves("pool_addr_1").expect("persisted");
+        assert_eq!(pr.pool_program, "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
+        assert_eq!(pr.vault_a.as_deref(), Some("vault_A_addr"));
+        assert_eq!(pr.vault_b.as_deref(), Some("vault_B_addr"));
+    }
+
+    #[test]
+    fn test_get_pool_reserves_finds_across_buckets() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_update_full(
+            "pA", "raydium_v4", "M1", "M2", "prog1", "vA", "vB",
+        ));
+        ss.apply_update(&make_update_full(
+            "pB", "orca_whirlpool", "M3", "M4", "prog2", "vC", "vD",
+        ));
+        // Pools live in two distinct buckets — getter must find both.
+        assert_eq!(ss.get_pool_reserves("pA").map(|p| p.dex.as_str()), Some("raydium_v4"));
+        assert_eq!(ss.get_pool_reserves("pB").map(|p| p.dex.as_str()), Some("orca_whirlpool"));
     }
 
     #[test]

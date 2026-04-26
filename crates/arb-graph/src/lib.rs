@@ -52,6 +52,17 @@ pub struct PoolReserves {
     pub pool_math: PoolMathType,       // B1: determines which swap formula to use
     pub sqrt_price_x64: Option<u128>,  // B1: CLMM only
     pub liquidity: Option<u128>,       // B1: CLMM only
+    /// JX/M2c-hot-loop: owner program of the pool account, propagated
+    /// from `PoolUpdate::pool_program`. Empty string in legacy test
+    /// fixtures and on the stub path. Used by
+    /// `arb-executor::account_resolver::pool_info_from_pool_data` to
+    /// build a `PoolInfo` without an additional RPC round-trip.
+    pub pool_program: String,
+    /// JX/M2c-hot-loop: pool source vault for token_a (`None` when the
+    /// upstream parser does not surface it).
+    pub vault_a: Option<String>,
+    /// JX/M2c-hot-loop: pool destination vault for token_b.
+    pub vault_b: Option<String>,
 }
 
 pub struct GraphBuildResult {
@@ -452,6 +463,7 @@ mod tests {
                 liquidity_usd: 100000.0,
                 pool_math: PoolMathType::ConstantProduct,
                 sqrt_price_x64: None, liquidity: None,
+                pool_program: String::new(), vault_a: None, vault_b: None,
             }],
         );
         pools.insert(
@@ -467,6 +479,7 @@ mod tests {
                 liquidity_usd: 80000.0,
                 pool_math: PoolMathType::ConstantProduct,
                 sqrt_price_x64: None, liquidity: None,
+                pool_program: String::new(), vault_a: None, vault_b: None,
             }],
         );
 
