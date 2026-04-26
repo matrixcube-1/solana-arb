@@ -520,6 +520,22 @@ async fn main() -> Result<()> {
             config.fees.kamino_flash_fee_bps / 10_000.0, // W1 FIX: from config
         );
 
+        // [JX/M4-DBG] Trace cycle drops between tropical scan and MILP solver.
+        // candidates_to_solver_inputs filters out cycles with alpha<=0 or
+        // missing edge.reserve_in (F18). If `solver_inputs.len() == 0` while
+        // `candidates.len() > 0`, the snapshot service hasn't hydrated reserves
+        // yet (cold-start) — see crates/arb-graph/src/pipeline.rs:119-122.
+        info!(
+            "[BRAIN] solver_inputs={} (filtered from {} candidates)",
+            solver_inputs.len(),
+            candidates.len()
+        );
+
+        if solver_inputs.is_empty() {
+            sleep_remaining(t0, interval).await;
+            continue;
+        }
+
         // 5g. MILP solve — P3.7-bis wired: enforce absolute deadline from config.
         // `config.solver.mip_time_limit` is in seconds (HiGHS native); convert to ms
         // for `solve_mip_with_timeout`. On timeout → tropical top-1 fallback so we
@@ -533,8 +549,25 @@ async fn main() -> Result<()> {
             config.solver.mip_time_limit * 1000.0,
         );
 
+        // [JX/M4-DBG] Trace MILP outcome. status="optimal" means HiGHS converged,
+        // "timeout_fallback" means tropical top-1 was used, "infeasible" means
+        // no candidate passes constraints (budget/min_profit/max_simul).
+        info!(
+            "[BRAIN] MILP status={} cycles_selected={} time={:.1}ms",
+            result.status,
+            result.cycles.len(),
+            result.time_ms
+        );
+
         // 5h. For each selected cycle: gate → execute
         for selected in &result.cycles {
+            info!(
+                "[JX/M2c] HOT_LOOP_ENTER cycle_id={} qty_sol={:.6} pnl_sol={:.6} path_len={}",
+                selected.id,
+                selected.quantity_sol,
+                selected.pnl_net_sol,
+                selected.path.len()
+            );
             // Risk check
             let (can_trade, reason) = risk.can_trade();
             if !can_trade {
