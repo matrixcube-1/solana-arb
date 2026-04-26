@@ -28,9 +28,14 @@ path = "src/main.rs"
 # to arb-executor so `cargo build --features solana` at the workspace root
 # enables the real on-chain path end-to-end. Also makes `#[cfg(feature =
 # "solana")]` evaluate correctly inside `src/main.rs`.
+#
+# JX/M3 (2026-04-26): pull in `solana-client` only under the `solana`
+# feature so the hot loop can construct a `NonblockingRpcClient` for
+# `AltManager::ensure_alt_or_create`. Default features never compile
+# `solana-client`, keeping the no-feature build fast.
 [features]
 default = []
-solana = ["arb-executor/solana"]
+solana = ["arb-executor/solana", "dep:solana-client"]
 
 [dependencies]
 arb-config = { path = "crates/arb-config" }
@@ -54,6 +59,10 @@ arb-rt = { path = "crates/arb-rt" }
 # the format after the 64-byte AH framing header looks like a serialized
 # transaction (num_signatures byte + signatures + message).
 solana-sdk = { workspace = true }
+# JX/M3 (2026-04-26): NonblockingRpcClient for the hot-loop AltManager
+# wiring. Optional + gated through the `solana` feature above so default
+# builds stay light.
+solana-client = { workspace = true, optional = true }
 bincode = { workspace = true }
 
 [workspace.package]

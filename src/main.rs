@@ -123,6 +123,31 @@ async fn main() -> Result<()> {
     // matrices.
     let _ = &kamino_static;
 
+    // ── 2c-bis. AltManager + NonblockingRpcClient (JX/M3, 2026-04-26) ──
+    //
+    // Built **once** at boot so the hot loop only pays the lock-acquire
+    // + (optional) RPC roundtrip cost per cycle. Behind `Arc<RwLock<…>>`
+    // because `ensure_alt_or_create` takes `&AltManager` (read-only) and
+    // we re-acquire a write lock to commit the updated `AltRecord` after
+    // a successful create/extend.
+    //
+    // Default features: bindings stay `None` and are never read. The
+    // hot-loop block that consumes them is also `cfg(feature = "solana")`
+    // so the no-feature binary is bit-identical to pre-JX/M3.
+    #[cfg(feature = "solana")]
+    let alt_manager: std::sync::Arc<tokio::sync::RwLock<arb_executor::AltManager>> =
+        std::sync::Arc::new(tokio::sync::RwLock::new(arb_executor::AltManager::new()));
+    #[cfg(feature = "solana")]
+    let rpc_client_arc: std::sync::Arc<solana_client::nonblocking::rpc_client::RpcClient> =
+        std::sync::Arc::new(solana_client::nonblocking::rpc_client::RpcClient::new(
+            config.effective_rpc_url(),
+        ));
+    #[cfg(feature = "solana")]
+    info!(
+        "[JX/M3] AltManager initialized (empty) + NonblockingRpcClient ready for RPC={}",
+        config.effective_rpc_url()
+    );
+
     // ── 3. Initialize components ──
     let (ys_tx, mut ys_rx) = mpsc::channel::<PoolUpdate>(config.yellowstone.buffer_capacity);
     let mut snapshot_svc = SnapshotService::new(config.scanner.max_tokens);
@@ -698,13 +723,116 @@ async fn main() -> Result<()> {
                             .map(|(legs, accts)| (r, legs, accts))
                     }) {
                         Ok((resolved, swap_legs, swap_accts)) => {
+                            // ── JX/M3 (2026-04-26) — ALT provisioning ──
+                            //
+                            // When `should_use_alt(...)` flags this plan,
+                            // collect read-only candidate pubkeys from
+                            // the resolved cycle, diff against the
+                            // cached AltRecord, then call
+                            // `ensure_alt_or_create` to create/extend the
+                            // on-chain ALT before V0 message compile.
+                            //
+                            // Pure observation mode: any failure (RPC,
+                            // pubkey parse, keypair) falls back to an
+                            // empty `alts_vec` → SignContext.alts: &[]
+                            // → bit-identical to JX/M2c-hot-loop.
+                            let alts_vec: Vec<solana_sdk::address_lookup_table::AddressLookupTableAccount> =
+                                if arb_executor::should_use_alt(ix_accounts, ix_data_bytes) {
+                                    use solana_sdk::pubkey::Pubkey;
+                                    use std::collections::HashSet;
+
+                                    // 1. Read-only candidates: pool_program,
+                                    //    pool_authority of each leg + Kamino LMA
+                                    //    + lending_market + liquidity_mint.
+                                    let mut seen = HashSet::new();
+                                    let mut candidates: Vec<Pubkey> = Vec::new();
+                                    let push = |s: &str,
+                                                seen: &mut HashSet<Pubkey>,
+                                                out: &mut Vec<Pubkey>| {
+                                        if let Ok(pk) = s.parse::<Pubkey>() {
+                                            if seen.insert(pk) {
+                                                out.push(pk);
+                                            }
+                                        }
+                                    };
+                                    for a in resolved.swap_legs.iter() {
+                                        push(&a.pool_program, &mut seen, &mut candidates);
+                                        push(&a.pool_authority, &mut seen, &mut candidates);
+                                    }
+                                    push(&resolved.kamino.lending_market_authority, &mut seen, &mut candidates);
+                                    push(&resolved.kamino.lending_market, &mut seen, &mut candidates);
+                                    push(&resolved.kamino.reserve_liquidity_mint, &mut seen, &mut candidates);
+
+                                    // 2. Diff against cached ALT addresses
+                                    //    (per-payer key) so we only extend
+                                    //    on-chain with brand-new pubkeys.
+                                    let payer_str = &kamino_arc.user_authority;
+                                    let to_extend: Vec<Pubkey> = {
+                                        let mgr = alt_manager.read().await;
+                                        let cached: HashSet<String> = mgr
+                                            .get(payer_str)
+                                            .map(|r| r.addresses.iter().cloned().collect())
+                                            .unwrap_or_default();
+                                        candidates
+                                            .iter()
+                                            .filter(|pk| !cached.contains(&pk.to_string()))
+                                            .copied()
+                                            .collect()
+                                    };
+
+                                    // 3. Load keypair (same disk path the
+                                    //    real-compile already opens).
+                                    match arb_executor::tx_compiler::real::load_keypair(&kp_path) {
+                                        Ok(kp) => {
+                                            let mgr_read = alt_manager.read().await;
+                                            let provision = arb_executor::alt_manager::real::ensure_alt_or_create(
+                                                &rpc_client_arc, &*mgr_read, &kp, &to_extend,
+                                            ).await;
+                                            drop(mgr_read);
+                                            match provision {
+                                                Ok(updated) => {
+                                                    {
+                                                        let mut w = alt_manager.write().await;
+                                                        w.insert(updated.clone());
+                                                    }
+                                                    match updated.to_lookup_account() {
+                                                        Ok(acct) => {
+                                                            info!(
+                                                                "[JX/M3] ALT ready: table={} len={} (extended_by={})",
+                                                                updated.table_pubkey,
+                                                                updated.len,
+                                                                to_extend.len(),
+                                                            );
+                                                            vec![acct]
+                                                        }
+                                                        Err(e) => {
+                                                            warn!("[JX/M3] to_lookup_account failed: {}", e);
+                                                            Vec::new()
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    warn!("[JX/M3] ensure_alt_or_create failed: {}", e);
+                                                    Vec::new()
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            warn!("[JX/M3] keypair load for ALT failed: {}", e);
+                                            Vec::new()
+                                        }
+                                    }
+                                } else {
+                                    Vec::new()
+                                };
+
                             let ctx = arb_executor::tx_compiler::real::SignContext {
                                 kamino_accounts: &resolved.kamino,
                                 solend_accounts: None,
                                 swap_legs: &swap_legs,
                                 swap_accts: &swap_accts,
                                 jito_tip_account: tip_account,
-                                alts: &[],
+                                alts: &alts_vec,
                             };
                             let rpc_url = config.effective_rpc_url();
                             match arb_executor::tx_compiler::real::compile_and_sign_real(
@@ -712,10 +840,11 @@ async fn main() -> Result<()> {
                             ) {
                                 Ok(r) => info!(
                                     "[JX/M2c-DRY] real TX compiled: \
-                                     {} bytes, {} ixs, sig={}",
+                                     {} bytes, {} ixs, sig={} (alts={})",
                                     r.tx_size_bytes,
                                     r.num_instructions,
                                     &r.signature[..r.signature.len().min(16)],
+                                    alts_vec.len(),
                                 ),
                                 Err(e) => warn!(
                                     "[JX/M2c-DRY] compile_and_sign_real failed: {}", e

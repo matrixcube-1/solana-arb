@@ -141,6 +141,47 @@ pub struct AltRecord {
     pub len: usize,
     /// Slot at which the ALT was created — used for the derivation seed.
     pub created_at_slot: u64,
+    /// JX/M3 (2026-04-26) — cumulative list of base-58 addresses, in the
+    /// **exact same order** as they were appended on-chain via
+    /// `ExtendLookupTable`. The Solana V0 message resolver indexes into
+    /// the on-chain ALT by position, so any
+    /// `AddressLookupTableAccount` we hand to
+    /// `compile_sign_encode_with_alts` must carry a Vec whose entries
+    /// align byte-for-byte with the on-chain prefix (or the full table).
+    /// This field maintains that invariant locally so the hot loop can
+    /// rebuild the SDK type without an extra `getAccountInfo` round-trip.
+    /// Empty for a freshly created ALT (no `Extend` issued yet).
+    pub addresses: Vec<String>,
+}
+
+impl AltRecord {
+    /// JX/M3: rebuild a `solana_sdk::address_lookup_table::AddressLookupTableAccount`
+    /// from this cached record, parsing both the table pubkey and every
+    /// address through `Pubkey::from_str`. Returns
+    /// [`AltError::InvalidPubkey`] on the first malformed string — the
+    /// caller must then fall back to the no-ALT path so the cycle still
+    /// flows.
+    ///
+    /// Stub-mode (no `solana` feature) is intentionally absent: there is
+    /// no `AddressLookupTableAccount` type to construct without the SDK,
+    /// and the helper is only used by the real `compile_and_sign_real`
+    /// path.
+    #[cfg(feature = "solana")]
+    pub fn to_lookup_account(
+        &self,
+    ) -> Result<solana_sdk::address_lookup_table::AddressLookupTableAccount, AltError> {
+        use solana_sdk::pubkey::Pubkey;
+        use std::str::FromStr;
+
+        let key = Pubkey::from_str(&self.table_pubkey)
+            .map_err(|_| AltError::InvalidPubkey(self.table_pubkey.clone()))?;
+        let mut addresses = Vec::with_capacity(self.addresses.len());
+        for s in &self.addresses {
+            let pk = Pubkey::from_str(s).map_err(|_| AltError::InvalidPubkey(s.clone()))?;
+            addresses.push(pk);
+        }
+        Ok(solana_sdk::address_lookup_table::AddressLookupTableAccount { key, addresses })
+    }
 }
 
 /// Thread-safe manager that caches ALT metadata and dedupes creation.
@@ -429,11 +470,16 @@ pub mod real {
             authority: authority.pubkey().to_string(),
             len: 0,
             created_at_slot: recent_slot,
+            // JX/M3: fresh ALT — no addresses appended yet.
+            addresses: Vec::new(),
         })
     }
 
     /// Submit one or more `ExtendLookupTable` transactions, batched by
-    /// [`EXTEND_BATCH_LIMIT`]. Returns an updated record with the new `len`.
+    /// [`EXTEND_BATCH_LIMIT`]. Returns an updated record with the new `len`
+    /// **and** the cumulative `addresses` list updated so the caller can
+    /// rebuild a valid `AddressLookupTableAccount` for V0 message
+    /// compilation (JX/M3).
     async fn extend_alt_on_chain(
         rpc: &NonblockingRpcClient,
         authority: &Keypair,
@@ -448,6 +494,10 @@ pub mod real {
             .map_err(|_| AltError::InvalidPubkey(record.table_pubkey.clone()))?;
 
         let mut running_len = record.len;
+        // JX/M3: clone the existing prefix and append each batch as it
+        // commits on-chain — order MUST match the on-chain ALT or the V0
+        // resolver will index into the wrong slot.
+        let mut running_addresses = record.addresses.clone();
 
         for batch in new_addresses.chunks(EXTEND_BATCH_LIMIT) {
             let ix = extend_ix(
@@ -477,6 +527,15 @@ pub mod real {
                 })?;
 
             running_len = running_len.saturating_add(batch.len()).min(ALT_MAX_ADDRESSES);
+            // JX/M3: append committed batch to the cumulative address
+            // list. Stop appending once we hit ALT_MAX_ADDRESSES so the
+            // local Vec mirrors what the chain actually persists.
+            for pk in batch.iter() {
+                if running_addresses.len() >= ALT_MAX_ADDRESSES {
+                    break;
+                }
+                running_addresses.push(pk.to_string());
+            }
             info!(
                 "[ALT] Extended {} with {} addrs, new_len={}, sig={}",
                 table_pk,
@@ -491,6 +550,7 @@ pub mod real {
             authority: record.authority.clone(),
             len: running_len,
             created_at_slot: record.created_at_slot,
+            addresses: running_addresses,
         })
     }
 }
@@ -529,6 +589,7 @@ mod tests {
             authority: auth.into(),
             len,
             created_at_slot: 100,
+            addresses: Vec::new(),
         }
     }
 
@@ -721,6 +782,7 @@ mod tests {
             authority: authority.pubkey().to_string(),
             len: 10,
             created_at_slot: 1_000,
+            addresses: Vec::new(),
         };
         let mut manager = AltManager::new();
         manager.insert(cached.clone());
@@ -737,5 +799,54 @@ mod tests {
         assert_eq!(result.table_pubkey, cached.table_pubkey);
         assert_eq!(result.len, cached.len);
         assert_eq!(result.created_at_slot, cached.created_at_slot);
+    }
+
+    // ─── JX/M3 (2026-04-26): AltRecord.addresses tracking ───────────
+
+    /// `to_lookup_account` must surface a clean
+    /// [`AltError::InvalidPubkey`] when the cached `table_pubkey` is not a
+    /// valid base58 string. Guards the hot loop against silently shipping
+    /// a malformed `AddressLookupTableAccount` into V0 message
+    /// compilation.
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_to_lookup_account_rejects_invalid_table_pubkey() {
+        let bad = AltRecord {
+            table_pubkey: "not_a_base58_pubkey!!!".into(),
+            authority: "auth".into(),
+            len: 0,
+            created_at_slot: 0,
+            addresses: Vec::new(),
+        };
+        let err = bad.to_lookup_account().expect_err("must reject bad pubkey");
+        match err {
+            AltError::InvalidPubkey(s) => assert!(s.contains("not_a_base58")),
+            other => panic!("expected InvalidPubkey, got {:?}", other),
+        }
+    }
+
+    /// `to_lookup_account` round-trips a well-formed record into a real
+    /// `AddressLookupTableAccount` whose `key` and `addresses` Vec match
+    /// the cached strings byte-for-byte (after base58 parse). This is
+    /// the contract the hot loop relies on: the V0 resolver indexes
+    /// into `addresses` by position, so the order must be preserved.
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_to_lookup_account_preserves_order_and_pubkeys() {
+        use solana_sdk::pubkey::Pubkey;
+        let pk1 = Pubkey::new_unique();
+        let pk2 = Pubkey::new_unique();
+        let pk3 = Pubkey::new_unique();
+        let table = Pubkey::new_unique();
+        let rec = AltRecord {
+            table_pubkey: table.to_string(),
+            authority: "auth".into(),
+            len: 3,
+            created_at_slot: 42,
+            addresses: vec![pk1.to_string(), pk2.to_string(), pk3.to_string()],
+        };
+        let acct = rec.to_lookup_account().expect("valid record");
+        assert_eq!(acct.key, table);
+        assert_eq!(acct.addresses, vec![pk1, pk2, pk3]);
     }
 }
