@@ -129,7 +129,10 @@ pub fn build_production_instructions(
         + ata_mints.len() * 4 // each ATA: mint, owner, ata, token_program
         + vault_count * 3 // each vault: pool, vault_a, vault_b
         + if sandwich.enabled { 1 } else { 0 };
-    let needs_alt = estimated_accounts > 25; // M3: conservative limit
+    // [JX/M5 PROD 2026-04-27] ST4 fix: align with alt_manager::ALT_USEFUL_THRESHOLD
+    // (32) so the legacy ProductionTxPlan and the live `should_use_alt()` path
+    // never disagree about ALT necessity.
+    let needs_alt = estimated_accounts >= crate::alt_manager::ALT_USEFUL_THRESHOLD;
 
     ProductionTxPlan {
         compute_unit_limit: cu,

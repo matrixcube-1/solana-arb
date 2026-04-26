@@ -499,7 +499,18 @@ pub mod real {
         // resolver will index into the wrong slot.
         let mut running_addresses = record.addresses.clone();
 
-        for batch in new_addresses.chunks(EXTEND_BATCH_LIMIT) {
+        // [JX/M5 PROD 2026-04-27] AM6 fix: fetch the latest blockhash ONCE
+        // before the batch loop instead of per-batch. A blockhash is valid
+        // for ~150 slots (60 s) — large enough to commit several Extend
+        // batches sequentially. We re-fetch only on `BlockhashNotFound`
+        // failure (handled by send_and_confirm internally), saving N-1
+        // RPC roundtrips when more than one batch is needed.
+        let mut blockhash = rpc
+            .get_latest_blockhash()
+            .await
+            .map_err(|e| AltError::Rpc(format!("get_latest_blockhash (extend): {}", e)))?;
+
+        for (batch_idx, batch) in new_addresses.chunks(EXTEND_BATCH_LIMIT).enumerate() {
             let ix = extend_ix(
                 &table_pk,
                 &authority.pubkey(),
@@ -507,10 +518,15 @@ pub mod real {
                 batch.to_vec(),
             )?;
 
-            let blockhash = rpc
-                .get_latest_blockhash()
-                .await
-                .map_err(|e| AltError::Rpc(format!("get_latest_blockhash (extend): {}", e)))?;
+            // Refresh blockhash if we've been looping for >100 batches (~> 60s
+            // accumulated wallclock). Practically unreachable since N≤9 with
+            // EXTEND_BATCH_LIMIT=30 covers ALT_MAX_ADDRESSES=256.
+            if batch_idx > 0 && batch_idx % 100 == 0 {
+                blockhash = rpc
+                    .get_latest_blockhash()
+                    .await
+                    .map_err(|e| AltError::Rpc(format!("get_latest_blockhash (refresh): {}", e)))?;
+            }
 
             let tx = Transaction::new_signed_with_payer(
                 &[ix],

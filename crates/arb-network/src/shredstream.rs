@@ -211,7 +211,13 @@ impl ShredStreamListener {
         // Failures are non-fatal (CAP_NET_ADMIN required for SO_RCVBUFFORCE
         // beyond net.core.rmem_max; regular SO_RCVBUF caps at that sysctl).
         let desired_rcvbuf: i32 = 16 * 1024 * 1024;
-        let std_sock = {
+        // [JX/M5 PROD 2026-04-27] Windows-compat: gate the Linux-only
+        // setsockopt(SOL_SOCKET, SO_RCVBUF) tuning to `cfg(unix)`. On
+        // Windows the kernel default SO_RCVBUF (~64 KB) is acceptable for
+        // dev work; production runs on Linux RHEL anyway, so this only
+        // affects local `cargo check` ergonomics.
+        #[cfg(unix)]
+        {
             use std::os::fd::AsRawFd;
             let fd = socket.as_raw_fd();
             unsafe {
@@ -230,9 +236,11 @@ impl ShredStreamListener {
                     );
                 }
             }
-            fd
-        };
-        let _ = std_sock; // silence unused warning on non-unix
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = desired_rcvbuf;
+        }
 
         let ring = Arc::new(ShredRingBuffer::new(buffer_slots.max(64)));
         let stats = Arc::new(ShredStreamStats::default());

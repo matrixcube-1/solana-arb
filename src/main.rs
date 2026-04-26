@@ -115,13 +115,13 @@ async fn main() -> Result<()> {
             }
         }
     };
+    // [JX/M5 PROD 2026-04-27] M8 fix: replace `let _ = &kamino_static` clippy
+    // hack with a `#[cfg(not(feature = "solana"))]` binding that's never
+    // referenced (no-op under default features, hot-loop is feature-gated
+    // anyway). The previous `let _ = &x` was a code smell flagged P1.
     #[cfg(not(feature = "solana"))]
+    #[allow(unused_variables)]
     let kamino_static: Option<std::sync::Arc<arb_executor::KaminoFlashAccounts>> = None;
-    // Under default features `kamino_static` stays `None` and is not used
-    // by the hot loop (the JX/M2c-hot-loop block is feature-gated). The
-    // explicit binding keeps clippy/dead_code quiet for both feature
-    // matrices.
-    let _ = &kamino_static;
 
     // ── 2c-bis. AltManager + NonblockingRpcClient + shared Keypair ────
     //
@@ -188,6 +188,16 @@ async fn main() -> Result<()> {
 
     let _gate = arb_gate::PreTradeChecker::default();
     let http_client = arb_network::build_router_client(config.yellowstone.http_timeout_ms);
+
+    // [JX/M5 PROD 2026-04-27] M5 fix: hoist AMM gate construction OUT of the
+    // hot loop. PreTradeChecker is a stateless config struct — building it
+    // per cycle (5 ticks/sec × N cycles) was a P1 perf smell.
+    let amm_gate: arb_gate::PreTradeChecker = arb_gate::PreTradeChecker {
+        min_levels: 0,
+        min_wall_usd: 0.0, // AMM pools: no orderbook wall
+        max_slippage_bps: 500.0, // wider for AMM (CPMM slippage handled separately)
+        ..arb_gate::PreTradeChecker::default()
+    };
 
     // ── 2c. Slipstream cascade (J0-M, 2026-04-24: QUIC → HTTPS → Jito) ──
     //
@@ -593,6 +603,13 @@ async fn main() -> Result<()> {
             result.time_ms
         );
 
+        // [JX/M5 PROD 2026-04-27] M3 fix: hoist RouteMapper construction
+        // OUT of the per-cycle loop. The mint set is stable for all cycles
+        // selected within a single tick (snapshot doesn't mutate during
+        // brain processing). Building one mapper per tick instead of one
+        // per cycle saves 320 kB/cycle alloc churn on 200 mints.
+        let route_mapper = arb_executor::RouteMapper::new(snapshot_svc.mints_ref().to_vec());
+
         // 5h. For each selected cycle: gate → execute
         for selected in &result.cycles {
             info!(
@@ -610,16 +627,9 @@ async fn main() -> Result<()> {
             }
 
             // F16 FIX: Pre-trade gate — subset of checks (no book data in this pipeline)
-            // Checks: fat_finger_qty, fat_finger_notional, exposure, portfolio
-            // Book-level checks (stale, thin_wall, slippage) skipped — they require
-            // orderbook data which AMM pools don't have. The gate min_levels=0 bypasses.
-            // AMM-mode gate: skip book-level checks (7-9), keep checks 1-6
-            let amm_gate = arb_gate::PreTradeChecker {
-                min_levels: 0,
-                min_wall_usd: 0.0, // AMM pools: no orderbook wall
-                max_slippage_bps: 500.0, // wider for AMM (CPMM slippage handled separately)
-                ..arb_gate::PreTradeChecker::default()
-            };
+            // [JX/M5 PROD 2026-04-27] M5 fix: amm_gate is now hoisted outside
+            // the hot loop (see boot section). Per-cycle construction was a
+            // P1 perf smell flagged by audit ROUND 1.
             // [JX/M4 FIX 2026-04-26] FlashloanRouter mode: our capital risk is
             // gas+tip (≈ 0.001 SOL ≈ $0.15), NOT the borrowed quantity. The
             // default INSUFFICIENT_MARGIN check (notional/portfolio > 0.5) was
@@ -652,7 +662,12 @@ async fn main() -> Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as i64;
-            if now_ms - last_bundle_sent_ms < 1000 {
+            // [JX/M5 PROD 2026-04-27] M2 fix: configurable rate limit.
+            // Was hardcoded to 1000 ms (1 bundle/sec). Default 200 ms (5/sec)
+            // for HFT, but `config.execution.bundle_rate_limit_ms = 0`
+            // disables the gate entirely.
+            let rate_limit_ms = config.execution.bundle_rate_limit_ms as i64;
+            if rate_limit_ms > 0 && now_ms - last_bundle_sent_ms < rate_limit_ms {
                 // Skip this cycle — too soon after last send
                 continue;
             }
@@ -680,16 +695,22 @@ async fn main() -> Result<()> {
             // (random selection enforces uniform load balancing per doc §4).
             // Otherwise we keep the existing Jito tip-accounts rotation.
             let borrow_lamports = (selected.quantity_sol * 1_000_000_000.0) as u64;
-            let tip_account_owned: String = if config.allenhark.enabled {
-                arb_network::select_random_allenhark_tip(
+            // [JX/M5 PROD 2026-04-27] M11 fix: minimize String allocations.
+            // For the AllenHark path the random pick must remain owned (the
+            // selection is per-cycle to enforce load balancing). For the
+            // Jito path we borrow directly from the config Vec — zero clone.
+            let tip_account_owned: Option<String> = if config.allenhark.enabled {
+                Some(arb_network::select_random_allenhark_tip(
                     &config.allenhark.effective_tip_wallets(),
-                )
+                ))
             } else {
-                config.network.jito_tip_accounts
-                    [tick_count as usize % config.network.jito_tip_accounts.len()]
-                    .clone()
+                None
             };
-            let tip_account: &str = tip_account_owned.as_str();
+            let tip_account: &str = match &tip_account_owned {
+                Some(s) => s.as_str(),
+                None => &config.network.jito_tip_accounts
+                    [tick_count as usize % config.network.jito_tip_accounts.len()],
+            };
             // AH4: When AllenHark is enabled, enforce the spec-mandated
             // minimum of 0.001 SOL (1_000_000 lamports) as the floor.
             let min_tip_lamports = if config.allenhark.enabled {

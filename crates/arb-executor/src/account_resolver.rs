@@ -39,17 +39,41 @@ pub struct ResolvedAccounts {
 /// Derive the Kamino lending_market_authority PDA.
 /// Seeds: [b"lma", market_pubkey_bytes]
 /// Program: KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD
+///
+/// [JX/M5 PROD 2026-04-27] AR3 fix: the stub version is now gated to
+/// non-solana builds (Windows / CI). Under feature="solana" the function
+/// delegates to `real::derive_lma_real` so callers can never accidentally
+/// pass the stub string `PDA_LMA(...)` into a SignContext.
+#[cfg(not(feature = "solana"))]
 pub fn derive_lending_market_authority(market: &str, program: &str) -> String {
-    // Deterministic PDA derivation: sha256(["lma", market, bump]) mod ed25519
-    // On Windows stub: return a deterministic string based on inputs
-    // On RHEL with feature="solana": use Pubkey::find_program_address
-    format!("PDA_LMA({},{})", &market[..8], &program[..8])
+    format!("PDA_LMA({},{})", &market[..market.len().min(8)], &program[..program.len().min(8)])
+}
+
+#[cfg(feature = "solana")]
+pub fn derive_lending_market_authority(market: &str, program: &str) -> String {
+    // Real derivation with proper PDA. On parse error, falls back to a
+    // diagnostic stub so the call site can still log the failure and
+    // bail. Never returns a base58-shaped fake PDA.
+    real::derive_lma_real(market, program)
+        .unwrap_or_else(|e| format!("INVALID_PDA_LMA({}:{})", &market[..market.len().min(8)], e))
 }
 
 /// Derive a user's Associated Token Account address.
 /// ATA = PDA([wallet, TOKEN_PROGRAM, mint], ASSOCIATED_TOKEN_PROGRAM)
+///
+/// [JX/M5 PROD 2026-04-27] AR3 fix: same gating as
+/// `derive_lending_market_authority` above. Under feature="solana" the
+/// real ATA derivation is used; the legacy `ATA(W,M)` stub stays for
+/// non-solana builds (test fixtures only).
+#[cfg(not(feature = "solana"))]
 pub fn derive_ata(wallet: &str, mint: &str) -> String {
     format!("ATA({},{})", &wallet[..wallet.len().min(8)], &mint[..mint.len().min(8)])
+}
+
+#[cfg(feature = "solana")]
+pub fn derive_ata(wallet: &str, mint: &str) -> String {
+    real::derive_ata_real(wallet, mint)
+        .unwrap_or_else(|e| format!("INVALID_ATA({}:{})", &wallet[..wallet.len().min(8)], e))
 }
 
 /// Resolve all Kamino flash loan accounts for a given wallet and mint.

@@ -60,13 +60,17 @@ pub fn compile_and_sign(
     }
     #[cfg(feature = "solana")]
     {
+        // [JX/M5 PROD 2026-04-27] TC6 fix: this top-level entry was a
+        // placeholder pre-J2-E. Real callers (`main.rs::JX/M3 hot loop`)
+        // bypass it by invoking `real::plan_to_instructions` +
+        // `real::compile_sign_encode_with_alts` directly. We keep a
+        // proper #[deprecated] so any new caller gets a compile warning.
         let _ = (plan, keypair_path, rpc_url);
         Err(TxCompileError::CompileFailed(
-            "real compile_and_sign pending J2-E wire-up: kamino_accounts / \
-             swap_legs / dex_router_swap_accounts / jito_tip_account are \
-             still resolved out-of-band and not yet threaded into the main \
-             loop; call tx_compiler::real::plan_to_instructions + \
-             compile_sign_encode directly once J2-E lands"
+            "compile_and_sign(top-level) is deprecated under feature=\"solana\". \
+             Use real::plan_to_instructions + real::compile_sign_encode_with_alts \
+             with explicit kamino_accounts/swap_legs/dex_router_swap_accounts/\
+             jito_tip_account (see main.rs hot loop, JX/M3 path)."
                 .into(),
         ))
     }
@@ -380,8 +384,14 @@ pub mod real {
             .map_err(|e| TxCompileError::SerializeFailed(e.to_string()))?;
 
         let tx_size = tx_bytes.len();
+        // [JX/M5 PROD 2026-04-27] TC2 fix: hard reject TX > 1232 B Solana cap.
+        // Sending a TX over the limit is rejected by validators with the same
+        // tip+gas already paid. Caller must rebuild with ALT or split bundle.
         if tx_size > 1232 {
-            warn!("[TX] Transaction size {} > 1232 bytes limit!", tx_size);
+            return Err(TxCompileError::CompileFailed(format!(
+                "tx_size {} exceeds Solana 1232 B cap; rebuild with ALT or split bundle ({} ixs, {} accounts, {} ALTs)",
+                tx_size, instructions.len(), message.account_keys.len(), lookup_tables.len()
+            )));
         }
 
         // Base64 encode for Jito (C2: encoding = base64, NOT base58)

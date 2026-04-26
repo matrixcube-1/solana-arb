@@ -4287,6 +4287,7 @@ dependencies = [
  "arb-tropical",
  "bincode",
  "reqwest 0.12.28",
+ "solana-client",
  "solana-sdk",
  "tokio",
  "toml 0.8.23",

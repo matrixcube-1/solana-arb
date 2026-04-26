@@ -124,8 +124,14 @@ pub mod real {
     };
     use std::str::FromStr;
 
-    const TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
-    const SYSTEM_PROGRAM_ID: &str = "11111111111111111111111111111111";
+    // [JX/M5 PROD 2026-04-27] KF8 fix: single source of truth for SPL
+    // token + ATA + system + wSOL mint constants. Previously duplicated at
+    // L171-173 (build_accounts_for_payer body) and visible in solana_tx.rs.
+    // Sharing one set across all module-real code paths.
+    pub(crate) const TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+    pub(crate) const SYSTEM_PROGRAM_ID: &str = "11111111111111111111111111111111";
+    pub(crate) const ATA_PROGRAM_ID: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+    pub(crate) const WSOL_MINT_STR: &str = "So11111111111111111111111111111111111111112";
 
     fn parse_pk(s: &str) -> Result<Pubkey, KaminoError> {
         Pubkey::from_str(s).map_err(|_| KaminoError::InvalidPubkey(s.to_string()))
@@ -166,13 +172,10 @@ pub mod real {
         let market = parse_pk(&cfg.main_market)?;
         let lma = derive_lending_market_authority(&market)?;
 
-        // Derive user wSOL ATA inline. This matches the canonical
-        // associated-token-account program derivation.
-        const SPL_TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
-        const ATA_PROGRAM_ID: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
-        const WSOL_MINT_STR: &str = "So11111111111111111111111111111111111111112";
-
-        let spl_token = parse_pk(SPL_TOKEN_PROGRAM_ID)?;
+        // [JX/M5 PROD 2026-04-27] KF8 fix: use module-level constants
+        // (TOKEN_PROGRAM_ID, ATA_PROGRAM_ID, WSOL_MINT_STR) instead of
+        // re-declaring them locally. Single source of truth.
+        let spl_token = parse_pk(TOKEN_PROGRAM_ID)?;
         let ata_program = parse_pk(ATA_PROGRAM_ID)?;
         let wsol_mint = parse_pk(WSOL_MINT_STR)?;
 

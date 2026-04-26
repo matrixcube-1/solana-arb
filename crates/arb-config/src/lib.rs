@@ -130,6 +130,17 @@ pub struct ExecutionConfig {
     pub timeout_ms: u64,
     pub compute_unit_limit: u32,
     pub dry_run: bool,
+    /// [JX/M5 PROD 2026-04-27] M2 fix: configurable bundle rate limit.
+    /// Min interval (ms) between two consecutive Jito bundle submissions.
+    /// Was hardcoded to 1000 ms (1 bundle/sec). Default 200 ms (5/sec) is
+    /// HFT-grade. Set to 0 to disable. Solana slot = 400 ms so 200 ms
+    /// allows 2 attempts per slot which is the practical ceiling.
+    #[serde(default = "default_bundle_rate_limit_ms")]
+    pub bundle_rate_limit_ms: u64,
+}
+
+fn default_bundle_rate_limit_ms() -> u64 {
+    200
 }
 
 #[derive(Debug, Clone, Deserialize)]

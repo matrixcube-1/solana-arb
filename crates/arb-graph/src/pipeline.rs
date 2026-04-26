@@ -95,16 +95,18 @@ pub fn candidates_to_solver_inputs(
             if raw_alpha <= 0.0 {
                 return None;
             }
-            // [JX/M4 HOTFIX v2 2026-04-26] Cap alpha at 1.0 (100% ROI per cycle).
-            // Real arbitrage has alpha 0.001-0.05 (0.1-5%). Values above 1.0 are
-            // mathematically cold-start artifacts: pools with tiny-but-nonzero
-            // reserves produce log_profit→∞. These cycles ALWAYS pair with tiny
-            // `depth` (same starved pools), so even if MILP selected them the
-            // solver post-filter `q_optimal < 1e-6` would drop them silently.
-            // Capping alpha here makes cold-start cycles ineligible at MILP
-            // input stage (gamma=0.004 > alpha*depth when depth<0.004/1.0),
-            // letting legitimate smaller-alpha cycles win the selection.
-            let alpha = raw_alpha.min(1.0);
+            // [JX/M5 PROD CAP 2026-04-27] Cap alpha at 0.20 (20% gross ROI / cycle).
+            // Operator target: 15% NET ROI per cycle ⇒ 20% gross ceiling allows
+            // 5% headroom for fees (Kamino 9 bps + DEX ~30 bps × n_legs +
+            // priority + slippage). Values above 0.20 are mathematically
+            // cold-start artifacts: pools with tiny-but-nonzero reserves
+            // produce log_profit→∞. These cycles ALWAYS pair with tiny
+            // `depth` (same starved pools), so even if MILP selected them
+            // the solver post-filter `q_optimal < 1e-6` would drop them.
+            // Capping alpha at 0.20 makes cold-start cycles ineligible at
+            // MILP input stage (gamma > alpha * depth when depth < gamma/0.20)
+            // while letting legitimate 1-15% NET arbs win the selection.
+            let alpha = raw_alpha.min(0.20);
 
             // Count transactions (hub edges = 2 tx, direct = 1 tx)
             let n_txs = count_path_transactions(&c.path, edge_types, n);
@@ -143,8 +145,13 @@ pub fn candidates_to_solver_inputs(
                 return None; // F18 FIX: no depth info → exclude cycle (was 0.01 = too generous)
             };
 
-            // Estimated latency
-            let latency_ms = n_txs as f64 * 0.4;
+            // [JX/M5 PROD 2026-04-27] Estimated latency: realistic floor.
+            // gRPC ingestion ~3-5 ms + MILP ~0.2 ms + tx_compile ~5-10 ms +
+            // submit cascade ~50-150 ms ≈ 60-165 ms total. We use a constant
+            // 80 ms as MILP latency budget proxy, scaled per leg (each extra
+            // hop adds ~10 ms compile/serialize cost). MILP rejects when
+            // total > latency_budget_ms (default 200 ms in solver).
+            let latency_ms = 80.0 + (n_txs as f64 - 1.0).max(0.0) * 10.0;
 
             Some(CycleInput {
                 id: idx,
