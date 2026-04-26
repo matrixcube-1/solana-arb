@@ -27,24 +27,42 @@ sol_mint = "So11111111111111111111111111111111111111112"
 usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 
 [scanner]
-min_pool_liquidity_usd = 1000.0
-max_tokens = 5000
+# [JX/M5 PROD 2026-04-27] Production scanner targeting:
+# - 1000 most-traded mints (was 5000 — too noisy, scan latency O(n².5))
+# - Pool min liquidity 100 SOL = 15000 USD @ $150/SOL (was $1000 — too thin)
+# Rationale: 15% NET ROI per cycle target requires deep pools to absorb
+# the borrow without slippage eating the margin. Empirical: 100 SOL pools
+# show <50 bps slippage on 10 SOL trades; 1 SOL pools show 500-1000 bps.
+min_pool_liquidity_usd = 15000.0
+max_tokens = 1000
 poll_interval_ms = 200
 dexes = ["raydium_v4", "raydium_clmm", "raydium_cpmm", "orca_whirlpool", "meteora_dlmm", "meteora_pools"]
 mode = "yellowstone"
 
 [brain]
+# [JX/M5 PROD 2026-04-27] Production brain config.
+# Cycle length 3-8 covers all useful arbitrages.
+# min_profit_threshold_pct = 0.3 (30 bps gross) is a floor; the alpha cap
+# at the pipeline level (0.20 = 20% gross) is the ceiling for cold-start
+# rejection. Real arbs land at 1-15% ROI per cycle.
+# budget_sol = 100.0 — max flashloan principal. With Kamino's wSOL reserve
+# at ~13 kSOL, this is safe headroom and matches the operator target of
+# "100 SOL min pool depth" so the trade fully consumes ~1 vault per cycle.
 l_min = 3
 l_max = 8
 min_profit_threshold_pct = 0.3
 max_candidates = 200
 top_k_for_solver = 30
-budget_sol = 10.0
+budget_sol = 100.0
 max_simultaneous_cycles = 5
-reference_trade_sol = 0.1
+reference_trade_sol = 1.0
 synth_penalty_bps = 2.5
 
 [fees]
+# [JX/M5 PROD 2026-04-27] Tip & fee config aligned with M1 fix:
+# `tip_profit_share_pct` is now read from this section (was hardcoded
+# to 50.0 in main.rs). 50% is the rpcfast HFT recommendation for
+# competitive bidding.
 base_tx_fee_sol = 0.000005
 priority_fee_lamports = 0
 jito_tip_sol = 0.00004
@@ -53,13 +71,21 @@ kamino_flash_fee_bps = 9.0
 tip_profit_share_pct = 50.0
 
 [execution]
+# [JX/M5 PROD 2026-04-27] Execution profile:
+# - dry_run=true: keep this on while validating localnet/devnet. Switch
+#   to false for mainnet canary (config_mainnet_canary.toml inherits).
+# - bundle_rate_limit_ms = 200 (M2 fix): 5 bundles/sec HFT. Was hardcoded
+#   to 1000 ms (1/sec) which crippled the bot. Set 0 to disable.
+# - compute_unit_limit = 800k for L=5+ cycles (4 swaps + flash + ATA +
+#   tip ~= 700K CU peak observed).
 max_slippage_bps = 50
 timeout_ms = 2000
-compute_unit_limit = 400000
+compute_unit_limit = 800000
 dry_run = true
 simulate_before_send = true
 max_accounts_per_tx = 25
 jitodontfront_enabled = true
+bundle_rate_limit_ms = 200
 
 [risk]
 min_hub_balance_sol = 0.05

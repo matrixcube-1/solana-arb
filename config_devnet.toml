@@ -1,0 +1,132 @@
+# Solana DEX Arbitrage — DEVNET Validation Config (JX/M5 PROD 2026-04-27)
+#
+# Purpose: validate the bot's REAL on-chain path against Solana devnet.
+# Devnet has limited DEX liquidity but lets us:
+#   - Test full TX compile + sign + submit pipeline
+#   - Verify Kamino flashloan accounts on-chain
+#   - Confirm gRPC stream stability
+#   - Catch any "stub vs real" semantic drift before mainnet
+#
+# Use: cargo run --release --features solana -- config_devnet.toml
+#
+# Funding required: ~5 SOL on the wallet for gas + tips during validation.
+
+[network]
+rpc_url = "https://api.devnet.solana.com"
+rpc_ws_url = "wss://api.devnet.solana.com"
+# Jito does NOT operate on devnet. We submit via stock RPC.
+# `jito_block_engine_url` is kept as mainnet placeholder; the bot
+# bypasses the bundle path when devnet is detected (allenhark.enabled=false).
+jito_block_engine_url = "https://frankfurt.mainnet.block-engine.jito.wtf"
+jito_shred_receiver = "0.0.0.0:0"  # disabled on devnet
+jito_ntp_server = "ntp.frankfurt.jito.wtf"
+jito_tip_accounts = [
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4bVqkfRtQ7NmXwkiNPLArUT",
+]
+okx_router_url = ""
+
+[wallet]
+keypair_path = "~/.config/solana/arb-devnet-wallet.json"
+
+[hub]
+sol_mint = "So11111111111111111111111111111111111111112"
+usdc_mint = "Gh9ZwEmdLJ8DscKNTkTqPbNwLNNBjuSzaG9Vp2KGtKJr"  # devnet USDC
+
+[scanner]
+# Devnet has thin liquidity — relax pool size requirement, scan fewer mints.
+min_pool_liquidity_usd = 100.0
+max_tokens = 200
+poll_interval_ms = 500  # devnet RPC is slower
+dexes = ["raydium_v4", "raydium_clmm", "orca_whirlpool"]
+mode = "yellowstone"
+
+[brain]
+# Smaller budget on devnet — we only validate the path, not maximize PnL.
+l_min = 3
+l_max = 5  # cap at 5 to keep TX size manageable on devnet
+min_profit_threshold_pct = 0.5  # 50 bps min gross (devnet has more variance)
+max_candidates = 100
+top_k_for_solver = 20
+budget_sol = 1.0  # 1 SOL flashloan per cycle for testing
+max_simultaneous_cycles = 2
+reference_trade_sol = 0.1
+synth_penalty_bps = 5.0
+
+[fees]
+base_tx_fee_sol = 0.000005
+priority_fee_lamports = 100  # small priority on devnet to land faster
+jito_tip_sol = 0.0  # no Jito tip on devnet
+default_pool_fee_rate = 0.003
+kamino_flash_fee_bps = 9.0
+tip_profit_share_pct = 0.0  # no tipping on devnet
+
+[execution]
+# CRITICAL: set dry_run = false for the actual on-chain validation.
+# This config tells the bot to actually sign & submit TXs.
+max_slippage_bps = 100  # wider for devnet (thin liquidity)
+timeout_ms = 5000
+compute_unit_limit = 800000
+dry_run = false
+simulate_before_send = true
+max_accounts_per_tx = 30
+jitodontfront_enabled = false  # devnet: no Jito = no sandwich protection needed
+bundle_rate_limit_ms = 500  # slower on devnet to give RPC time
+
+[risk]
+min_hub_balance_sol = 0.5  # keep 0.5 SOL buffer for gas
+max_consecutive_failures = 10  # more lenient on devnet
+failure_cooldown_ms = 5000
+max_revert_rate_pct = 50.0
+
+[solver]
+mip_time_limit = 0.1  # 100ms — devnet less time-pressure
+mip_rel_gap = 0.01
+min_profit_threshold_solver = 0.0001
+latency_budget_ms = 50.0  # devnet RPC is slower
+
+[yellowstone]
+# Devnet Yellowstone gRPC: use Triton or run your own validator with
+# yellowstone-grpc-geyser. Replace with your devnet endpoint.
+endpoint = "http://your-devnet-yellowstone:10000"
+x_token = ""
+commitment = "confirmed"
+reconnect_delay_ms = 2000
+buffer_capacity = 16384
+grpc_timeout_ms = 10000
+http_timeout_ms = 500
+
+[oracle]
+pyth_sol_usd_feed = "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d"
+pyth_max_confidence_bps = 100.0
+pyth_max_age_ms = 5000
+
+[allenhark]
+# AllenHark is mainnet-only. Disable on devnet.
+enabled = false
+relay_quic = ""
+relay_ip = ""
+prefer_ip_direct = false
+api_key = ""
+grpc_endpoint = ""
+rpc_endpoint = ""
+tip_min_sol = 0.0
+tip_wallets = []
+keepalive_interval_ms = 3000
+idle_timeout_ms = 15000
+rate_limit_rps = 100
+send_timeout_ms = 1000
+slipstream_enabled = false
+shredstream_enabled = false
+shredstream_bind = "0.0.0.0:0"
+shredstream_buffer_slots = 64
+
+[rt]
+# Devnet validation: no RT priority needed.
+enabled = false
+brain_cpu = 0
+network_cpu = 0
+execution_cpu = 0
+brain_priority = 0
+mlockall = false
+prefault_stack_bytes = 0
