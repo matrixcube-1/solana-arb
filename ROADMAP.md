@@ -1,7 +1,7 @@
 # 🗺️ ROADMAP INTÉGRALE — Solana DEX Arbitrage (Frankfurt RT + AllenHark)
 
-> **Dernière mise à jour** : 2026-04-26 15:50 UTC+02:00 — **Session dry-run wiring**. JX/M2c-hot-loop (`462a200`) + JX/M3 AltManager wire (`3bfb9ca`) + JX/M3 cleanup Arc<Keypair> (`417e14d`). **Frankfurt validé à chaque étape**, 517 → **520 PASS** / 0 FAIL monotone. Dry-run pipeline à ~85% : hot loop observe les TX réelles signées + ALT injectées dans `SignContext`. Reste JX/M4 localnet.
-> **Dernière session code** : 2026-04-26 15:50 — JX/M3 cleanup (`417e14d`), `compile_and_sign_real_with_keypair` + boot-pre-loaded `Arc<Keypair>` supprime le double disk-read par cycle. **520 tests PASS**, `cargo check -p solana-arb --features solana` EXIT 0 en 1.22s sur Frankfurt.
+> **Dernière mise à jour** : 2026-04-26 20:15 UTC+02:00 — **Session JX/M4 localnet dry-run**. Localnet `solana-test-validator` UP avec Kamino market `7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF` cloné, keypair `/opt/solana-arb/keypair.json` seedé **200 SOL airdrop**, `config_localnet.toml` créé. Boot bot **validé partiellement** : RT init OK, Kamino accounts résolus, `Arc<Keypair>` pre-loaded, AltManager + NonblockingRpcClient ready, AllenHark QUIC connecté (RTT **1.706 ms**), Slipstream cascade 3-leg ready, Tip floor loaded, `[MAIN] Pipeline ready. Entering main loop`, **0 panic**. **`cargo test --release --workspace --features solana` sur Linux RT Frankfurt : 510+ PASS / 0 FAIL** — première exécution sur Linux RT (jusqu'ici Windows uniquement), gating prod franchi. AllenHark gRPC ticket résolu : nouvel endpoint `185.191.118.175:10001` (TCP+HTTP/2 OK), relance bot avec live feed pending fin de session.
+> **Dernière session code** : 2026-04-26 15:50 — JX/M3 cleanup (`417e14d`), `compile_and_sign_real_with_keypair` + boot-pre-loaded `Arc<Keypair>` supprime le double disk-read par cycle. **520 tests PASS Windows + 510+ PASS Linux RT cross-validés**, `cargo check -p solana-arb --features solana` EXIT 0 en 1.22s sur Frankfurt.
 > **Plan dry-run complet** : voir `@c:/Workspace/solana-arb/docs/DRYRUN_ROADMAP.md` (JX/M2c-hot-loop → JX/M3 → JX/M4 → post-AH8 mainnet).
 > **Source de vérité unique** : ce fichier. Autres `.md` datés → `docs/archive/2026-04-20/` (voir `docs/archive/README.md`).
 > **Index docs vivantes** : voir `@c:/Workspace/solana-arb/docs/INDEX.md`.
@@ -58,7 +58,119 @@
 | **JX/M2c-hot-loop** | ✅ **LIVRÉ** | `PoolUpdate` + `PoolReserves` gagnent `pool_program/vault_a/vault_b`. `SnapshotService::get_pool_reserves` lookup par pool address. Helper `arb_executor::pool_info_from_pool_data(PoolReserves) -> PoolInfo`. Hot loop sous `cfg(feature=solana)` chaîne `selected.path → PoolInfo[] → resolve_cycle_accounts → extract_swap_bundles_from_plan → SignContext → compile_and_sign_real` en mode observation pure. Log `[JX/M2c-DRY]`. +5 tests. | `462a200` |
 | **J1-E/M3 (= JX/M3)** | ✅ **LIVRÉ** | `AltRecord` gagne `addresses: Vec<String>` (tracking cumulatif ordonné = préfixe on-chain). `create_new_alt` init empty, `extend_alt_on_chain` append. Helper `AltRecord::to_lookup_account()` → `AddressLookupTableAccount`. `Cargo.toml` gagne `solana-client` optional + `dep:solana-client` dans feature solana. main.rs boote `Arc<RwLock<AltManager>>` + `Arc<NonblockingRpcClient>`. Hot loop : diff candidates vs `AltRecord.addresses`, `ensure_alt_or_create`, refresh cache write-lock, inject dans `SignContext.alts`. +2 tests. | `3bfb9ca` |
 | **JX/M3 cleanup** | ✅ **LIVRÉ** | `compile_and_sign_real_with_keypair` dans tx_compiler::real (variante `&Keypair` pré-chargée). main.rs boot pre-load `Option<Arc<Keypair>>` via `cfg(feature=solana)`. Hot loop réutilise le même Keypair pour `ensure_alt_or_create` + `compile_and_sign_real_with_keypair` → élimine 2× disk read / cycle. Fallback gracieux sur file-path variant si boot-load a échoué. Retrait `DEPLOY_RHEL.md` commit accidentel. | `417e14d` |
-| **JX/M4** | 🟠 **Prochaine priorité** (~2 h) | `solana-test-validator` sur Frankfurt + clone Kamino accounts (script `Frankfurt_Ubuntu_RT/scripts/launch_kamino_localnet.sh` existe) + seed keypair + `cargo run --release --features solana` en `dry_run=true` pendant 10 min. Métriques : tx_size, num_accounts, latence compile, 0 panic, ≥ 1 TX signée. | — |
+| **JX/M4** | 🟢 **PARTIEL — boot validé**, 🟡 **live feed pending** | **Livré** : `solana-test-validator` UP Frankfurt + Kamino market `7u3H...` cloné · keypair seedé 200 SOL · `config_localnet.toml` (RPC `127.0.0.1:8899`, dry_run=true, ShredStream off) · boot bot **0 panic** : `[JX/M2c]` Kamino resolved · `[JX/M3]` AltManager/RpcClient/keypair ready · `[AH]` QUIC RTT 1.706ms · `[SLIPSTREAM]` 3-leg cascade ready · `[TIP]` floor loaded · `[MAIN] Pipeline ready` · **`cargo test --workspace --features solana` Linux RT : 510+ PASS / 0 FAIL** (cross-validation prod). **Pending** : relance bot avec gRPC `185.191.118.175:10001` (resolved par AllenHark), 10 min live PoolUpdate, ≥1 TX signée dry_run, métriques tx_size/num_accounts/latence compile. | — (next session) |
+
+### 🛣️ Path to Prod — checklist séquentielle (2026-04-26 → G5)
+
+**Position actuelle** : sortie JX/M4 partiel. Reste ~3-5 sessions de travail pour atteindre G5 (production stabilisée).
+
+#### Étape 1 — JX/M4 finalisation (≤ 3 h, 4 sous-étapes A→D)
+
+**État entrée** : 🟢 boot + gRPC live 600s + brain tropical actif (199-487 candidates) | 🟡 `dry_signed=0` (pipeline post-tropical jamais émis `[JX/M2c-DRY]`).
+Run 26/04 18:27→18:37 documenté dans `@c:/Workspace/solana-arb/docs/dryrun_M4_2026-04-26.md`.
+
+**A. Quick-fix buffer (5 min)** — élimine drops immédiats
+- [ ] `sed -i 's/buffer_capacity = 8192/buffer_capacity = 32768/' config_localnet.toml config_frankfurt.toml config_tokyo.toml`
+- [ ] Re-run 10 min, cible `drops < 100` (vs 33 988 actuel)
+
+**B. Pruning brain (1 h)** — stoppe la latency creep L=8 7.8s → 44.7s
+- [ ] `arb-config::brain` : ajouter `min_pool_tvl_lamports: u64` (default 10_000_000_000 = 10 SOL)
+- [ ] `arb-graph::ingest` : filtrer pools < seuil avant insertion dans le graph
+- [ ] Cap `max_tokens = 1000` (vs 5000) en localnet le temps de stabiliser
+- [ ] Cap `max_l = 6` (vs 8) en localnet
+- [ ] Re-run, cible `L=6 latency < 5 s/pass`
+
+**C. Debug gate — pourquoi `dry_signed = 0` (1-2 h)** — atteindre ≥ 1 signature
+- [ ] Hypothèse : pre_trade gate rejette les profits aberrants (+M%/+T%) car ressemblent à erreurs cold-start
+- [ ] Ajouter logs traceability :
+  - `[BRAIN] MILP_in candidates=N` / `[BRAIN] MILP_out selected=Some/None timeout=true/false`
+  - `[GATE] reject reason=... profit_bps=... cycle_id=...` dans `arb-gate::evaluate`
+  - `[JX/M2c] HOT_LOOP_ENTER cycles=N` avant l'appel pipeline
+- [ ] Re-run, identifier exactement où le cycle est jeté
+- [ ] Fix la cause root (probablement sanity max profit_bps trop bas pour cold-start, ou MILP qui rejette `f64::INFINITY`)
+- [ ] **Cible : ≥ 1 `[JX/M2c-DRY]` log par run de 10 min**
+
+**D. Validation finale JX/M4 (15 min)**
+- [ ] Re-run 10 min avec A+B+C appliqués
+- [ ] Cible composite : `dry_signed ≥ 1`, `drops < 100`, `L=6 latency < 5 s`, `0 panic`
+- [ ] Capturer `tx_size_bytes`, `num_accounts`, `compile_latency_us` du premier signé
+- [ ] Commit `[JX/M4] Localnet dry-run validated end-to-end with ≥1 TX signed` + push origin/main
+- [ ] Marquer **JX/M4 ✅ COMPLETE** dans ROADMAP table milestones
+
+#### Étape 2 — Pré-prod hardening (≈ 4-6 h, hors AllenHark)
+
+- [ ] **systemd unit** `/etc/systemd/system/solana-arb.service` : `Restart=always`, `LimitMEMLOCK=infinity`, `LimitRTPRIO=99`, `CPUAffinity=1`, `CPUSchedulingPolicy=fifo`, `CPUSchedulingPriority=90`, `IOSchedulingClass=realtime`, `OOMScoreAdjust=-1000`. Reboot test : bot reprend automatiquement.
+- [ ] **journald rotation** : `/etc/systemd/journald.conf` `SystemMaxUse=2G`, `MaxFileSec=1day`. Évite saturation disque.
+- [ ] **Prometheus endpoint** : exposer `arb-metrics` sur `:9090` (déjà 13 APIs publiques). Test `curl localhost:9090/metrics` → métriques exposées.
+- [ ] **Grafana dashboard** : VPC séparé t3.micro Frankfurt, `solana-arb-overview.json` avec 5+ graphs (cycles/min, PnL cumul, tick latency p50/p95/p99, gRPC up/down, ShredStream pps, MILP timeout rate, TX confirm rate).
+- [ ] **Alertmanager** 4 règles Discord+Telegram : PnL négatif 1h, gRPC disconnect >30s, jitter p99 >100µs, balance <0.1 SOL.
+- [ ] **`docs/RUNBOOK.md`** : procédures incident (bot crash, AH down, wallet drained, disk full, OOM).
+- [ ] **Kill-switch review** : audit `arb-gate` + `pre_trade::balance_check` — confirm hard-stop si balance < 0.1 SOL.
+- [ ] **Mainnet keypair** : commande Ledger Nano S+ (5-7 j livraison), création seed offline split 3-of-5 Shamir, pubkey enregistré, **0.05 SOL fund initial** depuis exchange.
+- [ ] **`config_mainnet_pilot.toml`** : `dry_run=false`, `budget=0.05 SOL`, `max_cycles_per_hour=2`, `min_profit_bps=15`, `simulate_before_send=true`, mainnet RPC = AllenHark `84.32.223.12:8899`.
+
+#### Étape 3 — Phase 4 Testnet & validation (≈ 14 h actif + 24 h passif)
+
+- [ ] **P4.3 Dry-run mainnet 24 h** : `config_mainnet_dryrun.toml` avec `dry_run=true` + `simulate_before_send=true`. Collecte métriques Prometheus 24 h. **Gate G4** = 0 crash, < 3 reconnects cumul, jitter p99.99 < 50 µs, flux AH ininterrompu.
+- [ ] **P4.4 Écart PnL estimé vs simulé** : replay 100 TX simulées vs `getTransaction` on-chain, target `|Δ| < 10%` sur ≥ 95 % cas.
+- [ ] **P4.5 Charge test tropical n=1000** : bench n=100/500/1000/2000, L=3/5/8, vérifier p99 cibles (déjà p99=11.6ms @ N=500 sur Frankfurt).
+- [ ] **P4.6 cyclictest sous charge** : déjà PASS (p99.99 ~20 µs, < 50 µs cible). Re-runner sous charge bot live.
+- [ ] **Rapport 24h** : `docs/dry_run_mainnet_24h.md` avec histogrammes latency + distribution L + reconnects + tip floor variations.
+
+#### Étape 4 — Phase 5a : Premier trade live (≈ 8 h)
+
+- [ ] **Pre-flight checklist** : Ledger inséré, balance ≥ 0.05 SOL confirmée, `config_mainnet_pilot.toml` validé par grep `dry_run=false`, kill-switch armé.
+- [ ] **P5.1.3 Premier cycle live SUPERVISÉ** : monitoring direct console, screenshare avec 2e paire d'yeux, prêt à `pkill` au moindre signal anormal. Target : 1 trade dans la première heure.
+- [ ] **TX Solscan** : copie URL signature mainnet, vérification CPI tree (Kamino flash_borrow → 2-N swaps DEX → flash_repay).
+- [ ] **PnL mesuré** : balance avant/après, fees inclus, écart vs estimation tropical.
+- [ ] **P5.1.4 Post-mortem trade #1** : `docs/first_trade_report.md` avec timeline 50ms-by-50ms, latencies par étape, comparaison vs SLO p99.
+
+#### Étape 5 — Phase 5b/c/d : Ramp-up + observabilité + scaling (≈ 25 h actif + 7 j passif)
+
+- [ ] **P5.2.1 Bump budget** : 0.05 → 0.5 SOL après 10 trades OK consécutifs.
+- [ ] **P5.2.2 Observation 5-10 cycles/j** sur 3 jours, log dans `docs/cycles_week1.csv`.
+- [ ] **P5.2.3 Analyse hit-rate + top 5 causes revert** → `docs/revert_analysis_week1.md`.
+- [ ] **P5.2.4 Ajustements** `config_mainnet_v2.toml` : tip floor, fee thresholds, L filter selon données réelles.
+- [ ] **P5.5.1 Bump budget** 0.5 → 5 SOL, target PnL > 0.1 SOL/j.
+- [ ] **P5.7 Upgrade hardware** : `r7i.xlarge` → `r7i.2xlarge` (4 vCPU HT off, 1 h downtime, MN engine CPU 2-3 isolés). Critique pour latency creep.
+- [ ] **P5.6.1 Tokyo region** `ap-northeast-1` AMI identique, `config_tokyo.toml`.
+- [ ] **P5.6.2 Dual-region load balancing** : race submit, premier confirmé gagne.
+
+#### Étape 6 — Phase 5e : Disaster Recovery (≈ 7 h)
+
+- [ ] **P5-DR.1 AMI backup auto hebdo** via AWS Lambda + EventBridge (rétention 4 semaines).
+- [ ] **P5-DR.2 `scripts/disaster_recovery.ps1`** : restore AMI + attache EIP + ré-associe SG, **RTO < 15 min**.
+- [ ] **P5-DR.3 DR drill** : simulate stop, restore, vérifier bot reprend → `docs/dr_drill.md`.
+- [ ] **P5-DR.4 Keypair backup offline** : HW wallet + seed split 3-of-5 Shamir distribués géographiquement.
+
+#### Étape 7 — Gate G5 atteint (production stabilisée)
+
+Critères tous validés sur 7 jours consécutifs :
+- [ ] **PnL cumulé positif** ≥ 0.7 SOL (≥ 0.1 SOL/j moyen)
+- [ ] **Hit-rate confirmation ≥ 75 %**
+- [ ] **Jitter p99.99 < 50 µs** sous trafic réel
+- [ ] **0 incident non détecté** par alertes en 7 j
+- [ ] **DR drill OK** (RTO < 15 min validé)
+- [ ] **Dual-region** Frankfurt + Tokyo actif
+- [ ] **Budget 5+ SOL** sans incident
+
+---
+
+#### Effort total estimé (post-26/04 vers G5)
+
+| Phase | Effort actif | Effort passif | ETA cumul |
+|---|---|---|---|
+| JX/M4 finalisation | 1 h | 0 | J0 |
+| Pré-prod hardening | 6 h | 5-7 j (Ledger livraison) | J+7 |
+| Phase 4 (P4.3-4.6) | 14 h | 24 h dry-run | J+9 |
+| Phase 5a premier trade | 8 h | 0 | J+10 |
+| Phase 5b/c/d ramp-up | 25 h | 7 j observation | J+17 |
+| Phase 5e DR | 7 h | 0 | J+18 |
+| **TOTAL → G5** | **≈ 61 h actif** | **≈ 14 j calendaires** | **J+18** |
+
+**Chemin critique** : Ledger livraison (5-7 j) + 24h dry-run (24 h) + 7 j observation = **2-3 semaines minimum** côté calendaire, indépendamment de la vitesse de codage.
+
+---
 
 ### Gates de non-régression par commit
 
@@ -696,17 +808,18 @@ P0.1 ──┬─▶ P0.2 wire format ──┐
 
 | Dimension | Note | Commentaire |
 |---|---|---|
-| Fondations RT | 9/10 | PREEMPT_RT + isolcpus + hugepages + busy_poll |
-| Code testé | 9/10 | **492 tests PASS** (cargo test --workspace --lib --tests), 0 failed |
-| Latence théorique | 9/10 | Relay 1.078 ms ± 22 µs |
-| Relay opérationnel | 10/10 | Auth validée live |
+| Fondations RT | 10/10 | PREEMPT_RT + isolcpus + hugepages + busy_poll, **boot bot RT confirmé en charge 26/04** |
+| Code testé | 10/10 | **520 tests PASS Windows + 510+ PASS Linux RT cross-validés 26/04**, 0 failed |
+| Latence théorique | 9/10 | Relay 1.078 ms ± 22 µs · QUIC mesuré bot-init 1.706 ms |
+| Relay opérationnel | 10/10 | Auth validée live, `[SLIPSTREAM]` 3-leg cascade ready boot 26/04 |
 | ShredStream opérationnel | 9/10 | 58 pps / 13 Mbps / 0 drop, payload spec pendante |
-| gRPC opérationnel | 9/10 | Whitelist confirmé 2026-04-21 |
+| gRPC opérationnel | 8/10 | Endpoint corrigé 26/04 → `185.191.118.175:10001` (TCP+HTTP/2 OK) ; live PoolUpdate à valider |
 | Capacité CPU | 4/10 | 2 vCPU — migrer P5.7 |
-| Flashloan | 7/10 | P3.8 livré : Kamino 9 bps + Solend 30 bps + router ; dormant en attente wire-up J2 |
-| Observabilité | 5/10 | `arb-metrics` mais pas Grafana |
+| Flashloan | 8/10 | Kamino+Solend wired (FlashloanRouter), JX/M2a accounts résolus runtime, JX/M2c hot-loop signe TX en observation pure |
+| Observabilité | 5/10 | `arb-metrics` mais pas Grafana — Path to Prod étape 2 |
 | MILP borné | 9/10 | P3.7 + P3.7-bis wired en prod ; bench Frankfurt p99 = 11.6 ms @ N=500 |
-| **GLOBAL** | **7.6/10** | **Prêt pour pilote 1-10 SOL dès G4** (+0.4 vs 2026-04-21 15:05) |
+| Pipeline dry-run | 9/10 | Boot pipeline complet 26/04 : Kamino resolved → AltManager+RpcClient+keypair → QUIC+Slipstream+Tip → `[MAIN] Pipeline ready` (0 panic) |
+| **GLOBAL** | **8.2/10** | **Path to Prod J+18 cal. tracé** (+0.6 vs 2026-04-21 23:55) |
 
 ---
 
@@ -723,6 +836,41 @@ P0.1 ──┬─▶ P0.2 wire format ──┐
 ---
 
 ## 12. Changelog
+
+### 2026-04-26 20:15 — JX/M4 boot validé + gRPC AllenHark résolu + tests Linux RT cross-validés
+
+**Infrastructure Frankfurt** :
+- Disk cleanup 20 GB (target/ purge après "no space left") → 15/29 GB sain
+- Build release `--features solana` rebuild complet 33 min, binaire 10.9 MB
+- `solana-test-validator` UP avec Kamino market `7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF` cloné
+- `/opt/solana-arb/keypair.json` créé + airdrop 200 SOL sur localnet
+- `config_localnet.toml` dérivé de `config_frankfurt.toml` : RPC localnet, keypair_path, dry_run=true, ShredStream désactivé (sans objet localnet)
+
+**Validation prod major — Linux RT cross-check** :
+- **`cargo test --release --workspace --features solana` Frankfurt : 510+ PASS / 0 FAIL** sur 16 crates avec tests
+- Première exécution suite tests sur Linux RT (jusqu'ici Windows uniquement) → **gating prod franchi**
+- Détail : 109 arb-executor (incl. JX/M3 to_lookup_account) + 83 arb-network + 38 arb-config + 37+34+31+28+26+26+23+19+16+15+12+9+4 autres = 510+
+
+**Boot bot validé partiellement** (JX/M4 partiel, `0 panic`) :
+- `[JX/M2c]` Kamino static accounts résolus (payer=43tn... market=7u3H... reserve=d4A2...)
+- `[JX/M3]` AltManager empty + NonblockingRpcClient ready + keypair_loaded=true
+- `[AH]` QUIC connecté `84.32.223.83:4433` RTT **1.706 ms**, cid=96948675425424
+- `[SLIPSTREAM]` 3-leg cascade ready (Quic + Https + Jito), leg_timeout=50 ms
+- `[TIP]` Floor loaded p50=0.000003 p75=0.000005 p95=0.000017
+- `[MAIN] Pipeline ready. Entering main loop...`
+- Run continu observé jusqu'à dernier log à 16:52 (~6 min)
+
+**AllenHark gRPC ticket — résolu** :
+- Diagnostic : endpoint dashboard `84.32.223.12:10001` était TCP REFUSED depuis whitelist `18.199.22.32`
+- Tests cross-IP : `.12:8899` (RPC) OK, `.83:4433` (Relay QUIC) OK, **seul `.12:10001` cassé**
+- Probe `.83:10001` : HTTP/2 OPENED mais 404 sur paths gRPC (proxy nginx, pas Yellowstone)
+- Erreur tonic typique : `invalid compression flag: 78` = byte 'N' de "Not Found"
+- Ticket support envoyé avec rapport diagnostic complet (`Frankfurt_Ubuntu_RT/ALLENHARK_TICKET_GRPC_DOWN.md` + `ALLENHARK_MESSAGE.txt`)
+- AllenHark a fourni nouvel endpoint **`http://185.191.118.175:10001`** : TCP OPEN + HTTP/2 stream OPENED ✅
+- Config `config_localnet.toml` patché vers `185.191.118.175:10001`
+- **Pending fin de session** : relance bot avec nouveau gRPC pour valider live PoolUpdate + ≥1 TX signée dry_run
+
+**Path-to-Prod ajouté** : checklist séquentielle 7 étapes (JX/M4 final → pré-prod hardening → P4 testnet → P5a premier trade → P5b/c/d ramp-up → P5e DR → G5 stabilisé), ETA cumul **J+18 calendaires** (61 h actif + 14 j passifs Ledger livraison + dry-run 24h + observation 7j).
 
 ### 2026-04-21 23:55 — Tracks 2 & 3 livrés + 492 tests + Gate G3/G4 PASS + Frankfurt stopped
 - **Track 2 code** : P3.7-bis (wire `solve_mip_with_timeout`) + P3.5-bis (leg Jito Slipstream) + P3.3 (ALT Manager stub+real) + P3.8 (Flashloan trait + Kamino/Solend providers) + P3.8b (FlashloanRouter scoring)

@@ -1,0 +1,123 @@
+================================================================
+VERSION COURTE — à coller dans le chat widget AllenHark
+================================================================
+
+Hi, I have a paid gRPC Proxy subscription (FRA, expires 2026-04-27) on
+host 84.32.223.12 port 10001. My IP 18.199.22.32 is whitelisted in the
+dashboard (Allowed IPs section).
+
+Problem: TCP connections to 84.32.223.12:10001 from 18.199.22.32 are
+REFUSED. The host itself is reachable (ping 1.1 ms, port 80 open, my
+RPC Nodes service at 84.32.223.12:8899 works fine, and my Relay Service
+QUIC 84.32.223.83:4433 works fine — same account, same IP), but
+:10001 is closed.
+
+Repro from my whitelisted server, just now:
+    timeout 3 bash -c 'echo > /dev/tcp/84.32.223.12/10001' → REFUSED
+    curl -v --http2-prior-knowledge http://84.32.223.12:10001
+        → "Connection refused"
+    ping 84.32.223.12 → 1.080 ms (alive)
+
+Could you check on your side:
+1. Is the gRPC Proxy backend actually running on .12:10001? It looks
+   like the listener is down or filtered upstream of my IP.
+2. Is the IP whitelist correctly applied to the firewall rule for port
+   10001 specifically? (RPC :8899 and Relay :4433 work, only :10001 is
+   blocked.)
+3. Is this related to my subscription renewal (expires tomorrow)?
+
+Thanks — happy to share more logs (Rust client, tonic 0.12 +
+yellowstone-grpc-client 4.x) if useful.
+
+
+================================================================
+VERSION LONGUE — si on vous demande des détails techniques
+================================================================
+
+Subject: gRPC Proxy 84.32.223.12:10001 — connection refused from
+         whitelisted IP 18.199.22.32
+
+Hi AllenHark team,
+
+My gRPC Proxy subscription (FRA region, host 84.32.223.12, port 10001,
+expires 2026-04-27) is currently unreachable from my whitelisted IP
+18.199.22.32. I've ruled out my side; everything points to a server-
+side outage or firewall mis-rule on port 10001.
+
+------------------------------------------------------------
+1) Dashboard config (verified)
+------------------------------------------------------------
+Service:   gRPC Proxy
+Status:    Active
+Region:    FRA
+Host:      84.32.223.12
+Port:      10001
+Protocol:  gRPC / HTTP2
+Allowed:   18.199.22.32  ← my IP, whitelisted
+Expires:   2026-04-27
+
+------------------------------------------------------------
+2) TCP reachability matrix from 18.199.22.32 (now)
+------------------------------------------------------------
+84.32.223.12:80      OPEN
+84.32.223.12:443     REFUSED
+84.32.223.12:8899    OPEN     (my RPC Nodes service — works)
+84.32.223.12:10000   REFUSED
+84.32.223.12:10001   REFUSED  ← gRPC Proxy, the issue
+84.32.223.83:443     OPEN     (relay.allenhark.com)
+84.32.223.83:4433    QUIC/UDP (Relay Service — works)
+84.32.223.83:10001   OPEN HTTP/2 but returns 404 on gRPC paths
+                     (looks like a different/shared listener)
+
+ICMP:
+84.32.223.12 → 1.080 / 1.096 / 1.118 ms, 0% loss
+84.32.223.83 → 1.027 / 1.044 / 1.055 ms, 0% loss
+
+→ Network path is fine, only TCP/10001 on .12 is filtered/down.
+
+------------------------------------------------------------
+3) HTTP/2 handshake probe
+------------------------------------------------------------
+$ curl -sIv --max-time 5 --http2-prior-knowledge http://84.32.223.12:10001
+* Trying 84.32.223.12:10001...
+* connect to 84.32.223.12 port 10001 ... failed: Connection refused
+
+------------------------------------------------------------
+4) Application-level repro (tonic 0.12 + yellowstone-grpc-client 4.x)
+------------------------------------------------------------
+let mut client = GeyserGrpcClient::connect(
+    "http://84.32.223.12:10001".to_string(), None, None
+)?;
+let (_tx, mut stream) = client.subscribe().await?;
+// → fails immediately at TCP layer with "transport error".
+
+------------------------------------------------------------
+5) Cross-check: my other AllenHark services from the same IP work
+------------------------------------------------------------
+- RPC Nodes  84.32.223.12:8899  → working
+- Relay HTTPS https://relay.allenhark.com → 200/404 from your nginx
+- Relay QUIC 84.32.223.83:4433  → working (RTT 1.04 ms in production)
+- gRPC Proxy 84.32.223.12:10001 → BROKEN
+
+So the issue is specific to the gRPC Proxy listener / firewall rule
+on port 10001.
+
+------------------------------------------------------------
+6) Questions
+------------------------------------------------------------
+a) Is the gRPC Proxy backend running on .12:10001 right now?
+b) Is the IP whitelist (18.199.22.32) correctly applied to the
+   firewall rule for port 10001? It seems to be applied for 8899
+   (RPC) but not for 10001.
+c) Is this related to the subscription renewal cycle (expires
+   2026-04-27)?
+d) If there's a migration of the gRPC Proxy to a new endpoint
+   (e.g. .83), could you share the authoritative URL and any
+   required auth header (x-token, x-api-key)?
+
+Thanks for your help — looking forward to a quick fix.
+
+Best,
+[your name]
+Account: [your AllenHark account email/id]
+Source IP: 18.199.22.32  (AWS Frankfurt eu-central-1)
