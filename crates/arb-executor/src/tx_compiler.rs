@@ -498,6 +498,27 @@ pub mod real {
         ctx: &SignContext,
     ) -> Result<SignedTxResult, TxCompileError> {
         let keypair = load_keypair(keypair_path)?;
+        compile_and_sign_real_with_keypair(plan, &keypair, rpc_url, ctx)
+    }
+
+    /// JX/M3 cleanup (2026-04-26): keypair-aware variant of
+    /// [`compile_and_sign_real`] that **skips** the JSON keypair load,
+    /// reusing a signer the caller has already materialized (typically an
+    /// `Arc<Keypair>` loaded once at boot). Keeps the file-path variant
+    /// above as a one-line wrapper for back-compat.
+    ///
+    /// Motivation: the hot loop now calls `ensure_alt_or_create` (also
+    /// needs `&Keypair`) + `compile_and_sign_real` per cycle. Without this
+    /// split each cycle would pay two disk reads of the keypair file,
+    /// which on a tight 5-ms budget is measurable. Loading once at boot
+    /// and threading `&Keypair` through both call sites removes that
+    /// cost entirely.
+    pub fn compile_and_sign_real_with_keypair(
+        plan: &TxPlan,
+        keypair: &Keypair,
+        rpc_url: &str,
+        ctx: &SignContext,
+    ) -> Result<SignedTxResult, TxCompileError> {
         let payer = keypair.pubkey();
 
         let blockhash = get_recent_blockhash(rpc_url)?;
@@ -512,7 +533,7 @@ pub mod real {
             &payer,
         )?;
 
-        compile_sign_encode_with_alts(ixs, &keypair, blockhash, ctx.alts)
+        compile_sign_encode_with_alts(ixs, keypair, blockhash, ctx.alts)
     }
 }
 

@@ -123,17 +123,24 @@ async fn main() -> Result<()> {
     // matrices.
     let _ = &kamino_static;
 
-    // ── 2c-bis. AltManager + NonblockingRpcClient (JX/M3, 2026-04-26) ──
+    // ── 2c-bis. AltManager + NonblockingRpcClient + shared Keypair ────
     //
-    // Built **once** at boot so the hot loop only pays the lock-acquire
-    // + (optional) RPC roundtrip cost per cycle. Behind `Arc<RwLock<…>>`
-    // because `ensure_alt_or_create` takes `&AltManager` (read-only) and
-    // we re-acquire a write lock to commit the updated `AltRecord` after
-    // a successful create/extend.
+    // JX/M3 + cleanup (2026-04-26) — all three bindings are built once at
+    // boot so the hot loop only pays:
+    //   · one `RwLock::read` (+ optional `write` when we mutate the cache)
+    //   · zero extra disk reads of the keypair JSON per cycle
+    //   · zero re-construction of the RPC client
     //
-    // Default features: bindings stay `None` and are never read. The
-    // hot-loop block that consumes them is also `cfg(feature = "solana")`
-    // so the no-feature binary is bit-identical to pre-JX/M3.
+    // The cleanup is motivated by the fact that **two** call sites now
+    // want `&Keypair` per cycle: `ensure_alt_or_create` (for ALT provision)
+    // and `compile_and_sign_real_with_keypair` (for final TX sign). Before
+    // this commit each of those reloaded the JSON independently — a 2x
+    // disk hit we could not afford on the hot path.
+    //
+    // Default features: bindings are guarded with `cfg(feature = "solana")`
+    // and never materialized. The hot-loop block that consumes them is
+    // also feature-gated, so the no-feature binary is bit-identical to
+    // pre-JX/M3.
     #[cfg(feature = "solana")]
     let alt_manager: std::sync::Arc<tokio::sync::RwLock<arb_executor::AltManager>> =
         std::sync::Arc::new(tokio::sync::RwLock::new(arb_executor::AltManager::new()));
@@ -142,9 +149,29 @@ async fn main() -> Result<()> {
         std::sync::Arc::new(solana_client::nonblocking::rpc_client::RpcClient::new(
             config.effective_rpc_url(),
         ));
+    // Shared signer — `None` if the JSON keypair can't be loaded at boot
+    // (path missing, malformed, etc.). The hot loop interprets `None` as
+    // "degrade to the stub path" and logs a one-shot warning; it never
+    // panics the Tokio runtime.
+    #[cfg(feature = "solana")]
+    let keypair_arc: Option<std::sync::Arc<solana_sdk::signer::keypair::Keypair>> = {
+        match arb_executor::tx_compiler::real::load_keypair(&kp_path) {
+            Ok(kp) => Some(std::sync::Arc::new(kp)),
+            Err(e) => {
+                warn!(
+                    "[JX/M3] Failed to pre-load keypair at boot: {}. \
+                     Hot loop ALT + real-sign path will be skipped per-cycle.",
+                    e
+                );
+                None
+            }
+        }
+    };
     #[cfg(feature = "solana")]
     info!(
-        "[JX/M3] AltManager initialized (empty) + NonblockingRpcClient ready for RPC={}",
+        "[JX/M3] AltManager empty, NonblockingRpcClient ready, keypair_loaded={} \
+         (RPC={})",
+        keypair_arc.is_some(),
         config.effective_rpc_url()
     );
 
@@ -780,13 +807,13 @@ async fn main() -> Result<()> {
                                             .collect()
                                     };
 
-                                    // 3. Load keypair (same disk path the
-                                    //    real-compile already opens).
-                                    match arb_executor::tx_compiler::real::load_keypair(&kp_path) {
-                                        Ok(kp) => {
+                                    // 3. Reuse the boot-loaded shared keypair
+                                    //    (no per-cycle disk read).
+                                    match keypair_arc.as_ref() {
+                                        Some(kp_arc) => {
                                             let mgr_read = alt_manager.read().await;
                                             let provision = arb_executor::alt_manager::real::ensure_alt_or_create(
-                                                &rpc_client_arc, &*mgr_read, &kp, &to_extend,
+                                                &rpc_client_arc, &*mgr_read, kp_arc.as_ref(), &to_extend,
                                             ).await;
                                             drop(mgr_read);
                                             match provision {
@@ -817,8 +844,9 @@ async fn main() -> Result<()> {
                                                 }
                                             }
                                         }
-                                        Err(e) => {
-                                            warn!("[JX/M3] keypair load for ALT failed: {}", e);
+                                        None => {
+                                            // Boot-time keypair load failed —
+                                            // warning was already emitted.
                                             Vec::new()
                                         }
                                     }
@@ -835,9 +863,19 @@ async fn main() -> Result<()> {
                                 alts: &alts_vec,
                             };
                             let rpc_url = config.effective_rpc_url();
-                            match arb_executor::tx_compiler::real::compile_and_sign_real(
-                                &tx_plan, &kp_path, &rpc_url, &ctx,
-                            ) {
+                            // JX/M3 cleanup: use the keypair-aware variant so
+                            // we avoid a second disk read of the JSON file.
+                            let compile_result = match keypair_arc.as_ref() {
+                                Some(kp_arc) => {
+                                    arb_executor::tx_compiler::real::compile_and_sign_real_with_keypair(
+                                        &tx_plan, kp_arc.as_ref(), &rpc_url, &ctx,
+                                    )
+                                }
+                                None => arb_executor::tx_compiler::real::compile_and_sign_real(
+                                    &tx_plan, &kp_path, &rpc_url, &ctx,
+                                ),
+                            };
+                            match compile_result {
                                 Ok(r) => info!(
                                     "[JX/M2c-DRY] real TX compiled: \
                                      {} bytes, {} ixs, sig={} (alts={})",
