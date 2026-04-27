@@ -19,6 +19,17 @@ to a measured **5.9 s per cycle** because the tropical scan latency
 scales with snapshot size and is now spending **~10 seconds per L=8
 matrix power**.
 
+### Critical hardware caveat
+
+The Frankfurt RT box is **a single-vCPU EC2 instance** (`nproc=1`,
+32 GB RAM, no swap). The bot consumes 103 % of the only core (i.e. it
+saturates it), with load average 3.66 / 2.98 / 3.04. RAM use is 0.36 %
+(116 MB / 32 GB) — the box is *massively* over-provisioned in memory
+and *under-provisioned* in CPU for HFT-style workloads. All "latency"
+measurements below need to be read against this constraint: the
+tropical scan cannot parallelise on this host. Any production canary
+will need at least a 4-vCPU upgrade (`c6i.xlarge` minimum), see §10.
+
 **Bot is stable** (0 panic, 0 error, 0 unexpected warn, RSS oscillating
 105–189 MB with no monotonic growth, 1h40min continuous uptime), so the
 soak will continue to T+24h to gather long-horizon stats. **Do not flip
@@ -147,6 +158,50 @@ single-line guard plus regression test.
 
 This will likely fix Blocker #1 too: with sane rates, the candidate
 enumeration shrinks and the scan returns to sub-100 ms.
+
+---
+
+## 4-bis. The `[STATUS] tick` counter (re-read)
+
+We initially missed the periodic `[STATUS]` blocks the bot prints every
+100 hot-loop ticks. They give a much richer picture than the per-line
+counters used in §3:
+
+```
+[STATUS] ── tick 1100 ──
+  Tokens:     1000          ← matches config_frankfurt.toml
+  Pools:      6740          ← snapshot is filling normally
+  Candidates: 320 107       ← cycles enumerated this tick
+  Executed:   1062          ← cycles reaching the dry-run / exec branch
+  PnL:        +17 461 SOL   ← simulated cumulative (dry_run, fictitious)
+  Balance:    17 561 SOL    ← simulated balance growth
+  Win rate:   100.0 %       ← every cycle "wins" in simulation
+```
+
+Across 11 status snapshots (ticks 100..1100):
+
+- `Pools` grows ~+360 / 100 ticks → snapshot is healthy.
+- `Candidates` grows ~+32k / 100 ticks → matrix `W` is widening (this
+  is what feeds Blocker #1).
+- `Executed` grows ~+100 / 100 ticks → exactly one cycle per tick
+  reaches the final stage. This is consistent with the 1017 `[DRY]`
+  log lines counted independently.
+- `PnL` grows +1660 SOL / 100 ticks → mean simulated PnL of
+  +16.6 SOL per executed cycle, consistent with the per-line `pnl=+`
+  observations.
+
+**Important re-interpretation of Blocker #3 (G1)** — the snapshot
+**is** filling normally (6740 pools at tick 1100 from a starting set
+near 0). The reason `partial PoolInfo (0/N legs)` fires every cycle
+is therefore *not* "snapshot empty" but "the cycle's `pool_ref`
+addresses come from a different source than the snapshot keys". This
+pushes the G1 fix from "warm-up not enough" toward
+"unify the source of truth between `graph.edge_info` and
+`SnapshotService.pools`" (see §5).
+
+**Tick rate** — 1100 ticks in 1h55min = **0.158 ticks/s = 1 tick every
+6.3 s**. This is the headline KPI summarising every other latency
+finding in this report.
 
 ---
 
@@ -299,6 +354,67 @@ the 15–18 % gross showcase number. The 15 % NET target from the
 operator is achievable on the *high tail* of cycles (L=3, very deep
 pools), but is not the median expectation. This recalibration matters
 for the canary stop-loss thresholds.
+
+---
+
+## 8-bis. Machine health audit (T+1h55min snapshot)
+
+In response to a direct operator question — *"is the bot healthy and
+not over-heating the machine?"* — the following live measurements were
+taken at T+1h55min (`2026-04-27 ~05:55 CET`):
+
+| Indicator | Value | Verdict |
+|---|---|---|
+| `nproc` (vCPUs) | **1** | ⚠️ single-core box |
+| Bot %CPU | **103 %** | 🔥 saturating the only core (max possible) |
+| Machine load avg 1m / 5m / 15m | 3.66 / 2.98 / 3.04 | ⚠️ stretched but responsive |
+| Bot RAM (RSS) | 116 MB / 32 GB total | ✅ 0.36 % used, vast headroom |
+| Machine RAM total used / free | 5 GB / 23 GB free | ✅ |
+| Swap used | 0 / 0 | ✅ no swap thrashing |
+| Bot threads (`Threads`) | 5 | ✅ stable |
+| Bot file descriptors (`/proc/$pid/fd`) | 12 | ✅ stable, no leak |
+| Bot sockets | 1 ESTABLISHED to `185.191.118.175:10001` (gRPC) | ✅ live feed alive |
+| Bot disk write rate | 7.6 MB written in 1h55min ≈ **4 MB/h** | ✅ negligible |
+| Disk free | 17 GB / 29 GB | ✅ |
+| Bot context-switch ratio | 8108 vol : 23 nonvol = **350 : 1** | ✅ very healthy |
+| Sensors (thermal) | not installed; AWS-managed | n/a |
+
+### Verdict — does the bot "breathe"?
+
+**Yes, it breathes well.** No deadlock, no panic, no OOM risk, no FD
+leak, no disk pressure, no swap thrashing, gRPC alive. The bot's
+internal state is healthy.
+
+### Verdict — does it "overheat the machine"?
+
+**Hardware-thermally**, no — the EC2 hypervisor handles the silicon.
+**CPU-budget-wise**, yes — the only vCPU is **fully consumed** by the
+bot and the OS is starting to queue work (load 3.66). But this is
+**sustainable**: the bot has been at this exact state for nearly 2
+hours with no degradation other than the tropical-scan latency that
+Blocker #1 already explains (it scales with the matrix; running on
+4 cores would only make each scan 4× faster, not change its
+asymptote).
+
+### Implication for canary
+
+A 1-vCPU EC2 box is **OK for the dry-run soak** (we are gathering
+stats, not racing other bots). For an actual canary at
+`dry_run = false`, two upgrades are recommended:
+
+| Tier | Instance | vCPUs | RAM | Use case |
+|---|---|---|---|---|
+| Current | t3-class or m5-class single | 1 | 32 GB | Soak dry_run only |
+| **Canary** | `c6i.xlarge` | **4** | 8 GB | 1 SOL canary 24 h |
+| **Production** | `c7i.2xlarge` | 8 | 16 GB | Scale to 100 SOL |
+
+The 32 GB RAM on the current host is heavy over-provisioning (we use
+0.4 %). The bottleneck is single-vCPU. Phase G' canary should ride
+on a 4-vCPU host so that:
+- the tropical scan can be parallelised across `L=3..8`;
+- the gRPC reader, snapshot maintainer, BRAIN tick and tx_compiler can
+  each run on their own core;
+- load average stays well below `nproc` (target ≤ 1.0 / core).
 
 ---
 

@@ -104,6 +104,38 @@ Le FL4 fix de la session précédente a default `reserve_available_lamports = 0`
 
 **Total fix work** : 12-24h + 48h validation + canary itself. **Canary go-live réaliste : D+5** (vs "D+1" optimiste de la session précédente).
 
+### 🩺 Santé machine T+1h55 (vérification opérateur)
+
+| Indicateur | Valeur | Verdict |
+|---|---|---|
+| **vCPUs machine** | **1** (`nproc=1`) | ⚠️ single-core EC2 |
+| **Bot CPU%** | **103%** = 1 core saturé | 🔥 max possible 1 vCPU |
+| Load avg 1m/5m/15m | 3.66 / 2.98 / 3.04 | ⚠️ stretched mais responsive |
+| Bot RAM | 116 MB / 32 GB = **0.36%** | ✅ marge énorme |
+| Bot threads | 5 stable | ✅ |
+| Bot FDs | 12 stable | ✅ pas de leak |
+| Bot disk write | 7.6 MB en 1h55 = **4 MB/h** | ✅ négligeable |
+| Bot socket gRPC | ESTABLISHED `185.191.118.175:10001` | ✅ live feed alive |
+| Context switches | 350:1 vol/forced | ✅ très sain |
+| Swap | 0 / 0 | ✅ |
+
+**Verdict** : **bot "respire" bien** (0 panic / 0 leak / 0 deadlock / network alive), mais **CPU saturé** sur la seule core dispo. **Soutenable 24h** sans dommage matériel (AWS gère thermal).
+
+**Implication canary** : la machine actuelle est OK pour le soak `dry_run=true` (on collecte des stats, on ne course pas d'autres bots), mais pour la canary à `dry_run=false` il faudra **upgrade EC2 à 4 vCPUs minimum** (`c6i.xlarge`) puis 8 vCPUs pour la prod (`c7i.2xlarge`).
+
+### 📊 Découverte rétroactive : `[STATUS] tick` (omission première lecture)
+
+Le bot émet un bloc `[STATUS]` toutes les 100 ticks. Au tick 1100 (T+1h55) :
+
+```
+Tokens: 1000 | Pools: 6740 | Candidates: 320107 | Executed: 1062
+PnL: +17 461 SOL (simulé) | Balance: 17 561 SOL | Win rate: 100%
+```
+
+**Re-interprétation G1** : le snapshot **se remplit normalement** (6740 pools live), pas vide. Donc `partial PoolInfo (0/N legs)` n'est PAS un warm-up issue mais un **mismatch source-of-truth** : `graph.edge_info` (seedé au boot) référence des adresses ≠ celles du SnapshotService. Fix G1 = unifier les sources.
+
+**Tick rate** : 1100 ticks / 1h55min = **1 tick toutes les 6.3 sec** (vs target 200 ms = ~30× plus lent, conséquence directe single-vCPU + tropical scan O(N³)).
+
 ### 🛌 Soak en cours — actions opérateur
 
 **État** : tourne stable, BOT_PID 43368, MON_PID 43369, fin prévue ~2026-04-28 04:00 CET. Pas d'intervention nécessaire.
