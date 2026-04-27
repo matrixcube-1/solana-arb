@@ -90,11 +90,25 @@ impl PreTradeChecker {
             return CheckResult::reject("FAT_FINGER_NOTIONAL");
         }
         // Check 3: Exposure instrument
-        if current_position_sol.abs() + quantity_sol > self.max_position_sol {
+        // [JX/M5 PROD 2026-04-27 PHASE G — G2 fix] Skip in flashloan mode.
+        // The "instrument exposure" check assumes `quantity_sol` is a
+        // long-term position taken on a venue. In a flashloan arbitrage,
+        // the borrowed quantity is repaid atomically inside the same TX;
+        // it never lives on our books past slot N. Treating it as
+        // exposure rejected every cycle on Frankfurt 2026-04-27 dry-run
+        // (`borrowed=100 SOL` vs `max_position_sol=50 SOL` → reject).
+        // Symmetric with the PT7 fix that already skips INSUFFICIENT_MARGIN
+        // for the same reason (Check 5 below).
+        if !self.flashloan_mode
+            && current_position_sol.abs() + quantity_sol > self.max_position_sol
+        {
             return CheckResult::reject("EXPOSURE_INSTRUMENT");
         }
         // Check 4: Portfolio exposure
-        if portfolio_usd + notional_usd > self.max_portfolio_usd {
+        // [JX/M5 PROD 2026-04-27 PHASE G — G2 fix] Same rationale as
+        // Check 3: in flashloan mode the "notional" is a borrow, not a
+        // capital commitment, so it cannot inflate portfolio exposure.
+        if !self.flashloan_mode && portfolio_usd + notional_usd > self.max_portfolio_usd {
             return CheckResult::reject("EXPOSURE_PORTFOLIO");
         }
         // Check 5: Insufficient margin (W5 FIX: was missing)
@@ -216,6 +230,39 @@ mod tests {
         let r = c.check(1.0, 40_000.0, 0.0, 70_000.0, 100.0, 100.0, Some(&good_levels()), 0);
         assert!(!r.passed);
         assert_eq!(r.reject_code, "EXPOSURE_PORTFOLIO");
+    }
+
+    /// [JX/M5 PROD 2026-04-27 PHASE G — G2] flashloan_mode skips
+    /// EXPOSURE_INSTRUMENT (Check 3). The same input that rejects in
+    /// spot mode must pass in flashloan mode because the borrowed
+    /// quantity is repaid atomically.
+    #[test]
+    fn test_g2_flashloan_skips_exposure_instrument() {
+        let c = PreTradeChecker {
+            flashloan_mode: true,
+            ..Default::default()
+        };
+        // qty=30 + position=30 = 60 > max_position_sol=50 → would reject
+        // in spot mode. flashloan_mode=true must skip the check entirely.
+        let r = c.check(30.0, 100.0, 30.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0);
+        assert!(r.passed, "flashloan_mode should skip EXPOSURE_INSTRUMENT, got {:?}", r);
+    }
+
+    /// [JX/M5 PROD 2026-04-27 PHASE G — G2] flashloan_mode also skips
+    /// EXPOSURE_PORTFOLIO (Check 4) for the same reason.
+    #[test]
+    fn test_g2_flashloan_skips_exposure_portfolio() {
+        let c = PreTradeChecker {
+            flashloan_mode: true,
+            ..Default::default()
+        };
+        // notional=40k + portfolio=70k = 110k > max_portfolio_usd=100k → would
+        // reject in spot mode. flashloan_mode=true must skip the check.
+        // Use a deep book so the downstream THIN_WALL check is not the
+        // failure cause (the goal is to isolate Check 4 behaviour).
+        let deep_book = vec![(100.0, 1000.0), (101.0, 1000.0), (102.0, 1000.0)]; // 300k depth
+        let r = c.check(1.0, 40_000.0, 0.0, 70_000.0, 100.0, 100.0, Some(&deep_book), 0);
+        assert!(r.passed, "flashloan_mode should skip EXPOSURE_PORTFOLIO, got {:?}", r);
     }
 
     #[test]
