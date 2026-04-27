@@ -60,3 +60,6 @@ desktop.ini
 criterion/
 flamegraph.svg
 perf.data*
+
+# Phase H session backup
+backup_2026-04-27/
