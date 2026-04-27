@@ -57,16 +57,117 @@ pub struct ParsedPool {
     pub liquidity: Option<u128>,      // B1: CLMM pools only (active liquidity)
 }
 
+// ── [JX/M5 PROD 2026-04-27 PHASE G' — GR1] Drop diagnostic ──
+//
+// The Frankfurt soak (T+1h55) showed only 19.7 % of incoming gRPC pool
+// updates reach `Some(ParsedPool)`. The remaining 80 % return `None`
+// silently — we have no idea which program IDs they belong to. This
+// counter records, per `owner`, how many times we hit the `_ => None`
+// fall-through, plus a separate counter for "owner matched but parser
+// returned None" (data layout mismatch). Operators can dump the top-N
+// via `drain_drop_stats()` to decide which parsers to add or fix.
+//
+// The implementation uses `OnceLock<Mutex<BTreeMap<…>>>`. The mutex
+// is contended on every drop (≈ 80 % of updates) but the critical
+// section is a `+= 1` on a primitive integer, so the lock-free
+// alternative would be premature optimisation. If profiling shows
+// this hot, swap to `DashMap` or sharded counters.
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
+
+/// Drop categories tracked separately so the operator can tell
+/// "we don't know this program" from "we know it but parsing failed".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DropCategory {
+    /// `parse_account`'s `_ => None` fall-through (program ID not in
+    /// our dispatch).
+    UnknownOwner,
+    /// Owner matched, parser returned `None` (data layout / size
+    /// mismatch, sentinel data, etc.).
+    ParserFailed,
+}
+
+fn drop_table() -> &'static Mutex<BTreeMap<(DropCategory, String), u64>> {
+    static TABLE: OnceLock<Mutex<BTreeMap<(DropCategory, String), u64>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[inline]
+fn record_drop(cat: DropCategory, owner: &str) {
+    if let Ok(mut t) = drop_table().lock() {
+        *t.entry((cat, owner.to_string())).or_insert(0) += 1;
+    }
+}
+
+/// Return the current drop counters and **leave the table intact**.
+/// Callers that want to clear the counters should use
+/// [`drain_drop_stats`] instead. Returned tuples are sorted by count
+/// descending, ties broken by `(category, owner)`.
+pub fn snapshot_drop_stats() -> Vec<(DropCategory, String, u64)> {
+    let t = match drop_table().lock() {
+        Ok(g) => g,
+        Err(_) => return Vec::new(),
+    };
+    let mut v: Vec<_> = t
+        .iter()
+        .map(|((c, o), n)| (*c, o.clone(), *n))
+        .collect();
+    v.sort_by(|a, b| b.2.cmp(&a.2));
+    v
+}
+
+/// Atomically read **and clear** the drop counters. Use this to emit
+/// a periodic log of "the top-N un-parsed program IDs since last drain"
+/// without doing the diff yourself.
+pub fn drain_drop_stats() -> Vec<(DropCategory, String, u64)> {
+    let mut v: Vec<(DropCategory, String, u64)> = match drop_table().lock() {
+        Ok(mut t) => {
+            // Read + clear under the same critical section so we don't
+            // lose drops that arrive between the read and the clear.
+            let snapshot: Vec<_> = t
+                .iter()
+                .map(|((c, o), n)| (*c, o.clone(), *n))
+                .collect();
+            t.clear();
+            snapshot
+        }
+        Err(_) => return Vec::new(),
+    };
+    v.sort_by(|a, b| b.2.cmp(&a.2));
+    v
+}
+
+/// Total number of `parse_account` calls that returned `None` since
+/// last drain. Cheap convenience over [`snapshot_drop_stats`].
+pub fn total_drops() -> u64 {
+    drop_table()
+        .lock()
+        .map(|t| t.values().copied().sum())
+        .unwrap_or(0)
+}
+
 /// Route account data to the correct parser based on owner program ID.
+///
+/// [JX/M5 PROD 2026-04-27 PHASE G' — GR1 fix] Every `None` return is
+/// recorded into the per-owner drop table so operators can quantify
+/// what they are missing. See [`snapshot_drop_stats`].
 pub fn parse_account(owner: &str, pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
-    match owner {
+    let parsed = match owner {
         RAYDIUM_V4_PROGRAM => raydium_v4::parse(pubkey, data, slot),
         RAYDIUM_CLMM_PROGRAM | RAYDIUM_CPMM_PROGRAM => raydium_clmm::parse(pubkey, data, slot),
         ORCA_WHIRLPOOL_PROGRAM => orca_whirlpool::parse(pubkey, data, slot),
         METEORA_DLMM_PROGRAM | METEORA_POOLS_PROGRAM => meteora_dlmm::parse(pubkey, data, slot),
         PUMPSWAP_PROGRAM => pumpswap::parse(pubkey, data, slot),
-        _ => None,
+        _ => {
+            record_drop(DropCategory::UnknownOwner, owner);
+            return None;
+        }
+    };
+    if parsed.is_none() {
+        record_drop(DropCategory::ParserFailed, owner);
     }
+    parsed
 }
 
 /// All program IDs we subscribe to via Yellowstone.
@@ -94,6 +195,57 @@ mod tests {
     #[test]
     fn test_parse_unknown_owner_returns_none() {
         assert!(parse_account("unknown_program", "pool1", &[0u8; 100], 0).is_none());
+    }
+
+    /// [JX/M5 PROD 2026-04-27 PHASE G' — GR1] Calling `parse_account`
+    /// with an unknown owner records a drop in the `UnknownOwner`
+    /// category and `total_drops` reflects it.
+    #[test]
+    fn test_g_gr1_unknown_owner_is_counted() {
+        // Use a unique owner string per test to avoid cross-test pollution
+        // of the global drop table (tests run in parallel and share the
+        // OnceLock-backed counter).
+        let owner = "g_gr1_test_unknown_owner_aXyZ";
+        let before = snapshot_drop_stats()
+            .iter()
+            .filter(|(c, o, _)| *c == DropCategory::UnknownOwner && o == owner)
+            .map(|(_, _, n)| *n)
+            .next()
+            .unwrap_or(0);
+        for _ in 0..3 {
+            assert!(parse_account(owner, "p", &[0u8; 100], 0).is_none());
+        }
+        let after = snapshot_drop_stats()
+            .iter()
+            .filter(|(c, o, _)| *c == DropCategory::UnknownOwner && o == owner)
+            .map(|(_, _, n)| *n)
+            .next()
+            .unwrap_or(0);
+        assert_eq!(after - before, 3, "3 unknown-owner drops must be recorded");
+    }
+
+    /// [JX/M5 PROD 2026-04-27 PHASE G' — GR1] Calling a known parser
+    /// with too-short data returns `None` and records a drop in the
+    /// `ParserFailed` category, **not** `UnknownOwner`.
+    #[test]
+    fn test_g_gr1_parser_failure_is_counted_separately() {
+        // Use the real Raydium V4 program ID; pass too-short data so the
+        // parser is forced to return None.
+        let owner = RAYDIUM_V4_PROGRAM;
+        let before = snapshot_drop_stats()
+            .iter()
+            .filter(|(c, o, _)| *c == DropCategory::ParserFailed && o == owner)
+            .map(|(_, _, n)| *n)
+            .next()
+            .unwrap_or(0);
+        assert!(parse_account(owner, "p", &[0u8; 8], 0).is_none());
+        let after = snapshot_drop_stats()
+            .iter()
+            .filter(|(c, o, _)| *c == DropCategory::ParserFailed && o == owner)
+            .map(|(_, _, n)| *n)
+            .next()
+            .unwrap_or(0);
+        assert_eq!(after - before, 1, "ParserFailed drop must be recorded");
     }
 
     #[test]

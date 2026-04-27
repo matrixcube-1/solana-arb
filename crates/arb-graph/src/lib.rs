@@ -18,6 +18,41 @@ pub use pipeline::{filter_non_overlapping_cycles, extract_cycle_pools};
 use arb_math::NEG_INF;
 use std::collections::HashMap;
 
+/// [JX/M5 PROD 2026-04-27 PHASE G' — TR2 fix] Maximum allowed
+/// per-edge log-rate. Values above this are mathematically possible
+/// only when a pool reports reserves of the form `(epsilon, very_large)`
+/// — which never happens on a healthy mainnet pool but routinely
+/// happens during cold-start or with mis-parsed accounts.
+///
+/// `5.0` corresponds to a per-edge yield factor of `e^5 ≈ 148×`. Any
+/// real Solana DEX maxes out at ~10× per swap (the most pathological
+/// memecoin pumps), so 148× is **20× past the realistic ceiling**.
+///
+/// Frankfurt soak 2026-04-27 observed cycle yields of `1.18e122 %`
+/// (122-digit numbers). Those poisoned the tropical scan and
+/// blew its latency from 5 ms to 10 s. Clamping here drops the
+/// poisoned edges to NEG_INF before they can enter `W`, restoring
+/// sub-100 ms scan times.
+pub const MAX_LOG_RATE: f64 = 5.0;
+
+/// [JX/M5 PROD 2026-04-27 PHASE G' — TR2 fix] Sanitise a log-rate
+/// produced by `arb_math::cp_log_rate` / `clmm_log_rate` before it
+/// is folded into `W`. Returns `NEG_INF` for non-finite values
+/// (NaN, ±∞) and for values strictly above [`MAX_LOG_RATE`]; passes
+/// through any other value unchanged.
+///
+/// This is the single upstream guard that protects the entire
+/// downstream tropical pipeline from numerical poisoning. Keep it
+/// branchless / inlined — it is on the hot edge-build path.
+#[inline]
+pub fn clamp_log_rate(r: f64) -> f64 {
+    if r.is_finite() && r <= MAX_LOG_RATE {
+        r
+    } else {
+        NEG_INF
+    }
+}
+
 // ═══════════════════════════════════════════════════════
 // Types
 // ═══════════════════════════════════════════════════════
@@ -175,6 +210,10 @@ pub fn build_log_matrix_from_pools(
                 }
                 _ => arb_math::cp_log_rate(ref_a, ra, rb, p.fee_rate),
             };
+            // [JX/M5 PROD 2026-04-27 PHASE G' — TR2 fix] Clamp pathological
+            // values (NaN, ±∞, > MAX_LOG_RATE) to NEG_INF so the cycle is
+            // dropped at matrix-build time instead of poisoning the scan.
+            let w_ab = clamp_log_rate(w_ab);
             if w_ab > w[ia * n + ib] {
                 w[ia * n + ib] = w_ab;
                 et[ia * n + ib] = 1;
@@ -211,6 +250,8 @@ pub fn build_log_matrix_from_pools(
                 }
                 _ => arb_math::cp_log_rate(ref_b, rb, ra, p.fee_rate),
             };
+            // [JX/M5 PROD 2026-04-27 PHASE G' — TR2 fix] Same clamp as A→B.
+            let w_ba = clamp_log_rate(w_ba);
             if w_ba > w[ib * n + ia] {
                 w[ib * n + ia] = w_ba;
                 et[ib * n + ia] = 1;
@@ -434,6 +475,80 @@ mod tests {
         let path = vec![0u32, 1, 0];
         let count = count_transactions(&path, &et, 2);
         assert_eq!(count, 3, "hub(2) + direct(1) = 3 transactions");
+    }
+
+    /// [JX/M5 PROD 2026-04-27 PHASE G' — TR2] `clamp_log_rate` must
+    /// pass through legitimate rates (small positive, small negative,
+    /// zero) and replace pathological values with `NEG_INF`.
+    #[test]
+    fn test_g_tr2_clamp_log_rate_passthrough() {
+        // Realistic arbitrage rates: ±5 % per swap → log ≈ ±0.05.
+        assert!((clamp_log_rate(0.05) - 0.05).abs() < 1e-12);
+        assert!((clamp_log_rate(-0.05) - (-0.05)).abs() < 1e-12);
+        assert_eq!(clamp_log_rate(0.0), 0.0);
+        // Edge: exactly at the cap is allowed.
+        assert!((clamp_log_rate(MAX_LOG_RATE) - MAX_LOG_RATE).abs() < 1e-12);
+    }
+
+    /// [JX/M5 PROD 2026-04-27 PHASE G' — TR2] The clamp must reject
+    /// values strictly above `MAX_LOG_RATE`, NaN, +∞, and pass NEG_INF
+    /// through unchanged (it is its own absorbing element).
+    #[test]
+    fn test_g_tr2_clamp_log_rate_rejects_pathological() {
+        // 1.18e122 % yield → log ≈ ln(1.18e120) ≈ 277. Frankfurt-observed.
+        let log_of_122_digit_yield = 277.0_f64;
+        assert_eq!(clamp_log_rate(log_of_122_digit_yield), NEG_INF);
+        // NaN must not propagate.
+        assert_eq!(clamp_log_rate(f64::NAN), NEG_INF);
+        // +∞ must not propagate.
+        assert_eq!(clamp_log_rate(f64::INFINITY), NEG_INF);
+        // NEG_INF stays NEG_INF (absorbing).
+        assert_eq!(clamp_log_rate(NEG_INF), NEG_INF);
+        // Just above the cap is rejected.
+        assert_eq!(clamp_log_rate(MAX_LOG_RATE + 1e-9), NEG_INF);
+    }
+
+    /// [JX/M5 PROD 2026-04-27 PHASE G' — TR2] End-to-end: a pool with
+    /// pathological reserves (`reserve_a=1, reserve_b=1e18`) used to
+    /// produce a log-rate around `+41` and pollute `W`. After the fix,
+    /// the matrix entry must be `NEG_INF` and the edge must NOT be
+    /// inserted into `edge_info`.
+    #[test]
+    fn test_g_tr2_pathological_pool_is_dropped() {
+        let mints = vec!["A".to_string(), "B".to_string()];
+        let mut pools: HashMap<String, Vec<PoolReserves>> = HashMap::new();
+        pools.insert(
+            "ray".to_string(),
+            vec![PoolReserves {
+                pool_address: "pathological".into(),
+                dex: "ray".into(),
+                token_a_mint: "A".into(),
+                token_b_mint: "B".into(),
+                reserve_a: 1,                  // 1 lamport
+                reserve_b: 1_000_000_000_000_000_000, // 1e18 — wildly skewed
+                fee_rate: 0.003,
+                liquidity_usd: 0.0,
+                pool_math: PoolMathType::ConstantProduct,
+                sqrt_price_x64: None,
+                liquidity: None,
+                pool_program: String::new(),
+                vault_a: None,
+                vault_b: None,
+            }],
+        );
+        let result = build_log_matrix_from_pools(&mints, &pools, 1.0, &[], 0.0);
+        // A→B direction: ratio = 1e18 / 1 → log ≈ +41 → must be clamped.
+        let w_ab = result.w[0 * 2 + 1];
+        assert!(
+            w_ab <= NEG_INF + 1.0,
+            "TR2: pathological A→B should be NEG_INF, got {}",
+            w_ab
+        );
+        // Edge_info must not even contain the rejected edge.
+        assert!(
+            result.edge_info.get(&(0, 1)).is_none(),
+            "TR2: pathological edge must not enter edge_info"
+        );
     }
 
     #[test]

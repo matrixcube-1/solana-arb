@@ -81,6 +81,59 @@ async fn main() -> Result<()> {
         flash_router.len()
     );
 
+    // [JX/M5 PROD 2026-04-27 PHASE G' — FL5 fix] Seed conservative
+    // reserve estimates so the router can actually pick a provider
+    // before a live `ProviderReserveOracle` is wired up.
+    //
+    // Background: the FL4 fix (earlier this same day) set the default
+    // `reserve_available_lamports = 0` to avoid the unsafe `u64::MAX`
+    // default. The intent was that a poller would push live reserve
+    // numbers in. Frankfurt soak T+1h55 confirmed the poller was never
+    // implemented — every cycle hit `Router returned no provider`
+    // and fell through to the Kamino default branch. Solend was
+    // effectively dead code.
+    //
+    // The numbers below are **conservative public estimates** for
+    // mainnet at 2026-04-27. They cover any borrow up to ~10 000 SOL,
+    // i.e. 100× the canary `budget_sol = 100`. They are intentionally
+    // pessimistic vs the real on-chain reserves so we never pick a
+    // provider whose actual liquidity has dried up. A future
+    // `ProviderReserveOracle` task will overwrite these every 30 s.
+    //
+    // Source: Kamino public reserves dashboard (~150 k SOL on the SOL
+    // reserve, mid-April 2026); Solend public reserves dashboard
+    // (~30 k SOL on the SOL reserve). We seed 10 k each — enough for
+    // the canary + a safety margin, and small enough that an
+    // unexpected real-world drop won't make us over-borrow.
+    {
+        const FL5_KAMINO_RESERVE_LAMPORTS: u64 = 10_000 * 1_000_000_000; // 10 000 SOL
+        const FL5_SOLEND_RESERVE_LAMPORTS: u64 = 10_000 * 1_000_000_000; // 10 000 SOL
+        flash_router.update_stats(
+            "kamino",
+            arb_executor::ProviderStats {
+                reserve_available_lamports: FL5_KAMINO_RESERVE_LAMPORTS,
+                recent_success_rate: 1.0,
+                recent_latency_us: 0,
+                disabled: false,
+            },
+        );
+        flash_router.update_stats(
+            "solend",
+            arb_executor::ProviderStats {
+                reserve_available_lamports: FL5_SOLEND_RESERVE_LAMPORTS,
+                recent_success_rate: 1.0,
+                recent_latency_us: 0,
+                disabled: false,
+            },
+        );
+        info!(
+            "[FL5] Seeded conservative reserves: kamino={} SOL, solend={} SOL \
+             (until ProviderReserveOracle is wired)",
+            FL5_KAMINO_RESERVE_LAMPORTS / 1_000_000_000,
+            FL5_SOLEND_RESERVE_LAMPORTS / 1_000_000_000,
+        );
+    }
+
     // ── 2c-static. Kamino static accounts (JX/M2c scaffold, 2026-04-24) ──
     //
     // Under `--features solana` we pre-resolve every Kamino account once at

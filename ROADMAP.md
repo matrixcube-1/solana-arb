@@ -136,25 +136,39 @@ PnL: +17 461 SOL (simulé) | Balance: 17 561 SOL | Win rate: 100%
 
 **Tick rate** : 1100 ticks / 1h55min = **1 tick toutes les 6.3 sec** (vs target 200 ms = ~30× plus lent, conséquence directe single-vCPU + tropical scan O(N³)).
 
-### 🛌 Soak en cours — actions opérateur
+### ✅ Phase G' — TR2, FL5, GR1 LIVRÉS (2026-04-27 ~05:00 CET)
 
-**État** : tourne stable, BOT_PID 43368, MON_PID 43369, fin prévue ~2026-04-28 04:00 CET. Pas d'intervention nécessaire.
+| Fix | Code | Tests | Live evidence |
+|---|---|---|---|
+| **TR2** clamp `log_rate > 5.0 → NEG_INF` | `crates/arb-graph/src/lib.rs` (`MAX_LOG_RATE`, `clamp_log_rate`, applied to `w_ab` + `w_ba`) | +3 régression (`test_g_tr2_*`) — 41/41 PASS | **CPU 103% → 76%** sur soak G' (-25 % saturation) |
+| **FL5** seed Kamino+Solend reserves | `src/main.rs:108-135` (10 000 SOL each, hardcoded conservative) | n/a (config-only fix) | `[FL5] Seeded conservative reserves` log + `Router returned no provider` count = **0 sur G' soak** (vs 1017 ancien soak) |
+| **GR1** drop counters per-owner | `crates/arb-dex-parsers/src/lib.rs` (`DropCategory`, `record_drop`, `snapshot_drop_stats`, `drain_drop_stats`) | +2 régression (`test_g_gr1_*`) — 28/28 PASS | API exposée, à câbler dans main.rs status loop pour drain périodique (next session) |
+| **G1** PoolInfo source unification | DEFER | DEFER | Reste 100 % `partial PoolInfo` sur G' soak — à attaquer next session |
+| **TR3** tropical scaling | DEFER (probablement gratuit après TR2) | DEFER | À mesurer sur soak 6h G' |
+
+**Soak 6h G' lancé 2026-04-27 04:54 CET** :
+
+- BOT_PID 50960 (release binary post-G'), MON_PID 51702
+- Fin prévue ~2026-04-27 10:54 CET
+- Logs : `/tmp/soak_6h_gprime.log`, CSV : `/tmp/soak_6h_gprime_metrics.csv`
+- Backup binary pré-G' : `/opt/solana-arb/target/release/solana-arb.pre-gprime-backup-2026-04-27`
+- Validation T+4min : 0 panic, 0 fatal, tick 200 atteint, 156 [DRY], **CPU 76%** (vs 103% ancien)
 
 **Quick check à distance** :
 
 ```bash
 ssh -i Frankfurt_Ubuntu_RT/keys/frankfurt-rt-key.pem ubuntu@18.199.22.32 \
-  "ps -p \$(cat /tmp/soak_24h.pid) -o stat,etime,rss; cat /tmp/soak_24h_metrics.csv | tail -3"
+  "ps -p \$(cat /tmp/soak_6h_gprime.pid) -o stat,etime,rss,pcpu; tail -3 /tmp/soak_6h_gprime_metrics.csv"
 ```
 
 **Stop d'urgence** :
 
 ```bash
 ssh -i Frankfurt_Ubuntu_RT/keys/frankfurt-rt-key.pem ubuntu@18.199.22.32 \
-  "kill -9 \$(cat /tmp/soak_24h.pid) \$(cat /tmp/soak_24h_monitor.pid)"
+  "kill -9 \$(cat /tmp/soak_6h_gprime.pid) \$(cat /tmp/soak_6h_gprime_monitor.pid)"
 ```
 
-**Décision finale T+24h** : analyser le CSV final + log, valider absence memory leak, puis attaquer Phase G' (pas canary).
+**Décision finale T+6h** : analyser le CSV final + log, valider absence memory leak / drift, vérifier impact TR2 sur tropical scan latency (TR3), confirmer absence régression vs ancien soak. Si OK → attaquer G1 next session.
 
 ---
 
