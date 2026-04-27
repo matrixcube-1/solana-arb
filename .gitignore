@@ -33,6 +33,7 @@ wallet.json
 # ── Large backups & binary artifacts ──────────────────────────
 # These are handled by the backup workflow, not git.
 Frankfurt_Ubuntu_RT/backup/
+.backup/
 **/*.tar.gz
 **/*.tar.zst
 **/*.zip

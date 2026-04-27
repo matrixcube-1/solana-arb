@@ -1,10 +1,13 @@
-# docs/ — Index (2026-04-24)
+# docs/ — Index (2026-04-27)
 
 ## Active (read me first)
 
 | Doc | Purpose | When to read |
 |---|---|---|
-| [DRYRUN_ROADMAP.md](DRYRUN_ROADMAP.md) | **Feuille de route COMPLÈTE JX/M1 → premier dry-run end-to-end**. Pipeline cible, 5 sous-milestones (M2a/M2b/M2c/M3/M4), matrice de risques, timeline 5 sessions, gates par commit, invariants. | **Lecture obligatoire avant toute nouvelle session de code** : c'est la source unique du plan live path. |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | **Cartographie système complète** : workspace 11 crates, dataflow boot+hot loop, structures clés, configs, observabilité, sécurité. Source de vérité topologie. | Avant toute modification cross-crate ou audit. |
+| [TRADING_FLOW.md](TRADING_FLOW.md) | **UML / Mermaid** : 7 diagrammes (sequence E2E, state Slipstream+breaker, gRPC watchdog, FlashloanRouter scoring, ALT lifecycle, kill-switch, build/sign pipeline, risk + rate-limit, observability). | Pour comprendre la sémantique runtime d'un cycle. |
+| [REPO_TREE.md](REPO_TREE.md) | **Arborescence annotée** : top-level layout, crate-by-crate breakdown avec rôle de chaque fichier, configs, layout Frankfurt RT remote. | Onboarding nouveau contributeur ou audit fichier-par-fichier. |
+| [DRYRUN_ROADMAP.md](DRYRUN_ROADMAP.md) | Feuille de route JX/M1 → dry-run E2E. Pipeline cible, 5 sous-milestones, matrice de risques, gates. | Reprise dry-run / debug pipeline. |
 | [WIRING_PLAN_J0_J1_J2.md](WIRING_PLAN_J0_J1_J2.md) | Plan initial (session 24/04 matin). **~70% obsolète** depuis les livraisons session : garde la cartographie mais les diffs sont dépassés par les commits J2-M/J0-M/J1-M/J0-M/J1-E/M1+M2/J2-E/JX/M1. Référence historique. | Contexte de départ. |
 | [THEGRAPH_ECOSYSTEM_AUDIT.md](THEGRAPH_ECOSYSTEM_AUDIT.md) | **Audit ultra profond The Graph ecosystem complet (v2)** : 7 produits distincts (Subgraphs, Substreams, Token API, Graph Node, Firehose, Hypergraph, AI Suite MCP), latences réelles vs Yellowstone, **Token API REST = fruit bas 2 h POC**, phase P7 restructurée | Avant toute évaluation The Graph / décision infra analytics |
 | [SUBSTREAMS_AUDIT.md](SUBSTREAMS_AUDIT.md) | Pointeur redirection vers `THEGRAPH_ECOSYSTEM_AUDIT.md` | Référencé par anciens docs |
