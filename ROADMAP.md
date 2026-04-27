@@ -1,6 +1,8 @@
 # 🗺️ ROADMAP INTÉGRALE — Solana DEX Arbitrage (Frankfurt RT + AllenHark)
 
-> **Dernière mise à jour** : 2026-04-27 03:15 UTC+02:00 — **JX/M5 PROD LIVE-VALIDATED** sur Frankfurt RT. Bot lancé sous `config_frankfurt.toml dry_run=true`, stream gRPC AllenHark `185.191.118.175:10001` produit ≈ **1100 pool updates/s** (66633 en 60 s), MILP HiGHS solve en **0.2 ms**, hot loop sort des cycles `L=3..8` avec PnL cible **+8 SOL sur q=49.4 SOL = 16.6% NET ROI** (target opérateur 15% MET). Première observation `[DRY] tx_size with_alt=597B fits_with_alt=true` confirme pipeline ALT JX/M3. Process alive 1m+ (RSS 85 MB, 0 panic). Build Frankfurt OK (1m18s, binary 10.9 MB), commits `38e497f` (README) et `a7a4268` (live-validation log) push `origin/main`. **Bot upgraded ~75% → ~85% prod-ready**.
+> **Dernière mise à jour** : 2026-04-27 05:45 UTC+02:00 — **SOAK 24h T+1h40min CHECKPOINT — 5 BLOCKERS RÉVÉLÉS**. Le soak `dry_run=true` sur Frankfurt RT (BOT_PID 43368, MONITOR_PID 43369, started 03:59:42 CET) tourne **stable depuis 1h40min** : 0 panic, 0 error, RSS oscille 105-189 MB sans leak, 1017 cycles `[DRY]` produits, **G2 fix validé en LIVE (0 GATE NOGO)**. Mais l'observation longue durée a révélé **5 blockers invisibles en 60s** : (TR3) tropical scan latency dégradée 5ms→**10s** (×2000), (TR2) overflow numérique log-rate produit cycles à 1.18e122% yields impossibles, (G1) PoolInfo resolution **0%** sur 1017 cycles (snapshot mismatch structurel), (GR1) gRPC parse rate **19.7%** (80% drop), (FL5) FlashloanRouter rejette tjrs, fallback Kamino. **Bot révisé de ~85% → ~65% prod-ready**. Phase G annulée → **Phase G' (5 fixes, D+5)**. Soak continue jusqu'à T+24h pour stats long-horizon. Détail complet : `@c:/Workspace/solana-arb/docs/SOAK_24H_T1H40_FINDINGS.md`.
+>
+> **Session précédente** : 2026-04-27 03:15 UTC+02:00 — **JX/M5 PROD LIVE-VALIDATED** sur Frankfurt RT. Bot lancé sous `config_frankfurt.toml dry_run=true`, stream gRPC AllenHark `185.191.118.175:10001` produit ≈ **1100 pool updates/s** (66633 en 60 s), MILP HiGHS solve en **0.2 ms**, hot loop sort des cycles `L=3..8` avec PnL cible **+8 SOL sur q=49.4 SOL = 16.6% NET ROI** (target opérateur 15% MET). Première observation `[DRY] tx_size with_alt=597B fits_with_alt=true` confirme pipeline ALT JX/M3. Process alive 1m+ (RSS 85 MB, 0 panic). Build Frankfurt OK (1m18s, binary 10.9 MB), commits `38e497f` (README) et `a7a4268` (live-validation log) push `origin/main`.
 >
 > **Session précédente** : 2026-04-27 01:30 UTC+02:00 — **JX/M5 PROD WAR ROOM** : audit complet 7724 LOC, **25 fixes appliqués** en 4 phases parallèles (P0+P1), commits `4dc88e1` `5863f90` `9f9eebc` `90510de`. Tous tests verts: **247/247 PASS** (Windows arb-* crates). Configs prod livrées : `config_frankfurt.toml` 1000 tokens / 100 SOL pool / budget 100 SOL, `config_devnet.toml` (NEW), `config_mainnet_canary.toml` (NEW, 1 SOL canary). **Bot upgraded de 42% → ~75% prod-ready**.
 >
@@ -10,6 +12,117 @@
 > **Source de vérité unique** : ce fichier. Autres `.md` datés → `docs/archive/2026-04-20/` (voir `docs/archive/README.md`).
 > **Index docs vivantes** : voir `@c:/Workspace/solana-arb/docs/INDEX.md`.
 > **Remote GitHub** : `https://github.com/matrixcube-1/solana-arb.git` (branche `main`).
+
+---
+
+## 🔬 SOAK 24h T+1h40min — Deep Analysis & Phase G' Plan (2026-04-27 05:45)
+
+> **Document complet** : `@c:/Workspace/solana-arb/docs/SOAK_24H_T1H40_FINDINGS.md` (12 sections, ~6.5 KB).
+
+### Verdict en une phrase
+
+> Le soak **stable mais inefficace** : 0 panic / 0 error / 0 leak sur 1h40min, mais **0 cycles atteignent `[EXEC]`** à cause d'un mismatch snapshot/graph qui n'avait pas pu se manifester en 60s, et le hot loop est **30× plus lent que prévu** (5.9s/cycle au lieu de 200ms) à cause d'un overflow numérique qui pollue le scan tropical.
+
+### 📊 Métriques clés (T+1h40min)
+
+| Indicateur | Valeur | Verdict |
+|---|---|---|
+| Uptime | 1h40min continu | ✅ |
+| Panicked / Error / Warn | 0 / 0 / 0 | ✅ STABLE |
+| `[GATE] NOGO` post-G2 | **0 / 1017 cycles** | ✅ G2 fix en LIVE |
+| Cycles `[DRY]` | 1017 | ✅ pipeline reach DRY |
+| RSS oscillation | 104-189 MB (sans trend) | ✅ 0 leak |
+| MILP solve time | 0.2 ms steady | ✅ G3 budget × 250 |
+| **Hot loop cadence** | **5.9 s/cycle** (target: 200ms) | 🚨 **30× lent** |
+| **Tropical scan L=8** | 5ms (T+0) → **10 sec** (T+1h) | 🚨 **×2000 dégradation** |
+| **PoolInfo resolution** | **0/1017 cycles** complet | 🚨 **0% real compile** |
+| gRPC parse rate | 2.36M parsed / 11.94M reçu = **19.7%** | 🚨 **80% drop** |
+| FlashloanRouter pick | **0 cycles** ; tous fallback Kamino default | ⚠️ Solend dead code |
+
+### 🚨 5 Blockers identifiés (P0 promus / nouveaux)
+
+#### **TR2** Overflow numérique log-rate (P0 NEW)
+
+```
+[BRAIN] L=8: 353 candidates (best=+1187735006...e122 %) [10005.7ms]
+```
+
+Un pool produit un log-rate quasi-infini (1.18e122 % yield sur cycle), pollue le scan tropical, déjoue tout pruning. **Fix proposé** : clamp `ln_rate` upstream dans `arb-tropical::tropical_multiply` ou dans `arb-graph::pipeline` (rejet si rate > 5.0 = ~148× per swap). **Effort 1-2h, 1 ligne + 1 test régression.**
+
+#### **TR3** Tropical scan latency O(N²+) (P0 PROMU)
+
+| T+0 | T+1h | Δ |
+|---|---|---|
+| L=8: 38 cands [4.7ms] | L=8: 353 cands [10336ms] | candidates ×9, latency **×2000** |
+
+Probable conséquence directe de TR2 (les candidats infinis ne sont pas prunés). Sinon : pre-allocation buffer manquante. **Fix proposé** : (a) flamegraph `cargo run --example p37b_bench`, (b) cap `N` au top-K mints actifs, (c) reuse buffers. **Effort 4-8h** (probablement gratuit après TR2).
+
+#### **G1** PoolInfo resolution 0% (P0 CONFIRMÉ)
+
+```
+=== PARTIAL POOLINFO PATTERNS (1017 cycles)
+  173× partial PoolInfo (0/8 legs)
+  173× partial PoolInfo (0/4 legs)
+  ...
+  160× partial PoolInfo (0/3 legs)
+    3× (1/5)  2× (1/7)  1× (6/7)  1× (2/3)   ← outliers
+```
+
+Le `graph.edge_info` (seedé au boot) référence des pool addresses qui ne **matchent jamais** ce que gRPC stream. Mismatch structurel, pas un warm-up issue (1.7M updates parsées en vain). **Fix proposé** : (a) `getMultipleAccounts` fallback synchrone avec timeout 100ms, OU (b) audit `graph.edge_info` source-of-truth pour aligner avec gRPC stream. **Effort 4-8h, blocker absolu pour canary.**
+
+#### **GR1** gRPC parse rate 19.7% (P1 NEW)
+
+80% des updates sont droppées silencieusement. Probables causes : program IDs non-supportés (Phoenix, Lifinity, Cropper, Saros, ...), ou layout drift (nouveau Raydium avec data size différent). **Fix proposé** : counter par `program_id` des drops + dump top-N → étendre dispatch dans `arb-dex-parsers::lib.rs::parse_account`. **Effort 2-4h.**
+
+#### **FL5** FlashloanRouter never picks (P1 NEW)
+
+Le FL4 fix de la session précédente a default `reserve_available_lamports = 0`, attendant que des stats live remplissent. **Le poller n'a jamais été implémenté.** Tous les cycles tombent en fallback Kamino default. **Fix proposé** : (a) court terme — hardcoder reserves Kamino + Solend depuis docs, (b) long terme — `ProviderReserveOracle` poller toutes les 30s. **Effort 1-2h (court) à 6h (propre).**
+
+### 📈 Calibration PnL (réalité vs target)
+
+| Source | Valeur observée | Note |
+|---|---|---|
+| Best `[DRY]` PnL | +18.1 SOL sur L=3 q=100 SOL = 18.1% gross | tail haut |
+| PnL typique | +1 à +6 SOL | médiane probable ~3 SOL = 3% gross |
+| Erosion estimée prod | tip 50% + flash fee 0.09% + CU 0.005% + concurrence 0-5% | |
+| **NET ROI réaliste** | **3-8% NET sur cycles réussis** | target 15% NET = high tail only |
+
+**Décision** : recalibrer `max_revert_rate_pct` du canary en conséquence (10% revert acceptable si NET 5% médian).
+
+### 🎯 Phase G' — Plan révisé canary D+5
+
+| Étape | Effort | Bloque | Cible |
+|---|---|---|---|
+| **G' TR2** clamp log-rate upstream | 1-2 h | overflow → scan poison | Day 1 |
+| **G' TR3** profile + fix tropical scaling | 4-8 h (gratuit après TR2 ?) | hot loop 30× lent | Day 1-2 |
+| **G' G1** PoolInfo `getMultipleAccounts` fallback | 4-8 h | real compile = 0% | Day 2 |
+| **G' GR1** gRPC drop diagnostic + parser ext | 2-4 h | 80% drop | Day 2-3 |
+| **G' FL5** ProviderReserveOracle poller | 1-2 h (court) | Solend dead | Day 3 |
+| **G' V1** soak 24h re-run avec G' fixes | 24 h | confidence | Day 4 |
+| **G' G4** canary 1 SOL, 24 h | 24 h | go-live | Day 5 |
+| **G' G5** scale 100 SOL | continu | productionisation | Day 6+ |
+
+**Total fix work** : 12-24h + 48h validation + canary itself. **Canary go-live réaliste : D+5** (vs "D+1" optimiste de la session précédente).
+
+### 🛌 Soak en cours — actions opérateur
+
+**État** : tourne stable, BOT_PID 43368, MON_PID 43369, fin prévue ~2026-04-28 04:00 CET. Pas d'intervention nécessaire.
+
+**Quick check à distance** :
+
+```bash
+ssh -i Frankfurt_Ubuntu_RT/keys/frankfurt-rt-key.pem ubuntu@18.199.22.32 \
+  "ps -p \$(cat /tmp/soak_24h.pid) -o stat,etime,rss; cat /tmp/soak_24h_metrics.csv | tail -3"
+```
+
+**Stop d'urgence** :
+
+```bash
+ssh -i Frankfurt_Ubuntu_RT/keys/frankfurt-rt-key.pem ubuntu@18.199.22.32 \
+  "kill -9 \$(cat /tmp/soak_24h.pid) \$(cat /tmp/soak_24h_monitor.pid)"
+```
+
+**Décision finale T+24h** : analyser le CSV final + log, valider absence memory leak, puis attaquer Phase G' (pas canary).
 
 ---
 

@@ -1,9 +1,10 @@
-# docs/ — Index (2026-04-27)
+# docs/ — Index (2026-04-27 — soak T+1h40 update)
 
 ## Active (read me first)
 
 | Doc | Purpose | When to read |
 |---|---|---|
+| [SOAK_24H_T1H40_FINDINGS.md](SOAK_24H_T1H40_FINDINGS.md) | **🚨 Deep analysis du soak 24h T+1h40min** : 5 blockers identifiés (TR2 overflow log-rate 1.18e122%, TR3 tropical scan 5ms→10s, G1 PoolInfo 0%, GR1 gRPC drop 80%, FL5 router never picks), Phase G' plan canary D+5. | **Lecture obligatoire avant toute action canary ou code change.** |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | **Cartographie système complète** : workspace 11 crates, dataflow boot+hot loop, structures clés, configs, observabilité, sécurité. Source de vérité topologie. | Avant toute modification cross-crate ou audit. |
 | [TRADING_FLOW.md](TRADING_FLOW.md) | **UML / Mermaid** : 7 diagrammes (sequence E2E, state Slipstream+breaker, gRPC watchdog, FlashloanRouter scoring, ALT lifecycle, kill-switch, build/sign pipeline, risk + rate-limit, observability). | Pour comprendre la sémantique runtime d'un cycle. |
 | [REPO_TREE.md](REPO_TREE.md) | **Arborescence annotée** : top-level layout, crate-by-crate breakdown avec rôle de chaque fichier, configs, layout Frankfurt RT remote. | Onboarding nouveau contributeur ou audit fichier-par-fichier. |
