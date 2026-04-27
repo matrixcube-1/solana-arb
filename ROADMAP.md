@@ -136,6 +136,10 @@ PnL: +17 461 SOL (simulé) | Balance: 17 561 SOL | Win rate: 100%
 
 **Tick rate** : 1100 ticks / 1h55min = **1 tick toutes les 6.3 sec** (vs target 200 ms = ~30× plus lent, conséquence directe single-vCPU + tropical scan O(N³)).
 
+### 🛡️ Phase G' — CLOSED (2026-04-27 13:14 CET, soak 6h validé)
+
+**Certificat de navigabilité** : `docs/SOAK_6H_GPRIME_REPORT.md`. Leak-free certifié (+2.7 MB/h sur 6h, oscillation GC 100-198 MB sans dérive), 0 panic / 0 fatal / 0 ERROR sur 7h11 d'uptime cumulé. Bot reste vivant après le monitor — voir Phase H ci-dessous pour la suite.
+
 ### ✅ Phase G' — TR2, FL5, GR1 LIVRÉS (2026-04-27 ~05:00 CET)
 
 | Fix | Code | Tests | Live evidence |
@@ -169,6 +173,32 @@ ssh -i Frankfurt_Ubuntu_RT/keys/frankfurt-rt-key.pem ubuntu@18.199.22.32 \
 ```
 
 **Décision finale T+6h** : analyser le CSV final + log, valider absence memory leak / drift, vérifier impact TR2 sur tropical scan latency (TR3), confirmer absence régression vs ancien soak. Si OK → attaquer G1 next session.
+
+---
+
+## 🚀 Phase H — Open (2026-04-27 13:14 CET)
+
+**Mission** : débloquer le real-TX path. Aucun real TX compilé sur 7h11 de soak G' à cause de 4 P0 que FL5 avait masqués jusqu'ici.
+
+| # | Tâche | P | Effort | Dépendance |
+|---|---|---|---|---|
+| **H-2 G1** | Unifier `graph.edge_info` ↔ `SnapshotService.pools` (RPC fallback dans `resolve_pool` ou Arc partagé) | P0 | 4-8 h | aucune |
+| **H-3 TIP** | Cap dynamique `tip ≤ pnl × 0.2` (actuellement 50% du pnl part en tip) | P0 | 2-4 h | aucune |
+| **H-4 ALT** | Câbler le compile path à travers `AltManager` (warn `pending J1-E` à supprimer) | P0 | 2-4 h | H-2 (pour avoir des cycles réels) |
+| **H-1 TR3** | Paralléliser scan tropicale (rayon) — bloqué tant qu'on est sur 1 vCPU | P0 | 8-16 h + HW | upgrade EC2 |
+| **H-6 GR1** | Câbler `drain_drop_stats()` dans le `[STATUS]` loop | P1 | 1 h | aucune |
+| **H-5 SHRED** | Debug ShredStream UDP idle (config / firewall port 8001) | P2 | 1-2 h | aucune |
+| **H-7 TR2-cosmétique** | Propager clamp en amont de la scan tropicale (log noise only) | P2 | 1 h | aucune |
+| **HW upgrade** | EC2 c6i.xlarge (4 vCPU) avant tout canary | P0 | ops | budget |
+
+### Plan d'attaque session courante (J27)
+
+1. **Phase 1 — Sécuriser** ✅ : SCP CSV+log+monitor.log → `docs/soak_artifacts/`, rapport `SOAK_6H_GPRIME_REPORT.md` rédigé, ROADMAP/INDEX updated.
+2. **Phase 2 — H-2 G1** (en cours) : kill bot proprement, implémenter RPC fallback dans `SnapshotService`, build release, deploy Frankfurt.
+3. **Phase 3 — Super-soak 3h** : relancer le bot, objectif `real TX compiled > 0`. 3 h pour valider que le RPC fallback ne sature pas le débit réseau (rate limit).
+4. **Phase 4 — Clôture** : si super-soak OK → commit + push, puis lancer extended soak 24h.
+
+H-3 (TIP) et H-4 (ALT) sont planifiés pour la session suivante (J28) ou en *fast-follow* si la super-soak révèle un blocking issue immédiat.
 
 ---
 

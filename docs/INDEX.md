@@ -1,10 +1,11 @@
-# docs/ — Index (2026-04-27 — soak T+1h40 update)
+# docs/ — Index (2026-04-27 — Phase G' closed, Phase H open)
 
 ## Active (read me first)
 
 | Doc | Purpose | When to read |
 |---|---|---|
-| [SOAK_24H_T1H40_FINDINGS.md](SOAK_24H_T1H40_FINDINGS.md) | **🚨 Deep analysis du soak 24h T+1h40min** : 5 blockers identifiés (TR2 overflow log-rate 1.18e122%, TR3 tropical scan 5ms→10s, G1 PoolInfo 0%, GR1 gRPC drop 80%, FL5 router never picks), Phase G' plan canary D+5. | **Lecture obligatoire avant toute action canary ou code change.** |
+| [SOAK_6H_GPRIME_REPORT.md](SOAK_6H_GPRIME_REPORT.md) | **🛡️ Certificat de navigabilité Phase G'** : soak 6h validé sur Frankfurt RT post-fixes TR2/FL5/GR1 — leak-free (+2.7 MB/h), 0 panic, 0 ERROR, FL5 prouvé (0 fallback vs 1017 pré-G'). 4 nouveaux blockers P0 identifiés (G1, TR3, TIP, ALT) → Phase H. | **Premier document à lire après un pull**, avant tout fix Phase H. |
+| [SOAK_24H_T1H40_FINDINGS.md](SOAK_24H_T1H40_FINDINGS.md) | **Deep analysis du soak 24h T+1h40min (pré-G')** : 5 blockers initiaux identifiés (TR2 overflow log-rate 1.18e122%, TR3 tropical scan 5ms→10s, G1 PoolInfo 0%, GR1 gRPC drop 80%, FL5 router never picks). Statut G' fixes : TR2 ✅, FL5 ✅, GR1 ✅ (drain à câbler), G1 + TR3 défer Phase H. | Contexte historique des findings pré-G'. |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | **Cartographie système complète** : workspace 11 crates, dataflow boot+hot loop, structures clés, configs, observabilité, sécurité. Source de vérité topologie. | Avant toute modification cross-crate ou audit. |
 | [TRADING_FLOW.md](TRADING_FLOW.md) | **UML / Mermaid** : 7 diagrammes (sequence E2E, state Slipstream+breaker, gRPC watchdog, FlashloanRouter scoring, ALT lifecycle, kill-switch, build/sign pipeline, risk + rate-limit, observability). | Pour comprendre la sémantique runtime d'un cycle. |
 | [REPO_TREE.md](REPO_TREE.md) | **Arborescence annotée** : top-level layout, crate-by-crate breakdown avec rôle de chaque fichier, configs, layout Frankfurt RT remote. | Onboarding nouveau contributeur ou audit fichier-par-fichier. |
