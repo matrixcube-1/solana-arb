@@ -20,7 +20,9 @@ jito_tip_accounts = [
 okx_router_url = "http://127.0.0.1:8080"
 
 [wallet]
-keypair_path = "~/.config/solana/arb-wallet.json"
+# [JX/M5 PROD 2026-04-27] Reusing the Frankfurt-resident keypair.
+# pubkey: 43tn6WiSD5qzHZNLqEk5imsiJbJt7KgbbFecNLnkzimq
+keypair_path = "/opt/solana-arb/keypair.json"
 
 [hub]
 sol_mint = "So11111111111111111111111111111111111111112"
@@ -128,10 +130,10 @@ prefer_ip_direct = true             # bypass DNS — 84.32.223.83 confirmed co-l
 api_key = "ak_11312875314092979513" # AllenHark Relay Service API key
 
 # ───── AllenHark gRPC (AH7) — Geyser stream (DISTINCT service) ─────
-# Separate service on 84.32.223.12:10001 (NOT the relay). Plain h2c.
-# NB: RTT to 84.32.223.12 is 17 ms (vs 1.17 ms to .83) → probably not
-# Frankfurt-local. To confirm with AllenHark.
-grpc_endpoint = "http://84.32.223.12:10001"
+# [JX/M5 PROD 2026-04-27] Updated to the resolved endpoint from
+# 2026-04-26 ticket: 185.191.118.175:10001 (TCP+HTTP/2 OK confirmed).
+# The previous 84.32.223.12 endpoint was failing (gRPC transport error).
+grpc_endpoint = "http://185.191.118.175:10001"
 
 # ───── AllenHark RPC (AH8) — whitelisted Solana JSON-RPC ─────
 rpc_endpoint = ""                   # not yet provided by AllenHark

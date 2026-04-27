@@ -27,7 +27,9 @@ jito_tip_accounts = [
 okx_router_url = ""
 
 [wallet]
-keypair_path = "~/.config/solana/arb-devnet-wallet.json"
+# [JX/M5 PROD 2026-04-27] Devnet: reusing /opt/solana-arb/keypair.json
+# (already funded with 0.79984 SOL devnet, pubkey 43tn6WiSD5qzHZNLqEk5imsiJbJt7KgbbFecNLnkzimq).
+keypair_path = "/opt/solana-arb/keypair.json"
 
 [hub]
 sol_mint = "So11111111111111111111111111111111111111112"

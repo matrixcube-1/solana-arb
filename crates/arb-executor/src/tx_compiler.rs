@@ -240,6 +240,12 @@ pub mod real {
     ) -> Result<Vec<Instruction>, TxCompileError> {
         let mut ixs = Vec::with_capacity(plan.instructions.len());
         let mut swap_idx = 0;
+        // [JX/M5 PROD 2026-04-27] KF3 fix: track the borrow's ACTUAL
+        // position in the compiled `ixs` so the matching repay can
+        // reference it. Was previously hardcoded to KAMINO_BORROW_IX_INDEX=2,
+        // which silently broke if any extra pre-borrow ix was added
+        // (e.g. set_loaded_accounts_data_size, ATA create).
+        let mut borrow_position_in_ixs: Option<u8> = None;
 
         for ix in &plan.instructions {
             match ix {
@@ -250,6 +256,18 @@ pub mod real {
                     ixs.push(ComputeBudgetInstruction::set_compute_unit_price(*price));
                 }
                 TxInstruction::FlashBorrow { amount_lamports, provider } => {
+                    // [JX/M5 PROD 2026-04-27] KF3 fix: capture the actual
+                    // index BEFORE push so the matching repay can reference
+                    // it. Cast to u8 with overflow check (Solana TX caps at
+                    // 64 ixs so this is safe in practice).
+                    let actual_idx = ixs.len();
+                    if actual_idx > u8::MAX as usize {
+                        return Err(TxCompileError::CompileFailed(format!(
+                            "FlashBorrow at ix index {} exceeds u8::MAX; TX too large",
+                            actual_idx
+                        )));
+                    }
+                    borrow_position_in_ixs = Some(actual_idx as u8);
                     // J2-M / J2-E: dispatch on provider tag. `"kamino"` and
                     // `"solend"` are the two wired providers today; any other
                     // string is rejected explicitly so a mis-routed plan never
@@ -412,9 +430,11 @@ pub mod real {
         // Sending a TX over the limit is rejected by validators with the same
         // tip+gas already paid. Caller must rebuild with ALT or split bundle.
         if tx_size > 1232 {
+            // [JX/M5 PROD 2026-04-27] TC2 fix: use captured num_accounts/num_instructions
+            // (message is moved into VersionedMessage::V0 above).
             return Err(TxCompileError::CompileFailed(format!(
                 "tx_size {} exceeds Solana 1232 B cap; rebuild with ALT or split bundle ({} ixs, {} accounts, {} ALTs)",
-                tx_size, instructions.len(), message.account_keys.len(), lookup_tables.len()
+                tx_size, num_instructions, num_accounts, lookup_tables.len()
             )));
         }
 
