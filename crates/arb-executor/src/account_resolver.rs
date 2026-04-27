@@ -377,7 +377,15 @@ pub fn pool_info_from_pool_data(
         pool_program: pool_program.to_string(),
         vault_a: vault_a.unwrap_or("").to_string(),
         vault_b: vault_b.unwrap_or("").to_string(),
-        pool_authority: String::new(),
+        // [JX/M5 PROD 2026-04-27 PHASE H — H-2c fix] Empty string here
+        // becomes `Pubkey::from_str("")` downstream, which the message
+        // compiler reports as `Invalid pubkey:`. Use System Program ID
+        // (Pubkey::default in base58) as a dry-run placeholder so the
+        // compile pipeline never crashes on this leg. The swap would
+        // not land on-chain with this authority, but we are in
+        // `[JX/M2c-DRY]` mode — the simulation never broadcasts. Once a
+        // per-DEX PDA derivation pass lands, drop this placeholder.
+        pool_authority: "11111111111111111111111111111111".to_string(),
         fee_account: None,
     }
 }
@@ -626,9 +634,12 @@ mod tests {
         assert_eq!(pi.pool_program, "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
         assert_eq!(pi.vault_a, "VaultA222");
         assert_eq!(pi.vault_b, "VaultB333");
-        // pool_authority + fee_account are intentionally empty/None until
-        // a per-DEX PDA derivation pass lands.
-        assert_eq!(pi.pool_authority, "");
+        // [JX/M5 PROD 2026-04-27 PHASE H — H-2c] pool_authority is set
+        // to the System Program ID placeholder so the dry-run compile
+        // pipeline does not blow up on `Pubkey::from_str("")`. Once a
+        // per-DEX PDA derivation pass lands, this assertion will need
+        // to switch to the real PDA.
+        assert_eq!(pi.pool_authority, "11111111111111111111111111111111");
         assert!(pi.fee_account.is_none());
     }
 

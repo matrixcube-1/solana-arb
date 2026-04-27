@@ -810,9 +810,69 @@ async fn main() -> Result<()> {
                 break;
             }
 
+            // [JX/M5 PROD 2026-04-27 PHASE H — G1 fix] Expand synthetic edges
+            // (`edge_type == 2`, built via SOL/USDC hub) into their two direct
+            // hops *before* route mapping and pool resolution. Without this,
+            // the synthetic edge's `pool_ref == "addrA|addrB"` triggers
+            // `partial PoolInfo (0/N legs)` for every cycle that goes through a
+            // hub — and on the G' soak that was 100 % of cycles, so
+            // `real TX compiled` stayed at 0 for 7h11. After expansion every
+            // consecutive pair (i, j) in the path corresponds to a direct
+            // pool that `SnapshotService::get_pool_reserves` can resolve.
+            let expanded_path = arb_graph::expand_synthetic_path(
+                &selected.path,
+                &graph.edge_info,
+            );
+            if expanded_path.len() != selected.path.len() {
+                // [JX/M5 PROD 2026-04-27 PHASE H — H-3] Promoted to info so
+                // the operator can verify in the live log that the expansion
+                // is firing (and how aggressively). Drop to debug once the
+                // expansion has been steady-state for a full session.
+                info!(
+                    "[G1] expanded path: {} → {} hops (cycle_id={})",
+                    selected.path.len(),
+                    expanded_path.len(),
+                    selected.id,
+                );
+            }
+
+            // [JX/M5 PROD 2026-04-27 PHASE H — G1 fix, defensive]
+            // The graph builder has a known incoherence: when a synthetic
+            // edge `(i, j)` is upgraded a second time (e.g. via USDC after
+            // already being created via SOL), the new path is sometimes
+            // longer than `MAX_PASSES` levels of expansion can unroll —
+            // we have observed pool_refs with 3 hops glued by `|`, which
+            // breaks the snapshot lookup. Until the builder is rewritten
+            // (Phase H follow-up), skip any cycle whose expanded path
+            // still contains an `edge_type == 2` edge so the downstream
+            // compile only ever sees direct-pool legs.
+            let still_synth = (0..expanded_path.len().saturating_sub(1)).any(|i| {
+                let from = expanded_path[i] as usize;
+                let to = expanded_path[i + 1] as usize;
+                graph
+                    .edge_info
+                    .get(&(from, to))
+                    .map(|ei| ei.edge_type == 2)
+                    .unwrap_or(false)
+            });
+            if still_synth {
+                // [JX/M5 PROD 2026-04-27 PHASE H — H-3] Once the H-3 builder
+                // fix lands, this branch should fire ~never. Promote to warn
+                // so any residual case is visible without RUST_LOG changes;
+                // the count tells us if the builder still has a corner case
+                // (e.g. multi-hub topology) worth investigating.
+                warn!(
+                    "[G1] skip cycle {}: synthetic residue after expansion ({} → {} hops)",
+                    selected.id,
+                    selected.path.len(),
+                    expanded_path.len(),
+                );
+                continue;
+            }
+
             // Route mapping
             let route_mapper = arb_executor::RouteMapper::new(snapshot_svc.mints_ref().to_vec());
-            let swap_pairs = match route_mapper.swap_pairs(&selected.path) {
+            let swap_pairs = match route_mapper.swap_pairs(&expanded_path) {
                 Ok(p) => p,
                 Err(e) => {
                     warn!("[ROUTE] Failed: {}", e);
@@ -946,15 +1006,59 @@ async fn main() -> Result<()> {
                 let mut pool_infos: Vec<arb_executor::PoolInfo> =
                     Vec::with_capacity(swap_pairs.len());
                 let mut all_resolved = true;
-                for i in 0..selected.path.len().saturating_sub(1) {
-                    let from = selected.path[i] as usize;
-                    let to = selected.path[i + 1] as usize;
-                    let pool_ref = match graph.edge_info.get(&(from, to)) {
-                        Some(ei) => ei.pool_ref.clone(),
-                        None => { all_resolved = false; break; }
+                // [JX/M5 PROD 2026-04-27 PHASE H — G1 fix] Walk the **expanded**
+                // path so each consecutive pair is a direct edge. The legacy
+                // `selected.path` walk would hit synthetic edges with concat
+                // pool_refs and always fall back to the stub (see comment block
+                // at the call site of `expand_synthetic_path`).
+                for i in 0..expanded_path.len().saturating_sub(1) {
+                    let from = expanded_path[i] as usize;
+                    let to = expanded_path[i + 1] as usize;
+                    // [JX/M5 PROD 2026-04-27 PHASE H — G1-DIAG] Keep edge_type
+                    // alongside pool_ref so the snapshot-miss log can tell the
+                    // operator whether the lookup was on a direct edge (bug is
+                    // on the snapshot side, e.g. eviction) or on a surviving
+                    // synthetic edge (bug is in expand_synthetic_path).
+                    let (pool_ref, edge_type) = match graph.edge_info.get(&(from, to)) {
+                        Some(ei) => (ei.pool_ref.clone(), ei.edge_type),
+                        None => {
+                            warn!(
+                                "[G1-DIAG] edge_info miss: cycle_id={} leg_idx={}/{} from={} to={} expanded_len={}",
+                                selected.id,
+                                i,
+                                expanded_path.len().saturating_sub(1),
+                                from,
+                                to,
+                                expanded_path.len(),
+                            );
+                            all_resolved = false;
+                            break;
+                        }
                     };
                     match snapshot_svc.get_pool_reserves(&pool_ref) {
                         Some(pr) => {
+                            // [JX/M5 PROD 2026-04-27 PHASE H — H-2b fix]
+                            // Some PoolReserves have `vault_a` or `vault_b`
+                            // == None (DEX parser hasn't surfaced the vaults
+                            // yet, or pool is a stub). `pool_info_from_pool_data`
+                            // turns these into empty strings, which the
+                            // downstream `Pubkey::from_str("")` interprets as
+                            // `Invalid pubkey:` and crashes the message
+                            // compile. Skip such cycles defensively until the
+                            // snapshot layer always provides both vaults.
+                            if pr.vault_a.is_none() || pr.vault_b.is_none() {
+                                warn!(
+                                    "[G1-DIAG] empty vaults: cycle_id={} leg_idx={}/{} pool_ref='{}' vault_a_present={} vault_b_present={}",
+                                    selected.id,
+                                    i,
+                                    expanded_path.len().saturating_sub(1),
+                                    pool_ref,
+                                    pr.vault_a.is_some(),
+                                    pr.vault_b.is_some(),
+                                );
+                                all_resolved = false;
+                                break;
+                            }
                             pool_infos.push(arb_executor::pool_info_from_pool_data(
                                 &pr.pool_address,
                                 &pr.pool_program,
@@ -962,7 +1066,20 @@ async fn main() -> Result<()> {
                                 pr.vault_b.as_deref(),
                             ));
                         }
-                        None => { all_resolved = false; break; }
+                        None => {
+                            warn!(
+                                "[G1-DIAG] snapshot miss: cycle_id={} leg_idx={}/{} from={} to={} edge_type={} pool_ref='{}'",
+                                selected.id,
+                                i,
+                                expanded_path.len().saturating_sub(1),
+                                from,
+                                to,
+                                edge_type,
+                                pool_ref,
+                            );
+                            all_resolved = false;
+                            break;
+                        }
                     }
                 }
 
@@ -1133,6 +1250,50 @@ async fn main() -> Result<()> {
                                     );
                                     Vec::new()
                                 };
+
+                            // [JX/M5 PROD 2026-04-27 PHASE H — H-5 fallback]
+                            // When `ensure_alt_or_create` fails (e.g. unfunded
+                            // payer wallet, RPC -32002 "no record of a prior
+                            // credit"), `alts_vec` is empty. Compiling a long
+                            // cycle (≥ 5 ixs) without an ALT inevitably busts
+                            // the 1232 B legacy-tx ceiling and surfaces as a
+                            // `tx_size N exceeds Solana 1232 B cap` warn that
+                            // pollutes the compile_failed counter without
+                            // adding signal — the cycle was *known* to be too
+                            // big. Pre-flight the estimated size; if we cannot
+                            // make it fit (with or without ALT), skip with a
+                            // dedicated `[H-5]` warn so ops can distinguish
+                            // "we can't build a legal TX" from "we tried and
+                            // the SDK rejected". Short cycles (path_len = 3-4)
+                            // still compile fine without an ALT — that's the
+                            // whole point of this fallback.
+                            let alt_addr_count = alts_vec
+                                .first()
+                                .map(|a| a.addresses.len())
+                                .unwrap_or(0);
+                            let estimated_size = if alt_addr_count > 0 {
+                                arb_executor::estimate_tx_size_with_alt(
+                                    ix_accounts, alt_addr_count, ix_data_bytes,
+                                )
+                            } else {
+                                arb_executor::estimate_tx_size_no_alt(
+                                    ix_accounts, ix_data_bytes,
+                                )
+                            };
+                            if estimated_size > 1232 {
+                                warn!(
+                                    "[H-5] skip cycle {}: tx_size estimated at {}B > 1232B cap \
+                                     (ix_accounts={}, ix_data_bytes={}, alt_len={}). \
+                                     Either fund the payer wallet so an ALT can be created, \
+                                     or wait for shorter cycles.",
+                                    selected.id,
+                                    estimated_size,
+                                    ix_accounts,
+                                    ix_data_bytes,
+                                    alt_addr_count,
+                                );
+                                continue;
+                            }
 
                             let ctx = arb_executor::tx_compiler::real::SignContext {
                                 kamino_accounts: &resolved.kamino,

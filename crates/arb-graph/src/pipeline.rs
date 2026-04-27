@@ -217,14 +217,17 @@ mod tests {
         edge_info.insert((0, 1), EdgeInfo {
             log_rate: 0.01, dex: "ray".into(), pool_ref: "p1".into(),
             edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+            synth_hub_idx: None,
         });
         edge_info.insert((1, 2), EdgeInfo {
             log_rate: 0.02, dex: "orca".into(), pool_ref: "p2".into(),
             edge_type: 1, fee_rate: 0.003, reserve_in: 50.0,
+            synth_hub_idx: None,
         });
         edge_info.insert((2, 0), EdgeInfo {
             log_rate: 0.02, dex: "ray".into(), pool_ref: "p3".into(),
             edge_type: 1, fee_rate: 0.003, reserve_in: 200.0,
+            synth_hub_idx: None,
         });
 
         // 3×3 edge_types: all direct (type=1)
@@ -274,14 +277,17 @@ mod tests {
         edge_info.insert((0, 1), EdgeInfo {
             log_rate: 0.01, dex: "r".into(), pool_ref: "p".into(),
             edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+            synth_hub_idx: None,
         });
         edge_info.insert((1, 2), EdgeInfo {
             log_rate: 0.01, dex: "r".into(), pool_ref: "p".into(),
             edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+            synth_hub_idx: None,
         });
         edge_info.insert((2, 0), EdgeInfo {
             log_rate: 0.01, dex: "r".into(), pool_ref: "p".into(),
             edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+            synth_hub_idx: None,
         });
 
         let inputs = candidates_to_solver_inputs(
@@ -310,6 +316,7 @@ mod tests {
             edge_info.insert((i, j), EdgeInfo {
                 log_rate: 0.01, dex: "r".into(), pool_ref: "p".into(),
                 edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+                synth_hub_idx: None,
             });
         }
 
@@ -424,14 +431,17 @@ mod tests {
         edge_info.insert((0, 1), EdgeInfo {
             log_rate: 0.01, dex: "ray".into(), pool_ref: "pool_xyz".into(),
             edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+            synth_hub_idx: None,
         });
         edge_info.insert((1, 2), EdgeInfo {
             log_rate: 0.02, dex: "orca".into(), pool_ref: "pool_abc".into(),
             edge_type: 1, fee_rate: 0.003, reserve_in: 50.0,
+            synth_hub_idx: None,
         });
         edge_info.insert((2, 0), EdgeInfo {
             log_rate: 0.02, dex: "ray".into(), pool_ref: "pool_xyz".into(), // duplicate!
             edge_type: 1, fee_rate: 0.003, reserve_in: 200.0,
+            synth_hub_idx: None,
         });
 
         let pools = extract_cycle_pools(&cycle, &edge_info);

@@ -65,6 +65,14 @@ pub struct EdgeInfo {
     pub edge_type: u8, // 1=direct, 2=synthetic via hub
     pub fee_rate: f64,
     pub reserve_in: f64,
+    /// [JX/M5 PROD 2026-04-27 PHASE H — G1 fix] For synthetic edges
+    /// (`edge_type == 2`) this records the **mint index** of the hub
+    /// that connects the two legs. For direct edges this is `None`.
+    ///
+    /// `expand_synthetic_path()` uses this field to splice the hub
+    /// back into a cycle path before lookup, so each leg of the
+    /// expanded path corresponds to a single direct pool.
+    pub synth_hub_idx: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -226,6 +234,7 @@ pub fn build_log_matrix_from_pools(
                         edge_type: 1,
                         fee_rate: p.fee_rate,
                         reserve_in: ra,
+                        synth_hub_idx: None,
                     },
                 );
             }
@@ -264,21 +273,38 @@ pub fn build_log_matrix_from_pools(
                         edge_type: 1,
                         fee_rate: p.fee_rate,
                         reserve_in: rb,
+                        synth_hub_idx: None,
                     },
                 );
             }
         }
     }
 
-    // F8: Synthetic edges via hub (guard NEG_INF + 1.0)
+    // F8: Synthetic edges via hub
+    //
+    // [JX/M5 PROD 2026-04-27 PHASE H — H-3 fix] CRITICAL: build synthetics
+    // **only on top of direct edges** (`et == 1`). The previous version
+    // gated on `w[i*n+h] >= NEG_INF + 1.0`, which is also true for synthetics
+    // already created at an earlier hub iteration. As a result, when
+    // `hub_indices = [SOL=0, USDC=1]`, an edge `(i, USDC)` synthetic via SOL
+    // (created at h=SOL) would be re-used at h=USDC to build a synth-of-synth
+    // `(i, j)` whose `pool_ref` was a *triple* concat of pool addresses. That
+    // edge cannot be unfolded into legal direct legs by `expand_synthetic_path`
+    // and was the root cause of the `partial PoolInfo (0/N legs)` flood
+    // observed live on 2026-04-27 12:54 (G' soak).
+    //
+    // By restricting both `(i, h)` and `(h, j)` to direct edges, every synth
+    // edge `(i, j)` we ever insert decomposes cleanly into two direct legs,
+    // and a single pass of `expand_synthetic_path` is sufficient to recover
+    // a fully direct cycle.
     let sp = synth_penalty_log;
     for &h in hub_indices {
         for i in 0..n {
-            if i == h || w[i * n + h] < NEG_INF + 1.0 {
+            if i == h || et[i * n + h] != 1 {
                 continue;
             }
             for j in 0..n {
-                if j == h || j == i || w[h * n + j] < NEG_INF + 1.0 {
+                if j == h || j == i || et[h * n + j] != 1 {
                     continue;
                 }
                 let synth = w[i * n + h] + w[h * n + j] + sp;
@@ -297,6 +323,7 @@ pub fn build_log_matrix_from_pools(
                                 edge_type: 2,
                                 fee_rate: e1.fee_rate + e2.fee_rate,
                                 reserve_in: e1.reserve_in.min(e2.reserve_in),
+                                synth_hub_idx: Some(h),
                             },
                         );
                     }
@@ -396,6 +423,100 @@ pub fn count_valid_edges(w: &[f64], _n: usize) -> usize {
     w.iter()
         .filter(|&&v| v.is_finite() && v > NEG_INF + 1.0)
         .count()
+}
+
+/// [JX/M5 PROD 2026-04-27 PHASE H — G1 fix] Expand a cycle path so every
+/// consecutive pair `(path[i], path[i+1])` corresponds to a **direct**
+/// pool edge (`edge_type == 1`).
+///
+/// Synthetic edges (`edge_type == 2`, built via a hub h) carry a
+/// concatenated `pool_ref` like `"{addrA}|{addrB}"` that no
+/// `SnapshotService::get_pool_reserves` lookup can resolve. This
+/// function walks the cycle and, every time it sees a synthetic edge
+/// `(from, to)` whose `EdgeInfo.synth_hub_idx == Some(h)`, splices the
+/// hub between `from` and `to` so downstream code sees two direct
+/// hops `(from, h)` and `(h, to)` instead of a single synthetic one.
+///
+/// **Iterative expansion**: `build_log_matrix_from_pools` iterates the
+/// hub list (`[SOL, USDC]`) sequentially, so an edge `(i, USDC)` may
+/// already be synthetic via SOL at the moment a `(i, j)` synthetic
+/// via USDC is constructed. The output of one pass can therefore
+/// still contain synthetic edges. We keep applying single-pass
+/// expansion until the path stops growing (convergence) or we hit
+/// `MAX_PASSES`. Empirically the depth never exceeds the size of
+/// `hub_indices`, but we keep a hard cap as a safety net against any
+/// pathological cycle we have not yet observed.
+///
+/// For paths that contain only direct edges (or for inputs of length
+/// `< 2`) the output is identical to the input. Edges that are
+/// missing from `edge_info` (which would already have caused the hot
+/// loop to fall back to the stub path) are left as-is so no node is
+/// invented out of thin air.
+///
+/// # Example
+///
+/// ```text
+///   path = [A, B, C, A]
+///   edge (B, C) is synthetic via hub SOL=h
+///   ->
+///   expanded = [A, B, h, C, A]
+///   swap_pairs = [(A,B), (B,h), (h,C), (C,A)]
+/// ```
+pub fn expand_synthetic_path(
+    path: &[u32],
+    edge_info: &HashMap<(usize, usize), EdgeInfo>,
+) -> Vec<u32> {
+    /// Hard cap on the number of expansion passes. With the current
+    /// builder, every synthetic chain has at most `hub_indices.len()`
+    /// levels (SOL, USDC), so 4 passes are more than enough; we keep
+    /// the cap small to avoid pathological loops on any future
+    /// builder change.
+    const MAX_PASSES: usize = 4;
+
+    if path.len() < 2 {
+        return path.to_vec();
+    }
+
+    let mut current: Vec<u32> = path.to_vec();
+    for _ in 0..MAX_PASSES {
+        let next = expand_synthetic_path_one_pass(&current, edge_info);
+        if next.len() == current.len() {
+            // Converged: no synthetic edge was spliced in this pass.
+            return next;
+        }
+        current = next;
+    }
+    current
+}
+
+/// One pass of the expansion: walks the path once and splices the
+/// hub of every `edge_type == 2` edge. The fixed-point iteration
+/// happens in `expand_synthetic_path` above.
+fn expand_synthetic_path_one_pass(
+    path: &[u32],
+    edge_info: &HashMap<(usize, usize), EdgeInfo>,
+) -> Vec<u32> {
+    let mut expanded: Vec<u32> = Vec::with_capacity(path.len() * 2);
+    expanded.push(path[0]);
+
+    for window in path.windows(2) {
+        let from = window[0] as usize;
+        let to = window[1] as usize;
+
+        if let Some(ei) = edge_info.get(&(from, to)) {
+            if ei.edge_type == 2 {
+                if let Some(h) = ei.synth_hub_idx {
+                    // Splice the hub between `from` and `to` so the
+                    // downstream lookup sees two direct legs.
+                    expanded.push(h as u32);
+                }
+            }
+        }
+
+        expanded.push(window[1]);
+    }
+
+    expanded
 }
 
 // ═══════════════════════════════════════════════════════
@@ -613,5 +734,304 @@ mod tests {
         for i in 0..3 {
             assert!(result.w[i * 3 + i] <= NEG_INF + 1.0);
         }
+    }
+
+    // ═════════════════════════════════════════════════════════════════
+    // [JX/M5 PROD 2026-04-27 PHASE H — G1] Path expansion regression
+    // tests. The hot loop never reached `real TX compiled` on the G'
+    // soak because synthetic edges concatenated their pool_ref as
+    // "addrA|addrB", which no get_pool_reserves() lookup can resolve.
+    // expand_synthetic_path() splices the hub between such edges so
+    // every consecutive pair becomes a direct pool lookup.
+    // ═════════════════════════════════════════════════════════════════
+
+    fn make_direct_edge(pool: &str) -> EdgeInfo {
+        EdgeInfo {
+            log_rate: 0.0,
+            dex: "test".to_string(),
+            pool_ref: pool.to_string(),
+            edge_type: 1,
+            fee_rate: 0.003,
+            reserve_in: 1_000_000.0,
+            synth_hub_idx: None,
+        }
+    }
+
+    fn make_synth_edge(hub: usize) -> EdgeInfo {
+        EdgeInfo {
+            log_rate: 0.0,
+            dex: "test+test".to_string(),
+            pool_ref: "addrA|addrB".to_string(),
+            edge_type: 2,
+            fee_rate: 0.006,
+            reserve_in: 1_000_000.0,
+            synth_hub_idx: Some(hub),
+        }
+    }
+
+    #[test]
+    fn test_g1_expand_short_path_unchanged() {
+        // Inputs of length < 2 must be returned verbatim — no panics.
+        let edge_info: HashMap<(usize, usize), EdgeInfo> = HashMap::new();
+        assert_eq!(
+            expand_synthetic_path(&[], &edge_info),
+            Vec::<u32>::new(),
+        );
+        assert_eq!(
+            expand_synthetic_path(&[7], &edge_info),
+            vec![7u32],
+        );
+    }
+
+    #[test]
+    fn test_g1_expand_direct_only_path_unchanged() {
+        // A path whose every leg is direct must round-trip identically;
+        // no spurious nodes are inserted.
+        let mut edge_info: HashMap<(usize, usize), EdgeInfo> = HashMap::new();
+        edge_info.insert((1, 2), make_direct_edge("pool_AB"));
+        edge_info.insert((2, 3), make_direct_edge("pool_BC"));
+        edge_info.insert((3, 1), make_direct_edge("pool_CA"));
+
+        let path = vec![1u32, 2, 3, 1];
+        let expanded = expand_synthetic_path(&path, &edge_info);
+        assert_eq!(expanded, path);
+    }
+
+    #[test]
+    fn test_g1_expand_single_synthetic_inserts_hub() {
+        // Cycle [A=1, B=2, A=1] with edge (1,2) synthetic via hub 0
+        // must expand to [1, 0, 2, 0, 1] when the return leg is also
+        // synthetic via hub 0. The hub appears twice (once per synth).
+        let mut edge_info: HashMap<(usize, usize), EdgeInfo> = HashMap::new();
+        edge_info.insert((1, 2), make_synth_edge(0));
+        edge_info.insert((2, 1), make_synth_edge(0));
+
+        let expanded = expand_synthetic_path(&[1u32, 2, 1], &edge_info);
+        assert_eq!(expanded, vec![1u32, 0, 2, 0, 1]);
+    }
+
+    #[test]
+    fn test_g1_expand_mixed_direct_and_synthetic() {
+        // Realistic case: cycle [A=2, B=3, C=4, A=2] where (2,3) is
+        // direct, (3,4) is synthetic via hub SOL=0, and (4,2) is direct.
+        // Expansion inserts SOL only between B and C.
+        let mut edge_info: HashMap<(usize, usize), EdgeInfo> = HashMap::new();
+        edge_info.insert((2, 3), make_direct_edge("pool_BC"));
+        edge_info.insert((3, 4), make_synth_edge(0)); // synth via SOL=0
+        edge_info.insert((4, 2), make_direct_edge("pool_CA"));
+
+        let expanded = expand_synthetic_path(&[2u32, 3, 4, 2], &edge_info);
+        assert_eq!(expanded, vec![2u32, 3, 0, 4, 2]);
+    }
+
+    #[test]
+    fn test_g1_expand_synthetic_via_usdc_hub() {
+        // Hub-agnostic: a synth edge via USDC=1 splices index 1, not 0.
+        let mut edge_info: HashMap<(usize, usize), EdgeInfo> = HashMap::new();
+        edge_info.insert((2, 3), make_synth_edge(1));
+
+        let expanded = expand_synthetic_path(&[2u32, 3], &edge_info);
+        assert_eq!(expanded, vec![2u32, 1, 3]);
+    }
+
+    #[test]
+    fn test_g1_expand_unknown_edge_passes_through() {
+        // If an edge is missing from edge_info entirely, expand must
+        // not invent a hub. The destination is still pushed so the
+        // path stays a valid cycle and the downstream lookup will be
+        // the one to fail (preserving the existing partial PoolInfo
+        // log path).
+        let edge_info: HashMap<(usize, usize), EdgeInfo> = HashMap::new();
+        let expanded = expand_synthetic_path(&[5u32, 6, 5], &edge_info);
+        assert_eq!(expanded, vec![5u32, 6, 5]);
+    }
+
+    #[test]
+    fn test_g1_expand_chained_synthetic_converges() {
+        // [PHASE H — observed live 2026-04-27 12:54] Real production
+        // case: cycle A→B has synth_hub_idx == USDC=1, but the (A,
+        // USDC) leg is itself synth via SOL=0. A single pass leaves
+        // (A, USDC) unresolved, the lookup still hits a "addrA|addrB"
+        // pool_ref and `partial PoolInfo` fires. The iterative
+        // expansion must keep splicing until the path is fully direct.
+        //
+        // Layout: SOL=0, USDC=1, A=2, B=3
+        //   (A=2, B=3)        synth via USDC=1
+        //   (A=2, USDC=1)     synth via SOL=0   <-- the chained level
+        //   (USDC=1, B=3)     direct
+        //   (A=2, SOL=0)      direct
+        //   (SOL=0, USDC=1)   direct
+        let mut edge_info: HashMap<(usize, usize), EdgeInfo> = HashMap::new();
+        edge_info.insert((2, 3), make_synth_edge(1));      // A→B synth via USDC
+        edge_info.insert((2, 1), make_synth_edge(0));      // A→USDC synth via SOL
+        edge_info.insert((1, 3), make_direct_edge("p_USDC_B"));
+        edge_info.insert((2, 0), make_direct_edge("p_A_SOL"));
+        edge_info.insert((0, 1), make_direct_edge("p_SOL_USDC"));
+
+        let expanded = expand_synthetic_path(&[2u32, 3], &edge_info);
+        // Pass 1: (2,3) synth via 1 → [2, 1, 3]
+        // Pass 2: (2,1) synth via 0 → [2, 0, 1, 3], (1,3) direct
+        // Pass 3: all direct → no change → converged.
+        assert_eq!(expanded, vec![2u32, 0, 1, 3]);
+    }
+
+    #[test]
+    fn test_g1_expand_synthetic_without_hub_idx_is_a_noop() {
+        // Defensive: a synthetic edge whose synth_hub_idx is None
+        // (corrupted EdgeInfo, e.g. legacy serialization) must not
+        // panic and must not insert a phantom node.
+        let mut edge_info: HashMap<(usize, usize), EdgeInfo> = HashMap::new();
+        let mut e = make_synth_edge(0);
+        e.synth_hub_idx = None;
+        edge_info.insert((2, 3), e);
+
+        let expanded = expand_synthetic_path(&[2u32, 3], &edge_info);
+        assert_eq!(expanded, vec![2u32, 3]);
+    }
+
+    #[test]
+    fn test_h3_builder_does_not_chain_synthetics() {
+        // [JX/M5 PROD 2026-04-27 PHASE H — H-3] Regression: the builder must
+        // never construct a synthetic edge whose own legs are themselves
+        // synthetic. This test sets up a topology where:
+        //   SOL=0, USDC=1, A=2, B=3
+        //   pool A↔SOL, pool SOL↔USDC, pool USDC↔B   (no direct A↔B, no
+        //   direct A↔USDC, no direct SOL↔B)
+        // Without the fix the builder would create:
+        //   * (A=2, USDC=1) synth via SOL=0       — pool_ref "p_AS|p_SU"
+        //   * (A=2, B=3)    synth via USDC=1 *re-using* the synth above,
+        //                                          pool_ref "p_AS|p_SU|p_UB"
+        // With the fix, the second synthetic is rejected because the
+        // (A, USDC) leg is no longer a direct edge (`et[A*n+USDC] == 2`).
+        let mints = vec!["SOL", "USDC", "A", "B"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+
+        let mut pools = HashMap::new();
+        let mk = |addr: &str, ta: &str, tb: &str| PoolReserves {
+            pool_address: addr.into(),
+            dex: "test".into(),
+            token_a_mint: ta.into(),
+            token_b_mint: tb.into(),
+            reserve_a: 1_000_000,
+            reserve_b: 1_000_000,
+            fee_rate: 0.003,
+            liquidity_usd: 0.0,
+            pool_math: PoolMathType::ConstantProduct,
+            sqrt_price_x64: None,
+            liquidity: None,
+            pool_program: String::new(),
+            vault_a: None,
+            vault_b: None,
+        };
+        pools.insert("p_A_SOL".into(), vec![mk("p_AS", "A", "SOL")]);
+        pools.insert("p_SOL_USDC".into(), vec![mk("p_SU", "SOL", "USDC")]);
+        pools.insert("p_USDC_B".into(), vec![mk("p_UB", "USDC", "B")]);
+
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0, 1], -0.00025);
+
+        // (A=2, USDC=1) synthetic via SOL=0 — single-level synth, allowed.
+        let edge_a_usdc = result
+            .edge_info
+            .get(&(2, 1))
+            .expect("A→USDC synth via SOL is expected");
+        assert_eq!(edge_a_usdc.edge_type, 2);
+        assert_eq!(edge_a_usdc.synth_hub_idx, Some(0));
+        // The pool_ref must contain exactly ONE pipe character (single-level).
+        let pipe_count = edge_a_usdc.pool_ref.matches('|').count();
+        assert_eq!(
+            pipe_count, 1,
+            "A→USDC synth pool_ref must be a 2-leg concat, got '{}'",
+            edge_a_usdc.pool_ref,
+        );
+
+        // (A=2, B=3) MUST NOT be a chained synthetic. Either it's absent
+        // (no path A→B with both legs direct) or, if it exists, its
+        // pool_ref is *not* a triple concat (would imply chaining).
+        if let Some(edge_a_b) = result.edge_info.get(&(2, 3)) {
+            let pipes = edge_a_b.pool_ref.matches('|').count();
+            assert!(
+                pipes <= 1,
+                "A→B synth pool_ref must not chain synthetics, got '{}' ({} pipes)",
+                edge_a_b.pool_ref,
+                pipes,
+            );
+        }
+    }
+
+    #[test]
+    fn test_g1_build_log_matrix_populates_synth_hub_idx() {
+        // End-to-end: build a graph where A→B only exists via SOL=0,
+        // then check that the resulting EdgeInfo carries the hub idx.
+        let mints = vec!["SOL".to_string(), "A".to_string(), "B".to_string()];
+        let mut pools = HashMap::new();
+        // A↔SOL pool
+        pools.insert(
+            "A_SOL".to_string(),
+            vec![PoolReserves {
+                pool_address: "pool_ASOL".into(),
+                dex: "ray".into(),
+                token_a_mint: "A".into(),
+                token_b_mint: "SOL".into(),
+                reserve_a: 100_000,
+                reserve_b: 100_000,
+                fee_rate: 0.003,
+                liquidity_usd: 0.0,
+                pool_math: PoolMathType::ConstantProduct,
+                sqrt_price_x64: None,
+                liquidity: None,
+                pool_program: String::new(),
+                vault_a: None,
+                vault_b: None,
+            }],
+        );
+        // SOL↔B pool
+        pools.insert(
+            "SOL_B".to_string(),
+            vec![PoolReserves {
+                pool_address: "pool_SOLB".into(),
+                dex: "orca".into(),
+                token_a_mint: "SOL".into(),
+                token_b_mint: "B".into(),
+                reserve_a: 100_000,
+                reserve_b: 100_000,
+                fee_rate: 0.003,
+                liquidity_usd: 0.0,
+                pool_math: PoolMathType::ConstantProduct,
+                sqrt_price_x64: None,
+                liquidity: None,
+                pool_program: String::new(),
+                vault_a: None,
+                vault_b: None,
+            }],
+        );
+
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025);
+
+        // Synthetic A=1 → B=2 must exist with synth_hub_idx == Some(0=SOL).
+        let synth_edge = result
+            .edge_info
+            .get(&(1usize, 2usize))
+            .expect("A→B synthetic edge expected");
+        assert_eq!(synth_edge.edge_type, 2, "should be synthetic");
+        assert_eq!(
+            synth_edge.synth_hub_idx,
+            Some(0),
+            "hub idx must be SOL=0",
+        );
+
+        // Direct edges must keep synth_hub_idx == None.
+        let direct_a_sol = result
+            .edge_info
+            .get(&(1usize, 0usize))
+            .expect("A→SOL direct edge expected");
+        assert_eq!(direct_a_sol.edge_type, 1);
+        assert_eq!(direct_a_sol.synth_hub_idx, None);
+
+        // expand_synthetic_path must splice SOL between A and B.
+        let expanded = expand_synthetic_path(&[1u32, 2, 1], &result.edge_info);
+        // (1,2) synth → splice 0 ; (2,1) is also synth → splice 0.
+        assert_eq!(expanded, vec![1u32, 0, 2, 0, 1]);
     }
 }

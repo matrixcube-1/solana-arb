@@ -101,9 +101,16 @@ pub fn encode_swap_data(
     dex: DexType,
     order_id: u64,
 ) -> Result<Vec<u8>, DexRouterError> {
-    if amount_in == 0 {
-        return Err(DexRouterError::ZeroAmount);
-    }
+    // [JX/M5 PROD 2026-04-27 PHASE H — H-4 fix] `amount_in == 0` is a
+    // valid M10 signal meaning "use full ATA balance from previous swap"
+    // — see `tx_builder.rs::build_tx_plan_for_provider` where every leg
+    // after the first is intentionally emitted with `amount_in: 0`. The
+    // OKX DEX Router accepts that on-chain. Rejecting it here was the
+    // root cause of the `Amount must be > 0` flood observed live on
+    // 2026-04-27 14:01 (post-G1-expansion), where 31 of 32 cycles failed
+    // compile because every cycle longer than 1 swap carried at least
+    // one cascade leg. We keep the empty-route guard below so genuinely
+    // empty plans are still rejected.
     let mut data = Vec::with_capacity(128);
     // 1. Anchor discriminator
     data.extend_from_slice(&SWAP_DISCRIMINATOR);
@@ -176,10 +183,9 @@ pub mod real {
         leg: &SwapLeg,
         accts: &DexRouterSwapAccounts,
     ) -> Result<Instruction, DexRouterError> {
-        if leg.amount_in == 0 {
-            return Err(DexRouterError::ZeroAmount);
-        }
-
+        // [JX/M5 PROD 2026-04-27 PHASE H — H-4 fix] `leg.amount_in == 0`
+        // is a valid M10 signal ("use full ATA balance"). Do not reject;
+        // see the matching comment in `encode_swap_data` above.
         let program_id = parse_pk(DEX_ROUTER_PROGRAM)?;
         let token_program = parse_pk(TOKEN_PROGRAM_ID)?;
 
@@ -270,8 +276,20 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_swap_data_zero_amount() {
-        assert!(encode_swap_data(0, 0, 0, DexType::Whirlpool, 0).is_err());
+    fn test_encode_swap_data_accepts_zero_amount_m10_signal() {
+        // [JX/M5 PROD 2026-04-27 PHASE H — H-4] After the H-4 fix,
+        // `amount_in == 0` is the valid M10 signal "use full ATA
+        // balance from previous swap" used by every cascade leg
+        // emitted by `tx_builder::build_tx_plan_for_provider`. The
+        // encoder must produce a well-formed Borsh blob for this
+        // case so the downstream OKX DEX Router can act on the
+        // signal at runtime.
+        let data = encode_swap_data(0, 0, 0, DexType::Whirlpool, 0)
+            .expect("zero amount must be a valid M10 cascade signal");
+        // Discriminator + 3 × u64 (amountIn / expectAmountOut /
+        // minReturn) + at least the amounts/routes/order_id tail
+        // → comfortably > 50 B.
+        assert!(data.len() > 50, "Full SwapArgs Borsh, got {}", data.len());
     }
 
     #[cfg(not(feature = "solana"))]
