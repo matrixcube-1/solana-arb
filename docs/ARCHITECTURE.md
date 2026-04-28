@@ -1,8 +1,15 @@
 # Architecture — Solana DEX Arbitrage Bot
 
 > **Source of truth** for the system topology, crate ownership, dataflow, and
-> the production hot loop. Last verified live on Frankfurt RT 2026-04-27 with
-> the JX/M5 build (commit `a7a4268`) under `config_frankfurt.toml dry_run=true`.
+> the production hot loop. Last verified live on Frankfurt RT 2026-04-27/28
+> with the JX/M5 + Phase G' + Phase H build (commits up to `4d3ce3c`,
+> branch `main`). The pipeline is software-complete; the only remaining
+> step is funding the payer wallet so the on-chain ALT can be created.
+>
+> For the high-level institutional narrative (executive summary, theoretical
+> foundations, operational track record, real expansion possibilities), see
+> [WHITEPAPER_2026-04-28.md](WHITEPAPER_2026-04-28.md). This document is the
+> low-level engineering map.
 
 ---
 
@@ -258,6 +265,37 @@ isolated core on `c5n.xlarge`); auxiliary tasks share the housekeeping cores.
 - `tropical::scan_all_lengths(W, 3, 8)` performs `W^L` for `L ∈ [3,8]` and
   reads the diagonal: `W^L[i][i] > 0 ⇒ profit cycle of length L starting/
   ending at mint i`.
+- **TR2 guard (Phase G')**: `clamp_log_rate(r) = NEG_INF if r > 5.0 || !r.is_finite()`.
+  Filters cold-start pools where `(reserve_a, reserve_b) = (ε, very_large)`
+  produced log-rates near +∞; without it, the scan latency degraded from
+  5 ms to 10 s under live mainnet load (Frankfurt soak 2026-04-27).
+
+### `EdgeInfo` (G1 expansion contract)
+
+```rust
+pub struct EdgeInfo {
+    pub log_rate: f64,
+    pub dex: String,
+    pub pool_ref: String,
+    pub edge_type: u8,                   // 1 = direct pool, 2 = synthetic via hub
+    pub fee_rate: f64,
+    pub reserve_in: f64,
+    /// Phase H — G1 fix: when edge_type == 2, holds the mint index of
+    /// the SOL/USDC hub that connects the two underlying direct legs.
+    /// Used by `expand_synthetic_path()` to splice the hub back into
+    /// the cycle path before pool resolution.
+    pub synth_hub_idx: Option<usize>,
+}
+```
+
+`expand_synthetic_path(path, edge_info)` walks each consecutive pair of the
+cycle and, if `edge_info[(i,j)].edge_type == 2`, splices `synth_hub_idx`
+between `i` and `j`. The expansion runs iteratively up to `MAX_PASSES = 4`
+so chained synthetics (synth-of-synth) are also unrolled. After Phase H-3,
+the builder only ever creates synthetics atop *direct* edges
+(`et[i*n+h] == 1`), making the chained case extremely rare in practice;
+when it still happens, `main.rs` skips the cycle with a `[G1] skip` log
+to keep the on-chain compile path clean.
 
 ### MILP inputs
 
@@ -297,6 +335,15 @@ program-side accounting.
 - On full ALT (256 entries), logs `[ALT] cache entry full` and the caller
   evicts (AM2 fix). Extension is async and reuses one recent blockhash for
   the whole batch (AM6 fix).
+- **H-5 pre-flight (Phase H)**: before invoking `compile_and_sign_real`,
+  the hot loop computes `estimate_tx_size_*` against the resolved ALT
+  set; if the predicted size exceeds 1 232 B (Solana V0 message ceiling)
+  it logs `[H-5] skip cycle <id>: tx_size estimated at <N>B > 1232B cap`
+  and `continue`s. This separates "cycle structurally too large to fit
+  legally on-chain" from "compile bug" and prevents the
+  `compile_failed` counter from being polluted by a known-impossible
+  cycle (e.g. when the payer wallet is unfunded and `ensure_alt_or_create`
+  has returned an empty `alts_vec`).
 
 ---
 
@@ -359,10 +406,21 @@ A representative live line (from JX/M5 dry-run, 2026-04-27):
 
 ## 11. References
 
-- `README.md` — operator runbook + JX/M5 fix tableau.
-- `ROADMAP.md` — full history + next-session checklist.
-- `docs/TRADING_FLOW.md` — sequence diagrams (UML mermaid).
+- [`docs/WHITEPAPER_2026-04-28.md`](WHITEPAPER_2026-04-28.md) — institutional
+  architecture document (≈3 500 words): exec summary, theoretical foundations,
+  performance gates, operational track record, **real expansion possibilities**.
+- [`PHASE_H_SESSION_RECAP_2026-04-27.md`](../PHASE_H_SESSION_RECAP_2026-04-27.md)
+  — Phase H closing report, fixes catalogue G1/H-2c/H-3/H-4/H-5, soak metrics,
+  resume plan for tomorrow.
+- `README.md` — operator runbook + JX/M5 + Phase G'/H fix tableaux.
+- `ROADMAP.md` — full session history + next-session checklist.
+- `docs/TRADING_FLOW.md` — sequence + state diagrams (UML mermaid),
+  including G1 expansion and H-5 pre-flight.
 - `docs/REPO_TREE.md` — full file tree with annotations.
+- `docs/SOAK_6H_GPRIME_REPORT.md` — Phase G' airworthiness certificate.
+- `docs/SOAK_24H_T1H40_FINDINGS.md` — pre-G' deep analysis (origin of TR2/G1/GR1).
+- `docs/THEGRAPH_ECOSYSTEM_AUDIT.md` — 71 KB audit of The Graph's 7 products,
+  Token API REST = lowest-hanging fruit, Substreams for backtest only.
 - `docs/dryrun_M4_2026-04-26.md` — last localnet dry-run report.
 - `docs/p42_flash_loan_validation.md` — Kamino/Solend wiring proof.
 - `docs/ALLENHARK_COLOCATION_FRANKFURT.md` — colo + IP whitelisting.

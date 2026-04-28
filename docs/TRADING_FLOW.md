@@ -351,12 +351,75 @@ explicitly forbade logs without a paired metric and vice-versa.
 
 ---
 
-## 10. Reading order for a new contributor
+## 10. G1 synthetic-edge expansion (Phase H)
 
-1. `README.md` — what the bot is, how to deploy.
-2. `docs/ARCHITECTURE.md` — crate cartography + boot sequence.
-3. `docs/TRADING_FLOW.md` — **this file** for runtime semantics.
-4. `src/main.rs` — concrete glue, ~1200 LOC, reads top-down.
-5. `crates/arb-graph/src/pipeline.rs` — the heart of the math.
-6. `crates/arb-executor/src/tx_compiler.rs` — the heart of the chain side.
-7. `ROADMAP.md` — what's left, in chronological order.
+```mermaid
+flowchart TD
+    A[selected.path&#58; mints i₀ → i₁ → … → i_L] --> B{for each (i_k, i_k+1)}
+    B --> C{edge_type == 2?}
+    C -- yes --> D[splice synth_hub_idx between]
+    C -- no --> E[keep direct edge]
+    D --> F[new_path += hub]
+    E --> F
+    F --> G{path stable?}
+    G -- no --> B
+    G -- yes --> H[expanded_path -- every leg = direct pool]
+    H --> I{still any et==2?}
+    I -- yes --> J["[G1] skip cycle: synthetic residue — defensive guard"]
+    I -- no --> K[snapshot.get_pool_reserves on each leg]
+
+    style D fill:#dfd,stroke:#080,color:#000
+    style J fill:#fbb,stroke:#a00,color:#000
+    style K fill:#bfb,stroke:#080,color:#000
+```
+
+The expansion is iterative (`MAX_PASSES = 4`) so chained synthetics
+unroll fully. After Phase H-3 the *builder* only ever creates synthetics
+atop direct edges (`et[i*n+h] == 1`), so the defensive `still_synth`
+branch fires nearly never; the warn line lets ops detect any new
+multi-hub topology corner case before it pollutes the on-chain compile
+path. See `crates/arb-graph/src/lib.rs::expand_synthetic_path`.
+
+---
+
+## 11. H-5 pre-flight skip (transaction size cap)
+
+```mermaid
+flowchart TD
+    A[tx_plan ready] --> B[ALT manager → alts_vec]
+    B --> C{alts_vec empty?}
+    C -- yes --> D["estimate_tx_size_no_alt(ix_accounts, ix_data_bytes)"]
+    C -- no --> E["estimate_tx_size_with_alt(ix_accounts, alt_len, ix_data_bytes)"]
+    D --> F{size > 1232 B?}
+    E --> F
+    F -- yes --> G["[H-5] skip cycle: tx_size estimated at NB > 1232B cap; either fund payer or wait for shorter cycles"]
+    F -- no --> H[compile_and_sign_real]
+
+    style G fill:#fff3cd,stroke:#aa7,color:#000
+    style H fill:#bfb,stroke:#080,color:#000
+```
+
+Phase H-5 added a **deterministic pre-flight** size check before
+`compile_and_sign_real` so unfunded-wallet ALT failures stop polluting
+the `compile_failed` counter. Soak 30 min on 2026-04-27 14:34 → 15:05:
+**0 compile_failed**, 291 `[H-5] skip` lines, 0 ERROR / 0 FATAL / 0 panic.
+Once the wallet is funded and `ensure_alt_or_create` returns a non-empty
+`alts_vec`, the predicted size drops from ~1 625-3 905 B (no-ALT) to
+~600-700 B (with-ALT), comfortably under the 1 232 B cap; the skip
+branch becomes inactive and `real TX compiled` starts incrementing.
+
+---
+
+## 12. Reading order for a new contributor
+
+1. `docs/WHITEPAPER_2026-04-28.md` — institutional narrative (≈3 500 words),
+   start here if you need the *why*.
+2. `README.md` — operator-facing entry point, status snapshot, runbook.
+3. `docs/ARCHITECTURE.md` — crate cartography + boot sequence + data structures.
+4. `docs/TRADING_FLOW.md` — **this file** for runtime semantics.
+5. `src/main.rs` — concrete glue, ~1500 LOC, reads top-down.
+6. `crates/arb-graph/src/pipeline.rs` and `lib.rs::expand_synthetic_path`
+   — the heart of the math.
+7. `crates/arb-executor/src/tx_compiler.rs` — the heart of the chain side.
+8. `ROADMAP.md` — what's left, in chronological order.
+9. `PHASE_H_SESSION_RECAP_2026-04-27.md` — last bug catalogue, resume plan.

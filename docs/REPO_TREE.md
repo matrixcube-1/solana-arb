@@ -1,8 +1,13 @@
 # Repository Tree — Solana Arbitrage Bot
 
-> Generated 2026-04-27 against commit `a7a4268` (JX/M5 PROD live mainnet
-> dry-run validated). One annotation per significant file. Bytes counts come
-> from the working tree at that commit; expect ±5 % drift across sessions.
+> Generated 2026-04-28 against commit `4d3ce3c` (Phase H closed: software
+> pipeline 100 % validated, awaiting wallet funding). One annotation per
+> significant file. Bytes counts come from the working tree at that commit;
+> expect ±5 % drift across sessions.
+>
+> For the institutional narrative covering theoretical foundations,
+> performance gates, and real expansion possibilities (The Graph, scaling,
+> compliance), see [`WHITEPAPER_2026-04-28.md`](WHITEPAPER_2026-04-28.md).
 
 ---
 
@@ -257,10 +262,13 @@ crates/arb-metrics/
 
 ```
 docs/
-├── INDEX.md                                     # generated table of contents
-├── ARCHITECTURE.md                              # *  cartography + crate layout (this session)
-├── TRADING_FLOW.md                              # *  UML / mermaid sequence + state diagrams (this session)
-├── REPO_TREE.md                                 # *  this file (this session)
+├── INDEX.md                                     # *  refreshed 2026-04-28 (Phase H closed)
+├── WHITEPAPER_2026-04-28.md                     # ** institutional whitepaper, ≈3 500 words
+├── ARCHITECTURE.md                              # *  refreshed 2026-04-28 (G1/H-5 invariants)
+├── TRADING_FLOW.md                              # *  refreshed 2026-04-28 (+G1 + H-5 mermaid)
+├── REPO_TREE.md                                 # *  refreshed 2026-04-28 (this file)
+├── SOAK_6H_GPRIME_REPORT.md                     # Phase G' airworthiness certificate
+├── SOAK_24H_T1H40_FINDINGS.md                   # pre-G' deep analysis (origin of TR2/G1/GR1)
 ├── DRYRUN_ROADMAP.md                            # 19 KB — dry-run plan + acceptance criteria
 ├── ALLENHARK_COLOCATION_FRANKFURT.md            # network co-lo + IP whitelist evidence
 ├── allenhark_ah8_request.md                     # the AH8 RPC service request thread
@@ -269,12 +277,16 @@ docs/
 ├── p42_flash_loan_validation.md                 # Kamino + Solend wiring proof
 ├── p46_cyclictest_results.md                    # RT kernel cyclictest evidence (sub-µs jitter)
 ├── SUBSTREAMS_AUDIT.md                          # The Graph Substreams investigation summary
-├── THEGRAPH_ECOSYSTEM_AUDIT.md                  # 71 KB — full ecosystem deep dive
+├── THEGRAPH_ECOSYSTEM_AUDIT.md                  # 71 KB — full ecosystem deep dive (v4)
 ├── WIRING_AUDIT.md                              # crate-to-crate boundary check
 └── archive/                                     # frozen historical reports (25 files)
 ```
 
-> Files marked `*` were authored in this session (JX/M5 PROD 2026-04-27).
+The Phase H closing report `PHASE_H_SESSION_RECAP_2026-04-27.md` lives at
+the **repo root** (not in `docs/`) so it stays visible at a glance when
+opening the repo on GitHub.
+
+> `*` = updated this session. `**` = newly authored this session.
 
 ---
 

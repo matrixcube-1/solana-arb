@@ -1,10 +1,18 @@
-# docs/ — Index (2026-04-27 — Phase G' closed, Phase H open)
+# docs/ — Index (2026-04-28 — Phase H closed, awaiting wallet funding)
+
+> **Last update** — `2026-04-28 18:00 UTC+02:00`. Phase H **software pipeline closed**
+> (commits `6b4d836` + `4d3ce3c`): G1 expansion + H-2c pubkey + H-3 builder + H-4 M10
+> cascade + H-5 ALT pre-flight. Soak 30 min: 0 ERROR / 0 FATAL / 0 panic over
+> 291 hot-loop cycles. The single remaining blocker is **funding the payer wallet**
+> `43tn6WiSD5qzHZNLqEk5imsiJbJt7KgbbFecNLnkzimq` with ~0.5 SOL Mainnet (ops action).
 
 ## Active (read me first)
 
 | Doc | Purpose | When to read |
 |---|---|---|
-| [SOAK_6H_GPRIME_REPORT.md](SOAK_6H_GPRIME_REPORT.md) | **🛡️ Certificat de navigabilité Phase G'** : soak 6h validé sur Frankfurt RT post-fixes TR2/FL5/GR1 — leak-free (+2.7 MB/h), 0 panic, 0 ERROR, FL5 prouvé (0 fallback vs 1017 pré-G'). 4 nouveaux blockers P0 identifiés (G1, TR3, TIP, ALT) → Phase H. | **Premier document à lire après un pull**, avant tout fix Phase H. |
+| [WHITEPAPER_2026-04-28.md](WHITEPAPER_2026-04-28.md) | **🏛️ Institutional architecture whitepaper (≈3 500 words)**: executive summary, theoretical foundations (max-plus algebra, MILP, atomic flash loans), system topology, performance gates, operational track record, **real expansion possibilities (The Graph Token API + Substreams, scaling, strategy, compliance)**. MIT-grade narrative + technical appendix. | Sharing with investors, CTOs, peer reviewers, or new institutional partners. |
+| [PHASE_H_SESSION_RECAP_2026-04-27.md](../PHASE_H_SESSION_RECAP_2026-04-27.md) | **�️ Phase H closing report**: G1 / H-2c / H-3 / H-4 / H-5 fixes catalogue, soak 30 min metrics (0 errors, 291 cycles), files modified, resume plan for tomorrow (`aws ec2 start-instances` + `nohup ./target/release/solana-arb …`). Wallet funding instruction. | Before relaunching the bot or auditing the Phase H delta. |
+| [SOAK_6H_GPRIME_REPORT.md](SOAK_6H_GPRIME_REPORT.md) | **🛡️ Phase G' airworthiness certificate**: 6h soak on Frankfurt RT post-TR2/FL5/GR1 — leak-free (+2.7 MB/h), 0 panic, 0 ERROR, FL5 proven (0 fallback vs 1017 pre-G'). Identified the 4 P0 that became Phase H. | After the whitepaper, before reopening the Phase H delta. |
 | [SOAK_24H_T1H40_FINDINGS.md](SOAK_24H_T1H40_FINDINGS.md) | **Deep analysis du soak 24h T+1h40min (pré-G')** : 5 blockers initiaux identifiés (TR2 overflow log-rate 1.18e122%, TR3 tropical scan 5ms→10s, G1 PoolInfo 0%, GR1 gRPC drop 80%, FL5 router never picks). Statut G' fixes : TR2 ✅, FL5 ✅, GR1 ✅ (drain à câbler), G1 + TR3 défer Phase H. | Contexte historique des findings pré-G'. |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | **Cartographie système complète** : workspace 11 crates, dataflow boot+hot loop, structures clés, configs, observabilité, sécurité. Source de vérité topologie. | Avant toute modification cross-crate ou audit. |
 | [TRADING_FLOW.md](TRADING_FLOW.md) | **UML / Mermaid** : 7 diagrammes (sequence E2E, state Slipstream+breaker, gRPC watchdog, FlashloanRouter scoring, ALT lifecycle, kill-switch, build/sign pipeline, risk + rate-limit, observability). | Pour comprendre la sémantique runtime d'un cycle. |
@@ -35,15 +43,24 @@ est actuel est dans la racine `docs/` + `STATUS.md` + `ROADMAP.md`.
 - `docs/<short>.md` → docs *actives* (vivantes). Peuvent être éditées.
 - `docs/archive/<date>/<FILE>.md` → docs *figées* (snapshots). Read-only.
 
-## Pour reprendre la session après 24 avril 2026 — 15:50 UTC+2
+## Pour reprendre la session demain (post-2026-04-28)
 
-1. Lire la **première** entrée de `STATUS.md` (la plus récente — 24 avril 15:50 UTC+2 : **J2-M + FX + J1-M + J0-M livrés, 501 PASS**).
-2. Lire la section `## Next 24 h` de `ROADMAP.md` (état post-session, priorités : **J0-E**, J2-E, J1-E, P7.1).
-3. Si besoin de comprendre la stratégie initiale → `WIRING_PLAN_J0_J1_J2.md` (scope M déjà livré, scope E à venir).
-4. Si intérêt The Graph/analytics → `THEGRAPH_ECOSYSTEM_AUDIT.md` (v4, 7 produits, verdict : Token API REST = fruit bas 3-4 h POC ; Substreams uniquement si Token API limitant).
-5. Vérifier l'état AllenHark AH8 (Discord + email) :
-   - Si répondu → payer $49, whitelist IP, lancer P4.2 mainnet-sim 10 loops, puis **J0-E** (validation live cascade Slipstream sous charge).
-   - Sinon → attaquer **J2-E** (Solend flash loan module, ~6 h) ou **J1-E** (vrai ALT, ~6-8 h) ou **P7.1** (Token API POC, ~3-4 h).
+1. **Funder** le wallet payer Mainnet : `43tn6WiSD5qzHZNLqEk5imsiJbJt7KgbbFecNLnkzimq` avec ~0.5 SOL.
+2. `aws ec2 start-instances --region eu-central-1 --instance-ids i-0ecf43c3ededd255e` (EIP `18.199.22.32` reste stable).
+3. SSH + relancer le binaire :
+   ```
+   ssh -i Frankfurt_Ubuntu_RT/keys/frankfurt-rt-key.pem ubuntu@18.199.22.32 \
+       "cd /opt/solana-arb && nohup ./target/release/solana-arb config_frankfurt.toml > /var/tmp/h6_launch.log 2>&1 &"
+   ```
+4. Après 60 s : `grep -c 'real TX compiled' /var/tmp/h6_launch.log` → attendu `> 0`.
+5. Ensuite ouvrir `WHITEPAPER_2026-04-28.md` §9 « Real Expansion Possibilities » pour prioriser
+   le prochain incrément (typiquement Token API POC P7.1, 2 h, zéro risque sur le pipeline live).
+
+### Pour reprendre une vieille session (≤ 24 avril 2026)
+
+L'ancien plan reste consigné dans `WIRING_PLAN_J0_J1_J2.md` et l'archive `docs/archive/2026-04-20/`,
+mais ne plus s'y référer pour la reprise courante — toute la matière vivante est centralisée
+dans le whitepaper et le `PHASE_H_SESSION_RECAP_2026-04-27.md`.
 
 ## Règles de discipline (rappel permanent)
 

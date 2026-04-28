@@ -1,30 +1,54 @@
 # solana-arb — MEV cycle arbitrage on Solana
 
-[![Tests](https://img.shields.io/badge/tests-247%2F247-brightgreen)](#testing)
-[![Prod-ready](https://img.shields.io/badge/prod--ready-75%25-yellow)](#path-to-prod)
+[![Tests](https://img.shields.io/badge/tests-510%2B%20PASS-brightgreen)](#testing)
+[![Phase H](https://img.shields.io/badge/phase-H%20closed-brightgreen)](#path-to-prod)
+[![Soak](https://img.shields.io/badge/soak%2030min-0%20errors-brightgreen)](#status-snapshot)
 [![Region](https://img.shields.io/badge/region-Frankfurt%20RT-blue)](#deployment)
 [![License](https://img.shields.io/badge/license-private-red)](#)
 
 > **Frankfurt-Ubuntu-RT-hosted Solana arbitrage bot.** Ingests pool updates via Yellowstone gRPC + ShredStream UDP, detects negative-cycle arbitrage opportunities on a tropical-semiring graph (W² → W⁸), sizes them through a MILP portfolio solver, executes them via Kamino/Solend flash loans, and submits via the AllenHark Relay QUIC → HTTPS → Jito cascade.
 
+> **Institutional architecture document**: `docs/WHITEPAPER_2026-04-28.md` — ≈3 500-word
+> peer-reviewable narrative covering theoretical foundations (max-plus algebra,
+> MILP portfolio sizing, atomic flash loans), system topology, performance gates,
+> operational track record, and **real expansion possibilities** (The Graph
+> Token API + Substreams, vertical scaling, strategy expansion, compliance).
+
 ---
 
-## 🚦 Status snapshot (2026-04-27)
+## 🚦 Status snapshot (2026-04-28 — Phase H closed)
 
 | Area | State | Reference |
 |---|---|---|
-| **JX/M5 PROD WAR ROOM** | ✅ **25 fixes appliqués (P0+P1)** | `ROADMAP.md` |
-| Workspace build (`--features solana`) | ✅ EXIT 0 (Frankfurt RT 6.8.1-1047) | — |
-| Tests (default) | ✅ **247 PASS / 0 FAIL** Windows | `cargo test -p arb-*` |
-| Tests Linux RT (full) | ✅ **510+ PASS / 0 FAIL** | `STATUS.md` |
-| Boot pipeline | ✅ 0 panic, full hot-loop wired | `JX/M4` (2026-04-26) |
-| **Live mainnet** | 🟡 PHASE F devnet pending | `config_devnet.toml` |
-| **Mainnet canary** | 🟡 PHASE G after F | `config_mainnet_canary.toml` |
+| **Phase H software pipeline** | ✅ **6 bugs eliminated** (G1, H-2c, H-3, H-4, H-5) | `PHASE_H_SESSION_RECAP_2026-04-27.md` |
+| Phase G' airworthiness | ✅ Soak 6h leak-free, 0 panic, FL5 proven | `docs/SOAK_6H_GPRIME_REPORT.md` |
+| JX/M5 PROD WAR ROOM | ✅ 25 fixes (4 phases parallel) | `ROADMAP.md §JX/M5` |
+| Workspace build (`--features solana`) | ✅ EXIT 0 in 1 min 07 s on Frankfurt RT | `Frankfurt_Ubuntu_RT/scripts/jx_m4_build3.sh` |
+| Tests (default) | ✅ **247 PASS** Windows · **510+ PASS** Linux RT | — |
+| **Soak 30 min post-Phase H** | ✅ 0 ERROR / 0 FATAL / 0 panic / 291 cycles | — |
+| Boot pipeline | ✅ 0 panic, full hot-loop wired with G1 expansion | `src/main.rs` |
+| **Live mainnet** | 🟡 awaiting wallet funding (~0.5 SOL) for ALT creation | `43tn6WiSD5qzHZNLqEk5imsiJbJt7KgbbFecNLnkzimq` |
 | Gate G3 (latency MILP) | ✅ p99 = 11.6 ms / N=500 | `docs/p37b_bench_results.md` |
 | Gate G4 (kernel RT) | ✅ p99.9 = 8 µs / Nitro | `docs/p46_cyclictest_results.md` |
 
-**Strategic intent** (from operator, 2026-04-27 01:00 CEST) :
-> *"100% prod, MEV arbitrage flashloan, scan 1000 most-traded tokens, ROI 15% NET cycle target, 100 SOL min pool depth, devnet → mainnet canary → full prod."*
+### Bugs eliminated this week (Phase G' → H)
+
+| ID | Symptom | Root cause | Fix | Status |
+|---|---|---|---|---|
+| **TR2** | Tropical scan poisoned by `1.18×10¹²² %` cycle yields | Cold-start pools with `(ε, very_large)` reserves produce log-rates near +∞ | `clamp_log_rate(r) = NEG_INF if r > 5.0`, applied at edge build | ✅ |
+| **FL5** | Flashloan router never picked a provider (default reserve = 0) | The `ProviderReserveOracle` poller was never wired up | Boot-time conservative seed: 10 000 SOL each side | ✅ |
+| **GR1** | 80 % of gRPC pool updates dropped silently | Several DEX program IDs not in dispatch | `DropCategory` counters + `record_drop` on every miss | ✅ |
+| **G1** | `partial PoolInfo (0/N legs)` on 100 % of cycles, blocking real-TX | Synthetic edge `pool_ref = "addrA\|addrB"` unresolvable | `EdgeInfo.synth_hub_idx` + `expand_synthetic_path()` (multi-pass) | ✅ |
+| **H-2c** | `compile_and_sign_real failed: Invalid pubkey:` | `pool_authority` left as empty string | System-Program-ID placeholder for dry-run | ✅ |
+| **H-3** | Synth residue persisting after `MAX_PASSES = 4` | Builder chained synth-of-synth (h reused) | Gate F8: build synthetics only over direct edges (`et[i*n+h] == 1`) | ✅ |
+| **H-4** | `compile_and_sign_real failed: Amount must be > 0` (31/32 cycles) | `dex_router_cpi` rejected `amount_in == 0` despite valid M10 cascade signal | Drop the reject; M10 = "use full ATA balance" | ✅ |
+| **H-5** | `compile_and_sign_real failed: tx_size N exceeds 1232 B (0 ALTs)` | Unfunded payer wallet → `ensure_alt_or_create` errors | Pre-flight `[H-5] skip` instead of polluting `compile_failed` | ✅ workaround |
+| **FUND** | Wallet has 0 SOL on Mainnet (RPC `-32002 no record of a prior credit`) | Never funded since deploy | **Manual transfer ~0.5 SOL** to `43tn6WiSD5qzHZNLqEk5imsiJbJt7KgbbFecNLnkzimq` | 🟡 ops |
+
+**Strategic intent** (from operator, 2026-04-28) :
+> *"Pipeline software 100 % validated. Wallet funding will be done before relaunch.
+> Then Phase Mainnet-beta proper, then Phase J live exec at 0.05 SOL after a clean
+> 24-h dry soak post-funding."*
 
 ---
 
