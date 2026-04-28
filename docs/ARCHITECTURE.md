@@ -10,6 +10,14 @@
 > foundations, operational track record, real expansion possibilities), see
 > [WHITEPAPER_2026-04-28.md](WHITEPAPER_2026-04-28.md). This document is the
 > low-level engineering map.
+>
+> **Diagrams.** A consolidated set of ≈18 mermaid diagrams (component map,
+> deployment topology, boot sequence, hot-loop sequence, atomic flash loan,
+> G1 expansion, H-5 pre-flight, state machines, class diagram, decision
+> flowcharts, tropical-algebra primitives) lives in
+> [`WHITEPAPER_2026-04-28.md` — Annexe B](./WHITEPAPER_2026-04-28.md#13-annexe-b--diagrammes).
+> Read that annex first if you are onboarding; this file then provides the
+> per-component textual depth.
 
 ---
 

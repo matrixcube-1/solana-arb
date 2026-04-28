@@ -8,11 +8,16 @@
 
 > **Frankfurt-Ubuntu-RT-hosted Solana arbitrage bot.** Ingests pool updates via Yellowstone gRPC + ShredStream UDP, detects negative-cycle arbitrage opportunities on a tropical-semiring graph (W² → W⁸), sizes them through a MILP portfolio solver, executes them via Kamino/Solend flash loans, and submits via the AllenHark Relay QUIC → HTTPS → Jito cascade.
 
-> **Institutional architecture document**: `docs/WHITEPAPER_2026-04-28.md` — ≈3 500-word
+> **Institutional architecture document**: `docs/WHITEPAPER_2026-04-28.md` — ≈3 800-word
 > peer-reviewable narrative covering theoretical foundations (max-plus algebra,
 > MILP portfolio sizing, atomic flash loans), system topology, performance gates,
 > operational track record, and **real expansion possibilities** (The Graph
 > Token API + Substreams, vertical scaling, strategy expansion, compliance).
+> Includes **Annexe A** (technical anchors: complexity, benchmarks, config, code
+> paths, tests, references, bug catalogue, recovery) and **Annexe B** (≈18
+> mermaid diagrams: components, deployment, sequences, state machines, class
+> diagram, decision flowcharts, tropical algebra). Designed so a new contributor
+> can grasp the entire system structure visually before reading any source file.
 
 ---
 

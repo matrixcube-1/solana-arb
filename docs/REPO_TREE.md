@@ -263,7 +263,7 @@ crates/arb-metrics/
 ```
 docs/
 ├── INDEX.md                                     # *  refreshed 2026-04-28 (Phase H closed)
-├── WHITEPAPER_2026-04-28.md                     # ** institutional whitepaper, ≈3 500 words
+├── WHITEPAPER_2026-04-28.md                     # ** institutional whitepaper, ≈3 800 words + Annexe A (technical) + Annexe B (≈18 mermaid diagrams)
 ├── ARCHITECTURE.md                              # *  refreshed 2026-04-28 (G1/H-5 invariants)
 ├── TRADING_FLOW.md                              # *  refreshed 2026-04-28 (+G1 + H-5 mermaid)
 ├── REPO_TREE.md                                 # *  refreshed 2026-04-28 (this file)

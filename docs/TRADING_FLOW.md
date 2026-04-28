@@ -4,6 +4,12 @@
 > the **runtime behaviour** of one production tick, not the source-tree
 > layout (see `ARCHITECTURE.md` for that). All diagrams are Mermaid; render
 > them with GitHub, VS Code Markdown Preview, or `npx @mermaid-js/mermaid-cli`.
+>
+> **For a richer institutional view (≈18 diagrams across components,
+> sequences, state machines, data model, flowcharts, and tropical algebra
+> primitives), see [`WHITEPAPER_2026-04-28.md` — Annexe B](./WHITEPAPER_2026-04-28.md#13-annexe-b--diagrammes).**
+> This file remains the canonical "trading flow" reference; the whitepaper
+> annex provides the wider visual context.
 
 ---
 

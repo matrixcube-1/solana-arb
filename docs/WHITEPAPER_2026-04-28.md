@@ -12,10 +12,15 @@
 
 > **Reading guide.** Sections 1–9 are an institutional narrative readable
 > end-to-end without prior knowledge of the codebase. Sections 10–11 close
-> with lessons and outlook. The technical **Appendix** at the end provides
-> mathematical notation, complexity bounds, measured benchmarks, and the
-> bibliographic anchors a peer reviewer or auditor would expect. The whole
-> document is **≈3 500 words** of body text plus appendix.
+> with lessons and outlook. **Annexe A** (technical anchors) provides
+> mathematical notation, complexity bounds, measured benchmarks, and
+> bibliographic references a peer reviewer or auditor would expect.
+> **Annexe B** (≈18 mermaid diagrams) covers static architecture,
+> sequence flows, state machines, the data model, decision flowcharts,
+> and tropical-algebra primitives — designed so a new contributor can
+> grasp the system structure visually before reading a single line of
+> code. The whole document is **≈3 800 words** of body text plus
+> two annexes.
 
 ---
 
@@ -38,7 +43,8 @@
    * 9.6 Risk, audit, compliance
 10. Lessons Learned
 11. Conclusion
-12. Appendix — Technical anchors
+12. Annexe A — Technical anchors
+13. **Annexe B — Diagrammes** (≈18 mermaid diagrams: components, sequences, states, data model, flowcharts, algebra)
 
 ---
 
@@ -714,11 +720,12 @@ We submit this document for review, audit, or partnership discussion.
 
 ---
 
-## 12. Appendix — Technical Anchors
+## 12. Annexe A — Technical Anchors
 
 This appendix provides the precise pointers a peer reviewer or
 auditor would expect: complexity bounds, measured benchmarks,
 configuration files, key code paths, and bibliographic references.
+For visual structure of the system, see **Annexe B — Diagrammes**.
 
 ### A. Complexity bounds
 
@@ -824,5 +831,560 @@ min_hub_balance_sol         = 0.05
 
 ---
 
-*End of whitepaper. ≈3 800 words body + 700 words appendix.*
+## 13. Annexe B — Diagrammes
+
+This annex provides ≈18 Mermaid diagrams that render natively in GitHub
+and most modern Markdown viewers. They are organised in six thematic
+clusters: static architecture, runtime sequences, state machines, the
+core data model, decision flowcharts, and tropical-algebra primitives.
+Each diagram carries a back-pointer to the narrative section of this
+whitepaper for full context.
+
+> **How to read this annex.** A new contributor should be able to skim
+> §B.1 → §B.2 → §B.3 in fifteen minutes and acquire a working mental
+> model of the system before opening any source file. §B.4 to §B.6 are
+> reference material consulted as needed.
+
+---
+
+### B.1 Static Architecture
+
+#### B.1.1 Component Diagram — eleven crates plus the binary
+
+> *See §4 System Architecture for the narrative cartography.*
+
+```mermaid
+graph TB
+    subgraph BIN["Binary"]
+        MAIN["solana-arb<br/>(src/main.rs ≈1 500 lines)"]
+    end
+    subgraph MATH_CORE["Mathematical Core"]
+        GRAPH["arb-graph<br/>SnapshotService · RouteMapper<br/>expand_synthetic_path"]
+        TROP["arb-tropical<br/>max-plus W^L scanner"]
+        SOLV["arb-solver<br/>HiGHS MILP + fallback"]
+        AMATH["arb-math<br/>ln_rate · CLMM helpers"]
+    end
+    subgraph EXEC["Execution Layer"]
+        EXE["arb-executor<br/>TxBuilder · AltManager<br/>FlashloanRouter · AccountResolver"]
+        GATE["arb-gate<br/>PreTradeChecker · RiskManager"]
+    end
+    subgraph IO["I/O Layer"]
+        NET["arb-network<br/>Yellowstone · ShredStream<br/>Slipstream · TipFloorOracle"]
+        DEX["arb-dex-parsers<br/>Raydium · Orca · Meteora<br/>PumpSwap · SPL"]
+    end
+    subgraph FOUND["Foundation"]
+        CFG["arb-config"]
+        RT["arb-rt<br/>(Linux PREEMPT_RT)"]
+        MET["arb-metrics<br/>Prometheus :9091"]
+    end
+
+    MAIN --> GRAPH
+    MAIN --> EXE
+    MAIN --> GATE
+    MAIN --> NET
+    MAIN --> CFG
+    MAIN --> RT
+    MAIN --> MET
+    GRAPH --> TROP
+    GRAPH --> AMATH
+    GRAPH --> DEX
+    EXE --> DEX
+    GATE --> SOLV
+    SOLV --> AMATH
+    NET --> DEX
+```
+
+#### B.1.2 Layered Architecture — five tiers from ingestion to submission
+
+> *See §5 Data Flow and Runtime Semantics for the per-tier narrative.*
+
+```mermaid
+graph TB
+    subgraph L5["Layer 5 · Submission"]
+        SLIP["Slipstream Cascade<br/>(QUIC → HTTPS → Jito Bundle)"]
+    end
+    subgraph L4["Layer 4 · Execution"]
+        TXB["TxBuilder · tx_compiler<br/>AltManager · FlashloanRouter<br/>AccountResolver"]
+    end
+    subgraph L3["Layer 3 · Strategy &amp; Sizing"]
+        MILP["MILP Solver (HiGHS)<br/>Tropical-top-1 fallback<br/>PreTradeChecker · RiskManager"]
+    end
+    subgraph L2["Layer 2 · Graph &amp; Algebra"]
+        GR["SnapshotService · build_log_matrix<br/>Tropical Scanner<br/>expand_synthetic_path"]
+    end
+    subgraph L1["Layer 1 · Ingestion"]
+        ING["Yellowstone gRPC · ShredStream UDP<br/>DEX Parsers · TipFloorOracle"]
+    end
+    L1 --> L2
+    L2 --> L3
+    L3 --> L4
+    L4 --> L5
+```
+
+#### B.1.3 Deployment Topology — Frankfurt RT colocation
+
+> *See §6 Performance Engineering for measured RTTs and §8 Operational
+> Track Record for the AMI rollback.*
+
+```mermaid
+graph LR
+    OP["Operator<br/>(workstation)"] -->|SSH / HTTPS| AWS
+
+    subgraph AWS["AWS eu-central-1b · Frankfurt"]
+        EC2["EC2 r7i.xlarge<br/>i-0ecf43c3ededd255e<br/>EIP 18.199.22.32<br/>PREEMPT_RT 6.8.1-1047<br/>p99.9 jitter = 8 µs"]
+        AMI["AMI<br/>ami-0793dc1397d9cf9db<br/>(Phase H rollback snapshot)"]
+        EC2 -.snapshot.-> AMI
+    end
+
+    EC2 -->|gRPC :10000| AH["AllenHark gRPC<br/>185.191.118.175"]
+    EC2 -->|HTTPS RPC| HEL["Helius RPC<br/>(fallback)"]
+    EC2 -->|QUIC| AHQ["AllenHark QUIC<br/>RTT 1.078 ± 0.022 ms"]
+    EC2 -->|HTTPS| JITO["Jito Block Engine<br/>RTT 0.815 ± 0.010 ms"]
+
+    AH --> SOL["Solana Mainnet<br/>(slot = 400 ms)"]
+    HEL --> SOL
+    AHQ --> SOL
+    JITO --> SOL
+```
+
+#### B.1.4 Submission Fan-out — Slipstream three-leg cascade
+
+> *See §7 Security and Invariants, item 6 (bounded latency).*
+
+```mermaid
+graph TB
+    HOTLOOP["Hot Loop<br/>(CPU 1, SCHED_FIFO 80)"] --> SLIP["SlipstreamClient::submit"]
+    SLIP -->|Leg 1 · 50 ms deadline| QUIC["AllenHark QUIC<br/>0.815 ms RTT"]
+    SLIP -->|Leg 2 · 50 ms deadline| HTTPS["AllenHark HTTPS<br/>fallback"]
+    SLIP -->|Leg 3 · 50 ms deadline| BNDL["Jito Bundle<br/>private mempool · sandwich-resistant"]
+
+    QUIC -->|land| CHAIN["Solana Slot"]
+    HTTPS -->|land| CHAIN
+    BNDL -->|land| CHAIN
+
+    SLIP -.AllFailed.-> CB["Circuit Breaker<br/>(open 1 s)"]
+    CB -.short-circuit.-> SLIP
+```
+
+---
+
+### B.2 Sequence Diagrams
+
+#### B.2.1 Boot Sequence — from `main()` to the hot loop
+
+> *See §4 System Architecture, boot-sequence table, for the per-step
+> timestamps measured at JX/M5.*
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant M as main()
+    participant CFG as arb-config
+    participant RT as arb-rt
+    participant MET as arb-metrics
+    participant EXE as arb-executor
+    participant RPC as RpcClient (Arc)
+    participant NET as arb-network
+    participant GATE as arb-gate
+    participant GRA as arb-graph
+    participant HOT as hot_loop
+
+    M->>CFG: load_config()
+    M->>RT: init_rt() (CPU pinning, SCHED_FIFO, mlockall)
+    M->>MET: init_metrics_server(:9091)
+    M->>EXE: KaminoStaticAccounts::resolve()
+    M->>EXE: AltManager::new(rpc, keypair)
+    M->>RPC: NonblockingRpcClient::new() [TC1 fix · Arc-shared]
+    M->>NET: SlipstreamClient::build()
+    M->>NET: TipFloorOracle::load()
+    M->>GATE: PreTradeChecker::new()
+    M->>GRA: RouteMapper::new()
+    M->>NET: spawn YellowstoneClient::run() + watchdog
+    M->>NET: spawn ShredstreamReceiver::run()
+    M->>HOT: enter hot_loop (CPU 1, dedicated runtime)
+```
+
+#### B.2.2 Hot Loop — one full iteration
+
+> *See §5 Data Flow and Runtime Semantics, the twelve-stage description.
+> This is the most important diagram in the whitepaper.*
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant SS as SnapshotService
+    participant W as W matrix builder
+    participant TR as Tropical Scanner
+    participant FL as Pipeline Filter
+    participant MILP as MILP Solver (HiGHS)
+    participant EX as expand_synthetic_path
+    participant RM as RouteMapper
+    participant GT as PreTradeGate
+    participant FR as FlashloanRouter
+    participant TB as TxBuilder
+    participant AM as AltManager
+    participant SL as Slipstream
+
+    SS->>W: latest pools (≤ 200 ms freshness)
+    W->>W: clamp_log_rate (TR2 · log r > 5 ⇒ NEG_INF)
+    W->>TR: matrix W (n × n)
+    TR->>TR: W^⊗L for L = 3..8
+    TR->>FL: 100..500 candidates
+    FL->>MILP: filtered (α ≤ 0.20, depth OK)
+    MILP->>EX: best cycle (or tropical-top-1 fallback)
+    EX->>EX: unroll synthetic edges (G1 · MAX_PASSES = 4)
+    EX->>RM: linearised cycle OR drop (still_synth)
+    RM->>GT: pool refs resolved
+    GT->>FR: passes 9 PreTrade checks
+    FR->>TB: pick Kamino vs Solend
+    TB->>AM: build [CU, FlashBorrow, swaps×L, FlashRepay, tip]
+    AM->>AM: H-5 size pre-flight (estimate_tx_size_*)
+    alt size > 1232 B and no ALT
+        AM-->>SL: skip cycle [H-5]
+    else size ≤ 1232 B
+        AM->>SL: signed v0 message
+        SL->>SL: cascade QUIC → HTTPS → Jito (50 ms each)
+    end
+```
+
+#### B.2.3 Atomic Flash Loan — borrow, swap, repay, tip
+
+> *See §3 Theoretical Foundations, atomic-flash-loan composition.*
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant TX as Transaction (single slot)
+    participant K as Kamino Program
+    participant D1 as DEX swap 1
+    participant DN as DEX swap N
+    participant J as Jito Tip
+
+    TX->>K: FlashBorrow(amount)
+    Note over K: Introspection check:<br/>matching FlashRepay later in tx?
+    K-->>TX: borrowed amount (token_a)
+    TX->>D1: swap leg 1 (token_a → token_b)
+    D1-->>TX: token_b
+    TX->>DN: swap leg N (… → token_a)
+    DN-->>TX: token_a (with profit)
+    TX->>K: FlashRepay(amount + fee)
+    Note over K: Introspection check:<br/>borrow_position_in_ixs correct?<br/>repay covers borrow + fee?
+    K-->>TX: ok
+    TX->>J: tip transfer (≤ 50 % of net P&L)
+    Note over TX: All-or-nothing semantics:<br/>fail anywhere ⇒ revert all<br/>capital at risk = gas + tip
+```
+
+#### B.2.4 Synthetic Edge Expansion (G1) — fixed-point unrolling
+
+> *See §10 Lessons Learned ("synthetic-edge expansion is a non-trivial
+> graph algebra") and Annexe A.G entry G1-A / G1-B for the patch trail.*
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant TR as Tropical Scanner
+    participant CY as Cycle (raw)
+    participant EX as expand_synthetic_path
+    participant EI as edge_info map
+    participant RM as RouteMapper
+
+    TR->>CY: candidate cycle [A → B → C → A]
+    Note over CY: edge B→C is synthetic<br/>(synth_hub_idx = SOL)
+
+    EX->>EI: lookup edge_info(B, C)
+    EI-->>EX: {synth_hub_idx: Some(SOL)}
+    EX->>EI: lookup edge_info(B, SOL), edge_info(SOL, C)
+    EI-->>EX: both real (synth_hub_idx: None)
+    EX->>CY: substitute B→C with [B → SOL, SOL → C]
+
+    Note over EX: iterate up to MAX_PASSES = 4<br/>until fixed point (no synth left)
+
+    EX->>EX: still_synth check
+    alt residual synthetic edge after MAX_PASSES
+        EX-->>RM: drop cycle (defensive guard)
+    else fully linearised
+        EX->>RM: real cycle [A → B → SOL → C → A]
+    end
+```
+
+#### B.2.5 H-5 Pre-flight Skip — transaction-size guard
+
+> *See §5 step 11 (compile + ALT + pre-flight) and Annexe A.G entry H-5.*
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant TB as TxBuilder
+    participant EST as estimate_tx_size_*
+    participant ALT as AltManager
+    participant SL as Slipstream
+    participant MET as Metrics
+
+    TB->>TB: assemble [CU, Borrow, swaps×L, Repay, tip]
+    TB->>EST: predict v0 message size
+
+    alt size ≤ 1232 B (V0 cap)
+        TB->>SL: submit signed v0 message
+    else size > 1232 B
+        TB->>ALT: alt_available()?
+        alt ALT exists (≥ 32 unique accounts)
+            ALT-->>TB: lookup table address
+            TB->>EST: re-predict size with ALT
+            alt size ≤ 1232 B with ALT
+                TB->>SL: submit (with ALT)
+            else still oversize
+                TB->>MET: skip [H-5] · exceeds cap
+            end
+        else no ALT (wallet unfunded)
+            TB->>MET: skip [H-5] · would crash compile
+            Note over TB,MET: protects from invalid pubkey<br/>compile crash and tail latency
+        end
+    end
+```
+
+---
+
+### B.3 State Machines
+
+#### B.3.1 Bot Operational State
+
+> *See §7 Security and Invariants for the kill-paths and §8 Operational
+> Track Record for evidence of each transition under load.*
+
+```mermaid
+stateDiagram-v2
+    [*] --> Boot
+    Boot --> Warming: tasks spawned
+    Warming --> Hot: snapshot fresh + RPC ok
+    Hot --> Hot: tick (200 ms budget)
+    Hot --> Degraded: rpc_stall ≥ 30 s OR revert_rate > 30 %
+    Degraded --> Hot: recovery (gRPC reconnect)
+    Degraded --> Halted: kill-switch armed
+    Hot --> Halted: /tmp/solana-arb.kill detected
+    Halted --> [*]: operator restart
+```
+
+#### B.3.2 Cycle Lifecycle — gates G1 → G8
+
+> *See §6 Performance Engineering, gates table.*
+
+```mermaid
+stateDiagram-v2
+    [*] --> Detected: tropical scan
+    Detected --> Filtered: pipeline filter (α, depth, latency)
+    Filtered --> Expanded: G1 expand_synthetic_path
+    Expanded --> Sized: G2 MILP / fallback
+    Sized --> Gated: G3 PreTradeChecker (9 checks)
+    Gated --> Routed: G4 risk manager (revert rate, balance)
+    Routed --> Built: G5 FlashloanRouter pick
+    Built --> SizeOK: G6 H-5 pre-flight
+    SizeOK --> Submitted: G7 Slipstream cascade
+    Submitted --> Landed: G8 confirmation
+    Submitted --> Reverted: revert observed
+    Detected --> Dropped: filter
+    Expanded --> Dropped: still_synth
+    Gated --> Dropped: 9-check fail
+    Built --> Dropped: H-5 oversize
+    Landed --> [*]
+    Reverted --> [*]
+    Dropped --> [*]
+```
+
+#### B.3.3 Kill-Switch State
+
+> *See §7 item 6 and Annexe A.H Recovery procedures.*
+
+```mermaid
+stateDiagram-v2
+    [*] --> Armed: pre-boot
+    Armed --> Active: boot completes (snapshot fresh)
+    Active --> Triggered: file /tmp/solana-arb.kill exists
+    Active --> Triggered: revert_rate > max_revert_rate_pct
+    Active --> Triggered: hub_balance < min_hub_balance_sol
+    Triggered --> Halted: stop submission cascade
+    Halted --> Active: rm /tmp/solana-arb.kill (manual)
+    Halted --> [*]: shutdown
+```
+
+---
+
+### B.4 Data Model
+
+#### B.4.1 Core Data Structures — class diagram
+
+> *See §4 System Architecture and §3 Theoretical Foundations for the
+> invariants attached to each field (notably TR2 clamp on `log_rate` and
+> the synth_hub_idx contract on `EdgeInfo`).*
+
+```mermaid
+classDiagram
+    class GraphState {
+        +Vec~Mint~ mints
+        +Vec~PoolInfo~ pools
+        +HashMap~PoolRef,EdgeInfo~ edge_info
+        +Mat~LogRate~ W
+    }
+    class EdgeInfo {
+        +MintIdx from
+        +MintIdx to
+        +String pool_ref
+        +LogRate log_rate
+        +Option~MintIdx~ synth_hub_idx
+    }
+    class PoolInfo {
+        +Pubkey address
+        +DexKind dex
+        +Mint mint_a
+        +Mint mint_b
+        +u128 reserve_a
+        +u128 reserve_b
+        +u16 fee_bps
+        +ResolvedAccounts accounts
+    }
+    class ResolvedAccounts {
+        +Pubkey pool_authority
+        +Pubkey vault_a
+        +Pubkey vault_b
+        +Vec~Pubkey~ extras
+    }
+    class Cycle {
+        +Vec~MintIdx~ path
+        +Vec~PoolRef~ legs
+        +LogRate log_pnl
+        +Lamports notional
+    }
+    class TxPlan {
+        +Vec~Instruction~ ixs
+        +Vec~AddressLookupTable~ alts
+        +Pubkey payer
+        +usize borrow_position_in_ixs
+    }
+    class DexKind {
+        <<enumeration>>
+        RaydiumV4
+        RaydiumClmm
+        OrcaWhirlpool
+        MeteoraDlmm
+        PumpSwap
+        SplToken
+    }
+
+    GraphState "1" *-- "*" EdgeInfo
+    GraphState "1" *-- "*" PoolInfo
+    PoolInfo "1" *-- "1" ResolvedAccounts
+    PoolInfo "1" --> "1" DexKind
+    Cycle "1" --> "*" PoolInfo : references via legs
+    TxPlan "1" --> "1" Cycle : compiles from
+```
+
+---
+
+### B.5 Decision Flowcharts
+
+#### B.5.1 Risk Gate Cascade G1 → G8
+
+> *See §6 gates table and Annexe A.A complexity bounds.*
+
+```mermaid
+flowchart TB
+    Start([candidate cycle]) --> G1{G1 expand<br/>synth ok?}
+    G1 -->|no still_synth| Drop1([drop])
+    G1 -->|yes| G2{G2 MILP<br/>feasible?}
+    G2 -->|timeout| FB[tropical-top-1 fallback]
+    G2 -->|no| Drop2([drop])
+    G2 -->|yes| G3{G3 PreTrade<br/>9 checks ok?}
+    FB --> G3
+    G3 -->|no| Drop3([drop])
+    G3 -->|yes| G4{G4 revert_rate<br/>< 30 %?}
+    G4 -->|no| Halt([kill-switch armed])
+    G4 -->|yes| G5{G5 flashloan<br/>provider chosen?}
+    G5 -->|no| Drop5([drop])
+    G5 -->|yes| G6{G6 tx size<br/>≤ 1232 B?}
+    G6 -->|no| H5skip([H-5 skip])
+    G6 -->|yes| G7{G7 Slipstream<br/>land?}
+    G7 -->|no| Revert([revert observed])
+    G7 -->|yes| G8{G8 P&amp;L<br/>positive?}
+    G8 -->|yes| Success([book P&amp;L])
+    G8 -->|no| Revert
+```
+
+#### B.5.2 MILP Sizing Decision Flow
+
+> *See §3 Theoretical Foundations / MILP and Annexe A.A complexity row.*
+
+```mermaid
+flowchart TB
+    In([list of candidate cycles]) --> Build[build HiGHS model<br/>α_c, β_c, γ_c, depth_c, K, B]
+    Build --> Solve{HiGHS solve<br/>≤ 50 ms?}
+    Solve -->|yes feasible| Out([cycle, size, expected P&amp;L])
+    Solve -->|infeasible| FB[tropical_top1_fallback<br/>deterministic]
+    Solve -->|timeout| FB
+    FB --> Out
+    Out --> Next[hand to PreTradeChecker]
+```
+
+#### B.5.3 Submission Cascade Decision
+
+> *See §B.1.4 and §7 invariant 3 (deterministic fallback).*
+
+```mermaid
+flowchart TB
+    Start([signed v0 tx]) --> CB{Circuit Breaker<br/>open?}
+    CB -->|yes| Skip([short-circuit drop · 1 s])
+    CB -->|no| Q[try AllenHark QUIC<br/>50 ms deadline]
+    Q -->|land| Done1([landed])
+    Q -->|fail / timeout| H[try AllenHark HTTPS<br/>50 ms deadline]
+    H -->|land| Done2([landed])
+    H -->|fail / timeout| J[try Jito Bundle<br/>50 ms deadline · private mempool]
+    J -->|land| Done3([landed])
+    J -->|fail / timeout| AF[mark AllFailed]
+    AF --> CBopen[open Circuit Breaker for 1 s]
+    CBopen --> Skip
+```
+
+---
+
+### B.6 Tropical Algebra Primitives
+
+#### B.6.1 Tropical (max-plus) Semiring Operations
+
+> *See §3 Theoretical Foundations / Tropical algebra.*
+
+```mermaid
+flowchart LR
+    subgraph Standard["Standard Algebra (R, +, ×)"]
+        S1["a × b<br/>multiplication"]
+        S2["a + b<br/>addition"]
+    end
+    subgraph Tropical["Tropical Semiring (R ∪ {-∞}, ⊕, ⊗)"]
+        T1["a ⊗ b = a + b<br/>(replaces ×)"]
+        T2["a ⊕ b = max(a, b)<br/>(replaces +)"]
+    end
+    S1 -.maps to.-> T1
+    S2 -.maps to.-> T2
+    T1 --> Use["log-rate composition<br/>along a path"]
+    T2 --> Best["best-rate selection<br/>across pools"]
+```
+
+#### B.6.2 SR-2 Power Computation `W^⊗L`
+
+> *See §3 Theoretical Foundations and Annexe A.A complexity row.*
+
+```mermaid
+flowchart TB
+    W["W: n × n log-rate matrix<br/>W[i][j] = max log-rate from i to j<br/>(after fees, after TR2 clamp)"]
+    W --> P2["W^⊗2 = W ⊗ W<br/>best 2-leg log-rate i → j"]
+    P2 --> P3["W^⊗3"]
+    P3 --> Pdots["..."]
+    Pdots --> PL["W^⊗Lmax (Lmax = 8)"]
+    PL --> Diag{"diagonal entry<br/>W^⊗L[i][i] &gt; 0 ?"}
+    Diag -->|yes| Profit["profitable cycle of length L<br/>at mint i"]
+    Diag -->|no| None["no cycle of length L<br/>starting at i"]
+    Profit --> BP["back-pointer trail<br/>reconstructs the path<br/>(passed to MILP / fallback)"]
+```
+
+---
+
+*End of Annexe B. ≈18 mermaid diagrams across six clusters. Total document
+**≈3 800 words body + ≈700 words Annexe A + Annexe B (visual)**.*
 
