@@ -307,7 +307,20 @@ pub fn build_log_matrix_from_pools(
                 if j == h || j == i || et[h * n + j] != 1 {
                     continue;
                 }
-                let synth = w[i * n + h] + w[h * n + j] + sp;
+                // [TR3 FIX 2026-04-28] Clamp synthetic edges through the
+                // SAME ceiling we apply to direct edges. Without this
+                // pass-through, two direct edges sitting at the cap
+                // (`MAX_LOG_RATE = 5.0` each) compose into a synth at
+                // `~10` log-rate. A 6-cycle made of such synths reaches
+                // `6 × ~7 ≈ 42` in log-space, decoded as
+                // `e^42 × 100 ≈ 1.7e20 %` ROI — the exact pattern observed
+                // in the 2026-04-28 dryrun (`+182111157838415331328 %`).
+                //
+                // The TR2 fix (clamp on direct edges only) handled
+                // pathological raw reserves but left the composition
+                // attack open. TR3 closes that gap by re-applying
+                // `clamp_log_rate` after summation.
+                let synth = clamp_log_rate(w[i * n + h] + w[h * n + j] + sp);
                 if synth > w[i * n + j] {
                     w[i * n + j] = synth;
                     et[i * n + j] = 2;
@@ -627,6 +640,157 @@ mod tests {
         assert_eq!(clamp_log_rate(NEG_INF), NEG_INF);
         // Just above the cap is rejected.
         assert_eq!(clamp_log_rate(MAX_LOG_RATE + 1e-9), NEG_INF);
+    }
+
+    /// [TR3 FIX 2026-04-28] Regression: the synthetic-edge build loop
+    /// at lib.rs:300-346 must clamp the composed `synth` value through
+    /// `clamp_log_rate`, otherwise two near-cap direct edges can
+    /// compose into a synth at ~10 in log-space and poison the entire
+    /// tropical scan.
+    ///
+    /// This is the property that broke during the 2026-04-28 dry-run
+    /// (binary built before TR3): scan produced cycles with
+    /// `roi_pct = 1.82e20 %` because synth edges of value ~9.98 leaked
+    /// into `W^L`.
+    ///
+    /// **Property**: after `build_log_matrix_from_pools`, every entry of
+    /// `W` is either `NEG_INF` or in the closed interval `[-∞, MAX_LOG_RATE]`.
+    /// Synth composition cannot bypass the cap.
+    ///
+    /// Construction: two pools whose direct edges sit just under
+    /// `MAX_LOG_RATE = 5.0` in log-space. Without TR3 the synth
+    /// `A→B via SOL` would be `≈ 9.98`; with TR3 it must be `NEG_INF`.
+    #[test]
+    fn test_tr3_synth_composition_does_not_bypass_cap() {
+        let mints = vec!["SOL".to_string(), "A".to_string(), "B".to_string()];
+        let mut pools: HashMap<String, Vec<PoolReserves>> = HashMap::new();
+        // Pool 1: SOL=147, A=1 → A→SOL log-rate ≈ 4.99 (just under cap).
+        pools.insert(
+            "p1".into(),
+            vec![PoolReserves {
+                pool_address: "p1".into(),
+                dex: "test".into(),
+                token_a_mint: "SOL".into(),
+                token_b_mint: "A".into(),
+                reserve_a: 147,
+                reserve_b: 1,
+                fee_rate: 0.0,
+                liquidity_usd: 0.0,
+                pool_math: PoolMathType::ConstantProduct,
+                sqrt_price_x64: None,
+                liquidity: None,
+                pool_program: String::new(),
+                vault_a: None,
+                vault_b: None,
+            }],
+        );
+        // Pool 2: SOL=1, B=147 → SOL→B log-rate ≈ 4.99 (just under cap).
+        pools.insert(
+            "p2".into(),
+            vec![PoolReserves {
+                pool_address: "p2".into(),
+                dex: "test".into(),
+                token_a_mint: "SOL".into(),
+                token_b_mint: "B".into(),
+                reserve_a: 1,
+                reserve_b: 147,
+                fee_rate: 0.0,
+                liquidity_usd: 0.0,
+                pool_math: PoolMathType::ConstantProduct,
+                sqrt_price_x64: None,
+                liquidity: None,
+                pool_program: String::new(),
+                vault_a: None,
+                vault_b: None,
+            }],
+        );
+
+        // ref_amount=0.01 keeps slippage low so both directions hit ~4.99.
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0);
+
+        // Property: NO entry of W exceeds MAX_LOG_RATE. The synthetic
+        // `A→B via SOL` is the canary — pre-TR3 it would be ≈ 9.98.
+        for (idx, &v) in result.w.iter().enumerate() {
+            if v.is_finite() && v > NEG_INF + 1.0 {
+                let i = idx / 3;
+                let j = idx % 3;
+                assert!(
+                    v <= MAX_LOG_RATE + 1e-9,
+                    "TR3 violated: W[{},{}] = {} exceeds MAX_LOG_RATE = {}",
+                    i,
+                    j,
+                    v,
+                    MAX_LOG_RATE
+                );
+            }
+        }
+    }
+
+    /// [TR3 FIX 2026-04-28] Diagonal sanity after TR3 clamp: `W^L`
+    /// computed by `arb_tropical::scan_all_lengths` must produce
+    /// `roi_pct` values that are realistic — the value ceiling is
+    /// `(exp(L * MAX_LOG_RATE) - 1) * 100`, i.e. `~1.5e15 %` for L=8
+    /// in the worst case (all edges at the cap). This is still a
+    /// number but it's bounded; the dry-run observed `1.8e20 %` which
+    /// was three orders of magnitude past that ceiling, proving that
+    /// edges had been allowed past the cap.
+    ///
+    /// We don't assert the actual roi_pct (`scan_all_lengths` is in a
+    /// different crate) but we lock in the property that `cycles_total`
+    /// — the diagonal of any product `W^L` — never exceeds `L * cap`.
+    #[test]
+    fn test_tr3_diagonal_after_synth_bounded_by_l_times_cap() {
+        let mints = vec!["SOL".to_string(), "A".to_string(), "B".to_string()];
+        let mut pools: HashMap<String, Vec<PoolReserves>> = HashMap::new();
+        // Two near-cap pools (same as test above).
+        for (key, addr, ra, rb, ta, tb) in [
+            ("p1", "addr1", 147u64, 1u64, "SOL", "A"),
+            ("p2", "addr2", 1u64, 147u64, "SOL", "B"),
+            ("p3", "addr3", 1u64, 147u64, "A", "B"),
+        ] {
+            pools.insert(
+                key.into(),
+                vec![PoolReserves {
+                    pool_address: addr.into(),
+                    dex: "test".into(),
+                    token_a_mint: ta.into(),
+                    token_b_mint: tb.into(),
+                    reserve_a: ra,
+                    reserve_b: rb,
+                    fee_rate: 0.0,
+                    liquidity_usd: 0.0,
+                    pool_math: PoolMathType::ConstantProduct,
+                    sqrt_price_x64: None,
+                    liquidity: None,
+                    pool_program: String::new(),
+                    vault_a: None,
+                    vault_b: None,
+                }],
+            );
+        }
+
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0);
+
+        // Every edge ≤ MAX_LOG_RATE. Therefore any L-length cycle in W
+        // has total log-weight ≤ L * MAX_LOG_RATE, i.e. roi ≤ exp(L*5)
+        // (still a huge number for large L, but BOUNDED — the bug was
+        // unbounded growth).
+        let max_edge: f64 = result
+            .w
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v > NEG_INF + 1.0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            max_edge.is_finite(),
+            "expected at least one finite edge, got NEG_INF only"
+        );
+        assert!(
+            max_edge <= MAX_LOG_RATE + 1e-9,
+            "TR3: max edge in W is {} but the contract bounds it to {}",
+            max_edge,
+            MAX_LOG_RATE
+        );
     }
 
     /// [JX/M5 PROD 2026-04-27 PHASE G' — TR2] End-to-end: a pool with

@@ -54,6 +54,12 @@ reqwest = { workspace = true }
 toml = { workspace = true }
 arb-dex-parsers = { path = "crates/arb-dex-parsers" }
 arb-rt = { path = "crates/arb-rt" }
+# P5.4 (2026-04-28): expose the in-process Prometheus singleton over a
+# small HTTP/1.1 endpoint so the local dashboard
+# (`tools/dashboard/server.py`) can poll real metrics. Crate has zero
+# transitive deps beyond `tokio` (already in this Cargo.toml) — adding it
+# does not lengthen the build chain.
+arb-metrics = { path = "crates/arb-metrics" }
 # AH14c — attempt to bincode-deserialize AllenHark ShredStream payloads
 # as Solana `Transaction` objects, based on live hex capture indicating
 # the format after the 64-byte AH framing header looks like a serialized

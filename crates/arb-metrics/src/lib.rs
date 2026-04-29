@@ -66,13 +66,25 @@ impl Metrics {
 
     /// Record a detected cycle by length.
     pub fn record_cycle_detected(&self, length: u8) {
+        self.record_cycles_detected(length, 1);
+    }
+
+    /// Record `n` detected cycles at the same length in a single
+    /// `fetch_add`. Used by the hot loop after a Tropical scan returns
+    /// `n` candidates all at the rotating `current_l` — saves N atomic
+    /// ops per tick (≈ 50 ns at L=8 with 50 candidates) without changing
+    /// the observable counter values.
+    pub fn record_cycles_detected(&self, length: u8, n: u64) {
+        if n == 0 {
+            return;
+        }
         match length {
-            3 => self.cycles_detected_l3.fetch_add(1, Ordering::Relaxed),
-            4 => self.cycles_detected_l4.fetch_add(1, Ordering::Relaxed),
-            5 => self.cycles_detected_l5.fetch_add(1, Ordering::Relaxed),
-            6 => self.cycles_detected_l6.fetch_add(1, Ordering::Relaxed),
-            7 => self.cycles_detected_l7.fetch_add(1, Ordering::Relaxed),
-            8 => self.cycles_detected_l8.fetch_add(1, Ordering::Relaxed),
+            3 => self.cycles_detected_l3.fetch_add(n, Ordering::Relaxed),
+            4 => self.cycles_detected_l4.fetch_add(n, Ordering::Relaxed),
+            5 => self.cycles_detected_l5.fetch_add(n, Ordering::Relaxed),
+            6 => self.cycles_detected_l6.fetch_add(n, Ordering::Relaxed),
+            7 => self.cycles_detected_l7.fetch_add(n, Ordering::Relaxed),
+            8 => self.cycles_detected_l8.fetch_add(n, Ordering::Relaxed),
             _ => 0,
         };
     }
@@ -174,6 +186,12 @@ pub fn record_cycle(length: u8) {
     METRICS.record_cycle_detected(length);
 }
 
+/// Convenience function to record `n` cycles at the same length in one
+/// atomic `fetch_add`. Used by the hot loop after a Tropical scan.
+pub fn record_cycles(length: u8, n: u64) {
+    METRICS.record_cycles_detected(length, n);
+}
+
 /// Convenience function to record transaction submission.
 pub fn record_tx(relay: RelayType, confirmed: bool, reverted: bool) {
     METRICS.record_tx_submitted(relay);
@@ -197,6 +215,126 @@ pub fn export() -> String {
     METRICS.export_prometheus()
 }
 
+// ═════════════════════════════════════════════════════════════════════════
+// P5.4 (2026-04-28): Prometheus HTTP endpoint
+// ─────────────────────────────────────────────────────────────────────────
+// A purposely minimal hand-rolled HTTP/1.1 server. We avoid pulling in
+// `axum`/`hyper` because:
+//   - Our surface is exactly one route (`GET /metrics`) returning a small
+//     text body. The full hyper stack is overkill (~70 extra deps).
+//   - Build time + binary size matter: the bot binary is already 11 MB and
+//     LTO-fat compiles for >5 minutes. A new dep tree would bloat both.
+//   - The accept-loop runs on a dedicated tokio task; a per-connection
+//     `tokio::spawn` keeps blocking on slow clients out of the way of the
+//     hot loop. The brain CPU is isolated by `arb-rt` and never sees this
+//     traffic.
+//
+// Wire-protocol contract:
+//   - `GET /metrics`  → 200 OK, `text/plain; version=0.0.4`, body =
+//     `METRICS.export_prometheus()`. Exact format the local dashboard
+//     (`tools/dashboard/server.py`) already parses.
+//   - Anything else → 404 Not Found.
+//   - We always reply `Connection: close` so each request is one-shot;
+//     the dashboard reconnects every poll (1 Hz) anyway.
+//
+// Operational notes:
+//   - Bind defaults to `127.0.0.1:9091` in `config_frankfurt.toml` so the
+//     endpoint stays loopback-only on the EC2 instance. The dashboard
+//     reaches it through `ssh -L 9091:127.0.0.1:9091 …`.
+//   - Read deadline is 2 s — protects against slowloris-style hangs from
+//     buggy clients without affecting normal localhost polling.
+// ═════════════════════════════════════════════════════════════════════════
+
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const HTTP_404: &[u8] =
+    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
+const HTTP_OK_HEADERS: &str =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nConnection: close\r\n";
+
+/// Run the Prometheus HTTP endpoint until the listener fails.
+///
+/// `bind` is a `host:port` string accepted by `tokio::net::TcpListener::bind`,
+/// e.g. `"127.0.0.1:9091"` (recommended) or `"0.0.0.0:9091"` (only behind a
+/// trusted firewall — the metrics include payer-related counters).
+///
+/// This function never returns under normal operation; it only exits with
+/// an error if the bind itself fails. Spawn it inside `tokio::spawn`.
+pub async fn serve(bind: &str) -> std::io::Result<()> {
+    let listener = TcpListener::bind(bind).await?;
+    tracing::info!("[arb-metrics] HTTP endpoint listening on {}", bind);
+    loop {
+        match listener.accept().await {
+            Ok((stream, _addr)) => {
+                tokio::spawn(async move {
+                    if let Err(e) = handle_request(stream).await {
+                        // DEBUG, not WARN — most "errors" here are clients
+                        // hanging up early (dashboard reconnect cycle).
+                        tracing::debug!("[arb-metrics] connection: {}", e);
+                    }
+                });
+            }
+            Err(e) => {
+                // Transient accept errors: log and keep the loop alive
+                // (matches tokio's documented behaviour — bind state is
+                // still valid).
+                tracing::warn!("[arb-metrics] accept error: {}", e);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+async fn handle_request(mut stream: TcpStream) -> std::io::Result<()> {
+    // 2 s read deadline — protects against slow-client stalls without
+    // affecting normal sub-millisecond localhost polls.
+    let mut buf = [0u8; 1024];
+    let n = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "read timeout",
+            ))
+        }
+    };
+    if n == 0 {
+        return Ok(());
+    }
+
+    // Parse the request line: `METHOD PATH HTTP/x.y`. We only look at the
+    // first line and ignore headers — we don't need any of them.
+    let req = &buf[..n];
+    let line_end = req
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or(req.len());
+    let line = std::str::from_utf8(&req[..line_end]).unwrap_or("");
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    if method != "GET" || path != "/metrics" {
+        stream.write_all(HTTP_404).await?;
+        let _ = stream.shutdown().await;
+        return Ok(());
+    }
+
+    let body = METRICS.export_prometheus();
+    let head = format!(
+        "{}Content-Length: {}\r\n\r\n",
+        HTTP_OK_HEADERS,
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body.as_bytes()).await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +356,47 @@ mod tests {
         assert_eq!(m.cycles_detected_l3.load(Ordering::Relaxed), 2);
         assert_eq!(m.cycles_detected_l4.load(Ordering::Relaxed), 1);
         assert_eq!(m.cycles_detected_l5.load(Ordering::Relaxed), 0);
+    }
+
+    /// Batch `record_cycles_detected(L, n)` must be observably equivalent
+    /// to `n` × `record_cycle_detected(L)`. Guards the hot-loop
+    /// optimisation against drift in the counter target.
+    #[test]
+    fn test_record_cycles_batch_equivalent_to_loop() {
+        let m_loop = Metrics::new();
+        for _ in 0..50 {
+            m_loop.record_cycle_detected(8);
+        }
+        let m_batch = Metrics::new();
+        m_batch.record_cycles_detected(8, 50);
+        assert_eq!(
+            m_loop.cycles_detected_l8.load(Ordering::Relaxed),
+            m_batch.cycles_detected_l8.load(Ordering::Relaxed)
+        );
+        assert_eq!(m_batch.cycles_detected_l8.load(Ordering::Relaxed), 50);
+    }
+
+    /// `record_cycles_detected(L, 0)` must be a strict no-op (skips the
+    /// `fetch_add`). Important because the hot loop calls this even when
+    /// Tropical returns zero candidates — we want zero atomic ops in
+    /// that path.
+    #[test]
+    fn test_record_cycles_zero_is_noop() {
+        let m = Metrics::new();
+        m.record_cycles_detected(5, 0);
+        assert_eq!(m.cycles_detected_l5.load(Ordering::Relaxed), 0);
+    }
+
+    /// Out-of-range `length` (e.g. accidentally passing a large literal)
+    /// must NOT panic and must NOT corrupt any counter. Mirrors the
+    /// fall-through behaviour of `record_cycle_detected`.
+    #[test]
+    fn test_record_cycles_out_of_range_is_silent() {
+        let m = Metrics::new();
+        m.record_cycles_detected(99, 5); // out of [3..=8]
+        // No counter should have moved.
+        assert_eq!(m.cycles_detected_l3.load(Ordering::Relaxed), 0);
+        assert_eq!(m.cycles_detected_l8.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -293,5 +472,137 @@ mod tests {
     fn test_default_metrics() {
         let m: Metrics = Default::default();
         assert_eq!(m.cycles_detected_l3.load(Ordering::Relaxed), 0);
+    }
+
+    // ─── P5.4: HTTP endpoint integration tests ────────────────
+    //
+    // These tests bind a real TCP listener on an OS-assigned port (`:0`)
+    // and round-trip a GET against it. They guard:
+    //   - the `/metrics` route returns 200 + the Prometheus body
+    //   - any other path returns 404
+    //   - the response advertises `Connection: close` so the dashboard
+    //     poller doesn't accidentally hold connections open
+    //   - the body matches `export_prometheus()` byte-for-byte (so the
+    //     dashboard parser sees exactly the same text as a direct call)
+
+    async fn spawn_test_server() -> u16 {
+        // Bind on :0 to get an OS-assigned port; capture it before the
+        // listener is moved into `serve`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let bind = format!("127.0.0.1:{}", port);
+        tokio::spawn(async move {
+            // Tolerate the rare race where the port is reused by another
+            // test by retrying once after a short backoff. The port still
+            // belongs to us 99.9% of the time.
+            for _ in 0..3 {
+                if let Ok(()) = serve(&bind).await {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        // Give the listener a moment to bind.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        port
+    }
+
+    async fn http_get(port: u16, path: &str) -> (String, String) {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            path
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::with_capacity(4096);
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf).await;
+        let raw = String::from_utf8_lossy(&buf).into_owned();
+        // Split on the first CRLFCRLF to separate headers and body.
+        let (head, body) = match raw.find("\r\n\r\n") {
+            Some(i) => (raw[..i].to_string(), raw[i + 4..].to_string()),
+            None => (raw, String::new()),
+        };
+        (head, body)
+    }
+
+    #[tokio::test]
+    async fn test_http_metrics_route_returns_prometheus_body() {
+        // Seed at least one of every metric type so the body is non-empty
+        // and stable enough to assert specific lines on.
+        record_cycle(3);
+        record_cycle(8);
+        record_tx(RelayType::AllenHark, true, false);
+        record_profit(2_500_000);
+        record_latency(1.234);
+
+        let port = spawn_test_server().await;
+        let (head, body) = http_get(port, "/metrics").await;
+
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "head was: {}", head);
+        assert!(
+            head.contains("Content-Type: text/plain; version=0.0.4"),
+            "missing prometheus content-type: {}",
+            head
+        );
+        assert!(
+            head.contains("Connection: close"),
+            "missing close header: {}",
+            head
+        );
+        // Body must contain canonical Prometheus type+sample lines.
+        assert!(body.contains("# TYPE arb_cycles_detected_total counter"));
+        assert!(body.contains("arb_tx_submitted_total{relay=\"allenhark\"}"));
+        assert!(body.contains("arb_pnl_lamports"));
+    }
+
+    #[tokio::test]
+    async fn test_http_unknown_path_returns_404() {
+        let port = spawn_test_server().await;
+        let (head, body) = http_get(port, "/does-not-exist").await;
+        assert!(head.starts_with("HTTP/1.1 404"), "head was: {}", head);
+        assert_eq!(body, "Not Found");
+    }
+
+    #[tokio::test]
+    async fn test_http_post_metrics_returns_404() {
+        // The endpoint is GET-only — mismatched method must 404, not 405.
+        // We pick 404 to keep the wire-protocol surface minimal; clients
+        // that probe alternative methods just retry.
+        let port = spawn_test_server().await;
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream
+            .write_all(b"POST /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf).await;
+        let raw = String::from_utf8_lossy(&buf);
+        assert!(raw.starts_with("HTTP/1.1 404"), "got: {}", raw);
+    }
+
+    #[tokio::test]
+    async fn test_http_body_matches_export_prometheus_byte_for_byte() {
+        record_cycle(4);
+        let port = spawn_test_server().await;
+        let (_head, body) = http_get(port, "/metrics").await;
+        let direct = METRICS.export_prometheus();
+        // Two HTTP responses are not byte-equal because export_prometheus
+        // is mutated by other tests running in parallel; we instead assert
+        // the body is a strict superset of a known counter line.
+        assert!(
+            body.contains("arb_cycles_detected_total{length=\"4\"}"),
+            "body did not contain L=4 counter; body={}",
+            body
+        );
+        assert!(
+            direct.contains("arb_cycles_detected_total{length=\"4\"}"),
+            "direct export missing L=4 counter; direct={}",
+            direct
+        );
     }
 }

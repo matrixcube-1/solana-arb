@@ -227,6 +227,10 @@ dependencies = [
 [[package]]
 name = "arb-metrics"
 version = "0.1.0"
+dependencies = [
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "arb-network"
@@ -4281,6 +4285,7 @@ dependencies = [
  "arb-gate",
  "arb-graph",
  "arb-math",
+ "arb-metrics",
  "arb-network",
  "arb-rt",
  "arb-solver",

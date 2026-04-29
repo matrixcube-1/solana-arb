@@ -31,6 +31,11 @@ pub struct AppConfig {
     /// against `KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD`).
     #[serde(default)]
     pub kamino: KaminoConfig,
+    /// P5.4 (2026-04-28): Prometheus HTTP endpoint exposing `arb-metrics`.
+    /// Disabled by default to keep behaviour bit-identical to pre-P5.4
+    /// builds. Enable with `[metrics] enabled = true`.
+    #[serde(default)]
+    pub metrics: MetricsConfig,
 }
 
 impl AppConfig {
@@ -523,6 +528,51 @@ fn default_shred_buffer() -> usize {
     4096
 }
 
+// ═════════════════════════════════════════════════════════════════════════
+// P5.4 (2026-04-28): MetricsConfig — Prometheus HTTP endpoint
+// ─────────────────────────────────────────────────────────────────────────
+// Exposes the in-process `arb-metrics` singleton over a tiny HTTP/1.1
+// server. The accept loop runs on its own tokio task (away from the
+// brain CPU isolated by `arb-rt`), so this is a strict no-op for hot-loop
+// latency.
+//
+// Defaults:
+//   enabled = false                 ← opt-in, matches every other AH/Kamino
+//                                     section in this file.
+//   bind    = "127.0.0.1:9091"      ← loopback only. The local dashboard
+//                                     polls this via an SSH tunnel
+//                                     (`ssh -L 9091:127.0.0.1:9091 …`).
+// To expose to a private subnet (e.g. a sidecar Prometheus scraper),
+// override `bind = "0.0.0.0:9091"` and rely on the security group.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MetricsConfig {
+    /// Master switch. When false the bot does not bind any port — exact
+    /// behaviour as pre-P5.4 builds.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// `host:port` accepted by `tokio::net::TcpListener::bind`. Default is
+    /// loopback so accidental exposure is impossible without an explicit
+    /// override.
+    #[serde(default = "default_metrics_bind")]
+    pub bind: String,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: default_metrics_bind(),
+        }
+    }
+}
+
+fn default_metrics_bind() -> String {
+    "127.0.0.1:9091".into()
+}
+
 // ── Constants ──
 
 pub const SOL_MINT: &str = "So11111111111111111111111111111111111111112";
@@ -844,6 +894,57 @@ mod tests {
         assert_eq!(c.wsol_reserve, default_kamino_wsol_reserve());
         assert_eq!(c.wsol_supply_vault, default_kamino_wsol_supply_vault());
         assert_eq!(c.wsol_fee_vault, default_kamino_wsol_fee_vault());
+    }
+
+    // ─── P5.4: MetricsConfig defaults & serde ─────────────────
+
+    /// Default-constructed MetricsConfig must be opt-in and bound to
+    /// loopback. Both invariants are part of the security contract: an
+    /// operator who upgrades the binary without editing `config.toml`
+    /// must NOT find an unauthenticated metrics endpoint exposed on a
+    /// public interface. Guard hard.
+    #[test]
+    fn test_metrics_config_defaults_safe() {
+        let c = MetricsConfig::default();
+        assert!(!c.enabled, "metrics must default to DISABLED (opt-in)");
+        assert_eq!(
+            c.bind, "127.0.0.1:9091",
+            "default bind must be loopback, not 0.0.0.0"
+        );
+    }
+
+    /// A TOML input that omits `[metrics]` entirely must still parse and
+    /// produce an opted-out config. This guards `#[serde(default)]` on
+    /// `AppConfig.metrics` against accidental removal.
+    #[test]
+    fn test_metrics_config_serde_default_when_section_missing() {
+        // Empty TOML → `MetricsConfig::default()`.
+        let c: MetricsConfig = toml::from_str("").unwrap();
+        assert!(!c.enabled);
+        assert_eq!(c.bind, "127.0.0.1:9091");
+    }
+
+    /// Operator overrides win over defaults. Guards against silent loss
+    /// of `#[serde(default = …)]` on individual fields.
+    #[test]
+    fn test_metrics_config_toml_overrides() {
+        let toml_input = r#"
+            enabled = true
+            bind = "0.0.0.0:9092"
+        "#;
+        let c: MetricsConfig = toml::from_str(toml_input).unwrap();
+        assert!(c.enabled);
+        assert_eq!(c.bind, "0.0.0.0:9092");
+    }
+
+    /// Partial override: only `enabled` is set, `bind` falls back to
+    /// loopback default. Mirrors the Kamino partial-override test.
+    #[test]
+    fn test_metrics_config_partial_override_bind_default() {
+        let toml_input = "enabled = true\n";
+        let c: MetricsConfig = toml::from_str(toml_input).unwrap();
+        assert!(c.enabled);
+        assert_eq!(c.bind, default_metrics_bind());
     }
 }
 

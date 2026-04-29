@@ -4,5 +4,15 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+# P5.4 (2026-04-28): expose `arb-metrics` as a Prometheus HTTP endpoint so
+# the local dashboard (`tools/dashboard/server.py`) can poll real-time
+# counters via an SSH tunnel. The serve loop runs on a dedicated tokio
+# task — never on the brain CPU — so it has zero impact on hot-loop
+# latency. Only the `net`, `io-util`, `time`, `rt`, and `macros` features
+# are used; we depend on the workspace alias which already pulls
+# `features = ["full"]`.
+tokio = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true }

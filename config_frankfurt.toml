@@ -36,7 +36,22 @@ usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 # the borrow without slippage eating the margin. Empirical: 100 SOL pools
 # show <50 bps slippage on 10 SOL trades; 1 SOL pools show 500-1000 bps.
 min_pool_liquidity_usd = 15000.0
-max_tokens = 1000
+# [TR4 PERF 2026-04-28] Reduced from 1000 to 200 after the dry-run on
+# 2026-04-28 22:58→23:25 measured tropical scan latency growing from
+# 214 ms (boot, N≈30) to 5549 ms (T+27 min, N→max_tokens). With 7
+# matrix multiplies per scan, complexity is O(7·N³); at N=1000 the
+# scan is 125× slower than at N=200 (`(1000/200)³ = 125`), pushing the
+# per-tick budget far past the 200 ms `poll_interval_ms`.
+#
+# Sweet spot for hub-routed (SOL+USDC) Solana arb: 200 tokens covers
+# every blue-chip + LST + memecoin with non-trivial DEX liquidity.
+# Anything beyond that has slippage worse than our `max_slippage_bps`
+# anyway (the gate would reject the cycle even if Tropical found one).
+#
+# Concrete budget at N=200: 7 · 200³ ≈ 56M ops · 8B/op SIMD ≈ 50 ms
+# @ 4 GFLOPS single core → ~25 % of a 200 ms tick, leaving headroom
+# for snapshot drain + MILP + tx_compile on the same isolated core.
+max_tokens = 200
 poll_interval_ms = 200
 dexes = ["raydium_v4", "raydium_clmm", "raydium_cpmm", "orca_whirlpool", "meteora_dlmm", "meteora_pools"]
 mode = "yellowstone"
@@ -187,3 +202,18 @@ execution_cpu = 1
 brain_priority = 90
 mlockall = true
 prefault_stack_bytes = 8388608
+
+# ───── Prometheus HTTP endpoint (P5.4, 2026-04-28) ─────
+# Exposes `arb-metrics` (cycles, tx, PnL, tick latency) on a tiny
+# hand-rolled HTTP/1.1 server. The accept loop runs on a dedicated tokio
+# task — never on `brain_cpu = 1` — so this has zero impact on hot-loop
+# latency. Verified by `cargo test -p arb-metrics test_http_*`.
+#
+# Bind is loopback ONLY: the local dashboard
+# (`tools/dashboard/server.py`) reaches the endpoint through an SSH
+# tunnel:
+#     ssh -L 9091:127.0.0.1:9091 ubuntu@18.199.22.32
+# Then the dashboard polls `http://127.0.0.1:9091/metrics` every 1 s.
+[metrics]
+enabled = true
+bind    = "127.0.0.1:9091"

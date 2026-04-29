@@ -38,6 +38,30 @@ async fn main() -> Result<()> {
     )?;
     arb_rt::print_diagnostics();
 
+    // ── 1c. Prometheus HTTP endpoint (P5.4, 2026-04-28) ──
+    //
+    // Spawn the `arb-metrics` HTTP server on a dedicated tokio task. The
+    // accept loop runs off the brain CPU isolated by `arb-rt`, so this
+    // has zero impact on hot-loop latency: it adds neither a syscall nor
+    // a lock to the per-tick code path. The `record_*()` calls inside
+    // the hot loop are atomic increments (~1 ns each) on `Relaxed`
+    // ordering — bit-identical performance to a no-op when the endpoint
+    // is disabled.
+    //
+    // Disabled by default (see `MetricsConfig`) so a binary upgrade
+    // without a config edit is bit-identical to pre-P5.4 behaviour.
+    if config.metrics.enabled {
+        let bind = config.metrics.bind.clone();
+        info!("[METRICS] Prometheus HTTP endpoint enabled: bind={}", bind);
+        tokio::spawn(async move {
+            if let Err(e) = arb_metrics::serve(&bind).await {
+                error!("[METRICS] HTTP server failed: {}", e);
+            }
+        });
+    } else {
+        info!("[METRICS] Prometheus HTTP endpoint disabled (set [metrics] enabled=true to expose)");
+    }
+
     info!("╔════════════════════════════════════════════════════╗");
     info!("║  SOLANA DEX ARBITRAGE — v0.1.0                    ║");
     info!("║  Tropical + MILP + Kamino Flash + Jito Atomic     ║");
@@ -655,7 +679,17 @@ async fn main() -> Result<()> {
         let this_l = current_l;
         current_l = pipeline::advance_l(current_l, config.brain.l_min, config.brain.l_max);
 
+        // P5.4 (2026-04-28): single-fetch_add per tick — records every
+        // candidate Tropical produced at this length. Zero ops when
+        // `candidates` is empty (guarded inside `record_cycles_detected`).
+        arb_metrics::record_cycles(this_l as u8, candidates.len() as u64);
+
         if candidates.is_empty() {
+            // P5.4: still capture tick latency for empty-result ticks so
+            // the dashboard's `arb_tick_latency_ms_avg` reflects every
+            // active scan, not only the (slower) ticks that go all the
+            // way through the solver. Bias-free latency tracking.
+            arb_metrics::record_latency(t0.elapsed().as_secs_f64() * 1000.0);
             sleep_remaining(t0, interval).await;
             continue;
         }
@@ -1478,6 +1512,11 @@ async fn main() -> Result<()> {
             );
         }
 
+        // P5.4 (2026-04-28): record full-tick processing latency (excludes
+        // sleep). Pairs with the `arb_metrics::record_latency` call inside
+        // the empty-candidate early return so the dashboard sees every
+        // active tick, regardless of whether it reached the solver.
+        arb_metrics::record_latency(t0.elapsed().as_secs_f64() * 1000.0);
         sleep_remaining(t0, interval).await;
     }
 
