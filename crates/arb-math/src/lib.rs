@@ -234,10 +234,27 @@ impl SlippageModel {
 // VWAP Computation (from quantum_risk)
 // ═══════════════════════════════════════════════════════
 
-/// Compute VWAP by walking orderbook levels.
+/// Compute VWAP by walking orderbook levels, cheapest level first.
 /// Returns (vwap, filled_usdt, total_depth_usdt, levels_consumed).
+///
+/// AUDIT #9/#16: the input is sorted ascending by price when it is not
+/// already — book feeds do not guarantee ordering, and walking an
+/// unsorted book consumes levels in the wrong order, producing a VWAP
+/// that can be arbitrarily optimistic or pessimistic. Sorted input is
+/// detected first so the common case costs O(L) with no allocation.
 #[inline]
 pub fn compute_vwap(target_usdt: f64, levels: &[(f64, f64)]) -> (f64, f64, f64, usize) {
+    let mut sorted_owned;
+    let levels: &[(f64, f64)] =
+        if levels.windows(2).all(|w| w[0].0 <= w[1].0) {
+            levels
+        } else {
+            sorted_owned = levels.to_vec();
+            sorted_owned
+                .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            &sorted_owned
+        };
+
     let mut remaining = target_usdt;
     let mut total_cost = 0.0_f64;
     let mut total_qty = 0.0_f64;
@@ -474,6 +491,27 @@ mod tests {
         assert_eq!(filled, 0.0);
         assert_eq!(depth, 0.0);
         assert_eq!(consumed, 0);
+    }
+
+    #[test]
+    fn test_vwap_unsorted_levels_match_sorted() {
+        // AUDIT #9/#16: book feeds are not guaranteed price-ordered.
+        // The walk must consume cheapest-first — an unsorted input must
+        // yield the same VWAP as its sorted counterpart.
+        let sorted = vec![(100.0, 5.0), (101.0, 5.0), (105.0, 2.0)];
+        let mut unsorted = sorted.clone();
+        unsorted.swap(0, 2); // worst level first
+        let a = compute_vwap(700.0, &sorted);
+        let b = compute_vwap(700.0, &unsorted);
+        assert!(
+            (a.0 - b.0).abs() < 1e-9,
+            "unsorted book must give same vwap: sorted={}, unsorted={}",
+            a.0,
+            b.0
+        );
+        assert!((a.1 - b.1).abs() < 1e-9);
+        assert!((a.2 - b.2).abs() < 1e-9);
+        assert_eq!(a.3, b.3);
     }
 
     // ── Dimensional cross-checks ──
