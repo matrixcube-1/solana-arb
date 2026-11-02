@@ -80,6 +80,13 @@ impl PreTradeChecker {
         exec_price: f64,
         book_levels: Option<&[(f64, f64)]>,
         book_age_ms: i64,
+        // [AUDIT #6] Measured input-side pool depth **in the same units
+        // as `quantity_sol`** (e.g. `CycleInput.depth` / `SelectedCycle`
+        // quantity basis). Only used by the AMM branch when `levels` is
+        // empty; ignored on the orderbook path — pass `0.0` there.
+        // `<= 0.0` (unknown depth) fails safe with `UNKNOWN_POOL_DEPTH`
+        // rather than trusting the legacy `best_price * 1000` proxy.
+        pool_depth: f64,
     ) -> CheckResult {
         // Check 1: Fat finger qty
         if quantity_sol > self.max_order_sol {
@@ -140,11 +147,19 @@ impl PreTradeChecker {
         let mut vwap_price = exec_price;
 
         if levels.is_empty() {
-            // M5 FIX: AMM slippage check — use impact_k × sqrt(Q/depth) as proxy
-            // In AMM mode, best_price can serve as a reserve ratio proxy
-            if notional_usd > 0.0 && best_price > 0.0 {
-                let depth_proxy = best_price * 1000.0; // rough depth estimate
-                let amm_slip = self.impact_k * (notional_usd / depth_proxy.max(1.0)).sqrt() * 10_000.0;
+            // M5 FIX: AMM slippage check — use impact_k × sqrt(Q/depth).
+            // [AUDIT #6] The depth is now the *measured* input-side
+            // reserve of the binding pool leg (`pool_depth` param, same
+            // units as `quantity_sol` so the ratio is a true utilization
+            // fraction). The old `best_price * 1000.0` proxy was a magic
+            // number unrelated to real depth: it passed shallow pools
+            // blind and could reject nothing. Unknown depth → fail safe.
+            if notional_usd > 0.0 && quantity_sol > 0.0 {
+                if pool_depth <= 0.0 {
+                    return CheckResult::reject("UNKNOWN_POOL_DEPTH");
+                }
+                let amm_slip =
+                    self.impact_k * (quantity_sol / pool_depth).sqrt() * 10_000.0;
                 est_slip = amm_slip;
                 if amm_slip > self.max_slippage_bps {
                     return CheckResult::reject("AMM_SLIPPAGE_TOO_HIGH");
@@ -203,7 +218,7 @@ mod tests {
     #[test]
     fn test_check1_fat_finger_qty() {
         let c = default_checker();
-        let r = c.check(999.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0);
+        let r = c.check(999.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0, 0.0);
         assert!(!r.passed);
         assert_eq!(r.reject_code, "FAT_FINGER_QTY");
     }
@@ -211,7 +226,7 @@ mod tests {
     #[test]
     fn test_check2_fat_finger_notional() {
         let c = default_checker();
-        let r = c.check(1.0, 999_999.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0);
+        let r = c.check(1.0, 999_999.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0, 0.0);
         assert!(!r.passed);
         assert_eq!(r.reject_code, "FAT_FINGER_NOTIONAL");
     }
@@ -219,7 +234,7 @@ mod tests {
     #[test]
     fn test_check3_exposure_instrument() {
         let c = default_checker();
-        let r = c.check(30.0, 100.0, 30.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0);
+        let r = c.check(30.0, 100.0, 30.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0, 0.0);
         assert!(!r.passed);
         assert_eq!(r.reject_code, "EXPOSURE_INSTRUMENT");
     }
@@ -227,7 +242,7 @@ mod tests {
     #[test]
     fn test_check4_exposure_portfolio() {
         let c = default_checker();
-        let r = c.check(1.0, 40_000.0, 0.0, 70_000.0, 100.0, 100.0, Some(&good_levels()), 0);
+        let r = c.check(1.0, 40_000.0, 0.0, 70_000.0, 100.0, 100.0, Some(&good_levels()), 0, 0.0);
         assert!(!r.passed);
         assert_eq!(r.reject_code, "EXPOSURE_PORTFOLIO");
     }
@@ -244,7 +259,7 @@ mod tests {
         };
         // qty=30 + position=30 = 60 > max_position_sol=50 → would reject
         // in spot mode. flashloan_mode=true must skip the check entirely.
-        let r = c.check(30.0, 100.0, 30.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0);
+        let r = c.check(30.0, 100.0, 30.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0, 0.0);
         assert!(r.passed, "flashloan_mode should skip EXPOSURE_INSTRUMENT, got {:?}", r);
     }
 
@@ -261,14 +276,14 @@ mod tests {
         // Use a deep book so the downstream THIN_WALL check is not the
         // failure cause (the goal is to isolate Check 4 behaviour).
         let deep_book = vec![(100.0, 1000.0), (101.0, 1000.0), (102.0, 1000.0)]; // 300k depth
-        let r = c.check(1.0, 40_000.0, 0.0, 70_000.0, 100.0, 100.0, Some(&deep_book), 0);
+        let r = c.check(1.0, 40_000.0, 0.0, 70_000.0, 100.0, 100.0, Some(&deep_book), 0, 0.0);
         assert!(r.passed, "flashloan_mode should skip EXPOSURE_PORTFOLIO, got {:?}", r);
     }
 
     #[test]
     fn test_check6_price_drift() {
         let c = default_checker();
-        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 101.0, Some(&good_levels()), 0);
+        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 101.0, Some(&good_levels()), 0, 0.0);
         // 1% drift = 100 bps > 50 bps max
         assert!(!r.passed);
         assert_eq!(r.reject_code, "PRICE_DRIFT");
@@ -277,7 +292,7 @@ mod tests {
     #[test]
     fn test_check7_stale_book() {
         let c = default_checker();
-        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 5000);
+        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 5000, 0.0);
         assert!(!r.passed);
         assert_eq!(r.reject_code, "STALE_BOOK");
     }
@@ -285,7 +300,7 @@ mod tests {
     #[test]
     fn test_check8_thin_wall() {
         let c = PreTradeChecker { min_wall_usd: 999_999.0, ..Default::default() };
-        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0);
+        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0, 0.0);
         assert!(!r.passed);
         assert_eq!(r.reject_code, "THIN_WALL");
     }
@@ -293,7 +308,7 @@ mod tests {
     #[test]
     fn test_check9_excessive_slippage() {
         let c = PreTradeChecker { max_slippage_bps: 0.001, ..Default::default() };
-        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0);
+        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 0, 0.0);
         assert!(!r.passed);
         assert_eq!(r.reject_code, "EXCESSIVE_SLIPPAGE");
     }
@@ -301,7 +316,7 @@ mod tests {
     #[test]
     fn test_missing_book_levels() {
         let c = default_checker();
-        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, None, 0);
+        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, None, 0, 0.0);
         assert!(!r.passed);
         assert_eq!(r.reject_code, "MISSING_BOOK_LEVELS");
     }
@@ -309,8 +324,57 @@ mod tests {
     #[test]
     fn test_all_checks_pass() {
         let c = default_checker();
-        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 100);
+        let r = c.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&good_levels()), 100, 0.0);
         assert!(r.passed, "Should pass with good data, got: {}", r.reject_code);
         assert!(r.estimated_slippage_bps >= 0.0);
+    }
+
+    // ── AUDIT #6: AMM branch uses measured pool_depth ──
+
+    fn amm_checker() -> PreTradeChecker {
+        // Mirrors src/main.rs `amm_gate`: empty book, min_levels=0.
+        PreTradeChecker {
+            min_levels: 0,
+            min_wall_usd: 0.0,
+            max_slippage_bps: 500.0,
+            flashloan_mode: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_amm_slippage_uses_measured_depth() {
+        let c = amm_checker();
+        // quantity=10 vs depth=100 → utilization 10% → slip ≈ 0.01·√0.1·10⁴ ≈ 31.6 bps < 500
+        let r = c.check(10.0, 100.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, 100.0);
+        assert!(r.passed, "10% utilisation must pass, got {}", r.reject_code);
+        // quantity=95 vs depth=100 → 95% → slip ≈ 97 bps < 500 still pass
+        let r = c.check(95.0, 100.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, 100.0);
+        assert!(r.passed, "95% utilisation under 500bps cap, got {}", r.reject_code);
+    }
+
+    #[test]
+    fn test_amm_slippage_rejects_overconsumption() {
+        let c = PreTradeChecker {
+            max_slippage_bps: 80.0, // tighter book-style cap
+            ..amm_checker()
+        };
+        // quantity=10 vs depth=100 → 31.6 bps < 80 → pass
+        let r = c.check(10.0, 100.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, 100.0);
+        assert!(r.passed);
+        // quantity=81 vs depth=100 → utilisation 81% → slip = 0.01·√0.81·10⁴ = 90 bps > 80 → reject
+        let r = c.check(81.0, 100.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, 100.0);
+        assert!(!r.passed);
+        assert_eq!(r.reject_code, "AMM_SLIPPAGE_TOO_HIGH");
+    }
+
+    #[test]
+    fn test_amm_unknown_depth_fails_safe() {
+        let c = amm_checker();
+        // pool_depth = 0 → cannot estimate slippage → fail closed, not
+        // silently trust the old best_price × 1000 proxy.
+        let r = c.check(10.0, 100.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, 0.0);
+        assert!(!r.passed);
+        assert_eq!(r.reject_code, "UNKNOWN_POOL_DEPTH");
     }
 }

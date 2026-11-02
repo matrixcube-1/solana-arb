@@ -193,7 +193,7 @@ fn n3_solver_all_unprofitable() {
 #[test]
 fn n3_gate_missing_book_rejects() {
     let gate = arb_gate::PreTradeChecker::default();
-    let r = gate.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, None, 0);
+    let r = gate.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, None, 0, 0.0);
     assert!(!r.passed);
     assert_eq!(r.reject_code, "MISSING_BOOK_LEVELS");
 }

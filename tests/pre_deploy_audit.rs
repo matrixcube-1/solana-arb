@@ -121,7 +121,7 @@ fn audit_b6_tx_builder_accepts_swap_pairs() {
 fn audit_b7_gate_checker_callable() {
     let gate = arb_gate::PreTradeChecker::default();
     let levels = vec![(100.0, 100.0)];
-    let result = gate.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&levels), 0);
+    let result = gate.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&levels), 0, 0.0);
     let _ = result.passed;
     let _ = result.reject_code;
 }

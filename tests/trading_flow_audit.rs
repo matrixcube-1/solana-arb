@@ -414,7 +414,7 @@ fn t7_vwap_descending_prices_detects_spread() {
 fn t7_gate_rejects_old_data() {
     let gate = arb_gate::PreTradeChecker { max_book_age_ms: 500, ..Default::default() };
     let levels = vec![(100.0, 100.0)];
-    let r = gate.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&levels), 1000);
+    let r = gate.check(1.0, 100.0, 0.0, 0.0, 100.0, 100.0, Some(&levels), 1000, 0.0);
     assert!(!r.passed);
     assert_eq!(r.reject_code, "STALE_BOOK");
 }

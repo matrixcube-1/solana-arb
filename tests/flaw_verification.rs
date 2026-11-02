@@ -187,7 +187,9 @@ fn flaw_f16_gate_wont_reject_all() {
         max_slippage_bps: 500.0,
         ..arb_gate::PreTradeChecker::default()
     };
-    let result = gate.check(1.0, 150.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0);
+    // 1e9 pool_depth: a deep pool — the AMM slippage ratio is ~0 so the
+    // gate should pass, same as the old best_price×1000 proxy did.
+    let result = gate.check(1.0, 150.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, 1e9);
     assert!(result.passed, "AMM-mode gate should PASS valid input: {}", result.reject_code);
 }
 
@@ -198,7 +200,7 @@ fn flaw_f16_gate_still_catches_fat_finger() {
         min_wall_usd: 0.0,
         ..arb_gate::PreTradeChecker::default()
     };
-    let result = gate.check(999.0, 150000.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0);
+    let result = gate.check(999.0, 150000.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, 1e9);
     assert!(!result.passed, "Gate must still catch fat finger");
     assert_eq!(result.reject_code, "FAT_FINGER_QTY");
 }

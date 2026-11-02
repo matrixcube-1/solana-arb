@@ -808,6 +808,18 @@ async fn main() -> Result<()> {
             // this fix, expected ≈ 100% pass after.
             let flash_risk_sol = config.fees.jito_tip_sol
                 + config.fees.base_tx_fee_sol * 10.0;
+            // [AUDIT #6] Real measured depth for the AMM slippage gate:
+            // the binding leg's input-side reserve, in the same units as
+            // `selected.quantity_sol` (both derive from `reserve_in`, so
+            // the ratio quantity/depth is a true utilisation fraction).
+            // `CycleInput.id` is the pre-filter enumerate index, so we
+            // must `find`, not index. Missing entry → 0.0 → the gate
+            // fails safe with UNKNOWN_POOL_DEPTH.
+            let cycle_depth = solver_inputs
+                .iter()
+                .find(|c| c.id == selected.id)
+                .map(|c| c.depth)
+                .unwrap_or(0.0);
             let gate_result = amm_gate.check(
                 selected.quantity_sol,
                 flash_risk_sol * 150.0,    // notional_usd = risk capital, not borrowed
@@ -817,6 +829,7 @@ async fn main() -> Result<()> {
                 1.0, // exec_price (AMM: same, slippage is in math layer)
                 Some(&[]), // empty book = skip book checks with min_levels=0
                 0,
+                cycle_depth,
             );
             if !gate_result.passed {
                 warn!("[GATE] NOGO: {}", gate_result.reject_code);
