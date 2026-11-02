@@ -138,13 +138,9 @@ shellexpand = "3.1"
 # Solana extra
 solana-transaction-status = "2.1"
 
-# Local dev: protobuf-src v1.1.0 compiles protoc via autotools, which cannot
-# run under MSVC/Windows. This stub serves a prebuilt protoc 3.21.5 binary
-# (same version as the vendored crate) so `cargo check/test` works on Windows.
-# Linux CI/prod can drop this patch to restore the vendored build.
-[patch.crates-io]
-protobuf-src = { path = "vendor/protobuf-src" }
-
+# NOTE: protobuf-src (build-dep of yellowstone-grpc-proto) needs autotools;
+# Windows devs patch it locally via vendor/protobuf-src (see build_env.bat).
+# Never commit a [patch.crates-io] pointing at vendor/ — it breaks Linux clones.
 [profile.release]
 opt-level = 3
 lto = "fat"
