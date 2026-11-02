@@ -15,6 +15,7 @@ pub mod orca_whirlpool;
 pub mod meteora_dlmm;
 pub mod pumpswap;
 pub mod spl_token;
+pub mod tick_array;
 
 pub use helpers::{read_pubkey_bs58, read_u64_le, read_u128_le, read_u16_le, read_i32_le};
 

@@ -30,6 +30,12 @@ pub fn read_i32_le(data: &[u8], offset: usize) -> Option<i32> {
     Some(i32::from_le_bytes(data[offset..offset + 4].try_into().ok()?))
 }
 
+#[inline]
+pub fn read_i128_le(data: &[u8], offset: usize) -> Option<i128> {
+    if data.len() < offset + 16 { return None; }
+    Some(i128::from_le_bytes(data[offset..offset + 16].try_into().ok()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
