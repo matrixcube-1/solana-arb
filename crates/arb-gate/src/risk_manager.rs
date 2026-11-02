@@ -28,6 +28,20 @@ pub struct RiskManager {
     sim_cycles: u64,
 }
 
+/// Serializable view of the live risk state.
+/// `cooldown_remaining_ms` is the time left on an armed cooldown at
+/// snapshot time — `Instant` can't cross a restart, so it is stored
+/// as a duration and re-armed on `RiskManager::restore`.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct RiskState {
+    pub hub_balance_sol: f64,
+    pub total_pnl_sol: f64,
+    pub cycles_executed: u64,
+    pub cycles_won: u64,
+    pub consecutive_failures: u32,
+    pub cooldown_remaining_ms: u64,
+}
+
 impl RiskManager {
     pub fn new(
         initial_balance: f64,
@@ -118,6 +132,82 @@ impl RiskManager {
 
     pub fn cycles_executed(&self) -> u64 {
         self.cycles_executed
+    }
+
+    // ── State persistence ────────────────────────────────────────────
+    // Without persistence a restart resets every risk gate: accumulated
+    // losses, consecutive-failure counters and an armed cooldown all
+    // vanish — the exact state a kill-switch-triggered restart must NOT
+    // forget. Sim counters are deliberately excluded (session-local).
+
+    pub fn snapshot(&self) -> RiskState {
+        RiskState {
+            hub_balance_sol: self.hub_balance_sol,
+            total_pnl_sol: self.total_pnl_sol,
+            cycles_executed: self.cycles_executed,
+            cycles_won: self.cycles_won,
+            consecutive_failures: self.consecutive_failures,
+            cooldown_remaining_ms: self
+                .cooldown_until
+                .map(|u| {
+                    u.saturating_duration_since(std::time::Instant::now())
+                        .as_millis() as u64
+                })
+                .unwrap_or(0),
+        }
+    }
+
+    /// Rebuild a manager from persisted state. `min_balance`,
+    /// `max_failures` and `cooldown_ms` come from live config so a config
+    /// change between runs still applies.
+    pub fn restore(
+        state: &RiskState,
+        min_balance: f64,
+        max_failures: u32,
+        cooldown_ms: u64,
+    ) -> Self {
+        Self {
+            hub_balance_sol: state.hub_balance_sol,
+            min_balance_sol: min_balance,
+            total_pnl_sol: state.total_pnl_sol,
+            cycles_executed: state.cycles_executed,
+            cycles_won: state.cycles_won,
+            consecutive_failures: state.consecutive_failures,
+            max_consecutive_failures: max_failures,
+            cooldown_until: (state.cooldown_remaining_ms > 0).then(|| {
+                std::time::Instant::now()
+                    + std::time::Duration::from_millis(state.cooldown_remaining_ms)
+            }),
+            cooldown_duration_ms: cooldown_ms,
+            sim_pnl_sol: 0.0,
+            sim_cycles: 0,
+        }
+    }
+
+    /// Persist the current state atomically (tmp file + rename).
+    pub fn save_state(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let tmp = path.with_extension("json.tmp");
+        let body = serde_json::to_vec(&self.snapshot())
+            .map_err(std::io::Error::other)?;
+        std::fs::write(&tmp, body)?;
+        // Windows refuses rename over an existing target — remove first.
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        std::fs::rename(&tmp, path)
+    }
+
+    /// Load persisted state. `None` on missing/corrupt file — the caller
+    /// falls back to a fresh manager (fail-closed, never panic).
+    pub fn load_state(
+        path: &std::path::Path,
+        min_balance: f64,
+        max_failures: u32,
+        cooldown_ms: u64,
+    ) -> Option<Self> {
+        let body = std::fs::read(path).ok()?;
+        let state: RiskState = serde_json::from_slice(&body).ok()?;
+        Some(Self::restore(&state, min_balance, max_failures, cooldown_ms))
     }
 }
 
@@ -214,5 +304,89 @@ mod tests {
         rm.record_cycle(-0.03, 10.07);
         assert!((rm.total_pnl() - 0.07).abs() < 0.001);
         assert_eq!(rm.cycles_executed(), 2);
+    }
+
+    // ── State persistence ────────────────────────────────────────────
+
+    #[test]
+    fn test_snapshot_restore_roundtrip() {
+        let mut rm = RiskManager::new(10.0, 0.5, 5, 10_000);
+        rm.record_cycle(0.1, 10.1);
+        rm.record_cycle(-0.02, 10.08);
+        rm.record_cycle(-0.02, 10.06);
+        let state = rm.snapshot();
+        // restore with max_failures=3: the carried-over 2 consecutive
+        // failures mean ONE more loss must trip the cooldown.
+        let mut rm2 = RiskManager::restore(&state, 0.5, 3, 10_000);
+        assert!((rm2.balance() - 10.06).abs() < 1e-9);
+        assert!((rm2.total_pnl() - 0.06).abs() < 1e-9);
+        assert_eq!(rm2.cycles_executed(), 3);
+        assert!((rm2.win_rate_pct() - 100.0 / 3.0).abs() < 0.01);
+        rm2.record_cycle(-0.01, 10.05); // 3rd consecutive → cooldown
+        let (ok, reason) = rm2.can_trade();
+        assert!(!ok && reason == "COOLDOWN_ACTIVE",
+            "carried-over failure count must re-arm cooldown: {}", reason);
+    }
+
+    #[test]
+    fn test_snapshot_preserves_active_cooldown() {
+        let mut rm = RiskManager::new(10.0, 0.5, 1, 60_000);
+        rm.record_cycle(-0.01, 9.99); // cooldown for 60 s
+        let state = rm.snapshot();
+        assert!(state.cooldown_remaining_ms > 0);
+        let rm2 = RiskManager::restore(&state, 0.5, 1, 60_000);
+        let (ok, reason) = rm2.can_trade();
+        assert!(!ok && reason == "COOLDOWN_ACTIVE",
+            "cooldown must survive a restart: {}", reason);
+    }
+
+    #[test]
+    fn test_save_load_file_roundtrip() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("arb_risk_test_{}_{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("risk_state.json");
+        let mut rm = RiskManager::new(10.0, 0.5, 5, 10_000);
+        rm.record_cycle(0.25, 10.25);
+        rm.save_state(&path).unwrap();
+
+        let loaded = RiskManager::load_state(&path, 0.5, 5, 10_000)
+            .expect("saved state must load");
+        assert!((loaded.balance() - 10.25).abs() < 1e-9);
+        assert_eq!(loaded.cycles_executed(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_missing_or_corrupt_returns_none() {
+        let dir = std::env::temp_dir().join(format!(
+            "arb_risk_test_missing_{}",
+            std::process::id()
+        ));
+        let missing = dir.join("nope.json");
+        assert!(RiskManager::load_state(&missing, 0.5, 5, 10_000).is_none());
+
+        std::fs::create_dir_all(&dir).unwrap();
+        let corrupt = dir.join("corrupt.json");
+        std::fs::write(&corrupt, "{not json").unwrap();
+        assert!(RiskManager::load_state(&corrupt, 0.5, 5, 10_000).is_none(),
+            "corrupt state must fail closed → fresh manager, not panic");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sim_counters_not_persisted() {
+        // Simulated (dry-run) accounting is session-local: persisting it
+        // would leak soak results across restarts.
+        let mut rm = RiskManager::new(10.0, 0.5, 5, 10_000);
+        rm.record_simulated(0.5);
+        let state = rm.snapshot();
+        let rm2 = RiskManager::restore(&state, 0.5, 5, 10_000);
+        assert_eq!(rm2.sim_cycles(), 0);
+        assert_eq!(rm2.sim_pnl(), 0.0);
     }
 }

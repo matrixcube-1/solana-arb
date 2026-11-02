@@ -314,6 +314,16 @@ pub struct RiskConfig {
     pub min_hub_balance_sol: f64,
     pub max_consecutive_failures: u32,
     pub failure_cooldown_ms: u64,
+    /// JSON file the RiskManager state is persisted to after every real
+    /// cycle and on shutdown; restored at boot so accumulated losses,
+    /// failure counters and an armed cooldown survive a restart. Empty
+    /// string disables persistence.
+    #[serde(default = "default_risk_state_path")]
+    pub state_path: String,
+}
+
+fn default_risk_state_path() -> String {
+    "risk_state.json".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -262,12 +262,40 @@ async fn main() -> Result<()> {
     let (ys_tx, ys_rx) = mpsc::channel::<PoolUpdate>(config.yellowstone.buffer_capacity);
     let snapshot_svc = SnapshotService::new(config.scanner.max_tokens);
 
-    let risk = arb_gate::RiskManager::new(
-        config.brain.budget_sol,
-        config.risk.min_hub_balance_sol,
-        config.risk.max_consecutive_failures,
-        config.risk.failure_cooldown_ms,
-    );
+    // Risk state persistence: restore accumulated PnL, balance, failure
+    // counters and any armed cooldown so a restart (deploy, crash, or
+    // kill-switch fire drill) can't silently reset the risk gates.
+    // Missing/corrupt file → fresh manager (fail-closed).
+    let risk = if config.risk.state_path.is_empty() {
+        arb_gate::RiskManager::new(
+            config.brain.budget_sol,
+            config.risk.min_hub_balance_sol,
+            config.risk.max_consecutive_failures,
+            config.risk.failure_cooldown_ms,
+        )
+    } else {
+        match arb_gate::RiskManager::load_state(
+            std::path::Path::new(&config.risk.state_path),
+            config.risk.min_hub_balance_sol,
+            config.risk.max_consecutive_failures,
+            config.risk.failure_cooldown_ms,
+        ) {
+            Some(rm) => {
+                info!(
+                    "[RISK] State restored from {}: balance={:.4} SOL pnl={:+.4} SOL cycles={} win_rate={:.1}%",
+                    config.risk.state_path, rm.balance(), rm.total_pnl(),
+                    rm.cycles_executed(), rm.win_rate_pct(),
+                );
+                rm
+            }
+            None => arb_gate::RiskManager::new(
+                config.brain.budget_sol,
+                config.risk.min_hub_balance_sol,
+                config.risk.max_consecutive_failures,
+                config.risk.failure_cooldown_ms,
+            ),
+        }
+    };
 
     let _gate = arb_gate::PreTradeChecker::default();
     let http_client = arb_network::build_router_client(config.yellowstone.http_timeout_ms);

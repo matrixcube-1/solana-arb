@@ -71,6 +71,32 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     #[cfg(feature = "solana")]
     let keypair_arc = &ctx.keypair_arc;
     let interval = std::time::Duration::from_millis(config.scanner.poll_interval_ms);
+    // Tip floor refresh: the boot-time fetch goes stale within minutes
+    // during fee-market swings. A background task re-fetches every 60 s
+    // into a shared cell — doing the HTTP fetch inline would stall this
+    // tick for the full request timeout. Failure keeps the last floor
+    // (a stale floor is better than no floor).
+    let tip_floor_shared =
+        std::sync::Arc::new(std::sync::Mutex::new(tip_floor.clone()));
+    {
+        let floor_cell = tip_floor_shared.clone();
+        let client = http_client.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(std::time::Duration::from_secs(60));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                iv.tick().await;
+                match arb_network::fetch_tip_floor(&client).await {
+                    Ok(f) => {
+                        if let Ok(mut g) = floor_cell.lock() {
+                            *g = f;
+                        }
+                    }
+                    Err(e) => warn!("[TIP] refresh failed (keeping last floor): {}", e),
+                }
+            }
+        });
+    }
     let mut current_l = config.brain.l_min;
     let mut tick_count = 0u64;
     let mut total_candidates = 0u64;
@@ -166,6 +192,12 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 }
             }
         }
+
+        // Tip floor snapshot for this tick — the refresh task owns writes.
+        let tip_floor = tip_floor_shared
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| tip_floor.clone());
 
         if updates_this_tick > 0 {
             let now_ms = std::time::SystemTime::now()
@@ -571,7 +603,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             let dynamic_tip = arb_network::calculate_dynamic_tip(
                 selected.pnl_net_sol,
                 config.fees.tip_profit_share_pct,
-                tip_floor,
+                &tip_floor,
                 min_tip_lamports,
             );
 
@@ -1104,11 +1136,13 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 };
                                 info!("[EXEC] ✓ TX sent via {}: {} | pnl={:+.6} SOL", via, sig, selected.pnl_net_sol);
                                 risk.record_cycle(selected.pnl_net_sol, risk.balance() + selected.pnl_net_sol);
+                                save_risk_state(risk, &config.risk.state_path);
                                 last_bundle_sent_ms = now_ms;
                             }
                             Err(e) => {
                                 warn!("[EXEC] ✗ TX rejected: {}", e);
                                 risk.record_cycle(-config.fees.base_tx_fee_sol, risk.balance() - config.fees.base_tx_fee_sol);
+                                save_risk_state(risk, &config.risk.state_path);
                             }
                         }
                     }
@@ -1145,7 +1179,21 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         arb_metrics::record_latency(t0.elapsed().as_secs_f64() * 1000.0);
         sleep_remaining(t0, interval).await;
     }
+    // Final persist on shutdown so a kill-switch stop doesn't lose the
+    // last cycles' risk accounting.
+    save_risk_state(risk, &config.risk.state_path);
     Ok(())
+}
+
+/// Best-effort risk-state persist — a write failure must never abort
+/// the hot loop, only surface once per call site via WARN.
+fn save_risk_state(risk: &arb_gate::RiskManager, path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    if let Err(e) = risk.save_state(std::path::Path::new(path)) {
+        warn!("[RISK] state persist failed ({}): {}", path, e);
+    }
 }
 
 async fn sleep_remaining(t0: Instant, interval: std::time::Duration) {
