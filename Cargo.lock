@@ -239,6 +239,7 @@ version = "0.1.0"
 dependencies = [
  "arb-config",
  "arb-dex-parsers",
+ "base64 0.22.1",
  "bs58",
  "libc",
  "parking_lot",
