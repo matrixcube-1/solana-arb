@@ -6,13 +6,23 @@
 //! Solution: LRU cache of recently-used pools with TTL expiration.
 //! A cycle is rejected if ANY of its pools is in the recent set.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 /// Tracks recently-used pools to prevent overlapping cycle submissions.
+///
+/// [AUDIT #15] Two index structures kept in lockstep:
+/// - `pools`: address → expiry for O(1) `is_recent` lookups
+/// - `by_expiry`: (expiry, address) ordered map, so expiry eviction and
+///   LRU eviction are O(log n) per removed entry — replacing the old
+///   `min_by_key` full scan that ran once per evicted entry inside a
+///   `while` loop (O(n·k)).
 pub struct RecentPoolTracker {
     /// Pool address → expiration time
     pools: HashMap<String, Instant>,
+    /// Expiration-ordered index: front is always the true oldest entry.
+    /// The address is part of the key only to disambiguate equal instants.
+    by_expiry: BTreeMap<(Instant, String), ()>,
     /// TTL for pool entries
     ttl: Duration,
     /// Maximum number of tracked pools (LRU eviction)
@@ -24,6 +34,7 @@ impl RecentPoolTracker {
     pub fn new(ttl_secs: u64, max_size: usize) -> Self {
         Self {
             pools: HashMap::with_capacity(max_size),
+            by_expiry: BTreeMap::new(),
             ttl: Duration::from_secs(ttl_secs),
             max_size,
         }
@@ -52,8 +63,7 @@ impl RecentPoolTracker {
 
     /// Mark a pool as recently used (extends expiration if already present).
     pub fn mark_used(&mut self, pool_address: String) {
-        let expires_at = Instant::now() + self.ttl;
-        self.pools.insert(pool_address, expires_at);
+        self.insert_with_expiry(pool_address, Instant::now() + self.ttl);
         self.evict_if_needed();
     }
 
@@ -61,26 +71,37 @@ impl RecentPoolTracker {
     pub fn mark_many_used(&mut self, pool_addresses: Vec<String>) {
         let expires_at = Instant::now() + self.ttl;
         for addr in pool_addresses {
-            self.pools.insert(addr, expires_at);
+            self.insert_with_expiry(addr, expires_at);
         }
         self.evict_if_needed();
+    }
+
+    fn insert_with_expiry(&mut self, pool_address: String, expires_at: Instant) {
+        // Refresh: drop the stale ordered key so a re-marked pool moves to
+        // the back of the LRU order instead of being evicted early.
+        if let Some(old) = self.pools.insert(pool_address.clone(), expires_at) {
+            self.by_expiry.remove(&(old, pool_address.clone()));
+        }
+        self.by_expiry.insert((expires_at, pool_address), ());
     }
 
     /// Remove expired entries and enforce max size.
     fn evict_if_needed(&mut self) {
         let now = Instant::now();
-        // Remove expired entries
-        self.pools.retain(|_, &mut expires_at| expires_at > now);
 
-        // If still over capacity, remove oldest (arbitrary order due to HashMap)
-        // In production, consider using LinkedHashMap or similar for true LRU
+        // Pop expired entries from the front of the ordered index.
+        while let Some((&(expires_at, _), _)) = self.by_expiry.iter().next() {
+            if expires_at > now {
+                break;
+            }
+            let (_, addr) = self.by_expiry.pop_first().unwrap().0;
+            self.pools.remove(&addr);
+        }
+
+        // LRU eviction: front of the ordered index is the oldest entry.
         while self.pools.len() > self.max_size {
-            if let Some(oldest) = self.pools
-                .iter()
-                .min_by_key(|(_, &expires_at)| expires_at)
-                .map(|(k, _)| k.clone())
-            {
-                self.pools.remove(&oldest);
+            if let Some((_, addr)) = self.by_expiry.pop_first().map(|(k, _)| k) {
+                self.pools.remove(&addr);
             } else {
                 break;
             }
@@ -100,6 +121,7 @@ impl RecentPoolTracker {
     /// Clear all entries.
     pub fn clear(&mut self) {
         self.pools.clear();
+        self.by_expiry.clear();
     }
 }
 
@@ -192,6 +214,27 @@ mod tests {
         // Adding p4 should evict the oldest
         tracker.mark_used("p4".to_string());
         assert_eq!(tracker.len(), 3);
+    }
+
+    #[test]
+    fn test_lru_evicts_oldest_not_refreshed() {
+        // #15: re-marking a pool must move it to the back of the LRU
+        // order — the evicted entry is the true oldest expiry, not an
+        // arbitrary/stale key.
+        let mut tracker = RecentPoolTracker::new(30, 3);
+        tracker.mark_used("p1".to_string());
+        tracker.mark_used("p2".to_string());
+        // Refresh p1 → p2 is now the oldest entry.
+        tracker.mark_used("p1".to_string());
+        tracker.mark_used("p3".to_string());
+        assert_eq!(tracker.len(), 3);
+
+        // p4 overflows capacity → evicts p2 (oldest), keeps refreshed p1.
+        tracker.mark_used("p4".to_string());
+        assert!(tracker.is_recent("p1"), "refreshed pool must survive eviction");
+        assert!(!tracker.is_recent("p2"), "oldest pool must be evicted");
+        assert!(tracker.is_recent("p3"));
+        assert!(tracker.is_recent("p4"));
     }
 
     #[test]
