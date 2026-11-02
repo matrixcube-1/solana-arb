@@ -24,6 +24,12 @@ pub struct HotLoopCtx {
     pub http_client: reqwest::Client,
     pub slipstream: Option<std::sync::Arc<arb_network::SlipstreamClient>>,
     pub tip_floor: arb_network::TipFloor,
+    /// BlockRazor submission backend (`None` when `[blockrazor]` disabled
+    /// or the config failed validation at boot).
+    pub blockrazor: Option<arb_network::BlockrazorClient>,
+    /// Tip accounts fetched from `/getTipAccounts` at boot. Empty => the
+    /// configured Jito/AllenHark tip lists apply unchanged.
+    pub blockrazor_tip_accounts: Vec<String>,
     pub last_grpc_event_ms: std::sync::Arc<std::sync::atomic::AtomicI64>,
     pub flash_router: arb_executor::FlashloanRouter,
     pub kamino_static: Option<std::sync::Arc<arb_executor::KaminoFlashAccounts>>,
@@ -47,6 +53,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         ref http_client,
         ref slipstream,
         ref tip_floor,
+        ref blockrazor,
+        ref blockrazor_tip_accounts,
         ref last_grpc_event_ms,
         ref kamino_static,
         ref amm_gate,
@@ -413,6 +421,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             };
 
             // TX plan — use dynamic tip (W8 FIX)
+            // BlockRazor: when enabled and `/getTipAccounts` returned wallets
+            // at boot, the tip SystemTransfer MUST target a BlockRazor tip
+            // account — that's what buys priority inclusion on their path.
             // AH4: When AllenHark is the primary relay, the tip SystemTransfer
             // destination MUST be one of the 11 official AllenHark tip wallets
             // (random selection enforces uniform load balancing per doc §4).
@@ -422,7 +433,13 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // For the AllenHark path the random pick must remain owned (the
             // selection is per-cycle to enforce load balancing). For the
             // Jito path we borrow directly from the config Vec — zero clone.
-            let tip_account_owned: Option<String> = if config.allenhark.enabled {
+            let tip_account_owned: Option<String> = if !blockrazor_tip_accounts.is_empty() {
+                Some(
+                    blockrazor_tip_accounts
+                        [tick_count as usize % blockrazor_tip_accounts.len()]
+                        .clone(),
+                )
+            } else if config.allenhark.enabled {
                 Some(arb_network::select_random_allenhark_tip(
                     &config.allenhark.effective_tip_wallets(),
                 ))
@@ -937,41 +954,42 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                         // configured; fall back to the legacy direct `send_transaction`
                         // otherwise. The behaviour is identical to pre-J0-M when
                         // `slipstream = None`, so this wire-up is pure add-on.
+                        // BlockRazor is the configured executor when
+                        // [blockrazor].enabled — `POST /sendTransaction`
+                        // carries the fully-signed base64 TX. A submission
+                        // error falls back to the legacy Jito/Slipstream
+                        // chain so a provider outage never silently drops
+                        // a selected cycle.
                         let submit_outcome: Result<
                             (String, Option<arb_network::Leg>, std::time::Duration),
                             String,
-                        > = if let Some(ss) = slipstream.as_ref() {
-                            match ss.submit(&result.base64_tx).await {
-                                Ok(r) => Ok((r.request_id, Some(r.leg), r.elapsed)),
-                                Err(arb_network::SlipstreamError::NoLegs) => {
-                                    // Defense-in-depth: at boot we always append
-                                    // Jito, so `NoLegs` should be unreachable. If
-                                    // it ever triggers, fall back to the legacy
-                                    // direct Jito path instead of dropping the TX.
-                                    warn!("[SLIPSTREAM] NoLegs unexpected — falling back to direct Jito");
-                                    arb_network::send_transaction(
+                        > = if let Some(br) = blockrazor.as_ref() {
+                            match br.send_transaction(&result.base64_tx).await {
+                                Ok(sig) => Ok((sig, None, std::time::Duration::ZERO)),
+                                Err(e) => {
+                                    warn!(
+                                        "[BLOCKRAZOR] submit failed ({}) — falling back to Jito/Slipstream",
+                                        e
+                                    );
+                                    submit_via_legacy(
+                                        slipstream.as_ref(),
                                         http_client,
                                         &config.network.jito_block_engine_url,
                                         &result.base64_tx,
-                                        true,
                                     )
                                     .await
-                                    .map(|s| (s, None, std::time::Duration::ZERO))
-                                    .map_err(|e| e.to_string())
                                 }
-                                Err(e) => Err(e.to_string()),
                             }
                         } else {
-                            // Legacy direct Jito path (pre-J0-M behaviour).
-                            arb_network::send_transaction(
+                            // Legacy J0-M chain: Slipstream cascade when
+                            // configured, else direct Jito sendTransaction.
+                            submit_via_legacy(
+                                slipstream.as_ref(),
                                 http_client,
                                 &config.network.jito_block_engine_url,
                                 &result.base64_tx,
-                                true, // bundleOnly for revert protection
                             )
                             .await
-                            .map(|s| (s, None, std::time::Duration::ZERO))
-                            .map_err(|e| e.to_string())
                         };
 
                         match submit_outcome {
@@ -1030,5 +1048,39 @@ async fn sleep_remaining(t0: Instant, interval: std::time::Duration) {
     let elapsed = t0.elapsed();
     if elapsed < interval {
         tokio::time::sleep(interval - elapsed).await;
+    }
+}
+
+/// Legacy submission chain (pre-BlockRazor J0-M behaviour): Slipstream
+/// cascade when configured, else direct Jito `sendTransaction` with
+/// bundleOnly revert protection. Shared by the `[blockrazor] enabled=off`
+/// path and by the BlockRazor fallback arm.
+async fn submit_via_legacy(
+    slipstream: Option<&std::sync::Arc<arb_network::SlipstreamClient>>,
+    http_client: &reqwest::Client,
+    jito_url: &str,
+    base64_tx: &str,
+) -> Result<(String, Option<arb_network::Leg>, std::time::Duration), String> {
+    if let Some(ss) = slipstream {
+        match ss.submit(base64_tx).await {
+            Ok(r) => Ok((r.request_id, Some(r.leg), r.elapsed)),
+            Err(arb_network::SlipstreamError::NoLegs) => {
+                // Defense-in-depth: at boot we always append Jito, so
+                // `NoLegs` should be unreachable. If it ever triggers,
+                // fall back to the legacy direct Jito path instead of
+                // dropping the TX.
+                warn!("[SLIPSTREAM] NoLegs unexpected — falling back to direct Jito");
+                arb_network::send_transaction(http_client, jito_url, base64_tx, true)
+                    .await
+                    .map(|s| (s, None, std::time::Duration::ZERO))
+                    .map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    } else {
+        arb_network::send_transaction(http_client, jito_url, base64_tx, true)
+            .await
+            .map(|s| (s, None, std::time::Duration::ZERO))
+            .map_err(|e| e.to_string())
     }
 }

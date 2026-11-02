@@ -279,7 +279,7 @@ fn p9_production_plan_validates_good_plan() {
 
 #[test]
 fn p9_validation_catches_zero_borrow() {
-    let pairs: Vec<(String, String)> = vec![("A".into(), "B".into())];
+    let _pairs: Vec<(String, String)> = vec![("A".into(), "B".into())];
     // We can't create a plan with 0 borrow (tx_builder rejects it),
     // but we test the validation directly
     let prod = arb_executor::ProductionTxPlan {

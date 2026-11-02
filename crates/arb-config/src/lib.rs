@@ -36,6 +36,12 @@ pub struct AppConfig {
     /// builds. Enable with `[metrics] enabled = true`.
     #[serde(default)]
     pub metrics: MetricsConfig,
+    /// eRPC Geyser gRPC provider — preferred when `enabled`.
+    #[serde(default)]
+    pub erpc: ErpcConfig,
+    /// BlockRazor transaction submission backend — preferred when `enabled`.
+    #[serde(default)]
+    pub blockrazor: BlockrazorConfig,
 }
 
 impl AppConfig {
@@ -56,8 +62,11 @@ impl AppConfig {
     /// AH8: Effective Solana RPC URL. When AllenHark is enabled AND a
     /// whitelisted RPC endpoint is configured, we prefer it over the public
     /// Solana RPC (which is rate-limited and often returns 503 on HFT loads).
+    /// eRPC takes precedence when enabled — it is the configured provider.
     pub fn effective_rpc_url(&self) -> String {
-        if self.allenhark.enabled && !self.allenhark.rpc_endpoint.is_empty() {
+        if self.erpc.enabled && !self.erpc.rpc_endpoint.is_empty() {
+            self.erpc.rpc_endpoint.clone()
+        } else if self.allenhark.enabled && !self.allenhark.rpc_endpoint.is_empty() {
             self.allenhark.rpc_endpoint.clone()
         } else {
             self.network.rpc_url.clone()
@@ -175,6 +184,72 @@ fn default_bundle_rate_limit_ms() -> u64 {
 
 fn default_kill_switch_path() -> String {
     "/opt/solana-arb/stop.txt".to_string()
+}
+
+/// eRPC (erpc.global) — Yellowstone/Geyser gRPC provider.
+///
+/// eRPC exposes a standard Yellowstone gRPC interface, so the existing
+/// `grpc_stream` machinery applies unchanged; only endpoint/auth differ.
+/// Precedence in `resolve_endpoint`: eRPC (when `enabled` and
+/// `grpc_endpoint` set) > AllenHark > legacy `yellowstone`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ErpcConfig {
+    /// Master switch: when false the `[erpc]` section is ignored entirely.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Regional Geyser gRPC endpoint, e.g. "https://grpc-ams1.erpc.global".
+    /// Empty => fall back to AllenHark/Yellowstone resolution.
+    #[serde(default)]
+    pub grpc_endpoint: String,
+    /// eRPC API key. Passed as the Yellowstone `x-token` metadata, which is
+    /// how token-authenticated Geyser providers identify the client.
+    /// Empty => IP-whitelist / no token.
+    #[serde(default)]
+    pub api_key: String,
+    /// Optional RPC endpoint (e.g. "https://edge.erpc.global?api-key=…").
+    /// When set and `enabled`, `effective_rpc_url` prefers it.
+    #[serde(default)]
+    pub rpc_endpoint: String,
+}
+
+/// BlockRazor (blockrazor.io) — low-latency transaction submission backend.
+///
+/// When `enabled`, the hot loop submits signed transactions via
+/// `POST {endpoint}/sendTransaction` (header `apikey`) instead of the
+/// legacy Jito/Slipstream path. Tip accounts come from
+/// `POST {endpoint}/getTipAccounts` at boot, with the configured list as
+/// fallback.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BlockrazorConfig {
+    /// Master switch: when false, Jito/Slipstream submission is unchanged.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Regional base endpoint, e.g. "https://frankfurt.solana.blockrazor.io".
+    /// `/sendTransaction`, `/getTipAccounts`, `/health` are appended.
+    #[serde(default)]
+    pub endpoint: String,
+    /// BlockRazor API key, sent as the `apikey` HTTP header.
+    #[serde(default)]
+    pub api_key: String,
+    /// Submission mode: "fast" (default) or "sandwichMitigation".
+    /// Anything else is rejected at client construction.
+    #[serde(default = "default_br_mode")]
+    pub mode: String,
+    /// sandwichMitigation only: consecutive whitelist-validator slots
+    /// required before sending (BlockRazor range 3-13, default 3).
+    #[serde(default = "default_br_safe_window")]
+    pub safe_window: u32,
+    /// revertProtection=true guarantees the TX does not fail on-chain but
+    /// hurts inclusion speed — off by default per BlockRazor docs.
+    #[serde(default)]
+    pub revert_protection: bool,
+}
+
+fn default_br_mode() -> String {
+    "fast".to_string()
+}
+fn default_br_safe_window() -> u32 {
+    3
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -244,7 +244,6 @@ dependencies = [
  "parking_lot",
  "prost",
  "quinn",
- "rand 0.8.5",
  "reqwest 0.12.28",
  "rustls 0.23.38",
  "serde",

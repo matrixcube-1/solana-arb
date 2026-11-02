@@ -174,7 +174,7 @@ fn ah12_15_grpc_endpoint_precedence() {
     };
     // Case A — AllenHark disabled → Yellowstone wins, token preserved.
     let ah_disabled = AllenHarkConfig::default();
-    let (ep, tok) = arb_network::grpc_stream::resolve_endpoint(&ys, &ah_disabled);
+    let (ep, tok) = arb_network::grpc_stream::resolve_endpoint(&ys, &ah_disabled, &arb_config::ErpcConfig::default());
     assert_eq!(ep, "http://yellowstone.old:10000");
     assert_eq!(tok.as_deref(), Some("secret"));
 
@@ -184,7 +184,7 @@ fn ah12_15_grpc_endpoint_precedence() {
         grpc_endpoint: "http://84.32.98.153:10000".into(),
         ..AllenHarkConfig::default()
     };
-    let (ep, tok) = arb_network::grpc_stream::resolve_endpoint(&ys, &ah_on);
+    let (ep, tok) = arb_network::grpc_stream::resolve_endpoint(&ys, &ah_on, &arb_config::ErpcConfig::default());
     assert_eq!(ep, "http://84.32.98.153:10000");
     assert!(
         tok.is_none(),

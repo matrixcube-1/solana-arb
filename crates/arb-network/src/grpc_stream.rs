@@ -13,22 +13,37 @@
 //! IP-whitelisting, so no `x-token` is required in that path.
 
 use crate::pool_update::PoolUpdate;
-use arb_config::{AllenHarkConfig, YellowstoneConfig};
+use arb_config::{AllenHarkConfig, ErpcConfig, YellowstoneConfig};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tracing::{info, warn, error};
 
-/// AH7: Pick the active gRPC endpoint & x-token according to precedence:
-///   1. `AllenHarkConfig::grpc_endpoint` (if set AND `allenhark.enabled`) — no token.
-///   2. `YellowstoneConfig::endpoint` + `x_token` — legacy/external provider.
+/// AH7/eRPC: Pick the active gRPC endpoint & x-token according to precedence:
+///   1. `ErpcConfig::grpc_endpoint` (if set AND `erpc.enabled`) — eRPC is the
+///      configured provider; `api_key` is sent as the Yellowstone `x-token`.
+///   2. `AllenHarkConfig::grpc_endpoint` (if set AND `allenhark.enabled`) — no token.
+///   3. `YellowstoneConfig::endpoint` + `x_token` — legacy/external provider.
 /// Returns `(endpoint, x_token_opt)`.
 pub fn resolve_endpoint(
     ys: &YellowstoneConfig,
     ah: &AllenHarkConfig,
+    erpc: &ErpcConfig,
 ) -> (String, Option<String>) {
-    if ah.enabled && !ah.grpc_endpoint.is_empty() {
+    if erpc.enabled && !erpc.grpc_endpoint.is_empty() {
+        let token = if erpc.api_key.is_empty() {
+            None
+        } else {
+            Some(erpc.api_key.clone())
+        };
+        info!(
+            "[GRPC] Using eRPC Geyser endpoint {} (token: {})",
+            erpc.grpc_endpoint,
+            if token.is_some() { "api-key" } else { "none" }
+        );
+        (erpc.grpc_endpoint.clone(), token)
+    } else if ah.enabled && !ah.grpc_endpoint.is_empty() {
         info!("[GRPC] Using AllenHark gRPC endpoint (IP-whitelist mode)");
         (ah.grpc_endpoint.clone(), None)
     } else {
@@ -311,7 +326,8 @@ mod tests {
     fn test_resolve_endpoint_fallback_to_yellowstone_when_ah_disabled() {
         let ys = ys_default();
         let ah = AllenHarkConfig::default(); // disabled
-        let (ep, tok) = resolve_endpoint(&ys, &ah);
+        let erpc = ErpcConfig::default(); // disabled
+        let (ep, tok) = resolve_endpoint(&ys, &ah, &erpc);
         assert_eq!(ep, "http://ys.example:10000");
         assert!(tok.is_none()); // empty x_token
     }
@@ -319,12 +335,13 @@ mod tests {
     #[test]
     fn test_resolve_endpoint_uses_allenhark_when_set() {
         let ys = ys_default();
+        let erpc = ErpcConfig::default();
         let ah = AllenHarkConfig {
             enabled: true,
             grpc_endpoint: "http://84.32.98.153:10000".into(),
             ..AllenHarkConfig::default()
         };
-        let (ep, tok) = resolve_endpoint(&ys, &ah);
+        let (ep, tok) = resolve_endpoint(&ys, &ah, &erpc);
         assert_eq!(ep, "http://84.32.98.153:10000");
         assert!(tok.is_none(), "AllenHark mode must NOT send x-token");
     }
@@ -332,21 +349,81 @@ mod tests {
     #[test]
     fn test_resolve_endpoint_allenhark_enabled_but_empty_falls_back() {
         let ys = ys_default();
+        let erpc = ErpcConfig::default();
         let ah = AllenHarkConfig {
             enabled: true,
             grpc_endpoint: String::new(), // no override
             ..AllenHarkConfig::default()
         };
-        let (ep, _) = resolve_endpoint(&ys, &ah);
+        let (ep, _) = resolve_endpoint(&ys, &ah, &erpc);
         assert_eq!(ep, "http://ys.example:10000");
     }
 
     #[test]
     fn test_resolve_endpoint_yellowstone_keeps_xtoken() {
         let mut ys = ys_default();
+        let erpc = ErpcConfig::default(); // disabled
         ys.x_token = "secret".into();
         let ah = AllenHarkConfig::default(); // disabled
-        let (_, tok) = resolve_endpoint(&ys, &ah);
+        let (_, tok) = resolve_endpoint(&ys, &ah, &erpc);
         assert_eq!(tok, Some("secret".into()));
+    }
+
+    // ─── eRPC — endpoint resolution precedence ─────────────
+    fn erpc_on(endpoint: &str) -> ErpcConfig {
+        ErpcConfig {
+            enabled: true,
+            grpc_endpoint: endpoint.into(),
+            ..ErpcConfig::default()
+        }
+    }
+
+    #[test]
+    fn test_resolve_endpoint_erpc_beats_allenhark_and_yellowstone() {
+        let ys = ys_default();
+        let ah = AllenHarkConfig {
+            enabled: true,
+            grpc_endpoint: "http://84.32.98.153:10000".into(),
+            ..AllenHarkConfig::default()
+        };
+        let erpc = erpc_on("https://grpc-ams1.erpc.global");
+        let (ep, _) = resolve_endpoint(&ys, &ah, &erpc);
+        assert_eq!(ep, "https://grpc-ams1.erpc.global");
+    }
+
+    #[test]
+    fn test_resolve_endpoint_erpc_passes_api_key_as_xtoken() {
+        let ys = ys_default();
+        let ah = AllenHarkConfig::default();
+        let mut erpc = erpc_on("https://grpc-ny.erpc.global");
+        erpc.api_key.push_str("erpc-key");
+        let (_, tok) = resolve_endpoint(&ys, &ah, &erpc);
+        assert_eq!(tok, Some("erpc-key".into()));
+    }
+
+    #[test]
+    fn test_resolve_endpoint_erpc_without_key_sends_no_token() {
+        let ys = ys_default();
+        let ah = AllenHarkConfig::default();
+        let erpc = erpc_on("https://grpc-ams1.erpc.global");
+        let (_, tok) = resolve_endpoint(&ys, &ah, &erpc);
+        assert!(tok.is_none());
+    }
+
+    #[test]
+    fn test_resolve_endpoint_erpc_disabled_falls_back_to_allenhark() {
+        let ys = ys_default();
+        let ah = AllenHarkConfig {
+            enabled: true,
+            grpc_endpoint: "http://84.32.98.153:10000".into(),
+            ..AllenHarkConfig::default()
+        };
+        let erpc = ErpcConfig {
+            enabled: false,
+            grpc_endpoint: "https://grpc-ams1.erpc.global".into(),
+            ..ErpcConfig::default()
+        };
+        let (ep, _) = resolve_endpoint(&ys, &ah, &erpc);
+        assert_eq!(ep, "http://84.32.98.153:10000");
     }
 }

@@ -339,12 +339,50 @@ async fn main() -> Result<()> {
         }
     };
 
+    // ── 3c. BlockRazor executor backend ──
+    // When [blockrazor].enabled, the hot loop submits signed TX via
+    // `POST {endpoint}/sendTransaction` and takes its tip accounts from
+    // `POST {endpoint}/getTipAccounts` (with the configured Jito list as
+    // fallback). A failed tip fetch never aborts boot — the fallback list
+    // keeps behaviour identical to pre-BlockRazor builds.
+    let blockrazor: Option<arb_network::BlockrazorClient> = if config.blockrazor.enabled {
+        match arb_network::BlockrazorClient::new(&http_client, &config.blockrazor) {
+            Ok(c) => {
+                info!(
+                    "[BLOCKRAZOR] enabled: endpoint={} mode={} safe_window={} revert_protection={}",
+                    config.blockrazor.endpoint, config.blockrazor.mode,
+                    config.blockrazor.safe_window, config.blockrazor.revert_protection
+                );
+                Some(c)
+            }
+            Err(e) => {
+                error!("[BLOCKRAZOR] invalid config, submission disabled: {}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let blockrazor_tip_accounts: Vec<String> = match &blockrazor {
+        Some(c) => match c.get_tip_accounts().await {
+            Ok(accts) => {
+                info!("[BLOCKRAZOR] {} tip accounts loaded", accts.len());
+                accts
+            }
+            Err(e) => {
+                warn!("[BLOCKRAZOR] getTipAccounts failed ({}), using Jito tip list", e);
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+
     // ── 4. Spawn Yellowstone gRPC stream ──
     // AH7: honour the AllenHark gRPC endpoint if configured. We pre-resolve
     // at the brain to log the choice once, then clone a YellowstoneConfig
     // with the effective endpoint/token to pass to the stream.
     let (ep_active, ah_token) =
-        arb_network::grpc_stream::resolve_endpoint(&config.yellowstone, &config.allenhark);
+        arb_network::grpc_stream::resolve_endpoint(&config.yellowstone, &config.allenhark, &config.erpc);
     let mut ys_config = config.yellowstone.clone();
     ys_config.endpoint = ep_active;
     if ah_token.is_none() && config.allenhark.enabled && !config.allenhark.grpc_endpoint.is_empty()
@@ -590,6 +628,8 @@ async fn main() -> Result<()> {
         http_client,
         slipstream,
         tip_floor,
+        blockrazor,
+        blockrazor_tip_accounts,
         last_grpc_event_ms,
         flash_router,
         kamino_static,

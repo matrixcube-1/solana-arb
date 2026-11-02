@@ -92,3 +92,24 @@ execution_cpu = 4
 brain_priority = 90
 mlockall = false
 prefault_stack_bytes = 8388608
+
+# ── Providers ──
+# eRPC (erpc.global) — Yellowstone-compatible Geyser gRPC. When enabled it
+# is the preferred stream endpoint (over AllenHark / [yellowstone]).
+# Pick the region closest to the deployment (grpc-ams1|grpc-fra|grpc-ny|...).
+[erpc]
+enabled = false
+grpc_endpoint = ""          # e.g. "https://grpc-ams1.erpc.global"
+api_key = ""                # sent as the Yellowstone x-token; empty = IP whitelist
+rpc_endpoint = ""           # optional: "https://edge.erpc.global?api-key=…"
+
+# BlockRazor (blockrazor.io) — low-latency TX submission backend. When
+# enabled, signed TX go through POST {endpoint}/sendTransaction and tip
+# accounts come from /getTipAccounts. Default rate limit: 3 TPS.
+[blockrazor]
+enabled = false
+endpoint = ""               # e.g. "https://frankfurt.solana.blockrazor.io"
+api_key = ""                # sent as the `apikey` header
+mode = "fast"               # "fast" | "sandwichMitigation"
+safe_window = 3             # sandwichMitigation only, range 3-13
+revert_protection = false

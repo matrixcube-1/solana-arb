@@ -27,6 +27,7 @@ pub mod allenhark_https;
 // AH13 — Slipstream multi-protocol chain (QUIC → gRPC → HTTPS). Always
 // compiled; QUIC leg is dynamically enabled only when `quic` feature is on.
 pub mod slipstream;
+pub mod blockrazor;
 
 // AH14 + AH16 — ShredStream UDP listener with fragment reassembly.
 // Always compiled (no external deps beyond tokio::net::UdpSocket).
@@ -55,6 +56,7 @@ pub use rate_limiter::TokenBucket;
 
 pub use allenhark_https::{AllenHarkHttpsClient, AllenHarkHttpsError};
 pub use slipstream::{SlipstreamClient, SlipstreamResult, SlipstreamError, Leg};
+pub use blockrazor::{BlockrazorClient, BlockrazorError};
 pub use shredstream::{ShredStreamListener, ShredEvent, ShredStreamError};
 pub use shred_decoder::{
     decode_datagram, classify_variant, ShredHeader, DatagramDecode,
