@@ -136,34 +136,41 @@ fn flaw_f7_f17_no_unwrap_on_system_time() {
 // ═══════════════════════════════════════════════════════
 
 #[test]
-fn flaw_f11_f20_negative_fee_clamped() {
-    // Negative fee should be clamped to 0, not create fake profit
+fn flaw_f11_f20_negative_fee_rejected() {
+    // #21: a negative fee is corrupt decode data — the trade is dead
+    // (zero output), not clamped into a plausible-looking one.
     let out_neg = arb_math::cp_amount_out(1.0, 1000.0, 1000.0, -0.5);
-    let out_zero = arb_math::cp_amount_out(1.0, 1000.0, 1000.0, 0.0);
-    assert!((out_neg - out_zero).abs() < 1e-10,
-        "Negative fee must be clamped to 0: neg_out={}, zero_out={}", out_neg, out_zero);
+    assert_eq!(out_neg, 0.0,
+        "Negative fee must reject the trade: neg_out={}", out_neg);
+    // And the rate must be a dead edge, never fake profit.
+    let rate = arb_math::cp_log_rate(1.0, 1000.0, 1000.0, -0.5);
+    assert!(arb_math::is_dead_edge(rate));
 }
 
 #[test]
-fn flaw_f11_f20_excessive_fee_clamped() {
-    // Fee > 50% should be clamped to 50%
+fn flaw_f11_f20_excessive_fee_rejected() {
+    // #21: a fee > 50% is corrupt decode data — reject, don't normalise.
     let out_high = arb_math::cp_amount_out(1.0, 1000.0, 1000.0, 0.99);
-    let out_50 = arb_math::cp_amount_out(1.0, 1000.0, 1000.0, 0.5);
-    assert!((out_high - out_50).abs() < 1e-10,
-        "Fee > 50% must be clamped: high_out={}, 50pct_out={}", out_high, out_50);
+    assert_eq!(out_high, 0.0,
+        "Fee > 50% must reject the trade: high_out={}", out_high);
+    let rate = arb_math::cp_log_rate_approx(1000.0, 1000.0, 0.99);
+    assert!(arb_math::is_dead_edge(rate));
 }
 
 #[test]
 fn flaw_f20_approx_no_nan_on_bad_fee() {
     let rate = arb_math::cp_log_rate_approx(1000.0, 1000.0, 1.5);
     assert!(!rate.is_nan(), "F20: cp_log_rate_approx must never return NaN");
-    assert!(rate.is_finite(), "F20: must be finite, got {}", rate);
+    // #21: a corrupt fee now yields a dead edge (not a clamped rate).
+    assert!(arb_math::is_dead_edge(rate), "F20: corrupt fee must be a dead edge, got {}", rate);
 }
 
 #[test]
 fn flaw_f20_slippage_no_nan_on_bad_fee() {
     let slip = arb_math::amm_slippage_bps(1.0, 1000.0, 1000.0, 2.0);
     assert!(!slip.is_nan(), "F20: slippage must never return NaN");
+    // #21: corrupt fee fails closed with infinite slippage → gate NOGO.
+    assert!(slip.is_infinite(), "F20: corrupt fee must fail closed, got {}", slip);
 }
 
 // ═══════════════════════════════════════════════════════

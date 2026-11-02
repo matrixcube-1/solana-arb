@@ -34,10 +34,12 @@ pub fn clmm_amount_out_0_to_1(
     liquidity: f64,
     fee_rate: f64,
 ) -> f64 {
+    let Some(fee) = crate::sane_fee(fee_rate) else {
+        return 0.0;
+    };
     if amount_in <= 0.0 || sqrt_price <= 0.0 || liquidity <= 0.0 {
         return 0.0;
     }
-    let fee = fee_rate.clamp(0.0, 0.5);
     let effective = amount_in * (1.0 - fee);
 
     // √P_next = (L × √P) / (L + Δx_eff × √P)
@@ -66,10 +68,12 @@ pub fn clmm_amount_out_1_to_0(
     liquidity: f64,
     fee_rate: f64,
 ) -> f64 {
+    let Some(fee) = crate::sane_fee(fee_rate) else {
+        return 0.0;
+    };
     if amount_in <= 0.0 || sqrt_price <= 0.0 || liquidity <= 0.0 {
         return 0.0;
     }
-    let fee = fee_rate.clamp(0.0, 0.5);
     let effective = amount_in * (1.0 - fee);
 
     // √P_next = √P + Δy_eff / L
@@ -202,7 +206,10 @@ pub fn clmm_amount_out_0_to_1_ticks(
         ticks.windows(2).all(|w| w[0].0 < w[1].0),
         "clmm ticks must be sorted ascending by index"
     );
-    let mut remaining = amount_in * (1.0 - fee_rate.clamp(0.0, 0.5));
+    let Some(fee) = crate::sane_fee(fee_rate) else {
+        return 0.0;
+    };
+    let mut remaining = amount_in * (1.0 - fee);
     let mut sp = sqrt_price;
     let mut liq = liquidity;
     let mut out = 0.0f64;
@@ -261,7 +268,10 @@ pub fn clmm_amount_out_1_to_0_ticks(
         ticks.windows(2).all(|w| w[0].0 < w[1].0),
         "clmm ticks must be sorted ascending by index"
     );
-    let mut remaining = amount_in * (1.0 - fee_rate.clamp(0.0, 0.5));
+    let Some(fee) = crate::sane_fee(fee_rate) else {
+        return 0.0;
+    };
+    let mut remaining = amount_in * (1.0 - fee);
     let mut sp = sqrt_price;
     let mut liq = liquidity;
     let mut out = 0.0f64;

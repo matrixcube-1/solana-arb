@@ -43,6 +43,20 @@ pub fn is_live_edge(v: f64) -> bool {
 // CPMM Exact Math (F1–F4)
 // ═══════════════════════════════════════════════════════
 
+/// [AUDIT #21] Sanity bound for a decoded pool fee. A "fee" outside
+/// [0, 50%] is corrupt parser output, not a real pool — Solana DEX fees
+/// are ≤ ~3%. Rejecting is strictly safer than the old `clamp(0, 0.5)`,
+/// which normalised corrupt input into a plausible-looking rate and
+/// turned decode bugs into fake-profit vectors.
+pub const MAX_FEE_RATE: f64 = 0.5;
+
+/// Returns the fee unchanged when it is inside the sane bound,
+/// `None` for corrupt values (negative, > 50%, NaN, ±inf).
+#[inline]
+pub fn sane_fee(fee_rate: f64) -> Option<f64> {
+    (fee_rate.is_finite() && (0.0..=MAX_FEE_RATE).contains(&fee_rate)).then_some(fee_rate)
+}
+
 /// F1: Exact constant-product swap output.
 ///
 /// Given reserves R_in, R_out and fee f:
@@ -50,13 +64,17 @@ pub fn is_live_edge(v: f64) -> bool {
 ///
 /// Solving for Δ_out:
 ///   Δ_out = R_out × (Δ_in·(1-f)) / (R_in + Δ_in·(1-f))
+///
+/// Returns 0.0 (dead trade) for corrupt fees — see [`sane_fee`].
 #[inline]
 pub fn cp_amount_out(amount_in: f64, reserve_in: f64, reserve_out: f64, fee_rate: f64) -> f64 {
+    let Some(fee) = sane_fee(fee_rate) else {
+        return 0.0;
+    };
     if reserve_in <= 0.0 || reserve_out <= 0.0 || amount_in <= 0.0 {
         return 0.0;
     }
-    let clamped_fee = fee_rate.clamp(0.0, 0.5); // F11: never allow fee > 50% or negative
-    let effective = amount_in * (1.0 - clamped_fee);
+    let effective = amount_in * (1.0 - fee);
     reserve_out * effective / (reserve_in + effective)
 }
 
@@ -84,11 +102,13 @@ pub fn cp_log_rate(amount_in: f64, reserve_in: f64, reserve_out: f64, fee_rate: 
 /// For Δ/R < 0.1%, error < 5×10⁻⁹
 #[inline]
 pub fn cp_log_rate_approx(reserve_in: f64, reserve_out: f64, fee_rate: f64) -> f64 {
+    let Some(fee) = sane_fee(fee_rate) else {
+        return NEG_INF;
+    };
     if reserve_in <= 0.0 || reserve_out <= 0.0 {
         return NEG_INF;
     }
-    let clamped_fee = fee_rate.clamp(0.0, 0.5); // F20 FIX: same clamp as cp_amount_out
-    (reserve_out / reserve_in).ln() + (1.0 - clamped_fee).ln()
+    (reserve_out / reserve_in).ln() + (1.0 - fee).ln()
 }
 
 /// F4: Slippage in basis points.
@@ -98,12 +118,16 @@ pub fn cp_log_rate_approx(reserve_in: f64, reserve_out: f64, fee_rate: f64) -> f
 /// Where ideal_rate = (R_out/R_in)·(1-f) and actual_rate = Δ_out/Δ_in
 #[inline]
 pub fn amm_slippage_bps(amount_in: f64, reserve_in: f64, reserve_out: f64, fee_rate: f64) -> f64 {
+    let Some(fee) = sane_fee(fee_rate) else {
+        // Corrupt fee → infinite slippage: the gate fails closed instead
+        // of pricing a phantom trade on decode junk.
+        return f64::INFINITY;
+    };
     if reserve_in <= 0.0 || amount_in <= 0.0 {
         return 0.0;
     }
-    let clamped_fee = fee_rate.clamp(0.0, 0.5); // F20: consistent clamping
-    let ideal = (reserve_out / reserve_in) * (1.0 - clamped_fee);
-    let actual = cp_amount_out(amount_in, reserve_in, reserve_out, clamped_fee) / amount_in;
+    let ideal = (reserve_out / reserve_in) * (1.0 - fee);
+    let actual = cp_amount_out(amount_in, reserve_in, reserve_out, fee) / amount_in;
     if ideal <= 0.0 {
         return 0.0;
     }
