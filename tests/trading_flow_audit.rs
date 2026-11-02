@@ -366,13 +366,15 @@ fn t6_tiny_reserves_no_nan() {
 
 #[test]
 fn t6_neg_inf_addition_safe() {
-    // NEG_INF + NEG_INF should not become a valid number
+    // #11: NEG_INF is a true -inf absorbing sentinel — dead + dead must
+    // stay dead, and dead + finite must stay dead too.
     let a = arb_math::NEG_INF;
     let b = arb_math::NEG_INF;
     let sum = a + b;
-    // -2e18 is still very negative, should be caught by guards
-    assert!(sum < arb_math::NEG_INF + 1.0,
+    assert!(arb_math::is_dead_edge(sum),
         "Double NEG_INF sum should be caught: sum={}", sum);
+    assert!(arb_math::is_dead_edge(a + 5.0),
+        "NEG_INF + finite edge weight must stay dead");
 }
 
 #[test]

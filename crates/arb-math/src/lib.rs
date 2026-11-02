@@ -10,7 +10,34 @@
 
 pub mod clmm_math;
 
-pub const NEG_INF: f64 = -1e18;
+/// [AUDIT #11] Dead-edge sentinel for the max-plus weight matrix.
+///
+/// This MUST be a true negative infinity — the absorbing element of the
+/// (max,+) semiring — not a finite magic number. With a finite sentinel
+/// like `-1e18`, `is_finite()` alone cannot distinguish a dead edge from
+/// a live one, which forced every consumer to double-check with a magic
+/// `NEG_INF + 1.0` epsilon and made any new `is_finite()`-only probe a
+/// latent false-positive on dead edges. With true `-inf`, dead-edge
+/// detection collapses to `!v.is_finite()` and dead edges absorb
+/// correctly under addition (`-inf + x = -inf`).
+///
+/// Safe in `tropical_multiply`: inputs are clamped to `MAX_LOG_RATE`
+/// before reaching the matrix, so `+inf` never appears and no
+/// `-inf + +inf = NaN` term can arise.
+pub const NEG_INF: f64 = f64::NEG_INFINITY;
+
+/// Dead-edge predicate — the single source of truth. Equivalent to
+/// `!v.is_finite()`; exists so call sites never need to know which
+/// sentinel value represents "no edge".
+#[inline]
+pub fn is_dead_edge(v: f64) -> bool {
+    !v.is_finite()
+}
+
+#[inline]
+pub fn is_live_edge(v: f64) -> bool {
+    v.is_finite()
+}
 
 // ═══════════════════════════════════════════════════════
 // CPMM Exact Math (F1–F4)
@@ -359,6 +386,21 @@ mod tests {
     fn test_f2_neg_inf_guards() {
         assert_eq!(cp_log_rate(0.0, 1000.0, 50000.0, 0.003), NEG_INF);
         assert_eq!(cp_log_rate(1.0, 0.0, 50000.0, 0.003), NEG_INF);
+    }
+
+    #[test]
+    fn test_neg_inf_is_true_absorbing_sentinel() {
+        // #11: the dead-edge sentinel must be a true -inf — the absorbing
+        // element of (max,+). A finite sentinel would slip through any
+        // `is_finite()` dead-edge probe as "live".
+        assert!(!NEG_INF.is_finite());
+        assert!(is_dead_edge(NEG_INF));
+        assert!(is_dead_edge(NEG_INF + 5.0), "dead + finite must stay dead");
+        assert!(is_dead_edge(NEG_INF + NEG_INF));
+        assert!(is_dead_edge(f64::NAN), "NaN is never a live edge");
+        assert!(!is_dead_edge(-1e6));
+        assert!(is_live_edge(-1e6));
+        assert!(!is_live_edge(NEG_INF));
     }
 
     // ── F3: Approximation error bound ──

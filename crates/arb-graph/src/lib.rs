@@ -139,7 +139,7 @@ pub fn build_log_matrix_from_vectors(
 
     let ln_bid: Vec<f64> = bids
         .iter()
-        .map(|&b| if b > 0.0 { b.ln() } else { f64::NEG_INFINITY })
+        .map(|&b| if b > 0.0 { b.ln() } else { NEG_INF })
         .collect();
     let ln_ask: Vec<f64> = asks
         .iter()
@@ -403,7 +403,7 @@ pub fn build_log_matrix_from_pools(
 /// consistent across edges whose input tokens differ.
 pub fn mlofi_adjust(w: &mut [f64], n: usize, depths: &[f64], capital: f64, k: f64) {
     for idx in 0..n * n {
-        if !w[idx].is_finite() || w[idx] <= NEG_INF + 1.0 {
+        if arb_math::is_dead_edge(w[idx]) {
             continue;
         }
         let depth = depths[idx];
@@ -489,7 +489,7 @@ pub fn count_transactions(path: &[u32], edge_types: &[u8], n: usize) -> u32 {
 /// Count valid (finite, non-NEG_INF) edges in W.
 pub fn count_valid_edges(w: &[f64], _n: usize) -> usize {
     w.iter()
-        .filter(|&&v| v.is_finite() && v > NEG_INF + 1.0)
+        .filter(|&&v| arb_math::is_live_edge(v))
         .count()
 }
 
@@ -603,7 +603,7 @@ mod tests {
         let (w, _) = build_log_matrix_from_vectors(&bids, &asks, &fees, 3);
         for i in 0..3 {
             assert!(
-                w[i * 3 + i] <= NEG_INF + 1.0,
+                arb_math::is_dead_edge(w[i * 3 + i]),
                 "F7: diagonal W[{},{}] should be NEG_INF, got {}",
                 i,
                 i,
@@ -768,7 +768,7 @@ mod tests {
         // Property: NO entry of W exceeds MAX_LOG_RATE. The synthetic
         // `A→B via SOL` is the canary — pre-TR3 it would be ≈ 9.98.
         for (idx, &v) in result.w.iter().enumerate() {
-            if v.is_finite() && v > NEG_INF + 1.0 {
+            if arb_math::is_live_edge(v) {
                 let i = idx / 3;
                 let j = idx % 3;
                 assert!(
@@ -837,7 +837,7 @@ mod tests {
             .w
             .iter()
             .copied()
-            .filter(|v| v.is_finite() && *v > NEG_INF + 1.0)
+            .filter(|v| arb_math::is_live_edge(*v))
             .fold(f64::NEG_INFINITY, f64::max);
         assert!(
             max_edge.is_finite(),
@@ -884,7 +884,7 @@ mod tests {
         // A→B direction: ratio = 1e18 / 1 → log ≈ +41 → must be clamped.
         let w_ab = result.w[0 * 2 + 1];
         assert!(
-            w_ab <= NEG_INF + 1.0,
+            arb_math::is_dead_edge(w_ab),
             "TR2: pathological A→B should be NEG_INF, got {}",
             w_ab
         );
@@ -900,7 +900,7 @@ mod tests {
         let mut w = vec![NEG_INF, 0.5, 0.3, NEG_INF];
         let depths = vec![0.0, 1000.0, 500.0, 0.0];
         mlofi_adjust(&mut w, 2, &depths, 10.0, 0.01);
-        assert!(w[0] <= NEG_INF + 1.0, "NEG_INF should be preserved");
+        assert!(arb_math::is_dead_edge(w[0]), "NEG_INF should be preserved");
         assert!(w[1] < 0.5, "Adjusted rate should decrease");
         assert!(w[1] > 0.0, "But should stay positive");
     }
@@ -1016,7 +1016,7 @@ mod tests {
         // A→B synthetic should exist (via SOL hub)
         let w_ab = result.w[1 * 3 + 2];
         assert!(
-            w_ab > NEG_INF + 1.0,
+            arb_math::is_live_edge(w_ab),
             "Synthetic A→B should exist, got {}",
             w_ab
         );
@@ -1024,7 +1024,7 @@ mod tests {
 
         // Diagonal must be NEG_INF
         for i in 0..3 {
-            assert!(result.w[i * 3 + i] <= NEG_INF + 1.0);
+            assert!(arb_math::is_dead_edge(result.w[i * 3 + i]));
         }
     }
 
