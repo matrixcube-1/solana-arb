@@ -206,6 +206,17 @@ pub fn tier_for_mint(mint: &str) -> TokenTier {
     map.get(mint).map_or(TokenTier::Emerging, |t| t.tier)
 }
 
+/// Decimals for a registered mint. `None` for mints outside the registry —
+/// callers must then use the RPC mint-account fetch (SPL layout: decimals
+/// byte at offset 44) rather than guessing. Guessing wrong silently
+/// corrupts every reserve ratio, which is worse than staying raw.
+pub fn decimals_for_mint(mint: &str) -> Option<u8> {
+    use std::sync::OnceLock;
+    static MINT_MAP: OnceLock<std::collections::HashMap<&'static str, &'static TokenEntry>> = OnceLock::new();
+    let map = MINT_MAP.get_or_init(build_mint_map);
+    map.get(mint).map(|t| t.decimals)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +268,18 @@ mod tests {
     #[test]
     fn test_tier_for_unknown_mint() {
         assert_eq!(tier_for_mint("unknown_mint_address"), TokenTier::Emerging);
+    }
+
+    #[test]
+    fn test_decimals_for_known_mints() {
+        assert_eq!(decimals_for_mint("So11111111111111111111111111111111111111112"), Some(9)); // SOL
+        assert_eq!(decimals_for_mint("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"), Some(6)); // USDC
+        assert_eq!(decimals_for_mint("J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn"), Some(9)); // JitoSOL
+    }
+
+    #[test]
+    fn test_decimals_unknown_returns_none() {
+        assert_eq!(decimals_for_mint("SomeRandomMint111111111111111111111111"), None);
     }
 
     #[test]
