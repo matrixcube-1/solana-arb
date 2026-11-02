@@ -83,6 +83,7 @@ compute_unit_limit = 800000
 dry_run = false
 simulate_before_send = true
 max_accounts_per_tx = 25
+kill_switch_path = "/opt/solana-arb/stop.txt"
 jitodontfront_enabled = true
 # Canary: 500ms rate limit (2 bundles/sec) — slower than full HFT to
 # observe behaviour. Tighten to 200ms once stable.

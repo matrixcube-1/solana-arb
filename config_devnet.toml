@@ -72,6 +72,7 @@ compute_unit_limit = 800000
 dry_run = false
 simulate_before_send = true
 max_accounts_per_tx = 30
+kill_switch_path = "kill.txt"
 jitodontfront_enabled = false  # devnet: no Jito = no sandwich protection needed
 bundle_rate_limit_ms = 500  # slower on devnet to give RPC time
 

@@ -56,6 +56,7 @@ max_slippage_bps = 50
 timeout_ms = 2000
 compute_unit_limit = 800000
 dry_run = true
+kill_switch_path = "kill.txt"
 
 [risk]
 min_hub_balance_sol = 0.5

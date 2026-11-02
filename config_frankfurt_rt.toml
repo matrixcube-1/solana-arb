@@ -92,6 +92,7 @@ dex_router_program_id = "6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma"
 priority_fee_lamports = 0  # 0 for Jito bundles
 compute_unit_limit = 200000
 tip_lamports = 40000  # 0.00004 SOL (dynamic via tip_oracle)
+kill_switch_path = "/opt/solana-arb/stop.txt"
 
 # Relay selection
 use_jito_bundle = true

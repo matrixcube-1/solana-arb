@@ -61,6 +61,7 @@ dry_run = true
 simulate_before_send = true
 max_accounts_per_tx = 25
 jitodontfront_enabled = true
+kill_switch_path = "/opt/solana-arb/stop.txt"
 
 [risk]
 min_hub_balance_sol = 0.05

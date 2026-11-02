@@ -593,7 +593,8 @@ async fn main() -> Result<()> {
     // it stops emitting new TX, lets in-flight cycles complete, drops Jito
     // bundles, releases the QUIC sockets, and leaves CPU 1 free. Designed
     // for production fire drills (PnL goes negative, oracle stale, etc.).
-    let kill_switch_path = std::path::PathBuf::from("/opt/solana-arb/stop.txt");
+    let kill_switch_path =
+        std::path::PathBuf::from(&config.execution.kill_switch_path);
 
     loop {
         let t0 = Instant::now();

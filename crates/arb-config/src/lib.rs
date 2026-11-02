@@ -154,10 +154,20 @@ pub struct ExecutionConfig {
     /// allows 2 attempts per slot which is the practical ceiling.
     #[serde(default = "default_bundle_rate_limit_ms")]
     pub bundle_rate_limit_ms: u64,
+    /// Path to the operator "stop file". When it exists, the hot loop exits
+    /// cleanly at the next tick boundary (kill-switch). Was hardcoded to
+    /// `/opt/solana-arb/stop.txt`, which is unreachable inside
+    /// containers/k8s — now configurable; default preserves legacy behavior.
+    #[serde(default = "default_kill_switch_path")]
+    pub kill_switch_path: String,
 }
 
 fn default_bundle_rate_limit_ms() -> u64 {
     200
+}
+
+fn default_kill_switch_path() -> String {
+    "/opt/solana-arb/stop.txt".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
