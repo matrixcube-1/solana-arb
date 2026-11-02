@@ -1430,7 +1430,11 @@ async fn main() -> Result<()> {
                     dry_no_alt <= arb_executor::MAX_TX_SIZE,
                     dry_with_alt <= arb_executor::MAX_TX_SIZE,
                 );
-                risk.record_cycle(selected.pnl_net_sol, risk.balance() + selected.pnl_net_sol);
+                // [AUDIT #19] Dry-run cycles go to the paper ledger — a
+                // real `record_cycle` here used to compound a fictional
+                // balance (bypassing min_hub_balance once live), pollute
+                // win-rate, and arm a real cooldown on simulated losses.
+                risk.record_simulated(selected.pnl_net_sol);
                 last_bundle_sent_ms = now_ms;
             } else {
                 // F6 FIX: Real execution path (stub on Windows, real on RHEL with feature "solana")
@@ -1516,13 +1520,15 @@ async fn main() -> Result<()> {
         // 5i. Status log
         if tick_count % 100 == 0 {
             info!(
-                "\n[STATUS] ── tick {} ──\n  Tokens:     {}\n  Pools:      {}\n  Candidates: {}\n  Executed:   {}\n  PnL:        {:+.6} SOL\n  Balance:    {:.4} SOL\n  Win rate:   {:.1}%",
+                "\n[STATUS] ── tick {} ──\n  Tokens:     {}\n  Pools:      {}\n  Candidates: {}\n  Executed:   {}\n  PnL:        {:+.6} SOL\n  Sim PnL:    {:+.6} SOL ({} cycles)\n  Balance:    {:.4} SOL\n  Win rate:   {:.1}%",
                 tick_count,
                 snapshot_svc.token_count(),
                 snapshot_svc.pool_count(),
                 total_candidates,
                 total_executed,
                 risk.total_pnl(),
+                risk.sim_pnl(),
+                risk.sim_cycles(),
                 risk.balance(),
                 risk.win_rate_pct(),
             );

@@ -19,6 +19,13 @@ pub struct RiskManager {
     /// adjustments by construction.
     cooldown_until: Option<std::time::Instant>,
     cooldown_duration_ms: u64,
+    /// AUDIT #19: paper-trading counters kept strictly separate from the
+    /// real accounting. Recording dry-run cycles through `record_cycle`
+    /// used to compound a fictional balance (fake capital could then pass
+    /// `min_balance` checks after switching to live), pollute win-rate,
+    /// and — worst — simulated losses could arm a *real* cooldown.
+    sim_pnl_sol: f64,
+    sim_cycles: u64,
 }
 
 impl RiskManager {
@@ -38,6 +45,8 @@ impl RiskManager {
             max_consecutive_failures: max_failures,
             cooldown_until: None,
             cooldown_duration_ms: cooldown_ms,
+            sim_pnl_sol: 0.0,
+            sim_cycles: 0,
         }
     }
 
@@ -74,6 +83,22 @@ impl RiskManager {
                 self.consecutive_failures = 0;
             }
         }
+    }
+
+    /// Record a *simulated* (dry-run) cycle. Touches only the paper
+    /// counters — balance, failures, cooldown and win-rate are untouched
+    /// so a soak's fictional results can never leak into live gating.
+    pub fn record_simulated(&mut self, pnl_sol: f64) {
+        self.sim_cycles += 1;
+        self.sim_pnl_sol += pnl_sol;
+    }
+
+    pub fn sim_pnl(&self) -> f64 {
+        self.sim_pnl_sol
+    }
+
+    pub fn sim_cycles(&self) -> u64 {
+        self.sim_cycles
     }
 
     pub fn win_rate_pct(&self) -> f64 {
@@ -160,6 +185,26 @@ mod tests {
         rm.record_cycle(0.1, 10.3);
         rm.record_cycle(-0.05, 10.25);
         assert!((rm.win_rate_pct() - 75.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_simulated_cycles_do_not_pollute_real_state() {
+        // #19: simulated PnL must never touch balance, failures, cooldown
+        // or win-rate — a dry-run soak must be invisible to live gating.
+        let mut rm = RiskManager::new(10.0, 0.5, 2, 10_000);
+        rm.record_simulated(0.5);  // big simulated win
+        rm.record_simulated(0.5);  // would have inflated the balance before
+        assert_eq!(rm.balance(), 10.0, "simulated wins must not compound balance");
+        assert_eq!(rm.cycles_executed(), 0, "simulated cycles are not executions");
+        assert_eq!(rm.win_rate_pct(), 0.0);
+        // Simulated losses must NOT arm the cooldown either.
+        rm.record_simulated(-1.0);
+        rm.record_simulated(-1.0);
+        rm.record_simulated(-1.0);
+        let (ok, reason) = rm.can_trade();
+        assert!(ok, "simulated losses must not trigger a real cooldown: {}", reason);
+        assert_eq!(rm.sim_cycles(), 5);
+        assert!((rm.sim_pnl() + 2.0).abs() < 1e-9); // 0.5+0.5-3×1.0
     }
 
     #[test]
