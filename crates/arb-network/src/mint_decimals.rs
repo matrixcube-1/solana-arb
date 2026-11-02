@@ -133,6 +133,53 @@ pub async fn fetch_mint_decimals(
     out
 }
 
+/// Fetch raw account data bytes for a batch of addresses — the vault
+/// counterpart of `fetch_mint_decimals`. Returns `(addr, data_bytes)`
+/// only for accounts that exist and decode; transport/RPC failures map
+/// the whole batch to empty (caller retries).
+pub async fn fetch_account_datas(
+    client: &Client,
+    rpc_url: &str,
+    addrs: &[String],
+) -> Vec<(String, Vec<u8>)> {
+    if addrs.is_empty() {
+        return Vec::new();
+    }
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getMultipleAccounts",
+        "params": [addrs, { "encoding": "base64" }],
+    });
+    let Ok(res) = client
+        .post(rpc_url)
+        .json(&body)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+    else {
+        return Vec::new();
+    };
+    let Ok(rpc) = res.json::<RpcResponse>().await else {
+        return Vec::new();
+    };
+    let Some(values) = rpc.result.map(|r| r.value) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(values.len());
+    for (i, acct) in values.iter().enumerate() {
+        let (Some(addr), Some(b64)) =
+            (addrs.get(i), acct.as_ref().and_then(|a| a.data.first()))
+        else {
+            continue;
+        };
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+            out.push((addr.clone(), bytes));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

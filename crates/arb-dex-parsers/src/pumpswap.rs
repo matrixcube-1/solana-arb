@@ -27,10 +27,14 @@ const MIN_LEN: usize = 211;
 const PUMPSWAP_PROGRAM: &str = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
 /// Pump.fun AMM taker fee: 0.25%.
 const FEE_BPS: u16 = 25;
+/// Anchor discriminator `sha256("account:Pool")[0..8]` — the AMM program
+/// also owns config/fee accounts; without this gate their fields were
+/// read as mints (live "111…" sysvar-looking mints).
+const POOL_DISC: [u8; 8] = [0xf1, 0x9a, 0x6d, 0x04, 0x11, 0xb1, 0x6d, 0xbc];
 
 /// Parse a PumpSwap `Pool` account.
 pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
-    if data.len() < MIN_LEN {
+    if data.len() < MIN_LEN || data[..8] != POOL_DISC {
         return None;
     }
 
@@ -75,7 +79,7 @@ mod tests {
     /// Real-layout fixture: fields written at their on-chain offsets.
     fn make_pumpswap_data() -> Vec<u8> {
         let mut data = vec![0u8; 300];
-        data[0..8].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4]); // disc
+        data[0..8].copy_from_slice(&POOL_DISC); // real anchor discriminator
         data[8] = 255; // pool_bump
         data[9..11].copy_from_slice(&7u16.to_le_bytes()); // index
         for i in 11..43 {

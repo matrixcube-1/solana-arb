@@ -17,6 +17,12 @@
 
 use crate::helpers::*;
 
+/// Anchor discriminators — the same owner program serves pools, tick
+/// arrays, positions and configs on one filter, so account-type checks
+/// are mandatory before parsing (verified: sha256("account:X")[0..8]).
+const ORCA_TICK_ARRAY_DISC: [u8; 8] = [0x45, 0x61, 0xbd, 0xbe, 0x6e, 0x07, 0x42, 0xbb];
+const RAYDIUM_TICK_ARRAY_DISC: [u8; 8] = [0xc0, 0x9b, 0x55, 0xcd, 0x31, 0xf9, 0x81, 0x2a];
+
 /// Orca: 88 physical tick slots per array, 113-byte entries.
 pub const ORCA_TICKS_PER_ARRAY: usize = 88;
 const ORCA_TICK_STRIDE: usize = 113;
@@ -34,7 +40,7 @@ const RAYDIUM_TICKS_OFFSET: usize = 44; // 8 disc + 32 pool_id + 4 start
 /// `(tick_index, liquidity_net)` pairs, ascending by position.
 /// `None` when the data can't be a tick array (wrong size).
 pub fn parse_orca_tick_array(data: &[u8]) -> Option<Vec<(i32, i128)>> {
-    if data.len() < ORCA_ACCOUNT_LEN {
+    if data.len() < ORCA_ACCOUNT_LEN || data[..8] != ORCA_TICK_ARRAY_DISC {
         return None;
     }
     let mut out = Vec::with_capacity(ORCA_TICKS_PER_ARRAY);
@@ -56,6 +62,9 @@ pub fn parse_orca_tick_array(data: &[u8]) -> Option<Vec<(i32, i128)>> {
 /// is inferred from the account length. Ticks with `liquidity_gross == 0`
 /// were never initialized and are skipped.
 pub fn parse_raydium_tick_array(data: &[u8]) -> Option<Vec<(i32, i128)>> {
+    if data[..8] != RAYDIUM_TICK_ARRAY_DISC {
+        return None;
+    }
     let stride = [RAYDIUM_TICK_STRIDE_V1, RAYDIUM_TICK_STRIDE_V2]
         .into_iter()
         .find(|s| data.len() >= RAYDIUM_TICKS_OFFSET + RAYDIUM_TICKS_PER_ARRAY * s)?;
@@ -104,6 +113,7 @@ mod tests {
 
     fn orca_account(entries: &[(usize, i32, i128)]) -> Vec<u8> {
         let mut d = vec![0u8; ORCA_ACCOUNT_LEN];
+        d[..8].copy_from_slice(&ORCA_TICK_ARRAY_DISC);
         for &(slot, tick, liq_net) in entries {
             let b = ORCA_TICKS_OFFSET + slot * ORCA_TICK_STRIDE;
             d[b] = 1;
@@ -115,6 +125,7 @@ mod tests {
 
     fn raydium_account(stride: usize, entries: &[(usize, i32, i128, u128)]) -> Vec<u8> {
         let mut d = vec![0u8; RAYDIUM_TICKS_OFFSET + RAYDIUM_TICKS_PER_ARRAY * stride + 116];
+        d[..8].copy_from_slice(&RAYDIUM_TICK_ARRAY_DISC);
         for &(slot, tick, liq_net, liq_gross) in entries {
             let b = RAYDIUM_TICKS_OFFSET + slot * stride;
             d[b..b + 4].copy_from_slice(&tick.to_le_bytes());
@@ -134,7 +145,9 @@ mod tests {
     #[test]
     fn orca_rejects_short_and_empty() {
         assert!(parse_orca_tick_array(&[0u8; 100]).is_none());
-        assert_eq!(parse_orca_tick_array(&vec![0u8; ORCA_ACCOUNT_LEN]).unwrap(), Vec::<(i32, i128)>::new());
+        // All-zero data fails the discriminator gate (not a TickArray).
+        assert!(parse_orca_tick_array(&vec![0u8; ORCA_ACCOUNT_LEN]).is_none());
+        assert_eq!(parse_orca_tick_array(&orca_account(&[])).unwrap(), Vec::<(i32, i128)>::new());
     }
 
     #[test]

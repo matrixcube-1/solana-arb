@@ -3,8 +3,13 @@
 use crate::helpers::*;
 use crate::{ParsedPool, PoolType};
 
+/// Anchor discriminator `sha256("account:PoolState")[0..8]` — the CLMM
+/// program also owns TickArrayState (7244B+), AmmConfig, positions…
+/// without this gate a tick array could be parsed as a pool.
+const POOL_STATE_DISC: [u8; 8] = [0xf7, 0xed, 0xe3, 0xf5, 0xd7, 0xc3, 0xde, 0x46];
+
 pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
-    if data.len() < 375 { return None; }
+    if data.len() < 375 || data[..8] != POOL_STATE_DISC { return None; }
 
     let mint_a = read_pubkey_bs58(data, 73)?;
     let mint_b = read_pubkey_bs58(data, 105)?;
@@ -59,6 +64,7 @@ mod tests {
     #[test]
     fn test_parse_zero_liquidity() {
         let mut data = vec![1u8; 400];
+        data[..8].copy_from_slice(&POOL_STATE_DISC);
         data[237..253].copy_from_slice(&0u128.to_le_bytes()); // liquidity = 0
         assert!(parse("p", &data, 0).is_none());
     }

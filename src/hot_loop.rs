@@ -9,7 +9,7 @@ use arb_config::AppConfig;
 use arb_graph::pipeline;
 use arb_graph::snapshot::SnapshotService;
 use arb_network::PoolUpdate;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
@@ -136,6 +136,45 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         });
     }
 
+    // [AUDIT B5] Vault-balance poller: DLMM/pumpswap pools keep reserves
+    // in SPL vault accounts that the pool-owner gRPC filter can't see.
+    // New vault addresses arrive from `drain_new_vault_addrs`; this task
+    // re-polls every known vault via `getMultipleAccounts` — balances are
+    // the live reserve feed, not a one-shot lookup. RPC batch cadence is
+    // deliberately modest (public RPC budget) and off the hot path.
+    let (vault_req_tx, mut vault_req_rx) = mpsc::channel::<Vec<String>>(8);
+    let (vault_res_tx, mut vault_res_rx) =
+        mpsc::channel::<Vec<(String, Vec<u8>)>>(8);
+    {
+        let client = http_client.clone();
+        let rpc_url = config.effective_rpc_url();
+        tokio::spawn(async move {
+            let mut known: std::collections::HashSet<String> = Default::default();
+            let mut interval = tokio::time::interval(Duration::from_millis(1500));
+            loop {
+                while let Ok(batch) = vault_req_rx.try_recv() {
+                    known.extend(batch);
+                }
+                if vault_req_rx.is_closed() {
+                    return;
+                }
+                if !known.is_empty() {
+                    let addrs: Vec<String> = known.iter().cloned().collect();
+                    let mut out = Vec::with_capacity(addrs.len());
+                    for chunk in addrs.chunks(arb_network::MINTS_PER_RPC_BATCH) {
+                        out.extend(
+                            arb_network::fetch_account_datas(&client, &rpc_url, chunk).await,
+                        );
+                    }
+                    if !out.is_empty() && vault_res_tx.send(out).await.is_err() {
+                        return;
+                    }
+                }
+                interval.tick().await;
+            }
+        });
+    }
+
     loop {
         let t0 = Instant::now();
         tick_count += 1;
@@ -190,6 +229,21 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                         }
                     }
                 }
+            }
+        }
+
+        // Vault reserves: newly-discovered vault addresses go to the
+        // poller; landed balances materialise pending DLMM/pumpswap pools
+        // and re-price live ones.
+        if !vault_req_tx.is_closed() {
+            let vaults = snapshot_svc.drain_new_vault_addrs();
+            if !vaults.is_empty() {
+                let _ = vault_req_tx.try_send(vaults);
+            }
+        }
+        while let Ok(datas) = vault_res_rx.try_recv() {
+            for (addr, bytes) in datas {
+                snapshot_svc.apply_vault_account(&addr, &bytes);
             }
         }
 

@@ -3,8 +3,13 @@
 use crate::helpers::*;
 use crate::{ParsedPool, PoolType};
 
+/// Anchor discriminator `sha256("account:Whirlpool")[0..8]` — verified
+/// against the whirlpools program; rejects TickArray/Position/Config
+/// accounts from the same owner filter.
+const WHIRLPOOL_DISC: [u8; 8] = [0x3f, 0x95, 0xd1, 0x0c, 0xe1, 0x80, 0x63, 0x09];
+
 pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
-    if data.len() < 229 { return None; }
+    if data.len() < 229 || data[..8] != WHIRLPOOL_DISC { return None; }
 
     let fee_rate_raw = read_u16_le(data, 45)?;
     let fee_bps = fee_rate_raw / 100; // hundredths of a bip → bps

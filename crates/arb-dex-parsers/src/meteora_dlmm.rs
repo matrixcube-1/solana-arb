@@ -3,8 +3,13 @@
 use crate::helpers::*;
 use crate::{ParsedPool, PoolType};
 
+/// Anchor discriminator `sha256("account:LbPair")[0..8]` — the DLMM
+/// program also owns bin arrays, positions, presets… Without this gate
+/// their bytes were parsed as pools, yielding sysvar-looking "mints".
+const LBPAIR_DISC: [u8; 8] = [0x21, 0x0b, 0x31, 0x62, 0xb5, 0x65, 0xb1, 0x0d];
+
 pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
-    if data.len() < 232 { return None; }
+    if data.len() < 232 || data[..8] != LBPAIR_DISC { return None; }
 
     let _active_id = read_i32_le(data, 76)?;
     let bin_step = read_u16_le(data, 80)?;
@@ -43,6 +48,7 @@ mod tests {
     #[test]
     fn test_parse_disabled_pool() {
         let mut data = vec![1u8; 300];
+        data[..8].copy_from_slice(&LBPAIR_DISC);
         data[82] = 0; // status disabled
         assert!(parse("p", &data, 0).is_none());
     }

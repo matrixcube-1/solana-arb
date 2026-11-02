@@ -58,7 +58,7 @@ pub use rate_limiter::TokenBucket;
 pub use allenhark_https::{AllenHarkHttpsClient, AllenHarkHttpsError};
 pub use slipstream::{SlipstreamClient, SlipstreamResult, SlipstreamError, Leg};
 pub use blockrazor::{BlockrazorClient, BlockrazorError};
-pub use mint_decimals::{fetch_mint_decimals, spl_mint_decimals, spl_mint_decimals_checked, MINTS_PER_RPC_BATCH};
+pub use mint_decimals::{fetch_account_datas, fetch_mint_decimals, spl_mint_decimals, spl_mint_decimals_checked, MINTS_PER_RPC_BATCH};
 pub use shredstream::{ShredStreamListener, ShredEvent, ShredStreamError};
 pub use shred_decoder::{
     decode_datagram, classify_variant, ShredHeader, DatagramDecode,
