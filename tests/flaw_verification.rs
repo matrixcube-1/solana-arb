@@ -88,7 +88,7 @@ fn flaw_f4_breakeven_not_failure() {
 
 #[test]
 fn flaw_f5_rate_limit_variable_exists_in_main() {
-    let content = std::fs::read_to_string("src/main.rs").unwrap();
+    let content = std::fs::read_to_string("src/hot_loop.rs").unwrap();
     assert!(content.contains("last_bundle_sent_ms"), "F5: Rate limit variable must exist");
     // M2 fix made the limit configurable (`bundle_rate_limit_ms`,
     // default 200 ms) — the hardcoded `< 1000` check no longer exists.
@@ -105,7 +105,7 @@ fn flaw_f5_rate_limit_variable_exists_in_main() {
 
 #[test]
 fn flaw_f6_balance_check_in_main() {
-    let content = std::fs::read_to_string("src/main.rs").unwrap();
+    let content = std::fs::read_to_string("src/hot_loop.rs").unwrap();
     assert!(content.contains("min_balance_for_tx"), "F6: Balance check variable must exist");
     assert!(content.contains("Insufficient for gas+tip"), "F6: Balance warning must exist");
 }
@@ -174,12 +174,12 @@ fn flaw_f20_slippage_no_nan_on_bad_fee() {
 }
 
 // ═══════════════════════════════════════════════════════
-// F16: Gate IS called in main.rs
+// F16: Gate IS called in the hot loop (src/hot_loop.rs since #22)
 // ═══════════════════════════════════════════════════════
 
 #[test]
 fn flaw_f16_gate_called_in_main() {
-    let content = std::fs::read_to_string("src/main.rs").unwrap();
+    let content = std::fs::read_to_string("src/hot_loop.rs").unwrap();
     assert!(content.contains("amm_gate.check("), "F16: Gate must be called in main loop");
     assert!(content.contains("gate_result.passed"), "F16: Gate result must be checked");
     assert!(content.contains("NOGO"), "F16: NOGO handling must exist");

@@ -1,0 +1,1034 @@
+//! Hot loop — extracted from `main` (#22).
+//!
+//! `main` owns process boot (config load, RT init, keypair, gRPC stream
+//! spawn, shred listener). Everything the per-tick loop needs is bundled
+//! in [`HotLoopCtx`]; [`run`] is the byte-identical former `loop {}` body.
+
+use anyhow::Result;
+use arb_config::AppConfig;
+use arb_graph::pipeline;
+use arb_graph::snapshot::SnapshotService;
+use arb_network::PoolUpdate;
+use std::time::Instant;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+/// Boot-time resources consumed by the per-tick hot loop.
+pub struct HotLoopCtx {
+    pub config: AppConfig,
+    pub kp_path: String,
+    pub ys_rx: mpsc::Receiver<PoolUpdate>,
+    pub snapshot_svc: SnapshotService,
+    pub risk: arb_gate::RiskManager,
+    pub amm_gate: arb_gate::PreTradeChecker,
+    pub http_client: reqwest::Client,
+    pub slipstream: Option<std::sync::Arc<arb_network::SlipstreamClient>>,
+    pub tip_floor: arb_network::TipFloor,
+    pub last_grpc_event_ms: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    pub flash_router: arb_executor::FlashloanRouter,
+    pub kamino_static: Option<std::sync::Arc<arb_executor::KaminoFlashAccounts>>,
+    #[cfg(feature = "solana")]
+    pub alt_manager: std::sync::Arc<tokio::sync::RwLock<arb_executor::AltManager>>,
+    #[cfg(feature = "solana")]
+    pub rpc_client_arc: std::sync::Arc<solana_client::nonblocking::rpc_client::RpcClient>,
+    #[cfg(feature = "solana")]
+    pub keypair_arc: Option<std::sync::Arc<solana_sdk::signer::keypair::Keypair>>,
+}
+
+/// Per-tick arbitrage loop: drain updates → snapshot → graph → tropical
+/// scan → MILP selection → gate check → execute/dry-run → record. Runs
+/// until the kill-switch file appears (`break`) or a fatal error
+/// propagates via `?`.
+#[cfg_attr(not(feature = "solana"), allow(unused_variables))]
+pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
+    let HotLoopCtx {
+        ref config,
+        ref kp_path,
+        ref http_client,
+        ref slipstream,
+        ref tip_floor,
+        ref last_grpc_event_ms,
+        ref kamino_static,
+        ref amm_gate,
+        ref mut snapshot_svc,
+        ref mut risk,
+        ref mut ys_rx,
+        ref mut flash_router,
+        ..
+    } = *ctx;
+    #[cfg(feature = "solana")]
+    let alt_manager = &ctx.alt_manager;
+    #[cfg(feature = "solana")]
+    let rpc_client_arc = &ctx.rpc_client_arc;
+    #[cfg(feature = "solana")]
+    let keypair_arc = &ctx.keypair_arc;
+    let interval = std::time::Duration::from_millis(config.scanner.poll_interval_ms);
+    let mut current_l = config.brain.l_min;
+    let mut tick_count = 0u64;
+    let mut total_candidates = 0u64;
+    let mut total_executed = 0u64;
+    let mut last_bundle_sent_ms: i64 = 0; // F5 FIX: rate limit tracking
+
+    // [JX/M4 KILL_SWITCH 2026-04-26] Operator-controlled graceful shutdown.
+    // Touch `/opt/solana-arb/stop.txt` (or whatever path is configured) to
+    // stop the main loop at the next tick boundary. The bot exits cleanly:
+    // it stops emitting new TX, lets in-flight cycles complete, drops Jito
+    // bundles, releases the QUIC sockets, and leaves CPU 1 free. Designed
+    // for production fire drills (PnL goes negative, oracle stale, etc.).
+    let kill_switch_path =
+        std::path::PathBuf::from(&config.execution.kill_switch_path);
+
+    loop {
+        let t0 = Instant::now();
+        tick_count += 1;
+
+        // [JX/M4 KILL_SWITCH] Check operator stop flag at every tick boundary.
+        // Cheap (one stat()) — runs only every poll_interval_ms (200 ms by
+        // default) so it costs ~5 stat()/s on the housekeeping core.
+        if kill_switch_path.exists() {
+            info!(
+                "[KILL_SWITCH] {} detected — graceful shutdown after tick {}",
+                kill_switch_path.display(),
+                tick_count
+            );
+            break;
+        }
+
+        // 5a. Drain Yellowstone updates (non-blocking)
+        // [JX/M5 PROD 2026-04-27] M4 fix: stamp last_grpc_event_ms on every
+        // PoolUpdate consumed so the watchdog observer can detect a stalled
+        // (but still-spawned) stream.
+        let mut updates_this_tick = 0u32;
+        while let Ok(update) = ys_rx.try_recv() {
+            snapshot_svc.apply_update(&update);
+            updates_this_tick += 1;
+        }
+        if updates_this_tick > 0 {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            last_grpc_event_ms.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            // [JX/M5 PROD 2026-04-27] M4 fix: stale-stream warning. If
+            // we've gone >30 s without a single PoolUpdate AND the watcher
+            // has reported the stream is up (last_grpc_event_ms > 0), the
+            // stream is stalled. Log a warning every ~30 s tick so the
+            // operator notices.
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let last_ms = last_grpc_event_ms.load(std::sync::atomic::Ordering::Relaxed);
+            if last_ms > 0
+                && now_ms - last_ms > 30_000
+                && tick_count % 150 == 0  // ~30 s @ 200 ms tick = log every 150 ticks
+            {
+                warn!(
+                    "[WATCHDOG] No PoolUpdate received for {} s — stream may be stalled",
+                    (now_ms - last_ms) / 1000
+                );
+            }
+        }
+
+        // 5b. Check snapshot size (M6 FIX: use ref accessors, no clone)
+        if snapshot_svc.mints_ref().len() < config.brain.l_min + 1 {
+            sleep_remaining(t0, interval).await;
+            continue;
+        }
+
+        // 5c. Build W matrix (M6 FIX: direct ref, no snapshot clone)
+        let hub_indices = vec![0, 1]; // W4 FIX: SOL=0 + USDC=1 as hubs (more synthetic routes)
+        let graph = arb_graph::build_log_matrix_from_pools(
+            snapshot_svc.mints_ref(),
+            snapshot_svc.pools_ref(),
+            config.brain.reference_trade_sol,
+            &hub_indices,
+            config.synth_penalty_log(),
+            config.brain.mlofi_k,
+        );
+
+        // 5d. Tropical scan (single L, rotating)
+        let candidates = arb_tropical::scan_all_lengths(
+            &graph.w,
+            graph.n,
+            current_l,
+            current_l, // single L per tick
+            config.profit_threshold_log(),
+        );
+        let scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        total_candidates += candidates.len() as u64;
+
+        // 5e. Advance L rotation
+        let this_l = current_l;
+        current_l = pipeline::advance_l(current_l, config.brain.l_min, config.brain.l_max);
+
+        // P5.4 (2026-04-28): single-fetch_add per tick — records every
+        // candidate Tropical produced at this length. Zero ops when
+        // `candidates` is empty (guarded inside `record_cycles_detected`).
+        arb_metrics::record_cycles(this_l as u8, candidates.len() as u64);
+
+        if candidates.is_empty() {
+            // P5.4: still capture tick latency for empty-result ticks so
+            // the dashboard's `arb_tick_latency_ms_avg` reflects every
+            // active scan, not only the (slower) ticks that go all the
+            // way through the solver. Bias-free latency tracking.
+            arb_metrics::record_latency(t0.elapsed().as_secs_f64() * 1000.0);
+            sleep_remaining(t0, interval).await;
+            continue;
+        }
+
+        info!(
+            "[BRAIN] L={}: {} candidates (best={:+.4}%) [{:.1}ms]",
+            this_l,
+            candidates.len(),
+            candidates[0].roi_pct,
+            scan_ms
+        );
+
+        // 5f. Convert to solver inputs
+        let solver_inputs = pipeline::candidates_to_solver_inputs(
+            &candidates,
+            &graph.edge_info,
+            &graph.edge_types,
+            graph.n,
+            config.fees.default_pool_fee_rate,
+            config.fees.base_tx_fee_sol,
+            config.fees.jito_tip_sol,
+            config.brain.top_k_for_solver,
+            config.fees.kamino_flash_fee_bps / 10_000.0, // W1 FIX: from config
+        );
+
+        // [JX/M4-DBG] Trace cycle drops between tropical scan and MILP solver.
+        // candidates_to_solver_inputs filters out cycles with alpha<=0 or
+        // missing edge.reserve_in (F18). If `solver_inputs.len() == 0` while
+        // `candidates.len() > 0`, the snapshot service hasn't hydrated reserves
+        // yet (cold-start) — see crates/arb-graph/src/pipeline.rs:119-122.
+        info!(
+            "[BRAIN] solver_inputs={} (filtered from {} candidates)",
+            solver_inputs.len(),
+            candidates.len()
+        );
+
+        if solver_inputs.is_empty() {
+            sleep_remaining(t0, interval).await;
+            continue;
+        }
+
+        // [JX/M4-DBG] Dump first candidate's MILP inputs for root-cause analysis.
+        // Expected after hotfix: alpha ≤ 1.0, gamma ≤ 0.004, depth > 0.
+        // If depth < 1e-6 → solver post-filter `q_optimal < 1e-6` will drop it
+        // even if MILP picks z=1 (see crates/arb-solver/src/lib.rs:138).
+        if let Some(c0) = solver_inputs.first() {
+            let net_rate = c0.alpha - c0.beta;
+            let q_max = c0.depth.min(config.brain.budget_sol);
+            let expected_pnl = net_rate * q_max - c0.gamma;
+            info!(
+                "[BRAIN] DBG cycle[0] alpha={:.6} beta={:.6} gamma={:.6} depth={:.6e} q_max={:.6e} expected_pnl={:+.6}",
+                c0.alpha, c0.beta, c0.gamma, c0.depth, q_max, expected_pnl
+            );
+        }
+
+        // 5g. MILP solve — P3.7-bis wired: enforce absolute deadline from config.
+        // `config.solver.mip_time_limit` is in seconds (HiGHS native); convert to ms
+        // for `solve_mip_with_timeout`. On timeout → tropical top-1 fallback so we
+        // never miss a slot. See ROADMAP §P3.7 and crates/arb-solver/src/lib.rs:171.
+        let result = arb_solver::solve_mip_with_timeout(
+            &solver_inputs,
+            config.brain.budget_sol,
+            config.brain.max_simultaneous_cycles,
+            config.solver.min_profit_threshold_solver,
+            config.solver.latency_budget_ms,
+            config.solver.mip_time_limit * 1000.0,
+        );
+
+        // [JX/M4-DBG] Trace MILP outcome. status="optimal" means HiGHS converged,
+        // "timeout_fallback" means tropical top-1 was used, "infeasible" means
+        // no candidate passes constraints (budget/min_profit/max_simul).
+        info!(
+            "[BRAIN] MILP status={} cycles_selected={} time={:.1}ms",
+            result.status,
+            result.cycles.len(),
+            result.time_ms
+        );
+
+        // [JX/M5 PROD 2026-04-27] M3 fix: hoist RouteMapper construction
+        // OUT of the per-cycle loop. The mint set is stable for all cycles
+        // selected within a single tick (snapshot doesn't mutate during
+        // brain processing). Building one mapper per tick instead of one
+        // per cycle saves 320 kB/cycle alloc churn on 200 mints.
+        let route_mapper = arb_executor::RouteMapper::new(snapshot_svc.mints_ref().to_vec());
+
+        // 5h. For each selected cycle: gate → execute
+        for selected in &result.cycles {
+            info!(
+                "[JX/M2c] HOT_LOOP_ENTER cycle_id={} qty_sol={:.6} pnl_sol={:.6} path_len={}",
+                selected.id,
+                selected.quantity_sol,
+                selected.pnl_net_sol,
+                selected.path.len()
+            );
+            // Risk check
+            let (can_trade, reason) = risk.can_trade();
+            if !can_trade {
+                warn!("[RISK] Blocked: {}", reason);
+                break;
+            }
+
+            // F16 FIX: Pre-trade gate — subset of checks (no book data in this pipeline)
+            // [JX/M5 PROD 2026-04-27] M5 fix: amm_gate is now hoisted outside
+            // the hot loop (see boot section). Per-cycle construction was a
+            // P1 perf smell flagged by audit ROUND 1.
+            // [JX/M4 FIX 2026-04-26] FlashloanRouter mode: our capital risk is
+            // gas+tip (≈ 0.001 SOL ≈ $0.15), NOT the borrowed quantity. The
+            // default INSUFFICIENT_MARGIN check (notional/portfolio > 0.5) was
+            // rejecting every flashloan candidate because
+            // `borrowed_qty (10 SOL) / our_balance (10 SOL) = 100%` → reject.
+            // In flashloan mode, our portfolio remains untouched until repay;
+            // the only risk is the gas + tip we lose on revert. Pass actual
+            // risk capital to the gate. Observed live 2026-04-26 21:42 on
+            // Frankfurt localnet: 276 cycles HOT_LOOP_ENTER → 276 NOGO before
+            // this fix, expected ≈ 100% pass after.
+            let flash_risk_sol = config.fees.jito_tip_sol
+                + config.fees.base_tx_fee_sol * 10.0;
+            // [AUDIT #6] Real measured depth for the AMM slippage gate:
+            // the binding leg's input-side reserve, in the same units as
+            // `selected.quantity_sol` (both derive from `reserve_in`, so
+            // the ratio quantity/depth is a true utilisation fraction).
+            // `CycleInput.id` is the pre-filter enumerate index, so we
+            // must `find`, not index. Missing entry → 0.0 → the gate
+            // fails safe with UNKNOWN_POOL_DEPTH.
+            let cycle_depth = solver_inputs
+                .iter()
+                .find(|c| c.id == selected.id)
+                .map(|c| c.depth)
+                .unwrap_or(0.0);
+            let gate_result = amm_gate.check(
+                selected.quantity_sol,
+                flash_risk_sol * 150.0,    // notional_usd = risk capital, not borrowed
+                0.0,
+                risk.balance() * 150.0,
+                1.0, // best_price (AMM: mid price)
+                1.0, // exec_price (AMM: same, slippage is in math layer)
+                Some(&[]), // empty book = skip book checks with min_levels=0
+                0,
+                cycle_depth,
+            );
+            if !gate_result.passed {
+                warn!("[GATE] NOGO: {}", gate_result.reject_code);
+                continue;
+            }
+
+            // F5 FIX: Rate limit — max 1 bundle/sec for Jito
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            // [JX/M5 PROD 2026-04-27] M2 fix: configurable rate limit.
+            // Was hardcoded to 1000 ms (1 bundle/sec). Default 200 ms (5/sec)
+            // for HFT, but `config.execution.bundle_rate_limit_ms = 0`
+            // disables the gate entirely.
+            let rate_limit_ms = config.execution.bundle_rate_limit_ms as i64;
+            if rate_limit_ms > 0 && now_ms - last_bundle_sent_ms < rate_limit_ms {
+                // Skip this cycle — too soon after last send
+                continue;
+            }
+
+            // F6 FIX: Verify wallet has enough for gas + tip
+            let min_balance_for_tx = config.fees.jito_tip_sol + config.fees.base_tx_fee_sol * 10.0;
+            if risk.balance() < min_balance_for_tx {
+                warn!("[BALANCE] Insufficient for gas+tip: {:.6} < {:.6}", risk.balance(), min_balance_for_tx);
+                break;
+            }
+
+            // [JX/M5 PROD 2026-04-27 PHASE H — G1 fix] Expand synthetic edges
+            // (`edge_type == 2`, built via SOL/USDC hub) into their two direct
+            // hops *before* route mapping and pool resolution. Without this,
+            // the synthetic edge's `pool_ref == "addrA|addrB"` triggers
+            // `partial PoolInfo (0/N legs)` for every cycle that goes through a
+            // hub — and on the G' soak that was 100 % of cycles, so
+            // `real TX compiled` stayed at 0 for 7h11. After expansion every
+            // consecutive pair (i, j) in the path corresponds to a direct
+            // pool that `SnapshotService::get_pool_reserves` can resolve.
+            let expanded_path = arb_graph::expand_synthetic_path(
+                &selected.path,
+                &graph.edge_info,
+            );
+            if expanded_path.len() != selected.path.len() {
+                // [JX/M5 PROD 2026-04-27 PHASE H — H-3] Promoted to info so
+                // the operator can verify in the live log that the expansion
+                // is firing (and how aggressively). Drop to debug once the
+                // expansion has been steady-state for a full session.
+                info!(
+                    "[G1] expanded path: {} → {} hops (cycle_id={})",
+                    selected.path.len(),
+                    expanded_path.len(),
+                    selected.id,
+                );
+            }
+
+            // [JX/M5 PROD 2026-04-27 PHASE H — G1 fix, defensive]
+            // The graph builder has a known incoherence: when a synthetic
+            // edge `(i, j)` is upgraded a second time (e.g. via USDC after
+            // already being created via SOL), the new path is sometimes
+            // longer than `MAX_PASSES` levels of expansion can unroll —
+            // we have observed pool_refs with 3 hops glued by `|`, which
+            // breaks the snapshot lookup. Until the builder is rewritten
+            // (Phase H follow-up), skip any cycle whose expanded path
+            // still contains an `edge_type == 2` edge so the downstream
+            // compile only ever sees direct-pool legs.
+            let still_synth = (0..expanded_path.len().saturating_sub(1)).any(|i| {
+                let from = expanded_path[i] as usize;
+                let to = expanded_path[i + 1] as usize;
+                graph
+                    .edge_info
+                    .get(&(from, to))
+                    .map(|ei| ei.edge_type == 2)
+                    .unwrap_or(false)
+            });
+            if still_synth {
+                // [JX/M5 PROD 2026-04-27 PHASE H — H-3] Once the H-3 builder
+                // fix lands, this branch should fire ~never. Promote to warn
+                // so any residual case is visible without RUST_LOG changes;
+                // the count tells us if the builder still has a corner case
+                // (e.g. multi-hub topology) worth investigating.
+                warn!(
+                    "[G1] skip cycle {}: synthetic residue after expansion ({} → {} hops)",
+                    selected.id,
+                    selected.path.len(),
+                    expanded_path.len(),
+                );
+                continue;
+            }
+
+            // Route mapping — reuse the per-tick mapper hoisted at line 776
+            // (audit #3: the inner re-declaration shadowed it, recreating a
+            // ~320 kB mint-map for every candidate cycle).
+            let swap_pairs = match route_mapper.swap_pairs(&expanded_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!("[ROUTE] Failed: {}", e);
+                    continue;
+                }
+            };
+
+            // TX plan — use dynamic tip (W8 FIX)
+            // AH4: When AllenHark is the primary relay, the tip SystemTransfer
+            // destination MUST be one of the 11 official AllenHark tip wallets
+            // (random selection enforces uniform load balancing per doc §4).
+            // Otherwise we keep the existing Jito tip-accounts rotation.
+            let borrow_lamports = (selected.quantity_sol * 1_000_000_000.0) as u64;
+            // [JX/M5 PROD 2026-04-27] M11 fix: minimize String allocations.
+            // For the AllenHark path the random pick must remain owned (the
+            // selection is per-cycle to enforce load balancing). For the
+            // Jito path we borrow directly from the config Vec — zero clone.
+            let tip_account_owned: Option<String> = if config.allenhark.enabled {
+                Some(arb_network::select_random_allenhark_tip(
+                    &config.allenhark.effective_tip_wallets(),
+                ))
+            } else {
+                None
+            };
+            let tip_account: &str = match &tip_account_owned {
+                Some(s) => s.as_str(),
+                None => &config.network.jito_tip_accounts
+                    [tick_count as usize % config.network.jito_tip_accounts.len()],
+            };
+            // AH4: When AllenHark is enabled, enforce the spec-mandated
+            // minimum of 0.001 SOL (1_000_000 lamports) as the floor.
+            let min_tip_lamports = if config.allenhark.enabled {
+                arb_config::ALLENHARK_TIP_MIN_LAMPORTS
+                    .max((config.allenhark.tip_min_sol * 1_000_000_000.0) as u64)
+            } else {
+                (config.fees.jito_tip_sol * 1_000_000_000.0) as u64
+            };
+            // [JX/M5 PROD 2026-04-27] M1 fix: configurable tip share.
+            // Was hardcoded to 50.0; now flows from `config.fees.tip_profit_share_pct`
+            // (default 50%). Operator can dial up to 60-70% during periods
+            // of fierce MEV competition or down to 30-40% when slots are
+            // cheap.
+            let dynamic_tip = arb_network::calculate_dynamic_tip(
+                selected.pnl_net_sol,
+                config.fees.tip_profit_share_pct,
+                tip_floor,
+                min_tip_lamports,
+            );
+
+            // J2-M: let the FlashloanRouter pick the provider for this loan.
+            // Today only Kamino is registered, so `pick` can only return Kamino
+            // when reserves allow. If the router can't find a candidate (empty
+            // or all disabled) we fall back to Kamino defaults with a WARN so
+            // operations are visible, and we NEVER default to an unwired backend.
+            let (flash_provider_name, flash_fee_bps) = match flash_router.pick(borrow_lamports) {
+                Some(p) => (p.name().to_string(), p.fee_bps()),
+                None => {
+                    warn!(
+                        "[FLASH] Router returned no provider for {} lamports; defaulting to Kamino {} bps",
+                        borrow_lamports, arb_executor::KAMINO_FEE_BPS
+                    );
+                    (
+                        arb_executor::KAMINO_PROVIDER_NAME.to_string(),
+                        arb_executor::KAMINO_FEE_BPS,
+                    )
+                }
+            };
+
+            let tx_plan = match arb_executor::build_tx_plan_for_provider(
+                &swap_pairs,
+                borrow_lamports,
+                dynamic_tip,
+                tip_account,
+                config.execution.compute_unit_limit,
+                config.fees.priority_fee_lamports,
+                &flash_provider_name,
+                flash_fee_bps,
+            ) {
+                Ok(plan) => plan,
+                Err(e) => {
+                    warn!("[TX] Build failed: {}", e);
+                    continue;
+                }
+            };
+
+            // J1-M (2026-04-24): ALT pre-flight observability. Once the plan
+            // crosses the `ALT_USEFUL_THRESHOLD` (32 accounts) or its plain
+            // serialized size would exceed `MAX_TX_SIZE` (1232 B), we log a
+            // single warn line per cycle so operations can track how often
+            // we're bumping into the limit *before* J1-E wires real ALTs.
+            // Pure observability — no behavior change.
+            let ix_accounts = arb_executor::estimate_unique_accounts(&tx_plan);
+            let ix_data_bytes = arb_executor::estimate_ix_data(&tx_plan);
+            if arb_executor::should_use_alt(ix_accounts, ix_data_bytes) {
+                let est_size = arb_executor::estimate_tx_size_no_alt(ix_accounts, ix_data_bytes);
+                warn!(
+                    "[ALT] tx_plan would benefit from an ALT: {} unique accounts, \
+                     {} ix data bytes, estimated no-ALT size = {} B (MAX = {} B, \
+                     threshold = {} accounts). Switch to ALT pending J1-E.",
+                    ix_accounts,
+                    ix_data_bytes,
+                    est_size,
+                    arb_executor::MAX_TX_SIZE,
+                    arb_executor::alt_manager::ALT_USEFUL_THRESHOLD,
+                );
+            }
+
+            // ── JX/M2c-hot-loop (2026-04-26) ─────────────────────────
+            // Under `--features solana`, attempt the real on-chain TX
+            // compilation pipeline:
+            //
+            //   selected.path + edge_info → pool addresses
+            //   pool addresses + snapshot → PoolInfo[]
+            //   resolve_cycle_accounts(...) → ResolvedAccounts
+            //   extract_swap_bundles_from_plan(plan, &resolved)
+            //         → (Vec<SwapLeg>, Vec<DexRouterSwapAccounts>)
+            //   SignContext { kamino_static, swap_legs, swap_accts, .. }
+            //   compile_and_sign_real(plan, kp, rpc, &ctx) → SignedTxResult
+            //
+            // Runs in **observation mode** (logs only, no `continue`/
+            // `break`) so the existing dry_run / submit branches below
+            // remain bit-identical to pre-JX/M2c-hot-loop. A `None`
+            // anywhere in the resolution chain falls back to the stub
+            // path silently — the hot loop is therefore safe to enable
+            // by default under `--features solana`.
+            //
+            // Default features: this whole block is compiled out;
+            // behaviour is unchanged.
+            #[cfg(feature = "solana")]
+            if let Some(ref kamino_arc) = kamino_static {
+                let mut pool_infos: Vec<arb_executor::PoolInfo> =
+                    Vec::with_capacity(swap_pairs.len());
+                let mut all_resolved = true;
+                // [JX/M5 PROD 2026-04-27 PHASE H — G1 fix] Walk the **expanded**
+                // path so each consecutive pair is a direct edge. The legacy
+                // `selected.path` walk would hit synthetic edges with concat
+                // pool_refs and always fall back to the stub (see comment block
+                // at the call site of `expand_synthetic_path`).
+                for i in 0..expanded_path.len().saturating_sub(1) {
+                    let from = expanded_path[i] as usize;
+                    let to = expanded_path[i + 1] as usize;
+                    // [JX/M5 PROD 2026-04-27 PHASE H — G1-DIAG] Keep edge_type
+                    // alongside pool_ref so the snapshot-miss log can tell the
+                    // operator whether the lookup was on a direct edge (bug is
+                    // on the snapshot side, e.g. eviction) or on a surviving
+                    // synthetic edge (bug is in expand_synthetic_path).
+                    let (pool_ref, edge_type) = match graph.edge_info.get(&(from, to)) {
+                        Some(ei) => (ei.pool_ref.clone(), ei.edge_type),
+                        None => {
+                            warn!(
+                                "[G1-DIAG] edge_info miss: cycle_id={} leg_idx={}/{} from={} to={} expanded_len={}",
+                                selected.id,
+                                i,
+                                expanded_path.len().saturating_sub(1),
+                                from,
+                                to,
+                                expanded_path.len(),
+                            );
+                            all_resolved = false;
+                            break;
+                        }
+                    };
+                    match snapshot_svc.get_pool_reserves(&pool_ref) {
+                        Some(pr) => {
+                            // [JX/M5 PROD 2026-04-27 PHASE H — H-2b fix]
+                            // Some PoolReserves have `vault_a` or `vault_b`
+                            // == None (DEX parser hasn't surfaced the vaults
+                            // yet, or pool is a stub). `pool_info_from_pool_data`
+                            // turns these into empty strings, which the
+                            // downstream `Pubkey::from_str("")` interprets as
+                            // `Invalid pubkey:` and crashes the message
+                            // compile. Skip such cycles defensively until the
+                            // snapshot layer always provides both vaults.
+                            if pr.vault_a.is_none() || pr.vault_b.is_none() {
+                                warn!(
+                                    "[G1-DIAG] empty vaults: cycle_id={} leg_idx={}/{} pool_ref='{}' vault_a_present={} vault_b_present={}",
+                                    selected.id,
+                                    i,
+                                    expanded_path.len().saturating_sub(1),
+                                    pool_ref,
+                                    pr.vault_a.is_some(),
+                                    pr.vault_b.is_some(),
+                                );
+                                all_resolved = false;
+                                break;
+                            }
+                            pool_infos.push(arb_executor::pool_info_from_pool_data(
+                                &pr.pool_address,
+                                &pr.pool_program,
+                                pr.vault_a.as_deref(),
+                                pr.vault_b.as_deref(),
+                            ));
+                        }
+                        None => {
+                            warn!(
+                                "[G1-DIAG] snapshot miss: cycle_id={} leg_idx={}/{} from={} to={} edge_type={} pool_ref='{}'",
+                                selected.id,
+                                i,
+                                expanded_path.len().saturating_sub(1),
+                                from,
+                                to,
+                                edge_type,
+                                pool_ref,
+                            );
+                            all_resolved = false;
+                            break;
+                        }
+                    }
+                }
+
+                if all_resolved && pool_infos.len() == swap_pairs.len() {
+                    // Re-derive PoolInfo bundle into ResolvedAccounts.
+                    // We pass the kamino_static fields directly so the
+                    // resolver does not re-derive PDAs.
+                    let resolved = arb_executor::resolve_cycle_accounts(
+                        &kamino_arc.user_authority,
+                        &kamino_arc.reserve_liquidity_mint,
+                        &kamino_arc.reserve,
+                        &kamino_arc.reserve_source_liquidity,
+                        &kamino_arc.reserve_liquidity_fee_receiver,
+                        &swap_pairs,
+                        &pool_infos,
+                        tip_account,
+                    );
+
+                    match resolved.and_then(|r| {
+                        arb_executor::extract_swap_bundles_from_plan(&tx_plan, &r)
+                            .map(|(legs, accts)| (r, legs, accts))
+                    }) {
+                        Ok((resolved, swap_legs, swap_accts)) => {
+                            // ── JX/M3 (2026-04-26) — ALT provisioning ──
+                            //
+                            // When `should_use_alt(...)` flags this plan,
+                            // collect read-only candidate pubkeys from
+                            // the resolved cycle, diff against the
+                            // cached AltRecord, then call
+                            // `ensure_alt_or_create` to create/extend the
+                            // on-chain ALT before V0 message compile.
+                            //
+                            // Pure observation mode: any failure (RPC,
+                            // pubkey parse, keypair) falls back to an
+                            // empty `alts_vec` → SignContext.alts: &[]
+                            // → bit-identical to JX/M2c-hot-loop.
+                            // JX/M3 observability (2026-04-26): emit a summary
+                            // line per cycle indicating whether we entered the
+                            // ALT path and, if not, why. The hot loop is
+                            // expected to be very chatty here during the
+                            // localnet dry-run; downstream tooling parses
+                            // these lines to compute cache-hit ratios and
+                            // bytes-saved histograms.
+                            let alts_vec: Vec<solana_sdk::address_lookup_table::AddressLookupTableAccount> =
+                                if arb_executor::should_use_alt(ix_accounts, ix_data_bytes) {
+                                    use solana_sdk::pubkey::Pubkey;
+                                    use std::collections::HashSet;
+
+                                    // 1. Read-only candidates: pool_program,
+                                    //    pool_authority of each leg + Kamino LMA
+                                    //    + lending_market + liquidity_mint.
+                                    let mut seen = HashSet::new();
+                                    let mut candidates: Vec<Pubkey> = Vec::new();
+                                    let push = |s: &str,
+                                                seen: &mut HashSet<Pubkey>,
+                                                out: &mut Vec<Pubkey>| {
+                                        if let Ok(pk) = s.parse::<Pubkey>() {
+                                            if seen.insert(pk) {
+                                                out.push(pk);
+                                            }
+                                        }
+                                    };
+                                    for a in resolved.swap_legs.iter() {
+                                        push(&a.pool_program, &mut seen, &mut candidates);
+                                        push(&a.pool_authority, &mut seen, &mut candidates);
+                                    }
+                                    push(&resolved.kamino.lending_market_authority, &mut seen, &mut candidates);
+                                    push(&resolved.kamino.lending_market, &mut seen, &mut candidates);
+                                    push(&resolved.kamino.reserve_liquidity_mint, &mut seen, &mut candidates);
+
+                                    // 2. Diff against cached ALT addresses
+                                    //    (per-payer key) so we only extend
+                                    //    on-chain with brand-new pubkeys.
+                                    let payer_str = &kamino_arc.user_authority;
+                                    let to_extend: Vec<Pubkey> = {
+                                        let mgr = alt_manager.read().await;
+                                        let cached: HashSet<String> = mgr
+                                            .get(payer_str)
+                                            .map(|r| r.addresses.iter().cloned().collect())
+                                            .unwrap_or_default();
+                                        candidates
+                                            .iter()
+                                            .filter(|pk| !cached.contains(&pk.to_string()))
+                                            .copied()
+                                            .collect()
+                                    };
+
+                                    // 3. Reuse the boot-loaded shared keypair
+                                    //    (no per-cycle disk read).
+                                    match keypair_arc.as_ref() {
+                                        Some(kp_arc) => {
+                                            let mgr_read = alt_manager.read().await;
+                                            let provision = arb_executor::alt_manager::real::ensure_alt_or_create(
+                                                &rpc_client_arc, &*mgr_read, kp_arc.as_ref(), &to_extend,
+                                            ).await;
+                                            drop(mgr_read);
+                                            match provision {
+                                                Ok(updated) => {
+                                                    {
+                                                        let mut w = alt_manager.write().await;
+                                                        w.insert(updated.clone());
+                                                    }
+                                                    match updated.to_lookup_account() {
+                                                        Ok(acct) => {
+                                                            // JX/M3 observability:
+                                                            // estimate the bytes
+                                                            // we save vs the
+                                                            // no-ALT layout.
+                                                            // `accounts_via_alt`
+                                                            // is clamped to the
+                                                            // total unique
+                                                            // accounts inside
+                                                            // estimate_tx_size_with_alt,
+                                                            // so passing the
+                                                            // full ALT len is
+                                                            // safe.
+                                                            let bytes_no_alt = arb_executor::estimate_tx_size_no_alt(
+                                                                ix_accounts, ix_data_bytes,
+                                                            );
+                                                            let bytes_with_alt = arb_executor::estimate_tx_size_with_alt(
+                                                                ix_accounts, updated.len, ix_data_bytes,
+                                                            );
+                                                            let bytes_saved = bytes_no_alt
+                                                                .saturating_sub(bytes_with_alt);
+                                                            let cache_hit = to_extend.is_empty();
+                                                            info!(
+                                                                "[JX/M3] ALT ready: table={} len={} candidates={} extended_by={} cache_hit={} bytes_no_alt={} bytes_with_alt={} bytes_saved={}",
+                                                                updated.table_pubkey,
+                                                                updated.len,
+                                                                candidates.len(),
+                                                                to_extend.len(),
+                                                                cache_hit,
+                                                                bytes_no_alt,
+                                                                bytes_with_alt,
+                                                                bytes_saved,
+                                                            );
+                                                            vec![acct]
+                                                        }
+                                                        Err(e) => {
+                                                            warn!("[JX/M3] to_lookup_account failed: {}", e);
+                                                            Vec::new()
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    warn!("[JX/M3] ensure_alt_or_create failed: {}", e);
+                                                    Vec::new()
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            // Boot-time keypair load failed —
+                                            // warning was already emitted.
+                                            Vec::new()
+                                        }
+                                    }
+                                } else {
+                                    // JX/M3 observability: log the no-ALT
+                                    // path so the dry-run analysis can
+                                    // confirm the heuristic threshold is
+                                    // calibrated correctly. Demoted to
+                                    // `debug!` so production runs stay
+                                    // quiet at INFO level.
+                                    tracing::debug!(
+                                        "[JX/M3] no-alt path: ix_accounts={} ix_data_bytes={} (should_use_alt=false)",
+                                        ix_accounts,
+                                        ix_data_bytes,
+                                    );
+                                    Vec::new()
+                                };
+
+                            // [JX/M5 PROD 2026-04-27 PHASE H — H-5 fallback]
+                            // When `ensure_alt_or_create` fails (e.g. unfunded
+                            // payer wallet, RPC -32002 "no record of a prior
+                            // credit"), `alts_vec` is empty. Compiling a long
+                            // cycle (≥ 5 ixs) without an ALT inevitably busts
+                            // the 1232 B legacy-tx ceiling and surfaces as a
+                            // `tx_size N exceeds Solana 1232 B cap` warn that
+                            // pollutes the compile_failed counter without
+                            // adding signal — the cycle was *known* to be too
+                            // big. Pre-flight the estimated size; if we cannot
+                            // make it fit (with or without ALT), skip with a
+                            // dedicated `[H-5]` warn so ops can distinguish
+                            // "we can't build a legal TX" from "we tried and
+                            // the SDK rejected". Short cycles (path_len = 3-4)
+                            // still compile fine without an ALT — that's the
+                            // whole point of this fallback.
+                            let alt_addr_count = alts_vec
+                                .first()
+                                .map(|a| a.addresses.len())
+                                .unwrap_or(0);
+                            let estimated_size = if alt_addr_count > 0 {
+                                arb_executor::estimate_tx_size_with_alt(
+                                    ix_accounts, alt_addr_count, ix_data_bytes,
+                                )
+                            } else {
+                                arb_executor::estimate_tx_size_no_alt(
+                                    ix_accounts, ix_data_bytes,
+                                )
+                            };
+                            if estimated_size > 1232 {
+                                warn!(
+                                    "[H-5] skip cycle {}: tx_size estimated at {}B > 1232B cap \
+                                     (ix_accounts={}, ix_data_bytes={}, alt_len={}). \
+                                     Either fund the payer wallet so an ALT can be created, \
+                                     or wait for shorter cycles.",
+                                    selected.id,
+                                    estimated_size,
+                                    ix_accounts,
+                                    ix_data_bytes,
+                                    alt_addr_count,
+                                );
+                                continue;
+                            }
+
+                            let ctx = arb_executor::tx_compiler::real::SignContext {
+                                kamino_accounts: &resolved.kamino,
+                                solend_accounts: None,
+                                swap_legs: &swap_legs,
+                                swap_accts: &swap_accts,
+                                jito_tip_account: tip_account,
+                                alts: &alts_vec,
+                            };
+                            let rpc_url = config.effective_rpc_url();
+                            // JX/M3 cleanup: use the keypair-aware variant so
+                            // we avoid a second disk read of the JSON file.
+                            let compile_result = match keypair_arc.as_ref() {
+                                Some(kp_arc) => {
+                                    arb_executor::tx_compiler::real::compile_and_sign_real_with_keypair(
+                                        &tx_plan, kp_arc.as_ref(), &rpc_url, &ctx,
+                                    )
+                                }
+                                None => arb_executor::tx_compiler::real::compile_and_sign_real(
+                                    &tx_plan, kp_path, &rpc_url, &ctx,
+                                ),
+                            };
+                            match compile_result {
+                                Ok(r) => info!(
+                                    "[JX/M2c-DRY] real TX compiled: \
+                                     {} bytes, {} ixs, sig={} (alts={})",
+                                    r.tx_size_bytes,
+                                    r.num_instructions,
+                                    &r.signature[..r.signature.len().min(16)],
+                                    alts_vec.len(),
+                                ),
+                                Err(e) => warn!(
+                                    "[JX/M2c-DRY] compile_and_sign_real failed: {}", e
+                                ),
+                            }
+                        }
+                        Err(e) => warn!(
+                            "[JX/M2c-DRY] resolve/extract failed: {}", e
+                        ),
+                    }
+                } else {
+                    warn!(
+                        "[JX/M2c-DRY] partial PoolInfo resolution ({}/{} legs); \
+                         skipping real compile, falling back to stub façade",
+                        pool_infos.len(),
+                        swap_pairs.len(),
+                    );
+                }
+            }
+
+            if config.execution.dry_run {
+                // [JX/M4 2026-04-26] Enriched DRY log with tx_size predictions.
+                // Pre-fix the log only carried `ixs` count, which masked the
+                // critical fact that L≥3 cycles already overflow the 1232-byte
+                // Solana TX limit (observed live: L=3 → 1397 B, L=6 → 2081 B).
+                // We now report:
+                //   • accounts        : unique writable+readonly accounts
+                //   • tx_size_no_alt  : estimated bytes if compiled without ALT
+                //   • tx_size_with_alt: estimated bytes if compiled with an ALT
+                //                        covering all but ~4 must-be-explicit
+                //                        signers/writables
+                //   • fits_no_alt / fits_with_alt: bool gates against MAX_TX_SIZE
+                // This lets ops verify ALT is necessary BEFORE we wire the
+                // real-compile path (which is gated on PoolInfo resolution).
+                let dry_no_alt = arb_executor::estimate_tx_size_no_alt(
+                    ix_accounts, ix_data_bytes,
+                );
+                let alt_coverable = ix_accounts.saturating_sub(4);
+                let dry_with_alt = arb_executor::estimate_tx_size_with_alt(
+                    ix_accounts, alt_coverable, ix_data_bytes,
+                );
+                info!(
+                    "[DRY] L={} | q={:.4} SOL | pnl={:+.6} SOL | ixs={} | accounts={} | \
+                     flash_fee={} lamports | tip={} lamports | \
+                     tx_size: no_alt={}B with_alt={}B max={}B fits_no_alt={} fits_with_alt={}",
+                    this_l, selected.quantity_sol, selected.pnl_net_sol,
+                    tx_plan.instructions.len(),
+                    ix_accounts,
+                    tx_plan.flash_repay_amount - tx_plan.flash_borrow_amount,
+                    dynamic_tip,
+                    dry_no_alt,
+                    dry_with_alt,
+                    arb_executor::MAX_TX_SIZE,
+                    dry_no_alt <= arb_executor::MAX_TX_SIZE,
+                    dry_with_alt <= arb_executor::MAX_TX_SIZE,
+                );
+                // [AUDIT #19] Dry-run cycles go to the paper ledger — a
+                // real `record_cycle` here used to compound a fictional
+                // balance (bypassing min_hub_balance once live), pollute
+                // win-rate, and arm a real cooldown on simulated losses.
+                risk.record_simulated(selected.pnl_net_sol);
+                last_bundle_sent_ms = now_ms;
+            } else {
+                // F6 FIX: Real execution path (stub on Windows, real on RHEL with feature "solana")
+                // AH8: use the effective RPC URL (AllenHark whitelist when enabled).
+                // FX-MAIN-BIN-SOLANA-DISPATCH (2026-04-24): route through the
+                // feature-dispatched facade so the binary compiles under any
+                // feature combination. Under --features solana the facade
+                // returns an explicit "pending J2-E" error that is logged via
+                // the existing `Err(e) => warn!(...)` branch below.
+                let rpc_url = config.effective_rpc_url();
+                let signed = arb_executor::tx_compiler::compile_and_sign(
+                    &tx_plan, kp_path, &rpc_url,
+                );
+                match signed {
+                    Ok(result) => {
+                        info!("[TX] Compiled: {} bytes, {} ixs, sig={}", result.tx_size_bytes, result.num_instructions, &result.signature[..16]);
+                        // J0-M (2026-04-24): Submit via Slipstream cascade when
+                        // configured; fall back to the legacy direct `send_transaction`
+                        // otherwise. The behaviour is identical to pre-J0-M when
+                        // `slipstream = None`, so this wire-up is pure add-on.
+                        let submit_outcome: Result<
+                            (String, Option<arb_network::Leg>, std::time::Duration),
+                            String,
+                        > = if let Some(ss) = slipstream.as_ref() {
+                            match ss.submit(&result.base64_tx).await {
+                                Ok(r) => Ok((r.request_id, Some(r.leg), r.elapsed)),
+                                Err(arb_network::SlipstreamError::NoLegs) => {
+                                    // Defense-in-depth: at boot we always append
+                                    // Jito, so `NoLegs` should be unreachable. If
+                                    // it ever triggers, fall back to the legacy
+                                    // direct Jito path instead of dropping the TX.
+                                    warn!("[SLIPSTREAM] NoLegs unexpected — falling back to direct Jito");
+                                    arb_network::send_transaction(
+                                        http_client,
+                                        &config.network.jito_block_engine_url,
+                                        &result.base64_tx,
+                                        true,
+                                    )
+                                    .await
+                                    .map(|s| (s, None, std::time::Duration::ZERO))
+                                    .map_err(|e| e.to_string())
+                                }
+                                Err(e) => Err(e.to_string()),
+                            }
+                        } else {
+                            // Legacy direct Jito path (pre-J0-M behaviour).
+                            arb_network::send_transaction(
+                                http_client,
+                                &config.network.jito_block_engine_url,
+                                &result.base64_tx,
+                                true, // bundleOnly for revert protection
+                            )
+                            .await
+                            .map(|s| (s, None, std::time::Duration::ZERO))
+                            .map_err(|e| e.to_string())
+                        };
+
+                        match submit_outcome {
+                            Ok((sig, leg, elapsed)) => {
+                                let via = match leg {
+                                    Some(l) => format!("slipstream/{:?} in {:?}", l, elapsed),
+                                    None => "direct-jito".to_string(),
+                                };
+                                info!("[EXEC] ✓ TX sent via {}: {} | pnl={:+.6} SOL", via, sig, selected.pnl_net_sol);
+                                risk.record_cycle(selected.pnl_net_sol, risk.balance() + selected.pnl_net_sol);
+                                last_bundle_sent_ms = now_ms;
+                            }
+                            Err(e) => {
+                                warn!("[EXEC] ✗ TX rejected: {}", e);
+                                risk.record_cycle(-config.fees.base_tx_fee_sol, risk.balance() - config.fees.base_tx_fee_sol);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!("[TX] Compile failed: {}", e);
+                    }
+                }
+            }
+
+            total_executed += 1;
+        }
+
+        // 5i. Status log
+        if tick_count % 100 == 0 {
+            info!(
+                "\n[STATUS] ── tick {} ──\n  Tokens:     {}\n  Pools:      {}\n  Candidates: {}\n  Executed:   {}\n  PnL:        {:+.6} SOL\n  Sim PnL:    {:+.6} SOL ({} cycles)\n  Balance:    {:.4} SOL\n  Win rate:   {:.1}%",
+                tick_count,
+                snapshot_svc.token_count(),
+                snapshot_svc.pool_count(),
+                total_candidates,
+                total_executed,
+                risk.total_pnl(),
+                risk.sim_pnl(),
+                risk.sim_cycles(),
+                risk.balance(),
+                risk.win_rate_pct(),
+            );
+        }
+
+        // P5.4 (2026-04-28): record full-tick processing latency (excludes
+        // sleep). Pairs with the `arb_metrics::record_latency` call inside
+        // the empty-candidate early return so the dashboard sees every
+        // active tick, regardless of whether it reached the solver.
+        arb_metrics::record_latency(t0.elapsed().as_secs_f64() * 1000.0);
+        sleep_remaining(t0, interval).await;
+    }
+    Ok(())
+}
+
+async fn sleep_remaining(t0: Instant, interval: std::time::Duration) {
+    let elapsed = t0.elapsed();
+    if elapsed < interval {
+        tokio::time::sleep(interval - elapsed).await;
+    }
+}
