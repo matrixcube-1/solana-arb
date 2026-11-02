@@ -5,7 +5,7 @@
 
 use crate::PoolReserves;
 use arb_network::PoolUpdate;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Live market snapshot built from accumulated pool updates.
 pub struct MarketSnapshot {
@@ -32,6 +32,18 @@ pub struct SnapshotService {
     max_tokens: usize,
     sol_price_usd: f64,
     last_slot: u64,
+    /// mint → decimals, populated from RPC `getAccountInfo` fetches
+    /// resolved by the caller (`take_pending_decimals` /
+    /// `set_decimals`). Registry mints resolve via
+    /// `arb_config::tokens::decimals_for_mint` without RPC.
+    decimals_cache: HashMap<String, u8>,
+    /// Mints seen on pool updates whose decimals are not yet known.
+    /// Drained by the caller, which fetches them via RPC in the
+    /// background and reports back through `set_decimals`.
+    decimals_pending: HashSet<String>,
+    /// Fetch attempts per pending mint — capped so a broken RPC or a
+    /// non-mint account can't loop forever (see `mark_decimals_failed`).
+    decimals_retries: HashMap<String, u8>,
 }
 
 impl SnapshotService {
@@ -45,6 +57,9 @@ impl SnapshotService {
             max_tokens,
             sol_price_usd: 0.0,
             last_slot: 0,
+            decimals_cache: HashMap::with_capacity(128),
+            decimals_pending: HashSet::with_capacity(128),
+            decimals_retries: HashMap::with_capacity(128),
         };
         // Hub SOL always index 0
         s.get_or_create_index(arb_config::SOL_MINT, "SOL");
@@ -110,13 +125,37 @@ impl SnapshotService {
             2 => crate::PoolMathType::BinLiquidity,
             _ => crate::PoolMathType::ConstantProduct,
         };
+
+        // [AUDIT] Normalise reserves to human units: on-chain values are
+        // base units (lamports for SOL, 1e-6 for USDC, …) whose scale is
+        // per-mint. Without normalisation `depth` mixed units across
+        // tokens — live logs showed depth=4e12 labelled "SOL" while it
+        // was raw units of some arbitrary-mint pool. Both mints must be
+        // known for the ratio to be meaningful, so we normalise only
+        // when both decimals resolve; otherwise the pool stays raw and
+        // `set_decimals` fixes it once the RPC fetch lands.
+        let dec_a = self.resolve_decimals(&update.token_a_mint);
+        let dec_b = self.resolve_decimals(&update.token_b_mint);
+        let normalized = matches!(dec_a, Some(_)) && matches!(dec_b, Some(_));
+        if dec_a.is_none() { self.queue_decimals(&update.token_a_mint); }
+        if dec_b.is_none() { self.queue_decimals(&update.token_b_mint); }
+        let (reserve_a, reserve_b) = if normalized {
+            (
+                update.reserve_a as f64 / 10f64.powi(dec_a.unwrap() as i32),
+                update.reserve_b as f64 / 10f64.powi(dec_b.unwrap() as i32),
+            )
+        } else {
+            (update.reserve_a as f64, update.reserve_b as f64)
+        };
+
         let reserves = PoolReserves {
             pool_address: update.pool_address.clone(),
             dex: update.dex.clone(),
             token_a_mint: update.token_a_mint.clone(),
             token_b_mint: update.token_b_mint.clone(),
-            reserve_a: update.reserve_a,
-            reserve_b: update.reserve_b,
+            reserve_a,
+            reserve_b,
+            reserves_normalized: normalized,
             fee_rate: update.fee_rate,
             liquidity_usd: 0.0,
             pool_math,
@@ -141,6 +180,99 @@ impl SnapshotService {
             self.pool_index
                 .insert(reserves.pool_address.clone(), (key, pos));
             pool_list.push(reserves);
+        }
+    }
+
+    // ── Decimals oracle ────────────────────────────────────────────
+    // On-chain reserves arrive in base units; every mint's `decimals`
+    // is needed to compare them. Resolution order: RPC-fetched cache →
+    // static registry (`arb_config::tokens`) → pending fetch queue.
+
+    /// Max RPC fetch attempts per mint before it's marked failed —
+    /// a broken RPC endpoint or a non-mint account must not re-queue
+    /// a fetch on every pool update forever.
+    const MAX_DECIMALS_RETRIES: u8 = 3;
+
+    fn resolve_decimals(&self, mint: &str) -> Option<u8> {
+        self.decimals_cache
+            .get(mint)
+            .copied()
+            .or_else(|| arb_config::tokens::decimals_for_mint(mint))
+    }
+
+    fn queue_decimals(&mut self, mint: &str) {
+        let retries = self.decimals_retries.get(mint).copied().unwrap_or(0);
+        if retries < Self::MAX_DECIMALS_RETRIES {
+            self.decimals_pending.insert(mint.to_string());
+        }
+    }
+
+    /// Drain the list of mints whose decimals need an RPC fetch.
+    /// The caller issues `getAccountInfo`/`getMultipleAccounts` in the
+    /// background and reports results via `set_decimals` /
+    /// `mark_decimals_failed`.
+    pub fn take_pending_decimals(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.decimals_pending)
+            .into_iter()
+            .collect()
+    }
+
+    /// Push mints back onto the pending queue — used when the fetch
+    /// channel was momentarily full (retry cap still applies via
+    /// `queue_decimals`).
+    pub fn requeue_decimals(&mut self, mints: impl IntoIterator<Item = String>) {
+        for m in mints {
+            self.queue_decimals(&m);
+        }
+    }
+
+    /// Record a fetched decimals value: caches it and re-normalises any
+    /// pools that were ingested raw because this mint was unknown.
+    /// `resolve_decimals` now sees it on the next `apply_update` too.
+    pub fn set_decimals(&mut self, mint: &str, decimals: u8) {
+        self.decimals_cache.insert(mint.to_string(), decimals);
+        self.decimals_pending.remove(mint);
+        self.decimals_retries.remove(mint);
+        for pool_list in self.pools.values_mut() {
+            for p in pool_list.iter_mut() {
+                if p.reserves_normalized
+                    || (p.token_a_mint != mint && p.token_b_mint != mint)
+                {
+                    continue;
+                }
+                // Inline field access — resolve_decimals(&self) would
+                // collide with the pools iter_mut borrow.
+                let dec_a = self
+                    .decimals_cache
+                    .get(&p.token_a_mint)
+                    .copied()
+                    .or_else(|| arb_config::tokens::decimals_for_mint(&p.token_a_mint));
+                let dec_b = self
+                    .decimals_cache
+                    .get(&p.token_b_mint)
+                    .copied()
+                    .or_else(|| arb_config::tokens::decimals_for_mint(&p.token_b_mint));
+                if let (Some(da), Some(db)) = (dec_a, dec_b) {
+                    // Fields still hold raw base units — divide through.
+                    p.reserve_a /= 10f64.powi(da as i32);
+                    p.reserve_b /= 10f64.powi(db as i32);
+                    p.reserves_normalized = true;
+                }
+            }
+        }
+    }
+
+    /// A fetch attempt finished without a usable decimals value. After
+    /// `MAX_DECIMALS_RETRIES` attempts the mint is dropped from the
+    /// pending queue permanently (pools touching it stay raw — the
+    /// status quo, no worse than before this oracle existed).
+    pub fn mark_decimals_failed(&mut self, mint: &str) {
+        let r = self.decimals_retries.entry(mint.to_string()).or_insert(0);
+        *r += 1;
+        if *r < Self::MAX_DECIMALS_RETRIES {
+            self.decimals_pending.insert(mint.to_string());
+        } else {
+            self.decimals_pending.remove(mint);
         }
     }
 
@@ -362,8 +494,76 @@ mod tests {
         ss.apply_update(&make_update("p1", "ray", "A", "B", 1000, 5000));
         ss.apply_update(&make_update("p1", "ray", "A", "B", 2000, 8000));
         let pr = ss.get_pool_reserves("p1").expect("indexed");
-        assert_eq!(pr.reserve_a, 2000);
-        assert_eq!(pr.reserve_b, 8000);
+        // MINT_A/MINT_B are not registry mints → pool stays raw.
+        assert_eq!(pr.reserve_a, 2000.0);
+        assert_eq!(pr.reserve_b, 8000.0);
+        assert!(!pr.reserves_normalized);
+    }
+
+    // ── Decimals oracle ────────────────────────────────────────────
+
+    #[test]
+    fn test_registry_pair_normalizes_at_ingest() {
+        // SOL/USDC are registry mints (9/6 decimals): a pool with
+        // 5_000 lamports & 50_000 µUSDC must store 5e-6 SOL / 0.05 USDC.
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_update(
+            "p1", "ray",
+            arb_config::SOL_MINT, arb_config::USDC_MINT,
+            5_000, 50_000,
+        ));
+        let p = ss.get_pool_reserves("p1").expect("stored");
+        assert!(p.reserves_normalized);
+        assert!((p.reserve_a - 5e-6).abs() < 1e-12);
+        assert!((p.reserve_b - 0.05).abs() < 1e-12);
+        // Nothing left to fetch.
+        assert!(ss.take_pending_decimals().is_empty());
+    }
+
+    #[test]
+    fn test_unknown_mint_queues_decimals_and_stays_raw() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_update("p1", "ray", "FAKE_A", "FAKE_B", 1_000, 2_000));
+        let p = ss.get_pool_reserves("p1").expect("stored");
+        assert!(!p.reserves_normalized);
+        assert_eq!(p.reserve_a, 1_000.0); // raw, untouched
+        let mut pending = ss.take_pending_decimals();
+        pending.sort();
+        assert_eq!(pending, vec!["FAKE_A".to_string(), "FAKE_B".to_string()]);
+        // Drained once — a second take is empty (no infinite refetch).
+        assert!(ss.take_pending_decimals().is_empty());
+    }
+
+    #[test]
+    fn test_set_decimals_renormalizes_raw_pools() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_update("p1", "ray", "NEW_A", "NEW_B", 1_000_000, 2_000));
+        assert!(!ss.get_pool_reserves("p1").unwrap().reserves_normalized);
+        // Only one side resolved → still raw.
+        ss.set_decimals("NEW_A", 6);
+        assert!(!ss.get_pool_reserves("p1").unwrap().reserves_normalized);
+        ss.set_decimals("NEW_B", 3);
+        let p = ss.get_pool_reserves("p1").unwrap();
+        assert!(p.reserves_normalized);
+        assert_eq!(p.reserve_a, 1.0);   // 1e6 base / 10^6
+        assert_eq!(p.reserve_b, 2.0);   // 2e3 base / 10^3
+    }
+
+    #[test]
+    fn test_mark_failed_retries_then_gives_up() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_update("p1", "ray", "GONE", "NEW_B", 1, 1));
+        let _ = ss.take_pending_decimals(); // first drain
+        // Two failures → re-queued each time.
+        for _ in 0..2 {
+            ss.mark_decimals_failed("GONE");
+            assert!(ss.take_pending_decimals().contains(&"GONE".to_string()));
+        }
+        // Third failure → dropped permanently.
+        ss.mark_decimals_failed("GONE");
+        assert!(!ss.take_pending_decimals().contains(&"GONE".to_string()));
+        ss.mark_decimals_failed("GONE"); // over the cap: still dropped
+        assert!(!ss.take_pending_decimals().contains(&"GONE".to_string()));
     }
 
     #[test]

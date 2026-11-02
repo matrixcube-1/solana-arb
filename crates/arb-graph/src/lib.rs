@@ -88,8 +88,19 @@ pub struct PoolReserves {
     pub dex: String,
     pub token_a_mint: String,
     pub token_b_mint: String,
-    pub reserve_a: u64,
-    pub reserve_b: u64,
+    /// Reserves in **human units** (SOL, USDC, …) when
+    /// `reserves_normalized`, else raw on-chain base units. On-chain
+    /// values arrive as u64 base units whose scale depends on each
+    /// mint's `decimals` — comparing them across mints without
+    /// normalisation made `depth` meaningless (observed live:
+    /// depth=4e12 "SOL" was raw base units, so C2/MLOFI/gate never
+    /// bound anything).
+    pub reserve_a: f64,
+    pub reserve_b: f64,
+    /// True once both mints' decimals were known at ingest (registry or
+    /// RPC-fetched) and the reserves were divided through. `set_decimals`
+    /// re-normalises pools that were ingested raw.
+    pub reserves_normalized: bool,
     pub fee_rate: f64,
     pub liquidity_usd: f64,
     pub pool_math: PoolMathType,       // B1: determines which swap formula to use
@@ -208,9 +219,12 @@ pub fn build_log_matrix_from_pools(
                 continue;
             };
 
-            // A → B
-            let ra = p.reserve_a as f64;
-            let rb = p.reserve_b as f64;
+            // A → B — reserves already normalised to human units when
+            // `p.reserves_normalized` (see SnapshotService); raw base
+            // units otherwise. Ratios are correct either way for the
+            // rate; only depth/impact comparisons care about the flag.
+            let ra = p.reserve_a;
+            let rb = p.reserve_b;
             let ref_a = if hub_indices.contains(&ia) {
                 ref_amount
             } else if ra > 0.0 {
@@ -727,8 +741,9 @@ mod tests {
                 dex: "test".into(),
                 token_a_mint: "SOL".into(),
                 token_b_mint: "A".into(),
-                reserve_a: 147,
-                reserve_b: 1,
+                reserve_a: 147.0,
+                reserve_b: 1.0,
+                reserves_normalized: true,
                 fee_rate: 0.0,
                 liquidity_usd: 0.0,
                 pool_math: PoolMathType::ConstantProduct,
@@ -748,8 +763,9 @@ mod tests {
                 dex: "test".into(),
                 token_a_mint: "SOL".into(),
                 token_b_mint: "B".into(),
-                reserve_a: 1,
-                reserve_b: 147,
+                reserve_a: 1.0,
+                reserve_b: 147.0,
+                reserves_normalized: true,
                 fee_rate: 0.0,
                 liquidity_usd: 0.0,
                 pool_math: PoolMathType::ConstantProduct,
@@ -812,8 +828,9 @@ mod tests {
                     dex: "test".into(),
                     token_a_mint: ta.into(),
                     token_b_mint: tb.into(),
-                    reserve_a: ra,
-                    reserve_b: rb,
+                    reserve_a: ra as f64,
+                    reserve_b: rb as f64,
+                    reserves_normalized: true,
                     fee_rate: 0.0,
                     liquidity_usd: 0.0,
                     pool_math: PoolMathType::ConstantProduct,
@@ -867,8 +884,9 @@ mod tests {
                 dex: "ray".into(),
                 token_a_mint: "A".into(),
                 token_b_mint: "B".into(),
-                reserve_a: 1,                  // 1 lamport
-                reserve_b: 1_000_000_000_000_000_000, // 1e18 — wildly skewed
+                reserve_a: 1.0,                  // 1 lamport
+                reserve_b: 1e18, // 1e18 — wildly skewed
+                reserves_normalized: true,
                 fee_rate: 0.003,
                 liquidity_usd: 0.0,
                 pool_math: PoolMathType::ConstantProduct,
@@ -905,7 +923,7 @@ mod tests {
         assert!(w[1] > 0.0, "But should stay positive");
     }
 
-    fn mlofi_test_pool(reserve_a: u64) -> PoolReserves {
+    fn mlofi_test_pool(reserve_a: f64) -> PoolReserves {
         // reserve_b = reserve_a keeps the spot rate ≈ 1 so the edge log
         // rate stays finite (a 500× ratio would be clamped to NEG_INF).
         PoolReserves {
@@ -915,6 +933,7 @@ mod tests {
             token_b_mint: "A".into(),
             reserve_a,
             reserve_b: reserve_a,
+            reserves_normalized: true,
             fee_rate: 0.003,
             liquidity_usd: 0.0,
             pool_math: PoolMathType::ConstantProduct,
@@ -931,7 +950,7 @@ mod tests {
         // mlofi_k = 0 must reproduce the unpenalised matrix exactly.
         let mints = vec!["SOL".into(), "A".into()];
         let mut pools = HashMap::new();
-        pools.insert("SOL-A".into(), vec![mlofi_test_pool(100)]);
+        pools.insert("SOL-A".into(), vec![mlofi_test_pool(100.0)]);
 
         let off = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0);
         let on = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 1.0);
@@ -946,7 +965,7 @@ mod tests {
 
         // Same pool at 10 000× the input depth → penalty shrinks ~100×
         // (√(1/1e6) = 1e-3 vs √(1/100) = 0.1).
-        pools.insert("SOL-A".into(), vec![mlofi_test_pool(1_000_000)]);
+        pools.insert("SOL-A".into(), vec![mlofi_test_pool(1_000_000.0)]);
         let deep = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 1.0);
         let w_deep = deep.w[0 * 2 + 1];
         let expected_deep = (1.0_f64 + 0.001).ln();
@@ -962,7 +981,7 @@ mod tests {
     fn test_mlofi_penalty_disabled_is_identical() {
         let mints = vec!["SOL".into(), "A".into()];
         let mut pools = HashMap::new();
-        pools.insert("SOL-A".into(), vec![mlofi_test_pool(100)]);
+        pools.insert("SOL-A".into(), vec![mlofi_test_pool(100.0)]);
         let a = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0);
         let b = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0);
         assert_eq!(a.w, b.w);
@@ -983,8 +1002,9 @@ mod tests {
                 dex: "ray".into(),
                 token_a_mint: "SOL".into(),
                 token_b_mint: "A".into(),
-                reserve_a: 1000,
-                reserve_b: 50000,
+                reserve_a: 1000.0,
+                reserve_b: 50000.0,
+                reserves_normalized: true,
                 fee_rate: 0.003,
                 liquidity_usd: 100000.0,
                 pool_math: PoolMathType::ConstantProduct,
@@ -1000,8 +1020,9 @@ mod tests {
                 dex: "orca".into(),
                 token_a_mint: "SOL".into(),
                 token_b_mint: "B".into(),
-                reserve_a: 1000,
-                reserve_b: 30000,
+                reserve_a: 1000.0,
+                reserve_b: 30000.0,
+                reserves_normalized: true,
                 fee_rate: 0.003,
                 liquidity_usd: 80000.0,
                 pool_math: PoolMathType::ConstantProduct,
@@ -1206,8 +1227,9 @@ mod tests {
             dex: "test".into(),
             token_a_mint: ta.into(),
             token_b_mint: tb.into(),
-            reserve_a: 1_000_000,
-            reserve_b: 1_000_000,
+            reserve_a: 1_000_000.0,
+            reserve_b: 1_000_000.0,
+            reserves_normalized: true,
             fee_rate: 0.003,
             liquidity_usd: 0.0,
             pool_math: PoolMathType::ConstantProduct,
@@ -1267,8 +1289,9 @@ mod tests {
                 dex: "ray".into(),
                 token_a_mint: "A".into(),
                 token_b_mint: "SOL".into(),
-                reserve_a: 100_000,
-                reserve_b: 100_000,
+                reserve_a: 100_000.0,
+                reserve_b: 100_000.0,
+                reserves_normalized: true,
                 fee_rate: 0.003,
                 liquidity_usd: 0.0,
                 pool_math: PoolMathType::ConstantProduct,
@@ -1288,8 +1311,9 @@ mod tests {
                 dex: "orca".into(),
                 token_a_mint: "SOL".into(),
                 token_b_mint: "B".into(),
-                reserve_a: 100_000,
-                reserve_b: 100_000,
+                reserve_a: 100_000.0,
+                reserve_b: 100_000.0,
+                reserves_normalized: true,
                 fee_rate: 0.003,
                 liquidity_usd: 0.0,
                 pool_math: PoolMathType::ConstantProduct,
