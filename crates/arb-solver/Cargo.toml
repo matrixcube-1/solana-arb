@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = ["minilp"]
+# [AUDIT #1] Default to HiGHS: real MIP backend with binary-variable support.
+# `minilp` (microlp, pure-Rust LP) is kept as an opt-in fallback for builds
+# where a C++ toolchain (cmake + cl/g++) is unavailable; it cannot solve the
+# binary z variables and silently relaxes them to [0,1].
+default = ["highs"]
 minilp = ["good_lp/minilp"]
 highs = ["good_lp/highs"]
 

@@ -71,7 +71,12 @@ pub fn solve_mip(
     let mut q_vars = Vec::with_capacity(candidates.len());
 
     for c in candidates {
-        let z_c = vars.add(variable().bounds(0.0..=1.0).name(format!("z_{}", c.id)));
+        // [AUDIT #1] z must be *binary*, not continuous [0,1]. With a plain
+        // LP relaxation the optimizer picks fractional z ≈ q/depth (≈1e-6 on
+        // real pools) which (a) lets C3 Σz ≤ max_simul pass vacuously and
+        // (b) makes the fixed cost (γ+min_profit)·z vanish from the objective
+        // — selecting phantom cycles that were then dropped by the post-filter.
+        let z_c = vars.add(variable().binary().name(format!("z_{}", c.id)));
         let net_rate = c.alpha - c.beta;
         let q_c = if net_rate > 0.0 {
             vars.add(
@@ -96,7 +101,10 @@ pub fn solve_mip(
     // Build model
     let solution = vars
         .maximise(&obj)
-        .using(default_solver)
+        // Explicit `highs` (not `default_solver`): when the minilp/microlp
+        // feature is also enabled, good_lp's default_solver resolves to
+        // microlp — an LP-only backend that cannot honor binary variables.
+        .using(highs)
         // C1: Budget constraint
         .with(q_vars.iter().copied().sum::<Expression>().leq(budget))
         // C3: Max simultaneous cycles
@@ -128,22 +136,14 @@ pub fn solve_mip(
             let mut cycles = Vec::new();
             let mut total_allocated = 0.0_f64;
             for (i, c) in candidates.iter().enumerate() {
-                let _z_val = sol.value(z_vars[i]);
+                let z_val = sol.value(z_vars[i]);
                 let q_val = sol.value(q_vars[i]);
-                // [JX/M4 FIX 2026-04-26] Drop `z_val > 0.5` rounding criterion.
-                // good_lp's default_solver does NOT enforce binary z (M1 comment
-                // confirms "minilp gives continuous [0,1]"). With the C2 coupling
-                // q ≤ depth·z and depth >> budget (real pools have 1e3-1e6 SOL
-                // depth, budget is 10 SOL), the LP optimum has q ≈ budget but
-                // z = q/depth ≈ 1e-6 — far below the 0.5 threshold. The previous
-                // post-filter rejected ALL cycles whenever pool depth exceeded
-                // ~2× budget, observed live 2026-04-26 (`cycles_selected=0`
-                // despite expected_pnl=+9.69 SOL on Frankfurt localnet).
-                // The downstream `q_optimal < 1e-6` and `pnl <= 0.0` checks are
-                // sufficient to filter out non-selected cycles. Constraint C3
-                // (Σz ≤ max_simul) is enforced by the LP itself, not by this
-                // post-filter.
-                if q_val > 1e-6 {
+                // [AUDIT #1] With HiGHS, z is a true binary variable: z_val is
+                // 0 or 1 (± solver tolerance). The JX/M4 workaround — dropping
+                // the z>0.5 criterion because minilp's LP relaxation produced
+                // z ≈ q/depth ≈ 1e-6 — is no longer needed and would now be
+                // wrong to rely on alone; require z≈1 explicitly.
+                if z_val > 0.5 && q_val > 1e-6 {
                     let remaining = budget - total_allocated;
                     let q_optimal = q_val.min(c.depth).min(remaining).max(0.0);
                     if q_optimal < 1e-6 { continue; }
@@ -456,6 +456,41 @@ mod tests {
     }
 
     #[test]
+    fn test_milp_binary_z_counts_fixed_costs() {
+        // [AUDIT #1] True-MILP regression: with continuous z (LP relaxation),
+        // splitting the budget across two identical cycles ignores the fixed
+        // cost (gamma + min_profit) being paid twice — LP returns both.
+        // A real MIP sees that one cycle at full depth beats two halves.
+        //
+        // alpha=0.023, beta=0.003 → net 0.02; gamma=0.5; depth=100; budget=100.
+        // LP: q=50+50, pnl each = 50*0.02-0.5 = 0.5 > 0 → selects 2 cycles.
+        // MIP: z∈{0,1} → 1 cycle at q=100 → obj = 0.02*100-0.5 = 1.5
+        //      vs 2 cycles → 0.02*100-1.0 = 1.0 → selects exactly 1.
+        let mk = |id: usize| CycleInput {
+            id,
+            alpha: 0.023,
+            beta: 0.003,
+            gamma: 0.5,
+            depth: 100.0,
+            latency_ms: 1.0,
+            path: vec![0, 1, 2, 0],
+        };
+        let candidates = vec![mk(0), mk(1)];
+        let result = solve_mip(&candidates, 100.0, 5, 0.0, 10.0);
+        assert_eq!(result.status, "optimal");
+        assert_eq!(
+            result.cycles.len(),
+            1,
+            "MILP must pay the fixed cost once: LP selects 2, MIP selects 1"
+        );
+        assert!(
+            result.cycles[0].quantity_sol > 90.0,
+            "the single selected cycle should be filled to ~budget, got {}",
+            result.cycles[0].quantity_sol
+        );
+    }
+
+    #[test]
     fn test_depth_limits_quantity() {
         // depth = 2.0, budget = 100 → q should be ≤ 2.0
         let candidates = vec![make_candidate(0, 0.05, 2.0)];
@@ -511,14 +546,19 @@ mod tests {
 
     #[test]
     fn test_p37_generous_timeout_returns_milp_result() {
-        // 50 ms is >> than HiGHS needs for 3 candidates → we must get the
-        // full MILP answer, not the fallback.
+        // [AUDIT #1 recalibrated] 2 s is generous for HiGHS MIP on a
+        // contended host: measured ~350 ms/call in a debug build under
+        // CPU saturation (minilp needed ~1 ms, so the old 50 ms budget
+        // was calibrated for the LP backend). In release on the prod
+        // box HiGHS solves these in single-digit ms. The point of the
+        // test is that a generous budget returns "optimal", not the
+        // fallback — 2 s keeps that property with huge headroom.
         let candidates = vec![
             make_candidate(0, 0.02, 5.0),
             make_candidate(1, 0.08, 5.0),
             make_candidate(2, 0.05, 5.0),
         ];
-        let result = solve_mip_with_timeout(&candidates, 10.0, 3, 0.0001, 10.0, 50.0);
+        let result = solve_mip_with_timeout(&candidates, 10.0, 3, 0.0001, 10.0, 2000.0);
         assert_eq!(result.status, "optimal");
         assert!(!result.cycles.is_empty());
     }
