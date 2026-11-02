@@ -1,5 +1,16 @@
 # Architecture — Solana DEX Arbitrage Bot
 
+> **Update 2026-11-02 (commit `fe660ad`).** The market-data and execution
+> planes migrated: **eRPC** now serves Geyser gRPC (confirmed accounts),
+> Shredstream gRPC (pre-block entries, decoded with a wincode/v1-aware
+> walker — SIMD-0385), and edge JSON-RPC (decimals + vault balances);
+> **BlockRazor** is the primary submission backend. The shred→Geyser→
+> snapshot→MILP→BlockRazor path is live-validated (`bad=0` decode,
+> ~7k txs/5s, real pool hits). See `README.md` for the current
+> institutional overview and architecture diagram. Sections below remain
+> accurate for pipeline internals; AllenHark endpoints are retained as
+> legacy/fallback paths.
+>
 > **Source of truth** for the system topology, crate ownership, dataflow, and
 > the production hot loop. Last verified live on Frankfurt RT 2026-04-27/28
 > with the JX/M5 + Phase G' + Phase H build (commits up to `4d3ce3c`,

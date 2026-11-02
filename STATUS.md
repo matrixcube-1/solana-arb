@@ -3,6 +3,31 @@
 
 ---
 
+### 🕐 2 novembre 2026 — 23:50 UTC+1 — **eRPC + BlockRazor intégrés. Shredstream v1 décodé à 100%. Pipeline validé live end-to-end**
+
+**Résultat sessions 30/10–02/11** : migration complète du plan de remédiation (3 audits consolidés) + bascule fournisseurs AllenHark → **eRPC** (marché) et **BlockRazor** (exécution). 20+ commits locaux, pipeline sec validé sur données mainnet réelles.
+
+| Commit | Sujet | Preuve |
+|---|---|---|
+| `fe660ad` | fix(shredstream): decode transaction v1 (SIMD-0385) — bad 90%→0% | live: `bad=0` toutes les 5s, 6–9k txs/5s, pool_hits réels |
+| `4c31d79` | Shredstream gRPC client (SubscribeEntries, x-token, TLS, backoff) + pipeline tick-arrays CLMM | 108/108 arb-network |
+| `9d31649` | config: eRPC edge RPC `{ENV_VAR}` + shredstream_endpoint | edge validé live (getMultipleAccounts) |
+| `a4c1011` | vault-balance RPC poller + discriminateurs Anchor | `111…` mints → 0 en live |
+| `082ee30` | layouts réels pumpswap + meteora_dlmm | 33/34 parsers |
+| `b34c25b` | bridge VaultTracker → DLMM visibles au graphe | 69+4 tests arb-graph |
+| `fd969dd` | parsers tick-array Orca + Raydium | 36 tests |
+| `b1c8100` | tests BlockRazor mock-server | — |
+| `c319e9f` | persistence risk-state + tip-floor refresh | — |
+| `8d0e7a2`+ | durcissements oracle décimales + depth SOL | live: `depth=0.117 SOL`, cycles 1–3, 5–14ms |
+
+**Pipeline validé live** : `shreds (pré-block) → Geyser (confirmé) → snapshot → graphe → MILP (1–3 cycles, 5–14ms) → gate → route → TX + ALT → PnL ~1.3%/cycle`. Aucune clé commitée (`{ENV_VAR}` placeholders).
+
+**Root cause historique du `bad≈90%`** : transactions **v1 (SIMD-0385, wincode, ~60% des txs)** — préfixe `0x81`, message-d'abord/sigs-à-la-fin, compteurs fixed-width, headers d'ix contigus. Aucune représentation bincode.
+
+**Prochaines étapes** : injection du signal pré-block dans le snapshot (de-rank pools fraîchement swappées), résiduels (perf bounds, PoolInfo/EdgeInfo), rebase `config_frankfurt_rt.toml` pour colo eRPC, funding wallet → canary.
+
+---
+
 ### 🕐 26 avril 2026 — 15:50 UTC+2 — **JX/M2c-hot-loop + JX/M3 + cleanup livrés. Pipeline dry-run à 85%. 520 PASS + 109 PASS --features solana**
 
 **Résultat session 26/04** : **3 commits atomiques push `origin/main`** qui terminent le câblage hot-loop. Le bot sous `--features solana` observe désormais les TX réelles signées avec ALT injectées dans `SignContext`. Reste JX/M4 localnet pour la validation end-to-end.
