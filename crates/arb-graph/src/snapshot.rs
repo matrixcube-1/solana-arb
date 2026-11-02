@@ -44,6 +44,22 @@ pub struct SnapshotService {
     /// Fetch attempts per pending mint — capped so a broken RPC or a
     /// non-mint account can't loop forever (see `mark_decimals_failed`).
     decimals_retries: HashMap<String, u8>,
+    /// [AUDIT B5] Balances of SPL vault accounts. Meteora DLMM-style
+    /// pools carry `reserve_a/b = 0` in the pool account — the real
+    /// liquidity lives in `vault_a`/`vault_b` token accounts streamed
+    /// separately. Without this bridge those updates were dropped by
+    /// `is_valid()` and DLMM liquidity never entered the graph.
+    vault_tracker: arb_network::VaultTracker,
+    /// pool_address → stashed update for pools waiting on vault
+    /// balances. Materialised through the normal apply path once both
+    /// vaults report non-zero balances.
+    pending_vault_pools: HashMap<String, PoolUpdate>,
+    /// vault_address → pool addresses that draw reserves from it —
+    /// routes incoming vault balances to live or pending pools.
+    vault_to_pools: HashMap<String, HashSet<String>>,
+    /// Vault addresses seen on updates but not yet announced to the
+    /// subscription layer; drained via `drain_new_vault_addrs`.
+    new_vault_addrs: Vec<String>,
 }
 
 impl SnapshotService {
@@ -60,6 +76,10 @@ impl SnapshotService {
             decimals_cache: HashMap::with_capacity(128),
             decimals_pending: HashSet::with_capacity(128),
             decimals_retries: HashMap::with_capacity(128),
+            vault_tracker: arb_network::VaultTracker::new(),
+            pending_vault_pools: HashMap::with_capacity(64),
+            vault_to_pools: HashMap::with_capacity(128),
+            new_vault_addrs: Vec::with_capacity(64),
         };
         // Hub SOL always index 0
         s.get_or_create_index(arb_config::SOL_MINT, "SOL");
@@ -99,6 +119,15 @@ impl SnapshotService {
     /// Apply a single PoolUpdate to the internal state.
     pub fn apply_update(&mut self, update: &PoolUpdate) {
         if !update.is_valid() {
+            // [AUDIT B5] A pool that fails validity *only* because its
+            // reserves live in separate vault accounts (DLMM: pool
+            // account carries 0/0) is stashed — it materialises as soon
+            // as both vaults stream a non-zero balance. The balances may
+            // already be cached if vault accounts updated first.
+            if let (Some(va), Some(vb)) = (&update.vault_a, &update.vault_b) {
+                self.register_vault_pool(update, va, vb);
+                self.try_materialize_vault_pool(&update.pool_address);
+            }
             return;
         }
 
@@ -181,6 +210,117 @@ impl SnapshotService {
                 .insert(reserves.pool_address.clone(), (key, pos));
             pool_list.push(reserves);
         }
+    }
+
+    // ── Vault reserves (B5) ────────────────────────────────────────
+    // DLMM-style pools keep liquidity in separate SPL vault accounts;
+    // the pool account itself carries reserve_a/b = 0. The stream
+    // delivers vault balances independently — stash the pool, index the
+    // vault→pool edges, and materialise once both balances land.
+
+    /// Stash a vault-reserved pool update and index its vaults.
+    /// Newly seen vault addresses are queued for the subscription layer.
+    fn register_vault_pool(&mut self, update: &PoolUpdate, va: &str, vb: &str) {
+        let new = self
+            .vault_tracker
+            .register_vaults(&[(va.to_string(), vb.to_string())]);
+        self.new_vault_addrs.extend(new);
+        self.vault_to_pools
+            .entry(va.to_string())
+            .or_default()
+            .insert(update.pool_address.clone());
+        self.vault_to_pools
+            .entry(vb.to_string())
+            .or_default()
+            .insert(update.pool_address.clone());
+        self.pending_vault_pools
+            .insert(update.pool_address.clone(), update.clone());
+    }
+
+    /// Materialise a pending vault pool once both balances are known.
+    /// The stashed update gets its reserves injected, then flows through
+    /// the normal apply path (validity + decimals normalisation).
+    fn try_materialize_vault_pool(&mut self, pool_address: &str) {
+        let Some(update) = self.pending_vault_pools.get(pool_address) else {
+            return;
+        };
+        let (Some(va), Some(vb)) = (update.vault_a.clone(), update.vault_b.clone()) else {
+            return;
+        };
+        let Some((ra, rb)) = self.vault_tracker.get_reserves(&va, &vb) else {
+            return;
+        };
+        let Some(mut materialized) = self.pending_vault_pools.remove(pool_address) else {
+            return;
+        };
+        materialized.reserve_a = ra;
+        materialized.reserve_b = rb;
+        self.apply_update(&materialized);
+    }
+
+    /// Entry point for a streamed SPL vault account: parse the balance,
+    /// update the tracker, then refresh every pool that draws reserves
+    /// from this vault — materialising pending pools and re-pricing
+    /// live ones (vault balances are the freshest DLMM reserve truth).
+    /// Returns true when the account parsed as an SPL token account.
+    pub fn apply_vault_account(&mut self, pubkey: &str, data: &[u8]) -> bool {
+        let Some(balance) = arb_dex_parsers::spl_token::parse_balance(data) else {
+            return false;
+        };
+        self.vault_tracker.update_balance(pubkey, balance);
+        let Some(pools) = self.vault_to_pools.get(pubkey) else {
+            return true; // tracked balance but no pool references it (yet)
+        };
+        let pool_addrs: Vec<String> = pools.iter().cloned().collect();
+        for pool_addr in pool_addrs {
+            if self.pending_vault_pools.contains_key(&pool_addr) {
+                self.try_materialize_vault_pool(&pool_addr);
+                continue;
+            }
+            // Live pool — re-read both vault balances and patch reserves.
+            let Some((key, pos)) = self.pool_index.get(&pool_addr).cloned() else {
+                continue;
+            };
+            let Some(pool) = self.pools.get(&key).and_then(|l| l.get(pos)) else {
+                continue;
+            };
+            let (Some(va), Some(vb)) = (pool.vault_a.clone(), pool.vault_b.clone()) else {
+                continue;
+            };
+            let Some((ra, rb)) = self.vault_tracker.get_reserves(&va, &vb) else {
+                continue;
+            };
+            let normalized = pool.reserves_normalized;
+            let (dec_a, dec_b) = if normalized {
+                (
+                    self.resolve_decimals(&pool.token_a_mint),
+                    self.resolve_decimals(&pool.token_b_mint),
+                )
+            } else {
+                (None, None)
+            };
+            if let Some(pool) = self.pools.get_mut(&key).and_then(|l| l.get_mut(pos)) {
+                if let (Some(da), Some(db)) = (dec_a, dec_b) {
+                    pool.reserve_a = ra as f64 / 10f64.powi(da as i32);
+                    pool.reserve_b = rb as f64 / 10f64.powi(db as i32);
+                } else {
+                    pool.reserve_a = ra as f64;
+                    pool.reserve_b = rb as f64;
+                }
+            }
+        }
+        true
+    }
+
+    /// Vault addresses discovered since the last drain — the gRPC layer
+    /// subscribes to these so DLMM reserves start flowing.
+    pub fn drain_new_vault_addrs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.new_vault_addrs)
+    }
+
+    /// Shared vault-balance handle (diagnostics / subscription layer).
+    pub fn vault_tracker(&self) -> &arb_network::VaultTracker {
+        &self.vault_tracker
     }
 
     // ── Decimals oracle ────────────────────────────────────────────
@@ -581,5 +721,96 @@ mod tests {
         u2.slot = 100;
         ss.apply_update(&u2);
         assert_eq!(ss.build_snapshot().slot, 100);
+    }
+
+    // ── Vault-reserved pools (B5) ──────────────────────────────────
+
+    fn make_vault_update(pool: &str, va: &str, vb: &str) -> PoolUpdate {
+        PoolUpdate {
+            pool_address: pool.into(),
+            dex: "meteora_dlmm".into(),
+            token_a_mint: arb_config::SOL_MINT.into(),
+            token_b_mint: arb_config::USDC_MINT.into(),
+            reserve_a: 0,
+            reserve_b: 0, // DLMM: reserves live in the vault accounts
+            fee_rate: 0.003,
+            slot: 100,
+            timestamp_ms: 1000,
+            sqrt_price_x64: None,
+            liquidity: None,
+            pool_type: 2,
+            pool_program: String::new(),
+            vault_a: Some(va.into()),
+            vault_b: Some(vb.into()),
+            clmm_tick_data: None,
+        }
+    }
+
+    fn spl_vault_account(balance: u64) -> Vec<u8> {
+        let mut d = vec![0u8; 165];
+        d[64..72].copy_from_slice(&balance.to_le_bytes());
+        d[108] = 1; // initialized
+        d
+    }
+
+    fn pool_reserves(ss: &SnapshotService, pool: &str) -> Option<(f64, f64)> {
+        ss.get_pool_reserves(pool).map(|p| (p.reserve_a, p.reserve_b))
+    }
+
+    #[test]
+    fn vault_pool_stashed_until_both_balances() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_vault_update("p_dlmm", "vA", "vB"));
+        assert!(pool_reserves(&ss, "p_dlmm").is_none()); // not in graph yet
+
+        // One vault alone is not enough.
+        assert!(ss.apply_vault_account("vA", &spl_vault_account(2_000_000_000)));
+        assert!(pool_reserves(&ss, "p_dlmm").is_none());
+
+        // Both vaults → materialises; reserves normalised by registry
+        // decimals (SOL 9, USDC 6): 2e9 raw → 2.0, 5e7 raw → 50.0.
+        assert!(ss.apply_vault_account("vB", &spl_vault_account(50_000_000)));
+        let (ra, rb) = pool_reserves(&ss, "p_dlmm").unwrap();
+        assert!((ra - 2.0).abs() < 1e-9, "ra={ra}");
+        assert!((rb - 50.0).abs() < 1e-9, "rb={rb}");
+    }
+
+    #[test]
+    fn vault_balances_first_then_pool_materialises_immediately() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_vault_account("vA", &spl_vault_account(1_000_000_000));
+        ss.apply_vault_account("vB", &spl_vault_account(10_000_000));
+        ss.apply_update(&make_vault_update("p_dlmm", "vA", "vB"));
+        let (ra, rb) = pool_reserves(&ss, "p_dlmm").unwrap();
+        assert!((ra - 1.0).abs() < 1e-9 && (rb - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn vault_update_reprices_live_pool() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_vault_account("vA", &spl_vault_account(1_000_000_000));
+        ss.apply_vault_account("vB", &spl_vault_account(10_000_000));
+        ss.apply_update(&make_vault_update("p_dlmm", "vA", "vB"));
+        assert_eq!(pool_reserves(&ss, "p_dlmm").unwrap().0, 1.0);
+        // Fresh vault balance → live pool re-priced in place.
+        ss.apply_vault_account("vA", &spl_vault_account(3_500_000_000));
+        assert_eq!(pool_reserves(&ss, "p_dlmm").unwrap().0, 3.5);
+    }
+
+    #[test]
+    fn drain_new_vault_addrs_announces_once() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_vault_update("p_dlmm", "vA", "vB"));
+        assert_eq!(ss.drain_new_vault_addrs().len(), 2);
+        // Same pool re-updated → already-tracked vaults not re-announced.
+        ss.apply_update(&make_vault_update("p_dlmm", "vA", "vB"));
+        assert!(ss.drain_new_vault_addrs().is_empty());
+    }
+
+    #[test]
+    fn non_spl_vault_account_rejected() {
+        let mut ss = SnapshotService::new(100);
+        assert!(!ss.apply_vault_account("vA", &[0u8; 10]));
+        assert!(!ss.apply_vault_account("vA", &[]));
     }
 }
