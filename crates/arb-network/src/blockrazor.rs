@@ -4,8 +4,8 @@
 //!   * `POST {endpoint}/sendTransaction` — header `apikey`, JSON body
 //!     `{ "transaction": "<base64>", "mode": "fast" }` (+ optional
 //!     `safeWindow`, `revertProtection`). Response `{ "signature": "…" }`.
-//!   * `POST {endpoint}/getTipAccounts` — returns the tip wallets
-//!     BlockRazor expects for priority inclusion.
+//!   * `GET {endpoint}/getTipAccounts` — returns the tip wallets
+//!     BlockRazor expects for priority inclusion (GET only — POST 405s).
 //!   * `POST {endpoint}/health` — `{ "result": "…" }` keep-alive.
 //!
 //! Rate limit defaults to 3 TPS per the docs (raise via BlockRazor).
@@ -138,15 +138,15 @@ impl BlockrazorClient {
             .map_err(|_| BlockrazorError::Malformed(text))
     }
 
-    /// Fetch the tip accounts BlockRazor expects. Response shape is parsed
-    /// defensively: `{"tipAccounts": [...]}`, `{"tip_accounts": [...]}` or
-    /// a bare `[...]` are all accepted.
+    /// Fetch the tip accounts BlockRazor expects. This endpoint is
+    /// **GET-only** (verified live: POST returns `405 {"error":"GET only"}`).
+    /// Response shape is parsed defensively: `{"tipAccounts": [...]}`,
+    /// `{"tip_accounts": [...]}` or a bare `[...]` are all accepted.
     pub async fn get_tip_accounts(&self) -> Result<Vec<String>, BlockrazorError> {
         let res = self
             .client
-            .post(self.url("getTipAccounts"))
+            .get(self.url("getTipAccounts"))
             .header("apikey", &self.api_key)
-            .json(&serde_json::json!({}))
             .send()
             .await?;
         let status = res.status().as_u16();
