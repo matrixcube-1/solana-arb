@@ -52,7 +52,12 @@ pub enum PoolType {
 #[derive(Debug, Clone, Default)]
 pub struct ClmmTickData {
     pub tick_spacing: u16,
+    /// Sorted `(tick_index, liquidity_net)` across all known arrays.
     pub ticks: Vec<(i32, i128)>,
+    /// `Some(start_tick_index)` only on tick-array *envelopes* (a parsed
+    /// tick-array account forwarded by the stream) — identifies which
+    /// array the `ticks` payload replaces. `None` on pool-sourced data.
+    pub array_start: Option<i32>,
 }
 
 #[derive(Debug, Clone)]

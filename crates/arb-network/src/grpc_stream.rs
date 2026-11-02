@@ -199,6 +199,56 @@ async fn connect_and_stream(
                     let owner = bs58::encode(&account_info.owner).into_string();
                     let slot = account_update.slot;
 
+                    // [AUDIT #2] CLMM tick-array accounts share the DEX
+                    // program owner filter — dispatch them *before* the
+                    // pool parser (they'd otherwise hit ParserFailed).
+                    // The envelope reuses the PoolUpdate channel:
+                    // reserves=0 + non-empty `clmm_tick_data.ticks`,
+                    // addressed to the *owning* pool; `apply_update`
+                    // routes it into `set_clmm_ticks`.
+                    if let Some((pool, start, ticks)) =
+                        arb_dex_parsers::tick_array::try_parse_tick_array(
+                            &owner,
+                            &account_info.data,
+                        )
+                    {
+                        let update = PoolUpdate {
+                            pool_address: pool,
+                            dex: "tick-array".to_string(),
+                            token_a_mint: String::new(),
+                            token_b_mint: String::new(),
+                            reserve_a: 0,
+                            reserve_b: 0,
+                            fee_rate: 0.0,
+                            slot,
+                            timestamp_ms: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis() as i64,
+                            sqrt_price_x64: None,
+                            liquidity: None,
+                            pool_type: 0,
+                            pool_program: owner.clone(),
+                            vault_a: None,
+                            vault_b: None,
+                            clmm_tick_data: Some(arb_dex_parsers::ClmmTickData {
+                                tick_spacing: 0,
+                                ticks,
+                                array_start: Some(start),
+                            }),
+                        };
+                        match sender.try_send(update) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                warn!("[GRPC] Channel full, dropping tick-array update");
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                return Err(GrpcStreamError::ConsumerDisconnected);
+                            }
+                        }
+                        continue;
+                    }
+
                     if let Some(parsed) = arb_dex_parsers::parse_account(
                         &owner,
                         &pubkey,

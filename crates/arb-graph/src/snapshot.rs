@@ -60,6 +60,13 @@ pub struct SnapshotService {
     /// Vault addresses seen on updates but not yet announced to the
     /// subscription layer; drained via `drain_new_vault_addrs`.
     new_vault_addrs: Vec<String>,
+    /// [AUDIT #2] pool_address → (array start_tick_index → initialized
+    /// ticks). The authoritative tick store: each streamed tick-array
+    /// account owns a fixed index range, so re-updates replace *their*
+    /// array — including ticks that were de-initialized. Also serves
+    /// as the stash for arrays that arrive before their pool account.
+    /// Flattened into `PoolReserves.clmm_tick_data.ticks` on write.
+    tick_arrays: HashMap<String, HashMap<i32, Vec<(i32, i128)>>>,
 }
 
 impl SnapshotService {
@@ -80,6 +87,7 @@ impl SnapshotService {
             pending_vault_pools: HashMap::with_capacity(64),
             vault_to_pools: HashMap::with_capacity(128),
             new_vault_addrs: Vec::with_capacity(64),
+            tick_arrays: HashMap::with_capacity(64),
         };
         // Hub SOL always index 0
         s.get_or_create_index(arb_config::SOL_MINT, "SOL");
@@ -119,6 +127,23 @@ impl SnapshotService {
     /// Apply a single PoolUpdate to the internal state.
     pub fn apply_update(&mut self, update: &PoolUpdate) {
         if !update.is_valid() {
+            // [AUDIT #2] Tick-array envelope: the gRPC stream forwards
+            // a parsed tick-array account as a PoolUpdate addressed to
+            // the *owning* pool (reserves are 0 by construction and
+            // `clmm_tick_data.ticks` is the payload). Attach — or stash
+            // when the pool account hasn't landed yet.
+            if let Some(td) = &update.clmm_tick_data {
+                if !td.ticks.is_empty() {
+                    // `array_start` names the array authoritatively;
+                    // fall back to the payload's own minimum when the
+                    // stream couldn't recover the header field.
+                    let start = td.array_start.unwrap_or_else(|| {
+                        td.ticks.iter().map(|(i, _)| *i).min().unwrap_or(0)
+                    });
+                    self.set_clmm_ticks(&update.pool_address, start, &td.ticks);
+                    return;
+                }
+            }
             // [AUDIT B5] A pool that fails validity *only* because its
             // reserves live in separate vault accounts (DLMM: pool
             // account carries 0/0) is stashed — it materialises as soon
@@ -209,6 +234,48 @@ impl SnapshotService {
             self.pool_index
                 .insert(reserves.pool_address.clone(), (key, pos));
             pool_list.push(reserves);
+        }
+
+        // [AUDIT #2] Tick ranges that arrived before this pool's own
+        // update can now be flattened in (they sit in `tick_arrays`).
+        self.flush_ticks(&update.pool_address);
+    }
+
+    /// Record one array's authoritative ticks for a pool and refresh
+    /// the flattened `clmm_tick_data.ticks` when the pool exists. Data
+    /// stashed for unseen pools is picked up by `flush_ticks` when the
+    /// pool's account update lands.
+    fn set_clmm_ticks(&mut self, pool_address: &str, start: i32, ticks: &[(i32, i128)]) {
+        self.tick_arrays
+            .entry(pool_address.to_string())
+            .or_default()
+            .insert(start, ticks.to_vec());
+        self.flush_ticks(pool_address);
+    }
+
+    /// Rebuild `clmm_tick_data.ticks` from every array recorded for the
+    /// pool — dedup by index so overlapping array edges stay unique.
+    fn flush_ticks(&mut self, pool_address: &str) {
+        let Some(flat) = self.tick_arrays.get(pool_address).map(|m| {
+            let mut v: Vec<(i32, i128)> =
+                m.values().flatten().copied().collect();
+            v.sort_unstable_by_key(|(i, _)| *i);
+            v.dedup_by_key(|(i, _)| *i);
+            v
+        }) else {
+            return;
+        };
+        let Some((key, pos)) = self.pool_index.get(pool_address).cloned() else {
+            return;
+        };
+        if let Some(pool) = self.pools.get_mut(&key).and_then(|l| l.get_mut(pos)) {
+            pool.clmm_tick_data
+                .get_or_insert_with(|| arb_dex_parsers::ClmmTickData {
+                    tick_spacing: 0,
+                    ticks: Vec::new(),
+                    array_start: None,
+                })
+                .ticks = flat;
         }
     }
 
@@ -316,6 +383,18 @@ impl SnapshotService {
     /// subscribes to these so DLMM reserves start flowing.
     pub fn drain_new_vault_addrs(&mut self) -> Vec<String> {
         std::mem::take(&mut self.new_vault_addrs)
+    }
+
+    /// Every account whose mutation can move a tracked pool's price:
+    /// live pool addresses plus all known vault accounts (pending or
+    /// materialised). The shredstream layer decodes these to base58 →
+    /// raw 32-byte keys for its pre-block transaction filter.
+    pub fn tracked_addresses(&self) -> Vec<String> {
+        self.pool_index
+            .keys()
+            .chain(self.vault_to_pools.keys())
+            .cloned()
+            .collect()
     }
 
     /// Shared vault-balance handle (diagnostics / subscription layer).
@@ -564,6 +643,101 @@ mod tests {
         ss.apply_update(&make_update("p1", "ray", "A", "B", 1000, 5000));
         ss.apply_update(&make_update("p2", "orca", "A", "B", 2000, 8000));
         assert_eq!(ss.pool_count(), 2); // Different pool_address → both kept
+    }
+
+    fn make_tick_envelope(pool: &str, start: i32, ticks: &[(i32, i128)]) -> PoolUpdate {
+        PoolUpdate {
+            pool_address: pool.into(),
+            dex: "tick-array".into(),
+            token_a_mint: String::new(),
+            token_b_mint: String::new(),
+            reserve_a: 0, reserve_b: 0,
+            fee_rate: 0.0,
+            slot: 100, timestamp_ms: 1000,
+            sqrt_price_x64: None, liquidity: None, pool_type: 0,
+            pool_program: String::new(), vault_a: None, vault_b: None,
+            clmm_tick_data: Some(arb_dex_parsers::ClmmTickData {
+                tick_spacing: 0,
+                ticks: ticks.to_vec(),
+                array_start: Some(start),
+            }),
+        }
+    }
+
+    #[test]
+    fn test_tick_envelope_attaches_to_pool() {
+        let mut ss = SnapshotService::new(100);
+        let mut u = make_update("pool1", "orca", "A", "B", 1000, 5000);
+        u.clmm_tick_data = Some(arb_dex_parsers::ClmmTickData {
+            tick_spacing: 8,
+            ticks: Vec::new(),
+            array_start: None,
+        });
+        ss.apply_update(&u);
+        ss.apply_update(&make_tick_envelope("pool1", -64, &[(0, 100), (8, -50)]));
+        let p = ss.get_pool_reserves("pool1").unwrap();
+        let td = p.clmm_tick_data.as_ref().unwrap();
+        assert_eq!(td.tick_spacing, 8); // pool's own spacing kept
+        assert_eq!(td.ticks, vec![(0, 100), (8, -50)]);
+    }
+
+    #[test]
+    fn test_tick_envelope_merges_per_array() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_update("pool1", "ray", "A", "B", 1000, 5000));
+        // Array starting at 0 and array starting at 60 — disjoint.
+        ss.apply_update(&make_tick_envelope("pool1", 0, &[(0, 10), (5, 20)]));
+        ss.apply_update(&make_tick_envelope("pool1", 60, &[(60, 30), (70, 40)]));
+        let td = ss
+            .get_pool_reserves("pool1")
+            .unwrap()
+            .clmm_tick_data
+            .as_ref()
+            .unwrap();
+        assert_eq!(td.ticks, vec![(0, 10), (5, 20), (60, 30), (70, 40)]);
+        // Re-send of array 0 with a shrunken initialized set: stale
+        // tick 5 disappears, array 60 untouched.
+        ss.apply_update(&make_tick_envelope("pool1", 0, &[(0, 99)]));
+        let td = ss
+            .get_pool_reserves("pool1")
+            .unwrap()
+            .clmm_tick_data
+            .as_ref()
+            .unwrap();
+        assert_eq!(td.ticks, vec![(0, 99), (60, 30), (70, 40)]);
+    }
+
+    #[test]
+    fn test_tick_envelope_stashed_until_pool_lands() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_tick_envelope("late-pool", 0, &[(0, 7)]));
+        assert!(ss.get_pool_reserves("late-pool").is_none());
+        ss.apply_update(&make_update("late-pool", "orca", "A", "B", 1, 1));
+        let td = ss
+            .get_pool_reserves("late-pool")
+            .unwrap()
+            .clmm_tick_data
+            .as_ref()
+            .unwrap();
+        assert_eq!(td.ticks, vec![(0, 7)]);
+    }
+
+    #[test]
+    fn test_tracked_addresses_covers_pools_and_vaults() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_update("p1", "ray", "A", "B", 1000, 5000));
+        // Vault-backed pool is stashed pending — its vault addrs must
+        // still show up in the watch set for the shredstream filter.
+        let mut u = make_update_full("dlmm1", "meteora", "A", "B", "prog", "va1", "vb1");
+        u.reserve_a = 0;
+        u.reserve_b = 0;
+        ss.apply_update(&u);
+        let t = ss.tracked_addresses();
+        assert!(t.contains(&"p1".to_string()));
+        assert!(t.contains(&"va1".to_string()));
+        assert!(t.contains(&"vb1".to_string()));
+        // Stashed pool not yet in pool_index — appears after vaults land.
+        assert!(!t.contains(&"dlmm1".to_string()));
     }
 
     #[test]

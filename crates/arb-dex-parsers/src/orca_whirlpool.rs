@@ -39,9 +39,12 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
         vault_a: Some(vault_a), vault_b: Some(vault_b), slot,
         sqrt_price_x64: Some(sqrt_price_x64), // B1: real CLMM data
         liquidity: Some(liquidity),
-        // [AUDIT #2] Whirlpool tick_spacing is at offset 41 but tick
-        // arrays come from separate accounts — populated in Sprint 7.
-        clmm_tick_data: None,
+        // [AUDIT #2] Whirlpool tick_spacing is at offset 41; tick
+        // *data* arrives later via streamed tick-array accounts and is
+        // attached to this `ClmmTickData` by `set_clmm_ticks`.
+        clmm_tick_data: read_u16_le(data, 41).map(|tick_spacing| {
+            crate::ClmmTickData { tick_spacing, ticks: Vec::new(), array_start: None }
+        }),
     })
 }
 

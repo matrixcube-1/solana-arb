@@ -38,6 +38,8 @@ pub mod shredstream;
 // Splits AllenHark-batched UDP datagrams into per-shred slices and
 // extracts slot/index/variant for routing.
 pub mod shred_decoder;
+pub mod shred_entries;
+pub mod shredstream_grpc;
 
 // P1.4 / AH1-AH10: AllenHark Relay QUIC client — requires --features quic.
 #[cfg(feature = "quic")]
@@ -59,6 +61,12 @@ pub use allenhark_https::{AllenHarkHttpsClient, AllenHarkHttpsError};
 pub use slipstream::{SlipstreamClient, SlipstreamResult, SlipstreamError, Leg};
 pub use blockrazor::{BlockrazorClient, BlockrazorError};
 pub use mint_decimals::{fetch_account_datas, fetch_mint_decimals, spl_mint_decimals, spl_mint_decimals_checked, MINTS_PER_RPC_BATCH};
+pub use shred_entries::{
+    account_from_base58, decode_tx_account_keys, dex_program_filter, tx_touches,
+    AccountFilter,
+};
+#[cfg(feature = "grpc")]
+pub use shredstream_grpc::{run_shredstream, ShredBatch};
 pub use shredstream::{ShredStreamListener, ShredEvent, ShredStreamError};
 pub use shred_decoder::{
     decode_datagram, classify_variant, ShredHeader, DatagramDecode,

@@ -107,6 +107,33 @@ pub fn orca_tick_array_start(data: &[u8]) -> Option<i32> {
     read_i32_le(data, 8)
 }
 
+/// One-shot dispatcher used by the Geyser stream: given an account's
+/// owner program and raw data, return `(owning_pool, start_tick_index,
+/// initialized_ticks)` when the account is a CLMM tick array we can
+/// parse, else `None`. `start_tick_index` identifies the array — each
+/// array covers a fixed tick range and is authoritative for it, which
+/// is what the snapshot merge needs to replace stale ranges.
+/// Checked *before* `parse_account` so arrays don't hit the pool
+/// parsers' drop counters.
+pub fn try_parse_tick_array(
+    owner: &str,
+    data: &[u8],
+) -> Option<(String, i32, Vec<(i32, i128)>)> {
+    match owner {
+        crate::ORCA_WHIRLPOOL_PROGRAM => {
+            let pool = orca_tick_array_pool(data)?;
+            let start = orca_tick_array_start(data)?;
+            Some((pool, start, parse_orca_tick_array(data)?))
+        }
+        crate::RAYDIUM_CLMM_PROGRAM => {
+            let pool = raydium_tick_array_pool(data)?;
+            let start = raydium_tick_array_start(data)?;
+            Some((pool, start, parse_raydium_tick_array(data)?))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +218,34 @@ mod tests {
             raydium_tick_array_pool(&ray).unwrap(),
             bs58::encode([9u8; 32]).into_string()
         );
+    }
+
+    #[test]
+    fn try_parse_dispatches_by_owner() {
+        let mut orca = orca_account(&[(0, -100, 5_000)]);
+        orca[ORCA_ACCOUNT_LEN - 32..].copy_from_slice(&[7u8; 32]);
+        orca[8..12].copy_from_slice(&(-443_636i32).to_le_bytes());
+        let (pool, start, ticks) =
+            try_parse_tick_array(crate::ORCA_WHIRLPOOL_PROGRAM, &orca).unwrap();
+        assert_eq!(pool, bs58::encode([7u8; 32]).into_string());
+        assert_eq!(start, -443_636);
+        assert_eq!(ticks, vec![(-100, 5_000)]);
+
+        let mut ray = raydium_account(
+            RAYDIUM_TICK_STRIDE_V1,
+            &[(0, -50, 1_000, 2_000)],
+        );
+        ray[8..40].copy_from_slice(&[9u8; 32]);
+        ray[40..44].copy_from_slice(&(-30720i32).to_le_bytes());
+        let (pool, start, ticks) =
+            try_parse_tick_array(crate::RAYDIUM_CLMM_PROGRAM, &ray).unwrap();
+        assert_eq!(pool, bs58::encode([9u8; 32]).into_string());
+        assert_eq!(start, -30720);
+        assert_eq!(ticks, vec![(-50, 1_000)]);
+
+        // Unknown owner / non-array account / garbage → None.
+        assert!(try_parse_tick_array("nope", &orca).is_none());
+        assert!(try_parse_tick_array(crate::ORCA_WHIRLPOOL_PROGRAM, &[0u8; 64]).is_none());
     }
 
     #[test]

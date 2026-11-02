@@ -683,6 +683,82 @@ async fn main() -> Result<()> {
         });
     }
 
+    // eRPC Direct Shreds — Jito `ShredstreamProxy/SubscribeEntries`
+    // gRPC feed. Pre-block observations (~500 ms before the same state
+    // is confirmed over Geyser): each streamed `Entry` carries a bincode
+    // `Vec<solana_entry::Entry>`; the consumer walks it for static
+    // account keys and matches them against our DEX program IDs plus
+    // the hot-loop-maintained set of tracked pool/vault accounts.
+    // Purely additive — nothing runs unless the endpoint is configured.
+    let mut shred_watch: Option<
+        std::sync::Arc<std::sync::RwLock<arb_network::AccountFilter>>,
+    > = None;
+    if config.erpc.enabled && !config.erpc.shredstream_endpoint.is_empty() {
+        let endpoint = config.erpc.shredstream_endpoint.clone();
+        let key = config.erpc.resolve_api_key();
+        let token = if key.is_empty() { None } else { Some(key) };
+        let (batch_tx, mut batch_rx) =
+            tokio::sync::mpsc::channel::<arb_network::ShredBatch>(8192);
+        let watch: std::sync::Arc<
+            std::sync::RwLock<arb_network::AccountFilter>,
+        > = std::sync::Arc::new(std::sync::RwLock::new(
+            arb_network::AccountFilter::new(),
+        ));
+        shred_watch = Some(watch.clone());
+        info!("[MAIN] eRPC Shredstream enabled → {}", endpoint);
+        tokio::spawn(async move {
+            arb_network::run_shredstream(endpoint, token, batch_tx).await;
+        });
+        tokio::spawn(async move {
+            use std::time::{Duration, Instant};
+            let dex = arb_network::dex_program_filter();
+            let mut win_start = Instant::now();
+            let (mut n_entries, mut n_txs, mut n_bad) = (0u64, 0u64, 0u64);
+            let (mut n_dex, mut n_pool) = (0u64, 0u64);
+            let mut max_slot = 0u64;
+            while let Some(batch) = batch_rx.recv().await {
+                n_entries += 1;
+                max_slot = max_slot.max(batch.slot);
+                match arb_network::decode_tx_account_keys(&batch.entries) {
+                    Some(tx_keys) => {
+                        if let Ok(pools) = watch.read() {
+                            for keys in &tx_keys {
+                                n_txs += 1;
+                                if arb_network::tx_touches(keys, &dex) {
+                                    n_dex += 1;
+                                }
+                                if arb_network::tx_touches(keys, &pools) {
+                                    n_pool += 1;
+                                }
+                            }
+                        }
+                    }
+                    None => n_bad += 1,
+                }
+                if win_start.elapsed() >= Duration::from_secs(5) {
+                    info!(
+                        "[SHRED-GRPC] slot={} entries={} txs={} dex_hits={} \
+                         pool_hits={} bad={} watch={}",
+                        max_slot,
+                        n_entries,
+                        n_txs,
+                        n_dex,
+                        n_pool,
+                        n_bad,
+                        watch.read().map(|g| g.len()).unwrap_or(0),
+                    );
+                    win_start = Instant::now();
+                    n_entries = 0;
+                    n_txs = 0;
+                    n_bad = 0;
+                    n_dex = 0;
+                    n_pool = 0;
+                }
+            }
+            warn!("[SHRED-GRPC] consumer exited (producer channel closed)");
+        });
+    }
+
     info!("[MAIN] Pipeline ready. Entering main loop...");
 
     // ── 5. Hot loop (#22: extracted to src/hot_loop.rs) ──
@@ -699,6 +775,7 @@ async fn main() -> Result<()> {
         blockrazor,
         blockrazor_tip_accounts,
         last_grpc_event_ms,
+        shred_watch,
         flash_router,
         kamino_static,
         #[cfg(feature = "solana")]

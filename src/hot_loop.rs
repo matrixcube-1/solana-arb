@@ -31,6 +31,12 @@ pub struct HotLoopCtx {
     /// configured Jito/AllenHark tip lists apply unchanged.
     pub blockrazor_tip_accounts: Vec<String>,
     pub last_grpc_event_ms: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    /// Shared account set the shredstream consumer matches pre-block
+    /// transactions against. Refreshed whenever the pool count changes
+    /// (pools/vaults only ever grow during a session). `None` when the
+    /// eRPC Shredstream endpoint isn't configured.
+    pub shred_watch:
+        Option<std::sync::Arc<std::sync::RwLock<arb_network::AccountFilter>>>,
     pub flash_router: arb_executor::FlashloanRouter,
     pub kamino_static: Option<std::sync::Arc<arb_executor::KaminoFlashAccounts>>,
     #[cfg(feature = "solana")]
@@ -56,6 +62,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         ref blockrazor,
         ref blockrazor_tip_accounts,
         ref last_grpc_event_ms,
+        ref shred_watch,
         ref kamino_static,
         ref amm_gate,
         ref mut snapshot_svc,
@@ -99,6 +106,10 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     }
     let mut current_l = config.brain.l_min;
     let mut tick_count = 0u64;
+    // Shredstream watch: rebuilt when the tracked-pool count changes —
+    // a pool is never removed from the snapshot during a session, so a
+    // growing count is the only rebuild trigger needed.
+    let mut last_watch_pools = 0usize;
     let mut total_candidates = 0u64;
     let mut total_executed = 0u64;
     let mut last_bundle_sent_ms: i64 = 0; // F5 FIX: rate limit tracking
@@ -244,6 +255,23 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         while let Ok(datas) = vault_res_rx.try_recv() {
             for (addr, bytes) in datas {
                 snapshot_svc.apply_vault_account(&addr, &bytes);
+            }
+        }
+
+        // Shredstream watch set: keep the pre-block filter in sync with
+        // the accounts whose mutation can move a tracked pool.
+        if let Some(watch) = shred_watch {
+            let n = snapshot_svc.pool_count();
+            if n != last_watch_pools {
+                last_watch_pools = n;
+                if let Ok(mut w) = watch.write() {
+                    w.clear();
+                    for a in snapshot_svc.tracked_addresses() {
+                        if let Some(k) = arb_network::account_from_base58(&a) {
+                            w.insert(k);
+                        }
+                    }
+                }
             }
         }
 

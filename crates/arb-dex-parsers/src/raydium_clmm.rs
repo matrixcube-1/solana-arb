@@ -48,6 +48,7 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
         clmm_tick_data: Some(crate::ClmmTickData {
             tick_spacing,
             ticks: Vec::new(),
+            array_start: None,
         }),
     })
 }
