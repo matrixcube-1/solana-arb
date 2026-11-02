@@ -904,8 +904,9 @@ async fn main() -> Result<()> {
                 continue;
             }
 
-            // Route mapping
-            let route_mapper = arb_executor::RouteMapper::new(snapshot_svc.mints_ref().to_vec());
+            // Route mapping — reuse the per-tick mapper hoisted at line 776
+            // (audit #3: the inner re-declaration shadowed it, recreating a
+            // ~320 kB mint-map for every candidate cycle).
             let swap_pairs = match route_mapper.swap_pairs(&expanded_path) {
                 Ok(p) => p,
                 Err(e) => {
