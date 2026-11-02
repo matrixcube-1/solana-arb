@@ -11,7 +11,13 @@ pub struct RiskManager {
     cycles_won: u64,
     consecutive_failures: u32,
     max_consecutive_failures: u32,
-    cooldown_until_ms: i64,
+    /// AUDIT #8: monotonic deadline. The previous wall-clock field
+    /// (`cooldown_until_ms: i64` vs `SystemTime::now()`) had two failure
+    /// modes: clock-before-epoch made `now_ms() == 0` so a triggered
+    /// cooldown never expired ("cooldown infini"), and any NTP backward
+    /// step silently extended it. `Instant` is immune to wall-clock
+    /// adjustments by construction.
+    cooldown_until: Option<std::time::Instant>,
     cooldown_duration_ms: u64,
 }
 
@@ -30,15 +36,17 @@ impl RiskManager {
             cycles_won: 0,
             consecutive_failures: 0,
             max_consecutive_failures: max_failures,
-            cooldown_until_ms: 0,
+            cooldown_until: None,
             cooldown_duration_ms: cooldown_ms,
         }
     }
 
     /// Check if we can trade right now.
     pub fn can_trade(&self) -> (bool, &'static str) {
-        let now = now_ms();
-        if now < self.cooldown_until_ms {
+        if self
+            .cooldown_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
             return (false, "COOLDOWN_ACTIVE");
         }
         if self.hub_balance_sol < self.min_balance_sol {
@@ -59,7 +67,10 @@ impl RiskManager {
         } else {
             self.consecutive_failures += 1;
             if self.consecutive_failures >= self.max_consecutive_failures {
-                self.cooldown_until_ms = now_ms() + self.cooldown_duration_ms as i64;
+                self.cooldown_until = Some(
+                    std::time::Instant::now()
+                        + std::time::Duration::from_millis(self.cooldown_duration_ms),
+                );
                 self.consecutive_failures = 0;
             }
         }
@@ -83,13 +94,6 @@ impl RiskManager {
     pub fn cycles_executed(&self) -> u64 {
         self.cycles_executed
     }
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default() // F7 FIX: no panic if clock is wrong
-        .as_millis() as i64
 }
 
 #[cfg(test)]
@@ -120,6 +124,21 @@ mod tests {
         let (ok, reason) = rm.can_trade();
         assert!(!ok);
         assert_eq!(reason, "COOLDOWN_ACTIVE");
+    }
+
+    #[test]
+    fn test_cooldown_expires_after_real_duration() {
+        // AUDIT #8 regression: the cooldown is a wall-clock-independent
+        // duration — it must expire after `cooldown_duration_ms` of real
+        // time, never earlier (premature re-arm = risk hole) and never
+        // "forever" (the SystemTime==0 infinite-cooldown bug).
+        let mut rm = RiskManager::new(10.0, 0.5, 1, 30);
+        rm.record_cycle(-0.01, 9.99); // 1 failure ≥ max_failures=1 → cooldown
+        let (ok, reason) = rm.can_trade();
+        assert!(!ok && reason == "COOLDOWN_ACTIVE");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (ok, _) = rm.can_trade();
+        assert!(ok, "Cooldown must expire after 30ms real time");
     }
 
     #[test]
