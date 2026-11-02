@@ -716,6 +716,7 @@ async fn main() -> Result<()> {
             let (mut n_entries, mut n_txs, mut n_bad) = (0u64, 0u64, 0u64);
             let (mut n_dex, mut n_pool) = (0u64, 0u64);
             let mut max_slot = 0u64;
+            let mut bad_dumped = 0u32;
             while let Some(batch) = batch_rx.recv().await {
                 n_entries += 1;
                 max_slot = max_slot.max(batch.slot);
@@ -733,7 +734,21 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    None => n_bad += 1,
+                    None => {
+                        n_bad += 1;
+                        if bad_dumped < 3 {
+                            bad_dumped += 1;
+                            let (off, stage) =
+                                arb_network::decode_probe_offset(&batch.entries);
+                            warn!(
+                                "[SHRED-DBG] decode fail stage={} off={}/{} head={:02x?}",
+                                stage,
+                                off,
+                                batch.entries.len(),
+                                &batch.entries[..batch.entries.len().min(64)]
+                            );
+                        }
+                    }
                 }
                 if win_start.elapsed() >= Duration::from_secs(5) {
                     info!(

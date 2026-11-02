@@ -87,6 +87,13 @@ mod imp {
             channel, interceptor,
         );
         let mut client = tonic::client::Grpc::new(svc);
+        // Generated stubs call `ready()` before every RPC — our hand-
+        // written call must do the same or the tower Buffer panics with
+        // "buffer full; poll_ready must be called first".
+        client
+            .ready()
+            .await
+            .map_err(|e| format!("poll_ready: {e}"))?;
         let request = tonic::Request::new(SubscribeEntriesRequest {});
         let mut stream = client
             .server_streaming(
