@@ -10,18 +10,32 @@
 //! `ArkF` prefix rather than the vanity `hark` prefix of the first 11.
 
 use arb_config::ALLENHARK_TIP_WALLETS;
-use rand::seq::SliceRandom;
 use reqwest::Client;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::{info, warn};
 
-/// Select a random tip account from the provided list for fair distribution.
-/// Uses thread_rng for cryptographically secure randomness.
-pub fn select_random_tip_account(tip_accounts: &[String]) -> Option<&String> {
-    if tip_accounts.is_empty() {
+/// [AUDIT #13] Round-robin cursor for tip-wallet selection.
+///
+/// Replaces per-call `thread_rng()` picks: for distributing tips across
+/// wallets, an exact rotation is strictly better than RNG — perfectly
+/// even spread with zero entropy, thread-safe, and deterministic (soak
+/// runs stay reproducible). Tip wallets gain nothing from
+/// unpredictability; they are public addresses baked into a public TX.
+static TIP_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn pick_by_cursor<'a, T>(items: &'a [T]) -> Option<&'a T> {
+    if items.is_empty() {
         return None;
     }
-    let mut rng = rand::thread_rng();
-    tip_accounts.choose(&mut rng)
+    let idx = TIP_CURSOR.fetch_add(1, Ordering::Relaxed) % items.len();
+    Some(&items[idx])
+}
+
+/// Select a tip account for fair distribution across the wallet set.
+/// Round-robin (exact even spread); the name keeps the historical API.
+pub fn select_random_tip_account(tip_accounts: &[String]) -> Option<&String> {
+    pick_by_cursor(tip_accounts)
 }
 
 /// Select a random tip account and return owned String for convenience.
@@ -47,15 +61,14 @@ pub fn select_random_allenhark_tip(overrides: &[String]) -> String {
     let source: &[String] = if overrides.is_empty() {
         // Static fallback: the 12 official wallets.
         return ALLENHARK_TIP_WALLETS
-            .choose(&mut rand::thread_rng())
+            .get(TIP_CURSOR.fetch_add(1, Ordering::Relaxed) % ALLENHARK_TIP_WALLETS.len())
             .map(|s| s.to_string())
             .expect("ALLENHARK_TIP_WALLETS is non-empty");
     } else {
         overrides
     };
 
-    source
-        .choose(&mut rand::thread_rng())
+    pick_by_cursor(source)
         .cloned()
         .unwrap_or_else(|| ALLENHARK_TIP_WALLETS[0].to_string())
 }

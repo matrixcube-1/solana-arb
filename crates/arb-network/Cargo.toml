@@ -27,7 +27,6 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 bs58 = { workspace = true }
-rand = { workspace = true }
 # AH16: shred reassembly ring uses parking_lot mutexes (lock-free on fast path).
 parking_lot = { workspace = true }
 # AH14: shredstream uses libc::setsockopt directly for SO_RCVBUF tuning
