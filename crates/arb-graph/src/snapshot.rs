@@ -23,6 +23,12 @@ pub struct SnapshotService {
     mints: Vec<String>,
     mint_to_idx: HashMap<String, usize>,
     pools: HashMap<String, Vec<PoolReserves>>,
+    /// [AUDIT #10] pool_address → (pair bucket key, index inside the
+    /// bucket vec). `get_pool_reserves` was O(total pools) via
+    /// `pools.values().flat_map(..).find(..)` — called once per candidate
+    /// cycle in the hot loop (~800 pools × N cycles × 5 ticks/s). The
+    /// index is maintained in `apply_update` so lookup is O(1).
+    pool_index: HashMap<String, (String, usize)>,
     max_tokens: usize,
     sol_price_usd: f64,
     last_slot: u64,
@@ -35,6 +41,7 @@ impl SnapshotService {
             mints: Vec::with_capacity(max_tokens),
             mint_to_idx: HashMap::with_capacity(max_tokens),
             pools: HashMap::with_capacity(max_tokens * 2),
+            pool_index: HashMap::with_capacity(max_tokens * 2),
             max_tokens,
             sol_price_usd: 0.0,
             last_slot: 0,
@@ -124,10 +131,15 @@ impl SnapshotService {
         };
 
         // Replace or insert pool (keep latest per pool_address within same pair)
-        let pool_list = self.pools.entry(key).or_default();
-        if let Some(existing) = pool_list.iter_mut().find(|p| p.pool_address == reserves.pool_address) {
-            *existing = reserves;
+        let pool_list = self.pools.entry(key.clone()).or_default();
+        if let Some(pos) = pool_list.iter().position(|p| p.pool_address == reserves.pool_address) {
+            pool_list[pos] = reserves;
+            self.pool_index
+                .insert(pool_list[pos].pool_address.clone(), (key, pos));
         } else {
+            let pos = pool_list.len();
+            self.pool_index
+                .insert(reserves.pool_address.clone(), (key, pos));
             pool_list.push(reserves);
         }
     }
@@ -181,11 +193,13 @@ impl SnapshotService {
     /// Used by `src/main.rs` to convert a candidate cycle's pool
     /// addresses into the `PoolInfo` slice required by
     /// `account_resolver::resolve_cycle_accounts`.
+    ///
+    /// [AUDIT #10] O(1) via `pool_index` (was O(total pools) flat_map
+    /// scan). Pools are never removed from a bucket, so the stored
+    /// position stays valid for the service lifetime.
     pub fn get_pool_reserves(&self, pool_address: &str) -> Option<&PoolReserves> {
-        self.pools
-            .values()
-            .flat_map(|v| v.iter())
-            .find(|p| p.pool_address == pool_address)
+        let (key, pos) = self.pool_index.get(pool_address)?;
+        self.pools.get(key)?.get(*pos)
     }
 }
 
@@ -338,6 +352,18 @@ mod tests {
         // Pools live in two distinct buckets — getter must find both.
         assert_eq!(ss.get_pool_reserves("pA").map(|p| p.dex.as_str()), Some("raydium_v4"));
         assert_eq!(ss.get_pool_reserves("pB").map(|p| p.dex.as_str()), Some("orca_whirlpool"));
+    }
+
+    #[test]
+    fn test_get_pool_reserves_returns_latest_after_replace() {
+        // AUDIT #10: the O(1) index must point at the *updated* entry,
+        // not a stale position.
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_update("p1", "ray", "A", "B", 1000, 5000));
+        ss.apply_update(&make_update("p1", "ray", "A", "B", 2000, 8000));
+        let pr = ss.get_pool_reserves("p1").expect("indexed");
+        assert_eq!(pr.reserve_a, 2000);
+        assert_eq!(pr.reserve_b, 8000);
     }
 
     #[test]
