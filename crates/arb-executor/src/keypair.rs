@@ -57,9 +57,16 @@ fn home_dir() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // Serializes tests that mutate `SOLANA_KEYPAIR`: the process env is
+    // shared across parallel test threads, so a `remove_var` in one test
+    // can interleave with a `set_var` + read in another.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_keypair_file_not_found() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::remove_var("SOLANA_KEYPAIR");
         let err = load_keypair_path("/nonexistent/path/id.json").unwrap_err();
         assert!(matches!(err, KeypairError::FileNotFound(_)));
@@ -67,6 +74,7 @@ mod tests {
 
     #[test]
     fn test_keypair_env_override() {
+        let _guard = ENV_LOCK.lock().unwrap();
         // Temporarily set env (won't affect other tests since test runs are isolated)
         std::env::set_var("SOLANA_KEYPAIR", "5K1fake_base58_key_for_test");
         let result = load_keypair_path("/any/path");
