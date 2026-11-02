@@ -663,6 +663,7 @@ async fn main() -> Result<()> {
             config.brain.reference_trade_sol,
             &hub_indices,
             config.synth_penalty_log(),
+            config.brain.mlofi_k,
         );
 
         // 5d. Tropical scan (single L, rotating)

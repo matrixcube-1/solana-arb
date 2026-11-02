@@ -53,6 +53,7 @@ top_k_for_solver = 20
 budget_sol = 1.0  # 1 SOL flashloan per cycle for testing
 max_simultaneous_cycles = 2
 reference_trade_sol = 0.1
+mlofi_k = 0.01
 synth_penalty_bps = 5.0
 
 [fees]

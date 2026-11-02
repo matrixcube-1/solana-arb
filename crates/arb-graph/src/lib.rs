@@ -172,12 +172,21 @@ pub fn build_log_matrix_from_vectors(
 // ═══════════════════════════════════════════════════════
 
 /// Build W matrix from AMM pool reserves with exact CPMM log-rate.
+///
+/// [AUDIT #5] `mlofi_k` controls the per-edge MLOFI slippage penalty:
+/// `W[i,j] -= ln(1 + k·√(ref_i/reserve_i))` where `ref_i` is the probe
+/// trade size already assumed for the edge (same input-token units as
+/// `reserve_i`, so the ratio is a true utilisation fraction). Pass `0.0`
+/// to disable. This prices an extra safety margin for impact not
+/// captured by the pool's own curve model (stale reserves, toxic flow,
+/// cross-venue depth uncertainty).
 pub fn build_log_matrix_from_pools(
     mints: &[String],
     pools: &HashMap<String, Vec<PoolReserves>>,
     ref_amount: f64,
     hub_indices: &[usize],
     synth_penalty_log: f64,
+    mlofi_k: f64,
 ) -> GraphBuildResult {
     let n = mints.len();
     let mint_to_idx: HashMap<_, _> = mints
@@ -231,7 +240,9 @@ pub fn build_log_matrix_from_pools(
             // [JX/M5 PROD 2026-04-27 PHASE G' — TR2 fix] Clamp pathological
             // values (NaN, ±∞, > MAX_LOG_RATE) to NEG_INF so the cycle is
             // dropped at matrix-build time instead of poisoning the scan.
-            let w_ab = clamp_log_rate(w_ab);
+            // [AUDIT #5] MLOFI penalty priced in before clamping — the
+            // probe size `ref_a` and reserve `ra` share input-token units.
+            let w_ab = clamp_log_rate(w_ab - mlofi_log_penalty(ref_a, ra, mlofi_k));
             if w_ab > w[ia * n + ib] {
                 w[ia * n + ib] = w_ab;
                 et[ia * n + ib] = 1;
@@ -277,7 +288,8 @@ pub fn build_log_matrix_from_pools(
                 _ => arb_math::cp_log_rate(ref_b, rb, ra, p.fee_rate),
             };
             // [JX/M5 PROD 2026-04-27 PHASE G' — TR2 fix] Same clamp as A→B.
-            let w_ba = clamp_log_rate(w_ba);
+            // [AUDIT #5] Same per-edge MLOFI penalty on the B→A leg.
+            let w_ba = clamp_log_rate(w_ba - mlofi_log_penalty(ref_b, rb, mlofi_k));
             if w_ba > w[ib * n + ia] {
                 w[ib * n + ia] = w_ba;
                 et[ib * n + ia] = 1;
@@ -381,6 +393,14 @@ pub fn build_log_matrix_from_pools(
 
 /// Adjust W matrix for estimated slippage.
 /// W_adj[i,j] = W[i,j] - ln(1 + k·√(capital/depth))
+///
+/// [AUDIT #5] This matrix-level variant stays available for post-hoc
+/// adjustment with a single `capital` assumption, but the wired
+/// production path applies the penalty **per edge** inside
+/// `build_log_matrix_from_pools` via `mlofi_log_penalty`, where each
+/// edge's probe-trade size (`ref_a`/`ref_b`) and input-side reserve
+/// share the same units by construction — a scalar `capital` cannot be
+/// consistent across edges whose input tokens differ.
 pub fn mlofi_adjust(w: &mut [f64], n: usize, depths: &[f64], capital: f64, k: f64) {
     for idx in 0..n * n {
         if !w[idx].is_finite() || w[idx] <= NEG_INF + 1.0 {
@@ -397,6 +417,24 @@ pub fn mlofi_adjust(w: &mut [f64], n: usize, depths: &[f64], capital: f64, k: f6
             };
             w[idx] -= slip_log;
         }
+    }
+}
+
+/// [AUDIT #5] Per-edge MLOFI log-penalty: ln(1 + k·√(trade/depth)) for
+/// trade < depth, else the raw fraction. `trade` and `depth` must be in
+/// the same units — the caller passes the edge's own probe size and
+/// input-side reserve so the ratio is a true utilisation fraction.
+/// Returns 0 for disabled (`k <= 0`), empty depth, or empty trade.
+#[inline]
+pub fn mlofi_log_penalty(trade: f64, depth: f64, k: f64) -> f64 {
+    if k <= 0.0 || trade <= 0.0 || depth <= 0.0 {
+        return 0.0;
+    }
+    let slip_frac = k * (trade / depth).sqrt();
+    if slip_frac < 1.0 {
+        (1.0 + slip_frac).ln()
+    } else {
+        slip_frac
     }
 }
 
@@ -725,7 +763,7 @@ mod tests {
         );
 
         // ref_amount=0.01 keeps slippage low so both directions hit ~4.99.
-        let result = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0);
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0, 0.0);
 
         // Property: NO entry of W exceeds MAX_LOG_RATE. The synthetic
         // `A→B via SOL` is the canary — pre-TR3 it would be ≈ 9.98.
@@ -789,7 +827,7 @@ mod tests {
             );
         }
 
-        let result = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0);
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0, 0.0);
 
         // Every edge ≤ MAX_LOG_RATE. Therefore any L-length cycle in W
         // has total log-weight ≤ L * MAX_LOG_RATE, i.e. roi ≤ exp(L*5)
@@ -842,7 +880,7 @@ mod tests {
                 clmm_tick_data: None,
             }],
         );
-        let result = build_log_matrix_from_pools(&mints, &pools, 1.0, &[], 0.0);
+        let result = build_log_matrix_from_pools(&mints, &pools, 1.0, &[], 0.0, 0.0);
         // A→B direction: ratio = 1e18 / 1 → log ≈ +41 → must be clamped.
         let w_ab = result.w[0 * 2 + 1];
         assert!(
@@ -865,6 +903,73 @@ mod tests {
         assert!(w[0] <= NEG_INF + 1.0, "NEG_INF should be preserved");
         assert!(w[1] < 0.5, "Adjusted rate should decrease");
         assert!(w[1] > 0.0, "But should stay positive");
+    }
+
+    fn mlofi_test_pool(reserve_a: u64) -> PoolReserves {
+        // reserve_b = reserve_a keeps the spot rate ≈ 1 so the edge log
+        // rate stays finite (a 500× ratio would be clamped to NEG_INF).
+        PoolReserves {
+            pool_address: "p_shallow".into(),
+            dex: "ray".into(),
+            token_a_mint: "SOL".into(),
+            token_b_mint: "A".into(),
+            reserve_a,
+            reserve_b: reserve_a,
+            fee_rate: 0.003,
+            liquidity_usd: 0.0,
+            pool_math: PoolMathType::ConstantProduct,
+            sqrt_price_x64: None, liquidity: None,
+            pool_program: String::new(), vault_a: None, vault_b: None,
+            clmm_tick_data: None,
+        }
+    }
+
+    #[test]
+    fn test_mlofi_penalty_scales_with_utilisation() {
+        // AUDIT #5: a pool whose probe trade is a large fraction of its
+        // input reserve must lose more weight than a deep pool — and
+        // mlofi_k = 0 must reproduce the unpenalised matrix exactly.
+        let mints = vec!["SOL".into(), "A".into()];
+        let mut pools = HashMap::new();
+        pools.insert("SOL-A".into(), vec![mlofi_test_pool(100)]);
+
+        let off = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0);
+        let on = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 1.0);
+        let w_off = off.w[0 * 2 + 1];
+        let w_on = on.w[0 * 2 + 1];
+        // Hub edge: ref_a = ref_amount = 1.0, ra = 100 → penalty = ln(1+0.1) ≈ 0.0953
+        let expected = (1.0_f64 + 0.1).ln();
+        assert!(
+            (w_off - w_on - expected).abs() < 1e-9,
+            "k=1 must subtract ln(1.1): off={w_off}, on={w_on}"
+        );
+
+        // Same pool at 10 000× the input depth → penalty shrinks ~100×
+        // (√(1/1e6) = 1e-3 vs √(1/100) = 0.1).
+        pools.insert("SOL-A".into(), vec![mlofi_test_pool(1_000_000)]);
+        let deep = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 1.0);
+        let w_deep = deep.w[0 * 2 + 1];
+        let expected_deep = (1.0_f64 + 0.001).ln();
+        let w_deep_off = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0).w[1];
+        assert!(
+            (w_deep_off - w_deep - expected_deep).abs() < 1e-9,
+            "deep pool: penalty must be ln(1.001), got {}",
+            w_deep_off - w_deep
+        );
+    }
+
+    #[test]
+    fn test_mlofi_penalty_disabled_is_identical() {
+        let mints = vec!["SOL".into(), "A".into()];
+        let mut pools = HashMap::new();
+        pools.insert("SOL-A".into(), vec![mlofi_test_pool(100)]);
+        let a = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0);
+        let b = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0);
+        assert_eq!(a.w, b.w);
+        // Degenerate inputs: k<0, zero depth, zero trade → all zero penalty.
+        assert_eq!(mlofi_log_penalty(10.0, 100.0, -1.0), 0.0);
+        assert_eq!(mlofi_log_penalty(10.0, 0.0, 0.01), 0.0);
+        assert_eq!(mlofi_log_penalty(0.0, 100.0, 0.01), 0.0);
     }
 
     #[test]
@@ -906,7 +1011,7 @@ mod tests {
             }],
         );
 
-        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025);
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0);
 
         // A→B synthetic should exist (via SOL hub)
         let w_ab = result.w[1 * 3 + 2];
@@ -1117,7 +1222,7 @@ mod tests {
         pools.insert("p_SOL_USDC".into(), vec![mk("p_SU", "SOL", "USDC")]);
         pools.insert("p_USDC_B".into(), vec![mk("p_UB", "USDC", "B")]);
 
-        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0, 1], -0.00025);
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0, 1], -0.00025, 0.0);
 
         // (A=2, USDC=1) synthetic via SOL=0 — single-level synth, allowed.
         let edge_a_usdc = result
@@ -1197,7 +1302,7 @@ mod tests {
             }],
         );
 
-        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025);
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0);
 
         // Synthetic A=1 → B=2 must exist with synth_hub_idx == Some(0=SOL).
         let synth_edge = result

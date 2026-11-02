@@ -76,7 +76,7 @@ fn n2_full_pipeline_profitable() {
     }]);
 
     let mints = vec!["SOL".into(), "A".into(), "B".into()];
-    let graph = arb_graph::build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025);
+    let graph = arb_graph::build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0);
     let candidates = arb_tropical::scan_all_lengths(&graph.w, graph.n, 3, 3, 0.0);
 
     // Should detect at least one profitable cycle
@@ -104,7 +104,7 @@ fn n2_full_pipeline_no_opportunity() {
     }]);
 
     let mints = vec!["SOL".into(), "A".into()];
-    let graph = arb_graph::build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025);
+    let graph = arb_graph::build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0);
     let candidates = arb_tropical::scan_all_lengths(&graph.w, graph.n, 3, 8, 0.0);
     assert!(candidates.is_empty(), "No profitable cycle should exist");
 }
@@ -142,7 +142,7 @@ fn n2_snapshot_to_graph_pipeline() {
     assert!(!snap.pools.is_empty());
 
     let graph = arb_graph::build_log_matrix_from_pools(
-        &snap.mints, &snap.pools, 0.1, &[0], -0.00025,
+        &snap.mints, &snap.pools, 0.1, &[0], -0.00025, 0.0,
     );
     assert!(graph.n >= 3);
 }
@@ -156,7 +156,7 @@ fn n3_empty_snapshot() {
     let svc = arb_graph::snapshot::SnapshotService::new(100);
     let snap = svc.build_snapshot();
     let graph = arb_graph::build_log_matrix_from_pools(
-        &snap.mints, &snap.pools, 0.1, &[0], -0.00025,
+        &snap.mints, &snap.pools, 0.1, &[0], -0.00025, 0.0,
     );
     // 2 tokens (SOL, USDC) but no pools → no valid edges
     assert_eq!(arb_graph::count_valid_edges(&graph.w, graph.n), 0);
@@ -175,7 +175,7 @@ fn n3_single_pool_no_cycle() {
         pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
     }]);
     let mints = vec!["SOL".into(), "A".into()];
-    let graph = arb_graph::build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025);
+    let graph = arb_graph::build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0);
     let candidates = arb_tropical::scan_all_lengths(&graph.w, graph.n, 3, 8, 0.0);
     assert!(candidates.is_empty(), "Single pool cannot form a cycle");
 }

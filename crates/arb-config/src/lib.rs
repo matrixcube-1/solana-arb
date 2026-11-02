@@ -118,6 +118,13 @@ pub struct BrainConfig {
     pub max_simultaneous_cycles: usize,
     pub reference_trade_sol: f64,
     pub synth_penalty_bps: f64,
+    /// [AUDIT #5] MLOFI impact coefficient applied per edge in
+    /// `build_log_matrix_from_pools`: `W -= ln(1 + k·√(ref/reserve))`.
+    /// `0.0` disables. `0.01` matches the pre-trade gate's `impact_k`.
+    /// Default 0.0 keeps foreign TOMLs behaviour-neutral; deployment
+    /// configs set it explicitly.
+    #[serde(default)]
+    pub mlofi_k: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -651,6 +658,7 @@ mod tests {
             l_min: 3, l_max: 8, min_profit_threshold_pct: 0.3,
             max_candidates: 200, top_k_for_solver: 30, budget_sol: 10.0,
             max_simultaneous_cycles: 5, reference_trade_sol: 0.1, synth_penalty_bps: 2.5,
+            mlofi_k: 0.0,
         };
         let log_val = (1.0 + cfg.min_profit_threshold_pct / 100.0).ln();
         assert!(log_val > 0.0);

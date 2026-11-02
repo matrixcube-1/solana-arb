@@ -40,6 +40,7 @@ top_k_for_solver = 30
 budget_sol = 10.0
 max_simultaneous_cycles = 5
 reference_trade_sol = 0.1
+mlofi_k = 0.01
 synth_penalty_bps = 2.5
 
 [fees]
