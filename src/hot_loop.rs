@@ -137,18 +137,32 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         }
         // Decimals oracle: hand newly-seen mints to the fetch worker and
         // apply results that landed since last tick (non-blocking both
-        // ways — a busy worker or full channel retries next tick).
-        let pending = snapshot_svc.take_pending_decimals();
-        if !pending.is_empty() {
-            if let Err(e) = dec_req_tx.try_send(pending) {
-                snapshot_svc.requeue_decimals(e.into_inner());
+        // ways — a busy worker or full channel retries next tick). If
+        // the worker task is gone (channel closed) skip the drain —
+        // take/requeue would spin uselessly every tick.
+        if !dec_req_tx.is_closed() {
+            let pending = snapshot_svc.take_pending_decimals();
+            if !pending.is_empty() {
+                if let Err(e) = dec_req_tx.try_send(pending) {
+                    snapshot_svc.requeue_decimals(e.into_inner());
+                }
             }
         }
         while let Ok(results) = dec_res_rx.try_recv() {
             for (mint, dec) in results {
                 match dec {
                     Some(d) => snapshot_svc.set_decimals(&mint, d),
-                    None => snapshot_svc.mark_decimals_failed(&mint),
+                    None => {
+                        if snapshot_svc.mark_decimals_failed(&mint) {
+                            warn!(
+                                "[DECIMALS] mint {} permanently unresolved \
+                                 after {} RPC attempts — its pools keep raw \
+                                 base-unit reserves for this session",
+                                mint,
+                                SnapshotService::MAX_DECIMALS_RETRIES
+                            );
+                        }
+                    }
                 }
             }
         }

@@ -145,19 +145,37 @@ pub fn candidates_to_solver_inputs(
             // Depth: min SOL-equivalent reserve across all path edges.
             // reserve_in is in units of the edge's INPUT token `i`;
             // exp(sol_log_prices[i]) converts it to SOL. Unreachable
-            // prices fall back to the raw contribution.
+            // prices fall back to the raw contribution. Synthetic edges
+            // (i,j) via hub h are decomposed: their collapsed
+            // `min(e1.reserve_in, e2.reserve_in)` mixes i-units with
+            // h-units, so we price each underlying leg in its own input
+            // token instead (legs are guaranteed direct — see H-3 fix).
+            let sol_contrib = |token: usize, reserve_in: f64| -> f64 {
+                let lp = sol_log_prices
+                    .get(token)
+                    .copied()
+                    .unwrap_or(f64::NEG_INFINITY);
+                if lp.is_finite() {
+                    reserve_in * lp.exp()
+                } else {
+                    reserve_in
+                }
+            };
             let mut min_depth = f64::INFINITY;
             for k in 0..c.path.len().saturating_sub(1) {
                 let i = c.path[k] as usize;
                 let j = c.path[k + 1] as usize;
                 if let Some(ei) = edge_info.get(&(i, j)) {
-                    let lp = sol_log_prices.get(i).copied().unwrap_or(f64::NEG_INFINITY);
-                    let contrib = if lp.is_finite() {
-                        ei.reserve_in * lp.exp()
+                    if let Some(h) = ei.synth_hub_idx {
+                        for &(a, b) in &[(i, h), (h, j)] {
+                            if let Some(leg) = edge_info.get(&(a, b)) {
+                                min_depth =
+                                    min_depth.min(sol_contrib(a, leg.reserve_in));
+                            }
+                        }
                     } else {
-                        ei.reserve_in
-                    };
-                    min_depth = min_depth.min(contrib);
+                        min_depth = min_depth.min(sol_contrib(i, ei.reserve_in));
+                    }
                 }
             }
             let depth = if min_depth.is_finite() && min_depth > 0.0 {
@@ -343,6 +361,50 @@ mod tests {
             &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001,
             30, 0.0009, &sol_log_prices);
         assert!((inputs[0].depth - 7.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_g3_synth_edge_depth_priced_per_leg() {
+        // Cycle 0→2→0 where (0,2) is synthetic via hub 1. The collapsed
+        // reserve_in=min(300, 20)=20 mixes token-0 units with token-1
+        // units — the old code priced those 20 token-1 units at SOL's
+        // price (20 SOL); the correct answer prices leg(1→2) at token1's
+        // price (20×2=40 SOL). depth = min(300, 40, 500) = 40.
+        let candidates = vec![CycleCandidate {
+            hub: 0, length: 2,
+            log_profit: 0.05_f64.ln_1p(),
+            roi_pct: 5.0,
+            path: vec![0, 2, 0],
+        }];
+        let mut edge_info = HashMap::new();
+        edge_info.insert((0, 2), EdgeInfo {
+            log_rate: 0.02, dex: "r+o".into(), pool_ref: "p|q".into(),
+            edge_type: 2, fee_rate: 0.006, reserve_in: 20.0,
+            synth_hub_idx: Some(1),
+        });
+        edge_info.insert((0, 1), EdgeInfo {
+            log_rate: 0.01, dex: "r".into(), pool_ref: "p".into(),
+            edge_type: 1, fee_rate: 0.003, reserve_in: 300.0,
+            synth_hub_idx: None,
+        });
+        edge_info.insert((1, 2), EdgeInfo {
+            log_rate: 0.01, dex: "o".into(), pool_ref: "q".into(),
+            edge_type: 1, fee_rate: 0.003, reserve_in: 20.0,
+            synth_hub_idx: None,
+        });
+        edge_info.insert((2, 0), EdgeInfo {
+            log_rate: 0.01, dex: "r".into(), pool_ref: "s".into(),
+            edge_type: 1, fee_rate: 0.003, reserve_in: 1000.0,
+            synth_hub_idx: None,
+        });
+        // prices: SOL=1, token1=2 SOL, token2=0.5 SOL
+        let sol_log_prices = [0.0, 2.0f64.ln(), 0.5f64.ln()];
+        let inputs = candidates_to_solver_inputs(
+            &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001,
+            30, 0.0009, &sol_log_prices);
+        assert!((inputs[0].depth - 40.0).abs() < 1e-9,
+            "synth legs priced per input token: min(300×1, 20×2, 1000×0.5)=40, got {}",
+            inputs[0].depth);
     }
 
     #[test]

@@ -21,14 +21,45 @@ use serde::Deserialize;
 /// Byte offset of `decimals` inside an SPL mint account.
 pub const SPL_MINT_DECIMALS_OFFSET: usize = 44;
 
+/// Byte offset of `is_initialized` inside an SPL mint account.
+const SPL_MINT_INITIALIZED_OFFSET: usize = 45;
+
+/// SPL Token program — owner of classic mint accounts.
+const SPL_TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+
+/// Token-2022 program — owner of extended mint accounts.
+const TOKEN_2022_PROGRAM: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+
 /// Max mints per `getMultipleAccounts` call — conservative: the public
 /// RPC caps payload sizes and some providers cap the array at 100.
 pub const MINTS_PER_RPC_BATCH: usize = 100;
 
 /// Extract `decimals` from raw SPL mint account data. `None` for
-/// non-mint / truncated accounts — the caller must not guess.
+/// truncated accounts — the caller must not guess. Callers that have
+/// the account owner should prefer `spl_mint_decimals_checked`, which
+/// also rejects non-mint accounts (a 165-byte token account's byte 44
+/// is inside the `amount` field — silently wrong decimals).
 pub fn spl_mint_decimals(data: &[u8]) -> Option<u8> {
     data.get(SPL_MINT_DECIMALS_OFFSET).copied()
+}
+
+/// Owner-aware variant: `owner` must be a token program, the data must
+/// be mint-sized, and `is_initialized` must be set. Classic mints are
+/// exactly 82 bytes — a 165-byte SPL *token account* (same owner!)
+/// is rejected by the length check; Token-2022 mints may carry TLV
+/// extensions appended after the 82-byte base so `>=` applies there.
+pub fn spl_mint_decimals_checked(data: &[u8], owner: &str) -> Option<u8> {
+    let len_ok = if owner == SPL_TOKEN_PROGRAM {
+        data.len() == 82
+    } else if owner == TOKEN_2022_PROGRAM {
+        data.len() >= 82
+    } else {
+        return None;
+    };
+    if !len_ok || data.get(SPL_MINT_INITIALIZED_OFFSET) != Some(&1u8) {
+        return None;
+    }
+    spl_mint_decimals(data)
 }
 
 #[derive(Deserialize)]
@@ -44,7 +75,8 @@ struct RpcResult {
 
 #[derive(Deserialize)]
 struct RpcAccount {
-    data: Vec<String>, // [base64, "base64"]
+    data: Vec<String>,      // [base64, "base64"]
+    owner: Option<String>,  // token program that owns the account
 }
 
 /// Fetch decimals for a batch of mints. Returns one entry per input
@@ -93,7 +125,10 @@ pub async fn fetch_mint_decimals(
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
             continue;
         };
-        entry.1 = spl_mint_decimals(&bytes);
+        entry.1 = match acct.owner.as_deref() {
+            Some(owner) => spl_mint_decimals_checked(&bytes, owner),
+            None => spl_mint_decimals(&bytes),
+        };
     }
     out
 }
@@ -115,6 +150,41 @@ mod tests {
     fn spl_decimals_short_data_is_none() {
         assert_eq!(spl_mint_decimals(&[0u8; 44]), None);
         assert_eq!(spl_mint_decimals(&[]), None);
+    }
+
+    #[test]
+    fn checked_decimals_requires_token_program_owner() {
+        let mut data = vec![0u8; 82];
+        data[44] = 6;
+        data[45] = 1;
+        assert_eq!(
+            spl_mint_decimals_checked(&data, SPL_TOKEN_PROGRAM),
+            Some(6)
+        );
+        assert_eq!(
+            spl_mint_decimals_checked(&data, TOKEN_2022_PROGRAM),
+            Some(6)
+        );
+        // A 165-byte SPL token account shares the same owner — only the
+        // exact-82 length check keeps its `amount` byte 44 from being
+        // misread as decimals.
+        let mut ta = vec![0u8; 165];
+        ta[44] = 6;
+        ta[45] = 1;
+        assert_eq!(spl_mint_decimals_checked(&ta, SPL_TOKEN_PROGRAM), None);
+        // A *non-token* owner always rejects.
+        assert_eq!(
+            spl_mint_decimals_checked(&data, "11111111111111111111111111111111"),
+            None
+        );
+    }
+
+    #[test]
+    fn checked_decimals_rejects_uninitialized_mint() {
+        let mut data = vec![0u8; 82];
+        data[44] = 6;
+        // data[45] = 0 → is_initialized false
+        assert_eq!(spl_mint_decimals_checked(&data, SPL_TOKEN_PROGRAM), None);
     }
 
     #[test]

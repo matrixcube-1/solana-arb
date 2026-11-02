@@ -191,7 +191,7 @@ impl SnapshotService {
     /// Max RPC fetch attempts per mint before it's marked failed —
     /// a broken RPC endpoint or a non-mint account must not re-queue
     /// a fetch on every pool update forever.
-    const MAX_DECIMALS_RETRIES: u8 = 3;
+    pub const MAX_DECIMALS_RETRIES: u8 = 3;
 
     fn resolve_decimals(&self, mint: &str) -> Option<u8> {
         self.decimals_cache
@@ -265,14 +265,19 @@ impl SnapshotService {
     /// A fetch attempt finished without a usable decimals value. After
     /// `MAX_DECIMALS_RETRIES` attempts the mint is dropped from the
     /// pending queue permanently (pools touching it stay raw — the
-    /// status quo, no worse than before this oracle existed).
-    pub fn mark_decimals_failed(&mut self, mint: &str) {
+    /// status quo, no worse than before this oracle existed). Returns
+    /// `true` when the mint was *permanently* dropped so the caller can
+    /// surface it (a permanently-unresolved mint means those pools'
+    /// depth stays in raw base units for the rest of the session).
+    pub fn mark_decimals_failed(&mut self, mint: &str) -> bool {
         let r = self.decimals_retries.entry(mint.to_string()).or_insert(0);
         *r += 1;
         if *r < Self::MAX_DECIMALS_RETRIES {
             self.decimals_pending.insert(mint.to_string());
+            false
         } else {
             self.decimals_pending.remove(mint);
+            true
         }
     }
 
