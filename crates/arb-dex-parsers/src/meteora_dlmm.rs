@@ -11,10 +11,15 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
     let status = *data.get(82)?;
     if status == 0 { return None; }
 
-    let mint_a = read_pubkey_bs58(data, 104)?;
-    let mint_b = read_pubkey_bs58(data, 136)?;
-    let vault_a = read_pubkey_bs58(data, 168)?;
-    let vault_b = read_pubkey_bs58(data, 200)?;
+    // [AUDIT] LbPair real offsets (verified against dlmm program):
+    // token_x_mint @ 88, token_y_mint @ 120, reserve_x @ 152,
+    // reserve_y @ 184. The previous +16-shifted offsets (104/136/168/200)
+    // read across field boundaries and produced garbage "111…" mints that
+    // could never resolve decimals — every DLMM pool stayed raw.
+    let mint_a = read_pubkey_bs58(data, 88)?;
+    let mint_b = read_pubkey_bs58(data, 120)?;
+    let vault_a = read_pubkey_bs58(data, 152)?;
+    let vault_b = read_pubkey_bs58(data, 184)?;
 
     let fee_bps = ((bin_step as f64 * 0.01 * 100.0) as u16).clamp(1, 1000);
 
