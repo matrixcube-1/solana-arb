@@ -74,7 +74,7 @@ max_revert_rate_pct = 30.0
 mip_time_limit = 0.05
 mip_rel_gap = 0.01
 min_profit_threshold_solver = 0.0001
-latency_budget_ms = 5.0
+latency_budget_ms = 400.0  # C8: portfolio exec-latency budget; per-cycle est. >=80ms -> <80 silently selects nothing
 
 [yellowstone]
 endpoint = "http://your-tokyo-yellowstone:10000"

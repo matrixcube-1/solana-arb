@@ -87,7 +87,7 @@ max_revert_rate_pct = 50.0
 mip_time_limit = 0.1  # 100ms — devnet less time-pressure
 mip_rel_gap = 0.01
 min_profit_threshold_solver = 0.0001
-latency_budget_ms = 50.0  # devnet RPC is slower
+latency_budget_ms = 600.0  # devnet RPC is slower; floor is ~80ms/cycle, <80 selects nothing
 
 [yellowstone]
 # Devnet Yellowstone gRPC: use Triton or run your own validator with

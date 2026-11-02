@@ -260,6 +260,36 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             result.time_ms
         );
 
+        // [AUDIT 2026-11-02] "optimal + 0 selected" also fires when a
+        // *constraint* silently zeroes every z — observed live: C8
+        // latency_budget_ms=5 vs pipeline per-cycle floor of ~80ms kept
+        // the bot selecting nothing for hours. If at least one candidate
+        // is individually profitable under C1/C2, the empty selection is
+        // a config/constraint problem, not "nothing profitable" — warn
+        // with the binding suspects so it can't go unnoticed again.
+        if result.status == "optimal" && result.cycles.is_empty() {
+            let budget = config.brain.budget_sol;
+            let min_profit = config.solver.min_profit_threshold_solver;
+            let (min_lat, profitable) = solver_inputs.iter().fold(
+                (f64::INFINITY, false),
+                |(ml, pf), c| {
+                    let pnl = (c.alpha - c.beta) * c.depth.min(budget) - c.gamma - min_profit;
+                    (ml.min(c.latency_ms), pf || pnl > 0.0)
+                },
+            );
+            if profitable {
+                warn!(
+                    "[SOLVER] optimal but 0 selected with ≥1 profitable candidate — \
+                     check constraints: latency_budget_ms={} vs min cycle latency {:.0}ms, \
+                     max_simul={}, min_profit={}",
+                    config.solver.latency_budget_ms,
+                    min_lat,
+                    config.brain.max_simultaneous_cycles,
+                    min_profit
+                );
+            }
+        }
+
         // [JX/M5 PROD 2026-04-27] M3 fix: hoist RouteMapper construction
         // OUT of the per-cycle loop. The mint set is stable for all cycles
         // selected within a single tick (snapshot doesn't mutate during

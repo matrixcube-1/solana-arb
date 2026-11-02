@@ -577,6 +577,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_c8_latency_budget_can_silently_zero_all_selections() {
+        // LIVE REGRESSION (2026-11-02): every config TOML shipped
+        // `latency_budget_ms=5.0` while pipeline.rs stamps each candidate
+        // `latency_ms >= 80` (80 + 10/leg). C8 (Σ lat·z ≤ budget) then
+        // forced every z to 0 and HiGHS returned the all-zero solution as
+        // "optimal" — the bot streamed for hours selecting nothing despite
+        // expected_pnl up to +1.8 SOL.
+        //
+        // This test pins both sides of the contract so config and code
+        // cannot silently drift apart again:
+        //   - budget < min candidate latency → empty "optimal" result
+        //   - slot-scale budget (400 ms) → the same candidate is selected.
+        let mut c = make_candidate(0, 0.05, 5.0);
+        c.latency_ms = 80.0; // pipeline.rs floor: 80 + 10ms per extra leg
+        let candidates = vec![c];
+
+        let starved = solve_mip(&candidates, 10.0, 5, 0.0001, 5.0);
+        assert_eq!(starved.status, "optimal");
+        assert!(
+            starved.cycles.is_empty(),
+            "C8 must exclude a candidate whose latency (80ms) exceeds the 5ms budget"
+        );
+
+        let ok = solve_mip(&candidates, 10.0, 5, 0.0001, 400.0);
+        assert_eq!(
+            ok.cycles.len(),
+            1,
+            "400ms (~1 Solana slot) must admit the 80ms cycle"
+        );
+    }
+
     // ─── P3.7: MILP timeout + tropical fallback ──────────────────────
 
     #[test]
