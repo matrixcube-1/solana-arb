@@ -67,3 +67,7 @@ backup_2026-04-27/
 # Local Windows build helpers (machine-specific paths, protobuf-src stub)
 build_env*.bat
 vendor/
+
+# Local cargo config holds the Windows-only protobuf-src [patch]; keeping it
+# out of Cargo.toml means the tracked manifest never carries vendor/ paths.
+.cargo/

@@ -144,11 +144,9 @@ shellexpand = "3.1"
 solana-transaction-status = "2.1"
 
 # NOTE: protobuf-src (build-dep of yellowstone-grpc-proto) needs autotools;
-# Windows devs patch it locally via vendor/protobuf-src (see build_env.bat).
-# Never commit a [patch.crates-io] pointing at vendor/ — it breaks Linux clones.
-# LOCAL WINDOWS DEV ONLY — do not commit.
-[patch.crates-io]
-protobuf-src = { path = "vendor/protobuf-src" }
+# Windows devs patch it via the LOCAL .cargo/config.toml (gitignored) which
+# maps protobuf-src -> vendor/protobuf-src. Never commit a [patch.crates-io]
+# pointing at vendor/ — it breaks Linux clones.
 
 [profile.release]
 opt-level = 3
