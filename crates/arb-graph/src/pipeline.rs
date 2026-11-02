@@ -70,6 +70,17 @@ pub fn advance_l(current: usize, l_min: usize, l_max: usize) -> usize {
 ///   beta  = pool_fee_rate × n_transactions
 ///   gamma = base_tx_fee + jito_tip (fixed costs)
 ///   depth = min reserve_in across all edges
+///
+/// `sol_log_prices[x]` is the graph's best log-rate for swapping token
+/// `x` → SOL (column `w[·, sol]` of the built matrix); `NEG_INF` when
+/// unreachable. `reserve_in` lives in the input token's units, so a raw
+/// `min()` across a cycle's edges compared apples to oranges — and to
+/// raw u64 base units before the decimals oracle existed. Multiplying
+/// each edge's `reserve_in` by `exp(sol_log_prices[input])` expresses
+/// every edge's depth contribution in SOL, making `depth` consistent
+/// with `budget_sol`, C2 (`q ≤ depth`), the MLOFI gate and
+/// `expected_pnl`. Edges whose input token has no SOL route keep their
+/// raw contribution (status quo — a bound, not a regression).
 pub fn candidates_to_solver_inputs(
     candidates: &[CycleCandidate],
     edge_info: &HashMap<(usize, usize), EdgeInfo>,
@@ -80,6 +91,7 @@ pub fn candidates_to_solver_inputs(
     jito_tip_sol: f64,
     top_k: usize,
     kamino_flash_fee_rate: f64, // W1 FIX: from config, not hardcoded
+    sol_log_prices: &[f64],     // log price token→SOL per node index; len == n
 ) -> Vec<CycleInput> {
     candidates
         .iter()
@@ -130,13 +142,22 @@ pub fn candidates_to_solver_inputs(
             let estimated_tip = (alpha * 0.5).max(jito_tip_sol).min(tip_cap);
             let gamma = base_tx_fee_sol * n_txs as f64 + estimated_tip;
 
-            // Depth: min reserve across all edges in the path
+            // Depth: min SOL-equivalent reserve across all path edges.
+            // reserve_in is in units of the edge's INPUT token `i`;
+            // exp(sol_log_prices[i]) converts it to SOL. Unreachable
+            // prices fall back to the raw contribution.
             let mut min_depth = f64::INFINITY;
             for k in 0..c.path.len().saturating_sub(1) {
                 let i = c.path[k] as usize;
                 let j = c.path[k + 1] as usize;
                 if let Some(ei) = edge_info.get(&(i, j)) {
-                    min_depth = min_depth.min(ei.reserve_in);
+                    let lp = sol_log_prices.get(i).copied().unwrap_or(f64::NEG_INFINITY);
+                    let contrib = if lp.is_finite() {
+                        ei.reserve_in * lp.exp()
+                    } else {
+                        ei.reserve_in
+                    };
+                    min_depth = min_depth.min(contrib);
                 }
             }
             let depth = if min_depth.is_finite() && min_depth > 0.0 {
@@ -237,8 +258,7 @@ mod tests {
         et[2 * 3 + 0] = 1;
 
         let inputs = candidates_to_solver_inputs(
-            &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009,
-        );
+            &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[]);
 
         assert_eq!(inputs.len(), 1);
         let inp = &inputs[0];
@@ -258,10 +278,71 @@ mod tests {
         }];
 
         let inputs = candidates_to_solver_inputs(
-            &candidates, &HashMap::new(), &vec![0u8; 9], 3, 0.003, 0.000005, 0.001, 30, 0.0009,
-        );
+            &candidates, &HashMap::new(), &vec![0u8; 9], 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[]);
 
         assert!(inputs.is_empty(), "Negative alpha should be filtered out");
+    }
+
+    #[test]
+    fn test_g3_depth_converts_to_sol_via_matrix_prices() {
+        // [AUDIT] Path SOL(0) → A(1) → B(2) → SOL. Edge reserves are in
+        // each input token's units; sol_log_prices converts them:
+        //   edge 0→1: 100 SOL-units × e^0          = 100 SOL
+        //   edge 1→2:  50 A-units  × e^ln(2)=×2    = 100 SOL
+        //   edge 2→0: 200 B-units  × e^ln(0.5)=×½  = 100 SOL
+        // → depth = 100 SOL. Without conversion the mixed-unit min was
+        // 50 (token B) — silently wrong against a 10 SOL budget.
+        let candidates = vec![CycleCandidate {
+            hub: 0, length: 3,
+            log_profit: 0.05_f64.ln_1p(),
+            roi_pct: 5.0,
+            path: vec![0, 1, 2, 0],
+        }];
+        let mut edge_info = HashMap::new();
+        for (e, res) in [((0usize, 1usize), 100.0f64),
+                         ((1, 2), 50.0),
+                         ((2, 0), 200.0)] {
+            edge_info.insert(e, EdgeInfo {
+                log_rate: 0.01, dex: "r".into(), pool_ref: "p".into(),
+                edge_type: 1, fee_rate: 0.003, reserve_in: res,
+                synth_hub_idx: None,
+            });
+        }
+        let sol_log_prices = [0.0, 2.0f64.ln(), 0.5f64.ln()];
+        let inputs = candidates_to_solver_inputs(
+            &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001,
+            30, 0.0009, &sol_log_prices);
+        assert!((inputs[0].depth - 100.0).abs() < 1e-9,
+            "depth should be 100 SOL-equivalent, got {}", inputs[0].depth);
+    }
+
+    #[test]
+    fn test_g3_depth_unreachable_token_falls_back_raw() {
+        // A token with no SOL route (NEG_INF price) contributes its raw
+        // reserve — a bound, never a crash.
+        let candidates = vec![CycleCandidate {
+            hub: 0, length: 3,
+            log_profit: 0.05_f64.ln_1p(),
+            roi_pct: 5.0,
+            path: vec![0, 1, 2, 0],
+        }];
+        let mut edge_info = HashMap::new();
+        for (e, res) in [((0usize, 1usize), 100.0f64),
+                         ((1, 2), 7.0),
+                         ((2, 0), 200.0)] {
+            edge_info.insert(e, EdgeInfo {
+                log_rate: 0.01, dex: "r".into(), pool_ref: "p".into(),
+                edge_type: 1, fee_rate: 0.003, reserve_in: res,
+                synth_hub_idx: None,
+            });
+        }
+        // Token 1 unreachable from SOL → its 7-unit edge stays raw and
+        // becomes the binding constraint at 7 (not 7×price).
+        let sol_log_prices = [0.0, f64::NEG_INFINITY, 0.0];
+        let inputs = candidates_to_solver_inputs(
+            &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001,
+            30, 0.0009, &sol_log_prices);
+        assert!((inputs[0].depth - 7.0).abs() < 1e-9);
     }
 
     #[test]
@@ -291,8 +372,7 @@ mod tests {
         });
 
         let inputs = candidates_to_solver_inputs(
-            &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001, 5, 0.0009,
-        );
+            &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001, 5, 0.0009, &[]);
 
         assert_eq!(inputs.len(), 5, "Should respect top_k=5");
     }
@@ -321,8 +401,7 @@ mod tests {
         }
 
         let inputs = candidates_to_solver_inputs(
-            &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009,
-        );
+            &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[]);
 
         // 1(direct) + 2(hub) + 1(direct) = 4 transactions
         // beta = 0.003 × 4 + 0.0009 = 0.0129

@@ -86,6 +86,30 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     let kill_switch_path =
         std::path::PathBuf::from(&config.execution.kill_switch_path);
 
+    // [AUDIT] Decimals oracle worker: `apply_update` queues mints whose
+    // decimals are unknown (non-registry); this background task batches
+    // `getMultipleAccounts` RPC calls off the hot path and the results
+    // are applied to the snapshot on the next tick — reserves then
+    // switch from raw base units to human units.
+    let (dec_req_tx, mut dec_req_rx) = mpsc::channel::<Vec<String>>(8);
+    let (dec_res_tx, mut dec_res_rx) =
+        mpsc::channel::<Vec<(String, Option<u8>)>>(8);
+    {
+        let client = http_client.clone();
+        let rpc_url = config.effective_rpc_url();
+        tokio::spawn(async move {
+            while let Some(mints) = dec_req_rx.recv().await {
+                for chunk in mints.chunks(arb_network::MINTS_PER_RPC_BATCH) {
+                    let res =
+                        arb_network::fetch_mint_decimals(&client, &rpc_url, chunk).await;
+                    if dec_res_tx.send(res).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
     loop {
         let t0 = Instant::now();
         tick_count += 1;
@@ -111,6 +135,24 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             snapshot_svc.apply_update(&update);
             updates_this_tick += 1;
         }
+        // Decimals oracle: hand newly-seen mints to the fetch worker and
+        // apply results that landed since last tick (non-blocking both
+        // ways — a busy worker or full channel retries next tick).
+        let pending = snapshot_svc.take_pending_decimals();
+        if !pending.is_empty() {
+            if let Err(e) = dec_req_tx.try_send(pending) {
+                snapshot_svc.requeue_decimals(e.into_inner());
+            }
+        }
+        while let Ok(results) = dec_res_rx.try_recv() {
+            for (mint, dec) in results {
+                match dec {
+                    Some(d) => snapshot_svc.set_decimals(&mint, d),
+                    None => snapshot_svc.mark_decimals_failed(&mint),
+                }
+            }
+        }
+
         if updates_this_tick > 0 {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -194,7 +236,19 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             scan_ms
         );
 
-        // 5f. Convert to solver inputs
+        // 5f. Convert to solver inputs. `sol_log_prices[i]` = the graph's
+        // best log-rate i→SOL so per-edge depth can be expressed in SOL
+        // (see pipeline::candidates_to_solver_inputs doc). The SOL mint
+        // is seeded at index 0; we still look it up by config in case
+        // the seeding order ever changes.
+        let sol_idx = snapshot_svc
+            .mints_ref()
+            .iter()
+            .position(|m| m == &config.hub.sol_mint)
+            .unwrap_or(0);
+        let sol_log_prices: Vec<f64> = (0..graph.n)
+            .map(|i| graph.w[i * graph.n + sol_idx])
+            .collect();
         let solver_inputs = pipeline::candidates_to_solver_inputs(
             &candidates,
             &graph.edge_info,
@@ -205,6 +259,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             config.fees.jito_tip_sol,
             config.brain.top_k_for_solver,
             config.fees.kamino_flash_fee_bps / 10_000.0, // W1 FIX: from config
+            &sol_log_prices,
         );
 
         // [JX/M4-DBG] Trace cycle drops between tropical scan and MILP solver.

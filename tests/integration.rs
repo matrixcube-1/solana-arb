@@ -38,8 +38,7 @@ fn n2_tropical_to_solver_pipeline() {
     }
     let et = vec![1u8; 9];
     let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
-        &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009,
-    );
+        &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[]);
     assert!(!inputs.is_empty());
 
     let result = arb_solver::solve_mip(&inputs, 10.0, 5, 0.0001, 5.0);
@@ -54,7 +53,8 @@ fn n2_full_pipeline_profitable() {
     pools.insert("SOL-A".into(), vec![arb_graph::PoolReserves {
         pool_address: "p1".into(), dex: "ray".into(),
         token_a_mint: "SOL".into(), token_b_mint: "A".into(),
-        reserve_a: 1000, reserve_b: 50000, fee_rate: 0.001, liquidity_usd: 100000.0,
+        reserve_a: 1000.0, reserve_b: 50000.0, fee_rate: 0.001, liquidity_usd: 100000.0,
+        reserves_normalized: true,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
         pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
     }]);
@@ -62,7 +62,8 @@ fn n2_full_pipeline_profitable() {
     pools.insert("A-B".into(), vec![arb_graph::PoolReserves {
         pool_address: "p2".into(), dex: "orca".into(),
         token_a_mint: "A".into(), token_b_mint: "B".into(),
-        reserve_a: 50000, reserve_b: 25000, fee_rate: 0.001, liquidity_usd: 80000.0,
+        reserve_a: 50000.0, reserve_b: 25000.0, fee_rate: 0.001, liquidity_usd: 80000.0,
+        reserves_normalized: true,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
         pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
     }]);
@@ -70,7 +71,8 @@ fn n2_full_pipeline_profitable() {
     pools.insert("B-SOL".into(), vec![arb_graph::PoolReserves {
         pool_address: "p3".into(), dex: "ray".into(),
         token_a_mint: "B".into(), token_b_mint: "SOL".into(),
-        reserve_a: 25000, reserve_b: 1050, fee_rate: 0.001, liquidity_usd: 90000.0,
+        reserve_a: 25000.0, reserve_b: 1050.0, fee_rate: 0.001, liquidity_usd: 90000.0,
+        reserves_normalized: true,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
         pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
     }]);
@@ -91,14 +93,16 @@ fn n2_full_pipeline_no_opportunity() {
     pools.insert("SOL-A".into(), vec![arb_graph::PoolReserves {
         pool_address: "p1".into(), dex: "ray".into(),
         token_a_mint: "SOL".into(), token_b_mint: "A".into(),
-        reserve_a: 1000, reserve_b: 1000, fee_rate: 0.01, liquidity_usd: 10000.0,
+        reserve_a: 1000.0, reserve_b: 1000.0, fee_rate: 0.01, liquidity_usd: 10000.0,
+        reserves_normalized: true,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
         pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
     }]);
     pools.insert("A-SOL".into(), vec![arb_graph::PoolReserves {
         pool_address: "p2".into(), dex: "orca".into(),
         token_a_mint: "A".into(), token_b_mint: "SOL".into(),
-        reserve_a: 1000, reserve_b: 1000, fee_rate: 0.01, liquidity_usd: 10000.0,
+        reserve_a: 1000.0, reserve_b: 1000.0, fee_rate: 0.01, liquidity_usd: 10000.0,
+        reserves_normalized: true,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
         pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
     }]);
@@ -170,7 +174,8 @@ fn n3_single_pool_no_cycle() {
     pools.insert("SOL-A".into(), vec![arb_graph::PoolReserves {
         pool_address: "p1".into(), dex: "ray".into(),
         token_a_mint: "SOL".into(), token_b_mint: "A".into(),
-        reserve_a: 1000, reserve_b: 50000, fee_rate: 0.003, liquidity_usd: 100000.0,
+        reserve_a: 1000.0, reserve_b: 50000.0, fee_rate: 0.003, liquidity_usd: 100000.0,
+        reserves_normalized: true,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
         pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
     }]);
