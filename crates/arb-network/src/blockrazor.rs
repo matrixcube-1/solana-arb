@@ -290,4 +290,250 @@ mod tests {
         assert!(j2.get("safeWindow").is_none());
         assert!(j2.get("revertProtection").is_none());
     }
+
+    // ── Mock-server integration ─────────────────────────────────────
+    // Hand-rolled HTTP/1.1 mock over tokio TcpListener (same convention
+    // as arb-metrics — no axum/hyper dev-dep). One request per
+    // connection; routes canned by (method, path). Captures the request
+    // line, `apikey` header and body so tests can assert on them.
+
+    struct CapturedRequest {
+        head: String,
+        apikey: Option<String>,
+        body: String,
+    }
+
+    struct MockServer {
+        base: String,
+        requests: std::sync::Arc<tokio::sync::Mutex<Vec<CapturedRequest>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockServer {
+        async fn spawn(
+            routes: std::collections::HashMap<(String, String), (u16, String)>,
+        ) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests =
+                std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let reqs = requests.clone();
+            let task = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let routes = routes.clone();
+                    let reqs = reqs.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::with_capacity(2048);
+                        let mut chunk = [0u8; 4096];
+                        let split = loop {
+                            match s.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if let Some(p) = buf
+                                        .windows(4)
+                                        .position(|w| w == b"\r\n\r\n")
+                                    {
+                                        break p;
+                                    }
+                                }
+                            }
+                            if buf.len() > 64 * 1024 {
+                                return;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..split])
+                            .into_owned();
+                        let mut rest = buf.split_off(split + 4);
+                        let content_len = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        while rest.len() < content_len {
+                            match s.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => {
+                                    rest.extend_from_slice(&chunk[..n])
+                                }
+                            }
+                        }
+                        let body = String::from_utf8_lossy(
+                            &rest[..content_len.min(rest.len())],
+                        )
+                        .into_owned();
+                        let apikey = head.lines().find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("apikey:")
+                                .map(|v| v.trim().to_string())
+                        });
+                        let mut parts = head.lines().next()
+                            .unwrap_or("")
+                            .split_whitespace();
+                        let (method, path) = (
+                            parts.next().unwrap_or("").to_string(),
+                            parts.next().unwrap_or("").to_string(),
+                        );
+                        reqs.lock().await.push(CapturedRequest {
+                            head: head.clone(),
+                            apikey,
+                            body: body.clone(),
+                        });
+                        let (status, rbody) = routes
+                            .get(&(method, path.clone()))
+                            .cloned()
+                            .unwrap_or((404, "{\"error\":\"no route\"}".into()));
+                        let reason = if status == 200 { "OK" } else { "ERR" };
+                        let resp = format!(
+                            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            status, reason, rbody.len(), rbody
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                base: format!("http://{}", addr),
+                requests,
+                task,
+            }
+        }
+
+        async fn captured(&self) -> Vec<(String, Option<String>, String)> {
+            self.requests
+                .lock()
+                .await
+                .iter()
+                .map(|r| {
+                    (
+                        r.head.lines().next().unwrap_or("").to_string(),
+                        r.apikey.clone(),
+                        r.body.clone(),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn send_transaction_happy_path() {
+        let mut routes = std::collections::HashMap::new();
+        routes.insert(
+            ("POST".into(), "/sendTransaction".into()),
+            (200u16, "{\"signature\":\"5xSigMock\"}".into()),
+        );
+        let mock = MockServer::spawn(routes).await;
+        let br = BlockrazorClient::new(&Client::new(), &cfg(&mock.base, "fast"))
+            .unwrap();
+        let sig = br.send_transaction("dHhmb28=").await.unwrap();
+        assert_eq!(sig, "5xSigMock");
+        let cap = mock.captured().await;
+        assert_eq!(cap.len(), 1);
+        assert_eq!(cap[0].0, "POST /sendTransaction HTTP/1.1");
+        assert_eq!(cap[0].1.as_deref(), Some("test-key"));
+        let sent: serde_json::Value =
+            serde_json::from_str(&cap[0].2).unwrap();
+        assert_eq!(sent["transaction"], "dHhmb28=");
+        assert_eq!(sent["mode"], "fast");
+    }
+
+    #[tokio::test]
+    async fn send_transaction_http_error_maps_badresponse() {
+        let mut routes = std::collections::HashMap::new();
+        routes.insert(
+            ("POST".into(), "/sendTransaction".into()),
+            (429u16, "{\"error\":\"rate limit\"}".into()),
+        );
+        let mock = MockServer::spawn(routes).await;
+        let br = BlockrazorClient::new(&Client::new(), &cfg(&mock.base, "fast"))
+            .unwrap();
+        match br.send_transaction("eA==").await {
+            Err(BlockrazorError::BadResponse { status, .. }) => {
+                assert_eq!(status, 429)
+            }
+            other => panic!("expected BadResponse(429), got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_transaction_malformed_body() {
+        let mut routes = std::collections::HashMap::new();
+        routes.insert(
+            ("POST".into(), "/sendTransaction".into()),
+            (200u16, "not-json".into()),
+        );
+        let mock = MockServer::spawn(routes).await;
+        let br = BlockrazorClient::new(&Client::new(), &cfg(&mock.base, "fast"))
+            .unwrap();
+        assert!(matches!(
+            br.send_transaction("eA==").await,
+            Err(BlockrazorError::Malformed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn get_tip_accounts_uses_get_and_parses() {
+        // Regression: the live endpoint returns 405 {"error":"GET only"}
+        // on POST — the mock only has a GET route, so a POST regression
+        // surfaces as 404 instead of silently passing.
+        let mut routes = std::collections::HashMap::new();
+        routes.insert(
+            ("GET".into(), "/getTipAccounts".into()),
+            (
+                200u16,
+                "{\"tipAccounts\":[\"TipA111\",\"TipB222\"]}".into(),
+            ),
+        );
+        let mock = MockServer::spawn(routes).await;
+        let br = BlockrazorClient::new(&Client::new(), &cfg(&mock.base, "fast"))
+            .unwrap();
+        let tips = br.get_tip_accounts().await.unwrap();
+        assert_eq!(tips, vec!["TipA111".to_string(), "TipB222".to_string()]);
+        let cap = mock.captured().await;
+        assert!(cap[0].0.starts_with("GET "),
+            "getTipAccounts must be GET (405 on POST live): {}", cap[0].0);
+    }
+
+    #[tokio::test]
+    async fn get_tip_accounts_accepts_snake_case_and_bare_array() {
+        for body in [
+            "{\"tip_accounts\":[\"X1\"]}",
+            "[\"X2\",\"X3\"]",
+        ] {
+            let mut routes = std::collections::HashMap::new();
+            routes.insert(
+                ("GET".into(), "/getTipAccounts".into()),
+                (200u16, body.to_string()),
+            );
+            let mock = MockServer::spawn(routes).await;
+            let br =
+                BlockrazorClient::new(&Client::new(), &cfg(&mock.base, "fast"))
+                    .unwrap();
+            assert!(!br.get_tip_accounts().await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn health_returns_latency() {
+        let mut routes = std::collections::HashMap::new();
+        routes.insert(
+            ("POST".into(), "/health".into()),
+            (200u16, "{\"result\":\"ok\"}".into()),
+        );
+        let mock = MockServer::spawn(routes).await;
+        let br = BlockrazorClient::new(&Client::new(), &cfg(&mock.base, "fast"))
+            .unwrap();
+        assert!(br.health().await.is_ok());
+    }
 }
