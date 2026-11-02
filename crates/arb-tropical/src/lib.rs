@@ -169,70 +169,88 @@ fn scan_diagonal(wl: &[f64], n: usize, length: usize, threshold: f64, candidates
     }
 }
 
+/// [AUDIT #14] Checked parent-matrix read. Entries are `i32` with `-1`
+/// as the no-parent sentinel; a raw `as usize` cast would wrap `-1` to
+/// `usize::MAX`, and the surrounding `hub * n + idx` arithmetic would
+/// then wrap into an in-bounds-but-wrong cell — silently corrupting the
+/// emitted cycle path. Return `None` instead so the caller drops the
+/// candidate rather than fabricating a path through wrong pools.
+#[inline]
+fn parent_at(p: &[i32], idx: usize) -> Option<usize> {
+    let v = p[idx];
+    (v >= 0).then_some(v as usize)
+}
+
 /// F13-F14: Reconstruct cycle path via parent matrix backtracking (L=3..8).
 fn reconstruct_path(hub: usize, length: usize, parents: &[Option<Vec<i32>>], n: usize) -> Vec<u32> {
     let p2 = match &parents[2] { Some(p) => p, None => return vec![hub as u32, hub as u32] };
 
-    match length {
-        3 => {
-            let p3 = match &parents[3] { Some(p) => p, None => return vec![] };
-            let k2 = p3[hub * n + hub] as usize;
-            let k1 = p2[hub * n + k2] as usize;
-            vec![hub as u32, k1 as u32, k2 as u32, hub as u32]
-        }
-        4 => {
-            let p4 = match &parents[4] { Some(p) => p, None => return vec![] };
-            let mid = p4[hub * n + hub] as usize;
-            let a = p2[hub * n + mid] as usize;
-            let b = p2[mid * n + hub] as usize;
-            vec![hub as u32, a as u32, mid as u32, b as u32, hub as u32]
-        }
-        5 => {
-            let p5 = match &parents[5] { Some(p) => p, None => return vec![] };
-            let p4 = match &parents[4] { Some(p) => p, None => return vec![] };
-            let k4 = p5[hub * n + hub] as usize;
-            let mid = p4[hub * n + k4] as usize;
-            let a = p2[hub * n + mid] as usize;
-            let b = p2[mid * n + k4] as usize;
-            vec![hub as u32, a as u32, mid as u32, b as u32, k4 as u32, hub as u32]
-        }
-        6 => {
-            let p6 = match &parents[6] { Some(p) => p, None => return vec![] };
-            let p4 = match &parents[4] { Some(p) => p, None => return vec![] };
-            let k = p6[hub * n + hub] as usize;
-            let mid1 = p4[hub * n + k] as usize;
-            let a = p2[hub * n + mid1] as usize;
-            let b = p2[mid1 * n + k] as usize;
-            let c = p2[k * n + hub] as usize;
-            vec![hub as u32, a as u32, mid1 as u32, b as u32, k as u32, c as u32, hub as u32]
-        }
-        7 => {
-            let p7 = match &parents[7] { Some(p) => p, None => return vec![] };
-            let p6 = match &parents[6] { Some(p) => p, None => return vec![] };
-            let p4 = match &parents[4] { Some(p) => p, None => return vec![] };
-            let k6 = p7[hub * n + hub] as usize;
-            let mid = p6[hub * n + k6] as usize;
-            let pm = p4[hub * n + mid] as usize;
-            let a = p2[hub * n + pm] as usize;
-            let b = p2[pm * n + mid] as usize;
-            let c = p2[mid * n + k6] as usize;
-            vec![hub as u32, a as u32, pm as u32, b as u32, mid as u32, c as u32, k6 as u32, hub as u32]
-        }
-        8 => {
-            let p8 = match &parents[8] { Some(p) => p, None => return vec![] };
-            let p6 = match &parents[6] { Some(p) => p, None => return vec![] };
-            let p4 = match &parents[4] { Some(p) => p, None => return vec![] };
-            let k6 = p8[hub * n + hub] as usize;
-            let mid = p6[hub * n + k6] as usize;
-            let pm = p4[hub * n + mid] as usize;
-            let a = p2[hub * n + pm] as usize;
-            let b = p2[pm * n + mid] as usize;
-            let c = p2[mid * n + k6] as usize;
-            let d = p2[k6 * n + hub] as usize;
-            vec![hub as u32, a as u32, pm as u32, b as u32, mid as u32, c as u32, k6 as u32, d as u32, hub as u32]
-        }
-        _ => vec![hub as u32, hub as u32],
-    }
+    // Every parent read goes through `parent_at` (Option), so a single
+    // `?` anywhere below bails to `vec![]` instead of wrapping a `-1`
+    // sentinel into usize::MAX and corrupting the path.
+    (|| {
+        Some(match length {
+            3 => {
+                let p3 = parents[3].as_ref()?;
+                let k2 = parent_at(p3, hub * n + hub)?;
+                let k1 = parent_at(p2, hub * n + k2)?;
+                vec![hub as u32, k1 as u32, k2 as u32, hub as u32]
+            }
+            4 => {
+                let p4 = parents[4].as_ref()?;
+                let mid = parent_at(p4, hub * n + hub)?;
+                let a = parent_at(p2, hub * n + mid)?;
+                let b = parent_at(p2, mid * n + hub)?;
+                vec![hub as u32, a as u32, mid as u32, b as u32, hub as u32]
+            }
+            5 => {
+                let p5 = parents[5].as_ref()?;
+                let p4 = parents[4].as_ref()?;
+                let k4 = parent_at(p5, hub * n + hub)?;
+                let mid = parent_at(p4, hub * n + k4)?;
+                let a = parent_at(p2, hub * n + mid)?;
+                let b = parent_at(p2, mid * n + k4)?;
+                vec![hub as u32, a as u32, mid as u32, b as u32, k4 as u32, hub as u32]
+            }
+            6 => {
+                let p6 = parents[6].as_ref()?;
+                let p4 = parents[4].as_ref()?;
+                let k = parent_at(p6, hub * n + hub)?;
+                let mid1 = parent_at(p4, hub * n + k)?;
+                let a = parent_at(p2, hub * n + mid1)?;
+                let b = parent_at(p2, mid1 * n + k)?;
+                let c = parent_at(p2, k * n + hub)?;
+                vec![hub as u32, a as u32, mid1 as u32, b as u32, k as u32, c as u32, hub as u32]
+            }
+            7 => {
+                let p7 = parents[7].as_ref()?;
+                let p6 = parents[6].as_ref()?;
+                let p4 = parents[4].as_ref()?;
+                let k6 = parent_at(p7, hub * n + hub)?;
+                let mid = parent_at(p6, hub * n + k6)?;
+                let pm = parent_at(p4, hub * n + mid)?;
+                let a = parent_at(p2, hub * n + pm)?;
+                let b = parent_at(p2, pm * n + mid)?;
+                let c = parent_at(p2, mid * n + k6)?;
+                vec![hub as u32, a as u32, pm as u32, b as u32, mid as u32, c as u32, k6 as u32, hub as u32]
+            }
+            8 => {
+                let p8 = parents[8].as_ref()?;
+                let p6 = parents[6].as_ref()?;
+                let p4 = parents[4].as_ref()?;
+                let k6 = parent_at(p8, hub * n + hub)?;
+                let mid = parent_at(p6, hub * n + k6)?;
+                let pm = parent_at(p4, hub * n + mid)?;
+                let a = parent_at(p2, hub * n + pm)?;
+                let b = parent_at(p2, pm * n + mid)?;
+                let c = parent_at(p2, mid * n + k6)?;
+                let d = parent_at(p2, k6 * n + hub)?;
+                vec![hub as u32, a as u32, pm as u32, b as u32, mid as u32, c as u32, k6 as u32, d as u32, hub as u32]
+            }
+            _ => vec![hub as u32, hub as u32],
+        })
+    })()
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -279,6 +297,37 @@ mod tests {
             "Should detect the profitable L=3 cycle"
         );
         assert!(candidates[0].roi_pct > 5.0, "ROI should be ~6.1%");
+    }
+
+    #[test]
+    fn test_reconstruct_path_bails_on_missing_parent() {
+        // #14: a `-1` parent sentinel cast `as usize` would wrap to
+        // usize::MAX; the index arithmetic then wraps into a wrong but
+        // in-bounds cell, silently corrupting the path. Must bail to [].
+        let n = 4;
+        let mut p2 = vec![-1i32; n * n];
+        let mut p3 = vec![-1i32; n * n];
+        // p3 says the L=3 split at hub 0 is k=1, but p2 has no valid
+        // parent for (0,1) — the chain is broken mid-reconstruction.
+        p3[0 * n + 0] = 1;
+        p2[0 * n + 1] = -1;
+        let parents: Vec<Option<Vec<i32>>> = (0..9)
+            .map(|i| {
+                if i == 2 {
+                    Some(p2.clone())
+                } else if i == 3 {
+                    Some(p3.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let path = reconstruct_path(0, 3, &parents, n);
+        assert!(
+            path.is_empty(),
+            "broken parent chain must drop the candidate, got {:?}",
+            path
+        );
     }
 
     #[test]
