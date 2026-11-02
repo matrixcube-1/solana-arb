@@ -15,6 +15,12 @@ mod hot_loop;
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 3)] // M7 FIX: 3 workers for 3 isolated CPUs (2,3,4)
 async fn main() -> Result<()> {
+    // rustls 0.23: the dep tree carries both `ring` and `aws-lc-rs`
+    // providers (tonic + quinn + reqwest), so rustls cannot auto-select
+    // a CryptoProvider and panics on first TLS handshake. Install the
+    // aws-lc-rs provider explicitly once, before any gRPC/HTTPS use.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -385,10 +391,19 @@ async fn main() -> Result<()> {
         arb_network::grpc_stream::resolve_endpoint(&config.yellowstone, &config.allenhark, &config.erpc);
     let mut ys_config = config.yellowstone.clone();
     ys_config.endpoint = ep_active;
-    if ah_token.is_none() && config.allenhark.enabled && !config.allenhark.grpc_endpoint.is_empty()
-    {
-        // AllenHark IP whitelist: no x-token.
-        ys_config.x_token = String::new();
+    match ah_token {
+        // Provider token (eRPC api_key) — must be carried into the stream
+        // config, it was previously dropped on the floor.
+        Some(t) => ys_config.x_token = t,
+        None => {
+            // IP-whitelisted providers (AllenHark, eRPC without key) must
+            // not inherit a stale Yellowstone x-token.
+            if (config.allenhark.enabled && !config.allenhark.grpc_endpoint.is_empty())
+                || (config.erpc.enabled && !config.erpc.grpc_endpoint.is_empty())
+            {
+                ys_config.x_token = String::new();
+            }
+        }
     }
     // [JX/M5 PROD 2026-04-27] M4 fix: gRPC watchdog with auto-reconnect.
     // The previous spawn would log + die silently if the stream crashed,

@@ -121,6 +121,17 @@ async fn connect_and_stream(
         .connect_timeout(Duration::from_millis(config.grpc_timeout_ms))
         .timeout(Duration::from_millis(config.grpc_timeout_ms));
 
+    // HTTPS endpoints (eRPC, public Yellowstone providers) need an explicit
+    // TLS config — tonic does NOT auto-TLS on https:// URIs and fails the
+    // connect with a bare "transport error" otherwise. cleartext http://
+    // endpoints (AllenHark IP mode, localhost) skip this entirely.
+    if config.endpoint.starts_with("https://") {
+        use yellowstone_grpc_client::ClientTlsConfig;
+        builder = builder
+            .tls_config(ClientTlsConfig::new().with_webpki_roots())
+            .map_err(|e| GrpcStreamError::Connection(format!("tls_config: {e}")))?;
+    }
+
     if !config.x_token.is_empty() {
         builder = builder
             .x_token(Some(config.x_token.clone()))

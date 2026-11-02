@@ -50,6 +50,11 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
+# rustls is in the tree transitively (tonic/reqwest/quinn) with BOTH ring
+# and aws-lc-rs providers enabled — rustls 0.23 then can't auto-pick a
+# process CryptoProvider and panics at first TLS use. Direct dep so main
+# can install one explicitly.
+rustls = "0.23"
 reqwest = { workspace = true }
 toml = { workspace = true }
 arb-dex-parsers = { path = "crates/arb-dex-parsers" }
@@ -141,6 +146,10 @@ solana-transaction-status = "2.1"
 # NOTE: protobuf-src (build-dep of yellowstone-grpc-proto) needs autotools;
 # Windows devs patch it locally via vendor/protobuf-src (see build_env.bat).
 # Never commit a [patch.crates-io] pointing at vendor/ — it breaks Linux clones.
+# LOCAL WINDOWS DEV ONLY — do not commit.
+[patch.crates-io]
+protobuf-src = { path = "vendor/protobuf-src" }
+
 [profile.release]
 opt-level = 3
 lto = "fat"
