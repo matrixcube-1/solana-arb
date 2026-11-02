@@ -206,10 +206,29 @@ pub struct ErpcConfig {
     /// Empty => IP-whitelist / no token.
     #[serde(default)]
     pub api_key: String,
+    /// Name of an environment variable holding the API key. Preferred over
+    /// `api_key` for deployments — keeps secrets out of tracked config files.
+    /// Resolution order: `api_key` (literal) > env var > no token.
+    #[serde(default)]
+    pub api_key_env: String,
     /// Optional RPC endpoint (e.g. "https://edge.erpc.global?api-key=…").
     /// When set and `enabled`, `effective_rpc_url` prefers it.
     #[serde(default)]
     pub rpc_endpoint: String,
+}
+
+impl ErpcConfig {
+    /// Resolved API key: literal `api_key` first, then `api_key_env`.
+    /// Empty result means "no token" (IP-whitelist mode).
+    pub fn resolve_api_key(&self) -> String {
+        if !self.api_key.is_empty() {
+            return self.api_key.clone();
+        }
+        if !self.api_key_env.is_empty() {
+            return std::env::var(&self.api_key_env).unwrap_or_default();
+        }
+        String::new()
+    }
 }
 
 /// BlockRazor (blockrazor.io) — low-latency transaction submission backend.
@@ -231,6 +250,10 @@ pub struct BlockrazorConfig {
     /// BlockRazor API key, sent as the `apikey` HTTP header.
     #[serde(default)]
     pub api_key: String,
+    /// Name of an environment variable holding the API key — same pattern
+    /// as `ErpcConfig::api_key_env` (secrets stay out of tracked files).
+    #[serde(default)]
+    pub api_key_env: String,
     /// Submission mode: "fast" (default) or "sandwichMitigation".
     /// Anything else is rejected at client construction.
     #[serde(default = "default_br_mode")]
@@ -250,6 +273,19 @@ fn default_br_mode() -> String {
 }
 fn default_br_safe_window() -> u32 {
     3
+}
+
+impl BlockrazorConfig {
+    /// Resolved API key: literal `api_key` first, then `api_key_env`.
+    pub fn resolve_api_key(&self) -> String {
+        if !self.api_key.is_empty() {
+            return self.api_key.clone();
+        }
+        if !self.api_key_env.is_empty() {
+            return std::env::var(&self.api_key_env).unwrap_or_default();
+        }
+        String::new()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -726,6 +762,49 @@ pub const ALLENHARK_TIP_MIN_LAMPORTS: u64 = 1_000_000;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_erpc_resolve_api_key_prefers_literal() {
+        std::env::set_var("ERPC_TEST_KEY_LITERAL_1", "env-val");
+        let c = ErpcConfig {
+            api_key: "lit-val".into(),
+            api_key_env: "ERPC_TEST_KEY_LITERAL_1".into(),
+            ..ErpcConfig::default()
+        };
+        assert_eq!(c.resolve_api_key(), "lit-val");
+        std::env::remove_var("ERPC_TEST_KEY_LITERAL_1");
+    }
+
+    #[test]
+    fn test_erpc_resolve_api_key_env_fallback() {
+        std::env::set_var("ERPC_TEST_KEY_ENV_1", "env-secret");
+        let c = ErpcConfig {
+            api_key_env: "ERPC_TEST_KEY_ENV_1".into(),
+            ..ErpcConfig::default()
+        };
+        assert_eq!(c.resolve_api_key(), "env-secret");
+        std::env::remove_var("ERPC_TEST_KEY_ENV_1");
+    }
+
+    #[test]
+    fn test_erpc_resolve_api_key_empty_when_unset() {
+        let c = ErpcConfig {
+            api_key_env: "ERPC_TEST_KEY_MISSING_1".into(),
+            ..ErpcConfig::default()
+        };
+        assert_eq!(c.resolve_api_key(), "");
+    }
+
+    #[test]
+    fn test_blockrazor_resolve_api_key_env_fallback() {
+        std::env::set_var("BR_TEST_KEY_ENV_1", "br-secret");
+        let c = BlockrazorConfig {
+            api_key_env: "BR_TEST_KEY_ENV_1".into(),
+            ..BlockrazorConfig::default()
+        };
+        assert_eq!(c.resolve_api_key(), "br-secret");
+        std::env::remove_var("BR_TEST_KEY_ENV_1");
+    }
 
     #[test]
     fn test_profit_threshold_log() {

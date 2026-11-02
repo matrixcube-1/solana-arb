@@ -92,7 +92,7 @@ impl BlockrazorClient {
         Ok(Self {
             client: client.clone(),
             endpoint,
-            api_key: cfg.api_key.clone(),
+            api_key: cfg.resolve_api_key(),
             mode: cfg.mode.clone(),
             safe_window,
             revert_protection: cfg.revert_protection,
@@ -222,6 +222,7 @@ mod tests {
             enabled: true,
             endpoint: endpoint.into(),
             api_key: "test-key".into(),
+            api_key_env: String::new(),
             mode: mode.into(),
             safe_window: 3,
             revert_protection: false,

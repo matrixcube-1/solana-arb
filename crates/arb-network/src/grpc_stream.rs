@@ -32,11 +32,8 @@ pub fn resolve_endpoint(
     erpc: &ErpcConfig,
 ) -> (String, Option<String>) {
     if erpc.enabled && !erpc.grpc_endpoint.is_empty() {
-        let token = if erpc.api_key.is_empty() {
-            None
-        } else {
-            Some(erpc.api_key.clone())
-        };
+        let key = erpc.resolve_api_key();
+        let token = if key.is_empty() { None } else { Some(key) };
         info!(
             "[GRPC] Using eRPC Geyser endpoint {} (token: {})",
             erpc.grpc_endpoint,
