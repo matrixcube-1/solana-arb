@@ -65,7 +65,7 @@ impl AppConfig {
     /// eRPC takes precedence when enabled — it is the configured provider.
     pub fn effective_rpc_url(&self) -> String {
         if self.erpc.enabled && !self.erpc.rpc_endpoint.is_empty() {
-            self.erpc.rpc_endpoint.clone()
+            expand_env_placeholders(&self.erpc.rpc_endpoint)
         } else if self.allenhark.enabled && !self.allenhark.rpc_endpoint.is_empty() {
             self.allenhark.rpc_endpoint.clone()
         } else {
@@ -234,8 +234,46 @@ pub struct ErpcConfig {
     pub api_key_env: String,
     /// Optional RPC endpoint (e.g. "https://edge.erpc.global?api-key=…").
     /// When set and `enabled`, `effective_rpc_url` prefers it.
+    /// `{VAR}` placeholders expand from environment variables so the
+    /// api-key never lands in tracked config:
+    /// `rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_API_KEY}"`
     #[serde(default)]
     pub rpc_endpoint: String,
+    /// eRPC Direct Shreds gRPC endpoint (Jito `ShredstreamProxy`
+    /// protocol), e.g. "https://shreds-far-point-2.erpc.global".
+    /// Empty => Shredstream ingestion disabled.
+    #[serde(default)]
+    pub shredstream_endpoint: String,
+}
+
+/// Expand `{VAR_NAME}` placeholders from environment variables — lets
+/// secrets live in env instead of tracked TOML. Unknown/empty vars
+/// expand to an empty string.
+fn expand_env_placeholders(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        match rest[start..].find('}') {
+            Some(len) => {
+                let name = &rest[start + 1..start + len];
+                if !name.is_empty()
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    out.push_str(&std::env::var(name).unwrap_or_default());
+                } else {
+                    out.push_str(&rest[start..=start + len]);
+                }
+                rest = &rest[start + len + 1..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 impl ErpcConfig {

@@ -104,7 +104,12 @@ prefault_stack_bytes = 8388608
 enabled = true
 grpc_endpoint = "https://grpc-far-point.erpc.global"
 api_key_env = "ERPC_API_KEY"
-rpc_endpoint = ""           # optional: "https://edge.erpc.global?api-key=…"
+# HTTPS JSON-RPC edge (decimals oracle + vault poller). {ERPC_API_KEY}
+# expands from env — if eRPC issued a dedicated edge key (UUID format),
+# point the placeholder at a second env var instead.
+rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
+# Direct Shreds (Jito ShredstreamProxy protocol) — pre-block entry feed.
+shredstream_endpoint = "https://shreds-far-point-2.erpc.global"
 
 # BlockRazor (blockrazor.io) — low-latency TX submission backend. When
 # enabled, signed TX go through POST {endpoint}/sendTransaction and tip
