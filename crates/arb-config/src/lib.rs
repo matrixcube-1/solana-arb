@@ -182,6 +182,27 @@ fn default_bundle_rate_limit_ms() -> u64 {
     200
 }
 
+/// BlockRazor's default plan caps `sendTransaction` at 3 TPS. When it is
+/// the executor, the bundle rate limiter must not go below ~334 ms or the
+/// provider answers 429 — this floors the configured interval up.
+/// 1000 ms / 3 TPS = 333.33… → 334.
+pub const BLOCKRAZOR_MIN_SEND_INTERVAL_MS: u64 = 334;
+
+impl ExecutionConfig {
+    /// Effective bundle submission interval. When BlockRazor is enabled
+    /// the provider's 3 TPS cap is a hard external constraint: the floor
+    /// applies even to `0` ("no limit"), which would otherwise 429.
+    /// With BlockRazor off, the configured value is returned verbatim.
+    pub fn effective_bundle_rate_limit_ms(&self, blockrazor_enabled: bool) -> u64 {
+        if blockrazor_enabled {
+            self.bundle_rate_limit_ms
+                .max(BLOCKRAZOR_MIN_SEND_INTERVAL_MS)
+        } else {
+            self.bundle_rate_limit_ms
+        }
+    }
+}
+
 fn default_kill_switch_path() -> String {
     "/opt/solana-arb/stop.txt".to_string()
 }
@@ -804,6 +825,48 @@ mod tests {
         };
         assert_eq!(c.resolve_api_key(), "br-secret");
         std::env::remove_var("BR_TEST_KEY_ENV_1");
+    }
+
+    fn exec_cfg(rate_ms: u64) -> ExecutionConfig {
+        ExecutionConfig {
+            max_slippage_bps: 50,
+            timeout_ms: 250,
+            compute_unit_limit: 400_000,
+            dry_run: true,
+            bundle_rate_limit_ms: rate_ms,
+            kill_switch_path: "/tmp/x".into(),
+        }
+    }
+
+    #[test]
+    fn test_br_floor_applies_when_blockrazor_enabled() {
+        // 200 ms = 5 TPS > BlockRazor's 3 TPS default → clamped to floor.
+        assert_eq!(
+            exec_cfg(200).effective_bundle_rate_limit_ms(true),
+            BLOCKRAZOR_MIN_SEND_INTERVAL_MS
+        );
+    }
+
+    #[test]
+    fn test_br_floor_respects_slower_configured_limit() {
+        // Operator set 500 ms (< 3 TPS) — keep it, never speed up.
+        assert_eq!(exec_cfg(500).effective_bundle_rate_limit_ms(true), 500);
+    }
+
+    #[test]
+    fn test_br_floor_overrides_explicit_zero() {
+        // 0 = "no limit" would blast the provider into 429s; the floor
+        // is a hard external constraint, not a preference.
+        assert_eq!(
+            exec_cfg(0).effective_bundle_rate_limit_ms(true),
+            BLOCKRAZOR_MIN_SEND_INTERVAL_MS
+        );
+    }
+
+    #[test]
+    fn test_br_floor_untouched_when_blockrazor_disabled() {
+        assert_eq!(exec_cfg(200).effective_bundle_rate_limit_ms(false), 200);
+        assert_eq!(exec_cfg(0).effective_bundle_rate_limit_ms(false), 0);
     }
 
     #[test]

@@ -108,8 +108,8 @@ rpc_endpoint = ""           # optional: "https://edge.erpc.global?api-key=…"
 # accounts come from /getTipAccounts. Default rate limit: 3 TPS.
 # Key goes in the BLOCKRAZOR_API_KEY env var — never commit keys.
 [blockrazor]
-enabled = false
-endpoint = ""               # e.g. "https://frankfurt.solana.blockrazor.io"
+enabled = true
+endpoint = "https://frankfurt.solana.blockrazor.io"
 api_key_env = "BLOCKRAZOR_API_KEY"
 mode = "fast"               # "fast" | "sandwichMitigation"
 safe_window = 3             # sandwichMitigation only, range 3-13

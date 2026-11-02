@@ -382,6 +382,31 @@ async fn main() -> Result<()> {
         },
         None => Vec::new(),
     };
+    if let Some(br) = &blockrazor {
+        let effective = config
+            .execution
+            .effective_bundle_rate_limit_ms(true);
+        if effective != config.execution.bundle_rate_limit_ms {
+            warn!(
+                "[BLOCKRAZOR] bundle_rate_limit_ms={}ms exceeds the 3 TPS plan — clamped to {}ms",
+                config.execution.bundle_rate_limit_ms, effective
+            );
+        }
+        // BlockRazor recommends a ~30 s /health ping to keep the
+        // connection warm for low-frequency clients.
+        let br = br.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(std::time::Duration::from_secs(30));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                iv.tick().await;
+                match br.health().await {
+                    Ok(d) => info!("[BLOCKRAZOR] health ok ({}ms)", d.as_millis()),
+                    Err(e) => warn!("[BLOCKRAZOR] health ping failed: {}", e),
+                }
+            }
+        });
+    }
 
     // ── 4. Spawn Yellowstone gRPC stream ──
     // AH7: honour the AllenHark gRPC endpoint if configured. We pre-resolve

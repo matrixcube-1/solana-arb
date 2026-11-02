@@ -336,7 +336,12 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // Was hardcoded to 1000 ms (1 bundle/sec). Default 200 ms (5/sec)
             // for HFT, but `config.execution.bundle_rate_limit_ms = 0`
             // disables the gate entirely.
-            let rate_limit_ms = config.execution.bundle_rate_limit_ms as i64;
+            // BlockRazor's 3 TPS plan floor applies automatically when it
+            // is the executor (see ExecutionConfig::effective_*).
+            let rate_limit_ms = config
+                .execution
+                .effective_bundle_rate_limit_ms(config.blockrazor.enabled)
+                as i64;
             if rate_limit_ms > 0 && now_ms - last_bundle_sent_ms < rate_limit_ms {
                 // Skip this cycle — too soon after last send
                 continue;
