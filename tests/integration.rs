@@ -33,6 +33,7 @@ fn n2_tropical_to_solver_pipeline() {
         edge_info.insert((i, j), arb_graph::EdgeInfo {
             log_rate: 0.02, dex: "ray".into(), pool_ref: "p".into(),
             edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+            synth_hub_idx: None,
         });
     }
     let et = vec![1u8; 9];

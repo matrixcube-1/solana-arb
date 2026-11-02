@@ -15,6 +15,7 @@ fn flaw_f1_gamma_includes_tip_estimate() {
         ei.insert((i, j), arb_graph::EdgeInfo {
             log_rate: 0.02, dex: "r".into(), pool_ref: "p".into(),
             edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+            synth_hub_idx: None,
         });
     }
     let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
@@ -22,9 +23,23 @@ fn flaw_f1_gamma_includes_tip_estimate() {
     );
     let gamma = inputs[0].gamma;
     let alpha = inputs[0].alpha;
-    // F1: gamma should include 50% of alpha as tip estimate
-    assert!(gamma > 0.00004, "Gamma must include tip > config minimum: got {}", gamma);
-    assert!(gamma >= alpha * 0.5 * 0.9, "Gamma should be ~50% of alpha: gamma={}, alpha={}", gamma, alpha);
+    // F1: gamma must include the tip estimate. The JX/M4 hotfix clamps
+    // it to [jito_tip_sol, 100×jito_tip_sol] — `alpha*0.5` would inject
+    // up to 5e7 SOL of phantom tip on cold-start alpha spikes, which the
+    // clamp bounds at 0.004 SOL. Assert the *contract* (tip present and
+    // bounded), not the pre-clamp behaviour this test used to encode.
+    let base_only = 0.000005 * 3.0; // base_tx_fee_sol × n_txs
+    let tip_component = gamma - base_only;
+    assert!(
+        tip_component >= 0.00004 - 1e-9,
+        "tip must be >= jito_tip_sol floor: tip_component={tip_component}"
+    );
+    assert!(
+        tip_component <= 0.004 + 1e-9,
+        "tip must be capped at 100×jito_tip_sol (JX/M4 clamp): \
+         tip_component={tip_component}, alpha={alpha}"
+    );
+    let _ = alpha;
 }
 
 // ═══════════════════════════════════════════════════════
@@ -41,6 +56,7 @@ fn flaw_f3_beta_includes_kamino_flash_fee() {
         ei.insert((i, j), arb_graph::EdgeInfo {
             log_rate: 0.02, dex: "r".into(), pool_ref: "p".into(),
             edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+            synth_hub_idx: None,
         });
     }
     let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
@@ -74,7 +90,13 @@ fn flaw_f4_breakeven_not_failure() {
 fn flaw_f5_rate_limit_variable_exists_in_main() {
     let content = std::fs::read_to_string("src/main.rs").unwrap();
     assert!(content.contains("last_bundle_sent_ms"), "F5: Rate limit variable must exist");
-    assert!(content.contains("< 1000"), "F5: 1 second rate limit check must exist");
+    // M2 fix made the limit configurable (`bundle_rate_limit_ms`,
+    // default 200 ms) — the hardcoded `< 1000` check no longer exists.
+    // Assert the gate expression that replaced it.
+    assert!(
+        content.contains("bundle_rate_limit_ms") && content.contains("< rate_limit_ms"),
+        "F5: configurable rate-limit gate must exist (bundle_rate_limit_ms + < rate_limit_ms)"
+    );
 }
 
 // ═══════════════════════════════════════════════════════

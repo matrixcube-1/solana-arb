@@ -63,3 +63,7 @@ perf.data*
 
 # Phase H session backup
 backup_2026-04-27/
+
+# Local Windows build helpers (machine-specific paths, protobuf-src stub)
+build_env*.bat
+vendor/
