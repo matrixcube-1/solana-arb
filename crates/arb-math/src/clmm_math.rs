@@ -94,13 +94,230 @@ pub fn clmm_log_rate(
     fee_rate: f64,
     zero_for_one: bool,
 ) -> f64 {
+    clmm_log_rate_ticks(amount_in, sqrt_price, liquidity, fee_rate, zero_for_one, &[])
+}
+
+// ═══════════════════════════════════════════════════════════════
+// [AUDIT #2] Multi-range traversal through initialized ticks.
+//
+// The single-range formulas above assume `liquidity` is constant for
+// the whole price move. On real CLMM pools (Raydium CLMM, Orca
+// Whirlpool) a swap routinely crosses initialized ticks where net
+// liquidity changes — the single-range answer then materially
+// over- or under-estimates output, which poisons the W matrix with
+// fake arb edges.
+//
+// Traversal follows Uniswap V3 semantics: the swap consumes input
+// range by range; at each initialized tick `liquidity_net` is applied
+// (added when crossing left→right / price up, subtracted when
+// crossing right→left / price down). Gaps with zero active liquidity
+// are skipped for free.
+// ═══════════════════════════════════════════════════════════════
+
+/// Hard cap on tick crossings per swap — bounds hot-loop latency even
+/// with adversarial tick lists. Remaining input beyond the cap is
+/// consumed unbounded at the last active liquidity.
+const MAX_TICK_CROSSINGS: usize = 512;
+
+/// √P at a tick index: 1.0001^(tick/2) — Uniswap V3 tick→price.
+#[inline]
+pub fn sqrt_price_at_tick(tick: i32) -> f64 {
+    (tick as f64 * 0.5 * 1.0001f64.ln()).exp()
+}
+
+/// Current tick index at sqrt_price (floor): ln(P)/ln(1.0001).
+#[inline]
+pub fn tick_at_sqrt_price(sqrt_price: f64) -> i32 {
+    if sqrt_price <= 0.0 || !sqrt_price.is_finite() {
+        return i32::MIN;
+    }
+    let t = (2.0 * sqrt_price.ln() / 1.0001f64.ln()).floor() as i32;
+    // Boundary self-correction: for a price sitting exactly on a tick,
+    // ln/exp rounding can yield `t` one below the true index
+    // (e.g. raw = 0.9999999975 for tick 1). Compare against the exact
+    // next-tick price instead of adding a magic epsilon.
+    if t < i32::MAX && sqrt_price_at_tick(t + 1) <= sqrt_price {
+        t + 1
+    } else {
+        t
+    }
+}
+
+/// Greatest initialized tick ≤ `tick` — next boundary going down.
+#[inline]
+fn next_tick_down(ticks: &[(i32, i128)], tick: i32) -> Option<(i32, i128)> {
+    let pp = ticks.partition_point(|&(t, _)| t <= tick);
+    if pp == 0 { None } else { Some(ticks[pp - 1]) }
+}
+
+/// Smallest initialized tick > `tick` — next boundary going up.
+#[inline]
+fn next_tick_up(ticks: &[(i32, i128)], tick: i32) -> Option<(i32, i128)> {
+    let pp = ticks.partition_point(|&(t, _)| t <= tick);
+    ticks.get(pp).copied()
+}
+
+/// Consume `eff_in` (fee already applied) inside a single range.
+/// Returns (amount_out, sqrt_price_next). Mirrors the 0→1 formula.
+#[inline]
+fn swap_0_to_1_in_range(eff_in: f64, sqrt_price: f64, liquidity: f64) -> (f64, f64) {
+    if eff_in <= 0.0 || liquidity <= 0.0 {
+        return (0.0, sqrt_price);
+    }
+    let sp_next = (liquidity * sqrt_price) / (liquidity + eff_in * sqrt_price);
+    (liquidity * (sqrt_price - sp_next), sp_next)
+}
+
+/// Same for 1→0.
+#[inline]
+fn swap_1_to_0_in_range(eff_in: f64, sqrt_price: f64, liquidity: f64) -> (f64, f64) {
+    if eff_in <= 0.0 || liquidity <= 0.0 {
+        return (0.0, sqrt_price);
+    }
+    let sp_next = sqrt_price + eff_in / liquidity;
+    (liquidity * (1.0 / sqrt_price - 1.0 / sp_next), sp_next)
+}
+
+/// CLMM swap token0→token1 with tick traversal.
+///
+/// `ticks` = initialized ticks sorted ascending, `(tick_index,
+/// liquidity_net)` where `liquidity_net` is the signed ΔL applied when
+/// crossing the tick left→right (Uniswap V3 convention). An empty
+/// slice falls back to the single-range formula.
+#[inline]
+pub fn clmm_amount_out_0_to_1_ticks(
+    amount_in: f64,
+    sqrt_price: f64,
+    liquidity: f64,
+    fee_rate: f64,
+    ticks: &[(i32, i128)],
+) -> f64 {
+    if amount_in <= 0.0 || sqrt_price <= 0.0 || liquidity <= 0.0 {
+        return 0.0;
+    }
+    if ticks.is_empty() {
+        return clmm_amount_out_0_to_1(amount_in, sqrt_price, liquidity, fee_rate);
+    }
+    debug_assert!(
+        ticks.windows(2).all(|w| w[0].0 < w[1].0),
+        "clmm ticks must be sorted ascending by index"
+    );
+    let mut remaining = amount_in * (1.0 - fee_rate.clamp(0.0, 0.5));
+    let mut sp = sqrt_price;
+    let mut liq = liquidity;
+    let mut out = 0.0f64;
+    let mut t_cur = tick_at_sqrt_price(sp);
+
+    for _ in 0..MAX_TICK_CROSSINGS {
+        if remaining <= 0.0 {
+            return out.max(0.0);
+        }
+        match next_tick_down(ticks, t_cur) {
+            None => break, // unbounded tail — handled after the loop
+            Some((bound_tick, net)) => {
+                let sp_b = sqrt_price_at_tick(bound_tick);
+                // Input needed to push √P down to this boundary.
+                let dx_needed = if liq > 0.0 {
+                    (liq * (1.0 / sp_b - 1.0 / sp)).max(0.0)
+                } else {
+                    0.0
+                };
+                if liq > 0.0 && remaining <= dx_needed {
+                    let (o, _) = swap_0_to_1_in_range(remaining, sp, liq);
+                    return (out + o).max(0.0);
+                }
+                if liq > 0.0 {
+                    out += liq * (sp - sp_b);
+                    remaining -= dx_needed;
+                }
+                sp = sp_b;
+                // Crossing downward: subtract liquidity_net (V3 sign rule).
+                liq = (liq - net as f64).max(0.0);
+                t_cur = bound_tick - 1;
+            }
+        }
+    }
+    let (o, _) = swap_0_to_1_in_range(remaining, sp, liq);
+    (out + o).max(0.0)
+}
+
+/// CLMM swap token1→token0 with tick traversal. See
+/// [`clmm_amount_out_0_to_1_ticks`] for the `ticks` contract.
+#[inline]
+pub fn clmm_amount_out_1_to_0_ticks(
+    amount_in: f64,
+    sqrt_price: f64,
+    liquidity: f64,
+    fee_rate: f64,
+    ticks: &[(i32, i128)],
+) -> f64 {
+    if amount_in <= 0.0 || sqrt_price <= 0.0 || liquidity <= 0.0 {
+        return 0.0;
+    }
+    if ticks.is_empty() {
+        return clmm_amount_out_1_to_0(amount_in, sqrt_price, liquidity, fee_rate);
+    }
+    debug_assert!(
+        ticks.windows(2).all(|w| w[0].0 < w[1].0),
+        "clmm ticks must be sorted ascending by index"
+    );
+    let mut remaining = amount_in * (1.0 - fee_rate.clamp(0.0, 0.5));
+    let mut sp = sqrt_price;
+    let mut liq = liquidity;
+    let mut out = 0.0f64;
+    let mut t_cur = tick_at_sqrt_price(sp);
+
+    for _ in 0..MAX_TICK_CROSSINGS {
+        if remaining <= 0.0 {
+            return out.max(0.0);
+        }
+        match next_tick_up(ticks, t_cur) {
+            None => break,
+            Some((bound_tick, net)) => {
+                let sp_b = sqrt_price_at_tick(bound_tick);
+                // Input needed to push √P up to this boundary.
+                let dy_needed = if liq > 0.0 {
+                    (liq * (sp_b - sp)).max(0.0)
+                } else {
+                    0.0
+                };
+                if liq > 0.0 && remaining <= dy_needed {
+                    let (o, _) = swap_1_to_0_in_range(remaining, sp, liq);
+                    return (out + o).max(0.0);
+                }
+                if liq > 0.0 {
+                    out += liq * (1.0 / sp - 1.0 / sp_b);
+                    remaining -= dy_needed;
+                }
+                sp = sp_b;
+                // Crossing upward: add liquidity_net (V3 sign rule).
+                liq = (liq + net as f64).max(0.0);
+                t_cur = bound_tick;
+            }
+        }
+    }
+    let (o, _) = swap_1_to_0_in_range(remaining, sp, liq);
+    (out + o).max(0.0)
+}
+
+/// Log-rate variant of the traversal — same contract as
+/// [`clmm_log_rate`], plus the sorted initialized-tick list.
+#[inline]
+pub fn clmm_log_rate_ticks(
+    amount_in: f64,
+    sqrt_price: f64,
+    liquidity: f64,
+    fee_rate: f64,
+    zero_for_one: bool,
+    ticks: &[(i32, i128)],
+) -> f64 {
     if amount_in < 1e-12 {
         return crate::NEG_INF;
     }
     let out = if zero_for_one {
-        clmm_amount_out_0_to_1(amount_in, sqrt_price, liquidity, fee_rate)
+        clmm_amount_out_0_to_1_ticks(amount_in, sqrt_price, liquidity, fee_rate, ticks)
     } else {
-        clmm_amount_out_1_to_0(amount_in, sqrt_price, liquidity, fee_rate)
+        clmm_amount_out_1_to_0_ticks(amount_in, sqrt_price, liquidity, fee_rate, ticks)
     };
     if out <= 0.0 {
         crate::NEG_INF
@@ -177,6 +394,145 @@ mod tests {
 
         assert!(out_10 < amount,
             "Roundtrip must lose money: in={}, out={}", amount, out_10);
+    }
+
+    // ── [AUDIT #2] Tick traversal (Uniswap V3 semantics) ──────────────
+    //
+    // `liquidity_net` convention (Uniswap V3 `tick.cross`): signed ΔL
+    // applied when the price crosses the tick left→right (increasing).
+    // Going right→left the sign flips.
+
+    #[test]
+    fn test_sqrt_price_tick_roundtrip() {
+        for t in [-200_000i32, -20_000, 0, 1, 92_107, 300_000] {
+            let sp = sqrt_price_at_tick(t);
+            assert_eq!(
+                tick_at_sqrt_price(sp),
+                t,
+                "roundtrip failed for tick {t}: sp={sp}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_traversal_empty_ticks_matches_single_range() {
+        // Degenerate case: no initialized ticks → identical to the
+        // single-range formulas (backward compatibility).
+        let sp = 100.0;
+        let l = 1_000.0;
+        let a = 50.0;
+        let f = 0.003;
+        assert_eq!(
+            clmm_amount_out_0_to_1(a, sp, l, f),
+            clmm_amount_out_0_to_1_ticks(a, sp, l, f, &[])
+        );
+        assert_eq!(
+            clmm_amount_out_1_to_0(a, sp, l, f),
+            clmm_amount_out_1_to_0_ticks(a, sp, l, f, &[])
+        );
+        // Ticks that are all on the *other* side also leave the move
+        // unbounded → still identical.
+        let t_cur = tick_at_sqrt_price(sp);
+        let ticks_above = vec![(t_cur + 500, 10_000i128)];
+        assert_eq!(
+            clmm_amount_out_0_to_1(a, sp, l, f),
+            clmm_amount_out_0_to_1_ticks(a, sp, l, f, &ticks_above)
+        );
+        let ticks_below = vec![(t_cur - 500, -10_000i128)];
+        assert_eq!(
+            clmm_amount_out_1_to_0(a, sp, l, f),
+            clmm_amount_out_1_to_0_ticks(a, sp, l, f, &ticks_below)
+        );
+    }
+
+    #[test]
+    fn test_traversal_liquidity_drop_reduces_output() {
+        // tick_at_sqrt_price(100) = 92107 → boundary just below sp=100.
+        // liquidity_net = +500: crossing downward subtracts → L: 1000→500.
+        // A large swap must produce strictly less than the constant-L
+        // single-range answer (single-range wrongly keeps L=1000 below).
+        let sp = 100.0;
+        let t_cur = tick_at_sqrt_price(sp);
+        let ticks = vec![(t_cur, 500i128)];
+        let out_single = clmm_amount_out_0_to_1(50.0, sp, 1_000.0, 0.003);
+        let out_multi = clmm_amount_out_0_to_1_ticks(50.0, sp, 1_000.0, 0.003, &ticks);
+        assert!(
+            out_multi < out_single * 0.75,
+            "crossing into half liquidity must slash output: multi={out_multi}, single={out_single}"
+        );
+        assert!(out_multi > 0.0);
+    }
+
+    #[test]
+    fn test_traversal_liquidity_increase_raises_output() {
+        // liquidity_net = -500 at current tick: crossing downward
+        // subtracts a *negative* net → L: 1000→1500 → more output.
+        let sp = 100.0;
+        let t_cur = tick_at_sqrt_price(sp);
+        let ticks = vec![(t_cur, -500i128)];
+        let out_single = clmm_amount_out_0_to_1(50.0, sp, 1_000.0, 0.003);
+        let out_multi = clmm_amount_out_0_to_1_ticks(50.0, sp, 1_000.0, 0.003, &ticks);
+        assert!(
+            out_multi > out_single * 1.25,
+            "crossing into deeper liquidity must raise output: multi={out_multi}, single={out_single}"
+        );
+    }
+
+    #[test]
+    fn test_traversal_one_for_zero_crossing() {
+        // Going up (token1→token0): first boundary is the smallest
+        // initialized tick > current. liquidity_net=-990 is *added*
+        // when crossing upward → L: 1000→10 → output collapses vs the
+        // single-range answer that wrongly keeps L=1000.
+        // (For fixed input, out = Δy/(√P_a·√P_b): a liquidity drop
+        // pushes √P_b far up, crushing output.)
+        let sp = 100.0;
+        let t_cur = tick_at_sqrt_price(sp);
+        let ticks = vec![(t_cur + 1, -990i128)];
+        let out_single = clmm_amount_out_1_to_0(5_000.0, sp, 1_000.0, 0.003);
+        let out_multi =
+            clmm_amount_out_1_to_0_ticks(5_000.0, sp, 1_000.0, 0.003, &ticks);
+        assert!(
+            out_multi < out_single * 0.5,
+            "upward crossing into thin liquidity must slash output: multi={out_multi}, single={out_single}"
+        );
+        assert!(out_multi > 0.0);
+    }
+
+    #[test]
+    fn test_traversal_zero_liquidity_gap_is_skipped() {
+        // Band with zero liquidity between two initialized ticks:
+        // crossing t_cur downward consumes L (1000-1000=0), then at
+        // t_cur-100 liquidity_net=-800 → L = 0+800 resumes.
+        // `ticks` must be sorted ascending (contract of the API).
+        let sp = 100.0;
+        let t_cur = tick_at_sqrt_price(sp);
+        let ticks = vec![(t_cur - 100, -800i128), (t_cur, 1_000i128)];
+        let out = clmm_amount_out_0_to_1_ticks(50.0, sp, 1_000.0, 0.003, &ticks);
+        let out_single = clmm_amount_out_0_to_1(50.0, sp, 1_000.0, 0.003);
+        assert!(out > 0.0, "must resume after zero-liq gap");
+        assert!(
+            out < out_single,
+            "gap band yields nothing: out={out} vs single={out_single}"
+        );
+    }
+
+    #[test]
+    fn test_traversal_tiny_swap_stays_in_range() {
+        // Swap too small to reach the first boundary → output equals
+        // single-range (tick data irrelevant).
+        let sp = 100.0;
+        let t_cur = tick_at_sqrt_price(sp);
+        // Distance from sp to bound: tiny; even a small amount crosses.
+        // Put boundary far below instead.
+        let ticks = vec![(t_cur - 50_000, 500i128)];
+        let out_single = clmm_amount_out_0_to_1(0.001, sp, 1_000.0, 0.003);
+        let out_multi =
+            clmm_amount_out_0_to_1_ticks(0.001, sp, 1_000.0, 0.003, &ticks);
+        assert!(
+            (out_multi - out_single).abs() < out_single * 1e-9,
+            "in-range swap must match single-range: {out_multi} vs {out_single}"
+        );
     }
 
     #[test]

@@ -210,6 +210,9 @@ async fn connect_and_stream(
                             pool_program: owner.clone(),
                             vault_a: parsed.vault_a,
                             vault_b: parsed.vault_b,
+                            // [AUDIT #2] Forward initialized-tick data so
+                            // the graph can run multi-range CLMM math.
+                            clmm_tick_data: parsed.clmm_tick_data,
                         };
 
                         parse_count += 1;

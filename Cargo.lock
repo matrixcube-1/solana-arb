@@ -210,6 +210,7 @@ name = "arb-graph"
 version = "0.1.0"
 dependencies = [
  "arb-config",
+ "arb-dex-parsers",
  "arb-math",
  "arb-network",
  "arb-solver",

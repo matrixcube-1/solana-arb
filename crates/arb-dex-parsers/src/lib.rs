@@ -40,6 +40,20 @@ pub enum PoolType {
 
 // ── Parsed pool ──
 
+/// [AUDIT #2] Initialized-tick data for CLMM pools.
+///
+/// `ticks` is sorted ascending by index; each entry is
+/// `(tick_index, liquidity_net)` using the Uniswap V3 convention
+/// (signed ΔL applied when the price crosses the tick left→right).
+/// Populated once tick-array account subscriptions land (Sprint 7
+/// parser work); `None` on `ParsedPool`/empty `ticks` means the swap
+/// math falls back to the single-range approximation.
+#[derive(Debug, Clone, Default)]
+pub struct ClmmTickData {
+    pub tick_spacing: u16,
+    pub ticks: Vec<(i32, i128)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedPool {
     pub pool_address: String,
@@ -55,6 +69,8 @@ pub struct ParsedPool {
     pub slot: u64,
     pub sqrt_price_x64: Option<u128>, // B1: CLMM pools only (Q64.64 fixed-point)
     pub liquidity: Option<u128>,      // B1: CLMM pools only (active liquidity)
+    /// [AUDIT #2] Initialized ticks for multi-range CLMM swap math.
+    pub clmm_tick_data: Option<ClmmTickData>,
 }
 
 // ── [JX/M5 PROD 2026-04-27 PHASE G' — GR1] Drop diagnostic ──

@@ -120,6 +120,7 @@ impl SnapshotService {
             pool_program: update.pool_program.clone(),
             vault_a: update.vault_a.clone(),
             vault_b: update.vault_b.clone(),
+            clmm_tick_data: update.clmm_tick_data.clone(),
         };
 
         // Replace or insert pool (keep latest per pool_address within same pair)
@@ -213,7 +214,7 @@ mod tests {
             slot: 100,
             timestamp_ms: 1000,
             sqrt_price_x64: None, liquidity: None, pool_type: 0,
-            pool_program: String::new(), vault_a: None, vault_b: None,
+            pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
         }
     }
 
@@ -238,6 +239,7 @@ mod tests {
             pool_program: program.into(),
             vault_a: Some(va.into()),
             vault_b: Some(vb.into()),
+            clmm_tick_data: None,
         }
     }
 

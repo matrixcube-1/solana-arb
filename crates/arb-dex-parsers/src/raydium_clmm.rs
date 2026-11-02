@@ -37,6 +37,13 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
         vault_a: Some(vault_a), vault_b: Some(vault_b), slot,
         sqrt_price_x64: Some(sqrt_price_x64), // B1: real CLMM data
         liquidity: Some(liquidity),
+        // [AUDIT #2] tick_spacing is real; `ticks` stays empty until
+        // tick-array accounts are subscribed (Sprint 7). Empty ticks =
+        // single-range fallback in clmm_math.
+        clmm_tick_data: Some(crate::ClmmTickData {
+            tick_spacing,
+            ticks: Vec::new(),
+        }),
     })
 }
 

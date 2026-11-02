@@ -27,6 +27,7 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
         pool_type: PoolType::BinLiquidity,
         vault_a: Some(vault_a), vault_b: Some(vault_b), slot,
         sqrt_price_x64: None, liquidity: None,
+        clmm_tick_data: None,
     })
 }
 

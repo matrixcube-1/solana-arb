@@ -45,6 +45,7 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
         vault_b: Some(vault_b),
         slot,
         sqrt_price_x64: None,
+        clmm_tick_data: None,
         liquidity: None,
     })
 }

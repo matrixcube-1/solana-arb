@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 arb-math = { path = "../arb-math" }
+arb-dex-parsers = { path = "../arb-dex-parsers" }
 arb-network = { path = "../arb-network" }
 arb-config = { path = "../arb-config" }
 arb-tropical = { path = "../arb-tropical" }

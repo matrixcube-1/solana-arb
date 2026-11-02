@@ -25,6 +25,9 @@ pub struct PoolUpdate {
     /// JX/M2c-hot-loop: pool destination vault for token_b. Same
     /// semantics as `vault_a`.
     pub vault_b: Option<String>,
+    /// [AUDIT #2] Initialized ticks for CLMM multi-range swap math.
+    /// `None` or empty `ticks` → single-range fallback.
+    pub clmm_tick_data: Option<arb_dex_parsers::ClmmTickData>,
 }
 
 impl PoolUpdate {
@@ -52,7 +55,7 @@ mod tests {
             slot: 100,
             timestamp_ms: 1000,
             sqrt_price_x64: None, liquidity: None, pool_type: 0,
-            pool_program: String::new(), vault_a: None, vault_b: None,
+            pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
         };
         assert!(pu.is_valid());
     }
@@ -70,7 +73,7 @@ mod tests {
             slot: 100,
             timestamp_ms: 1000,
             sqrt_price_x64: None, liquidity: None, pool_type: 0,
-            pool_program: String::new(), vault_a: None, vault_b: None,
+            pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
         };
         assert!(!pu.is_valid());
     }

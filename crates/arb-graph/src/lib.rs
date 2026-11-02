@@ -106,6 +106,9 @@ pub struct PoolReserves {
     pub vault_a: Option<String>,
     /// JX/M2c-hot-loop: pool destination vault for token_b.
     pub vault_b: Option<String>,
+    /// [AUDIT #2] Initialized ticks for CLMM multi-range swap math.
+    /// `None` or empty `ticks` → single-range fallback.
+    pub clmm_tick_data: Option<arb_dex_parsers::ClmmTickData>,
 }
 
 pub struct GraphBuildResult {
@@ -211,7 +214,14 @@ pub fn build_log_matrix_from_pools(
                 PoolMathType::ConcentratedLiq => {
                     if let (Some(sp_x64), Some(liq)) = (p.sqrt_price_x64, p.liquidity) {
                         let sp = arb_math::clmm_math::sqrt_price_x64_to_f64(sp_x64);
-                        arb_math::clmm_math::clmm_log_rate(ref_a, sp, liq as f64, p.fee_rate, true)
+                        let empty = [];
+                        let ticks = p
+                            .clmm_tick_data
+                            .as_ref()
+                            .map_or(empty.as_slice(), |d| d.ticks.as_slice());
+                        arb_math::clmm_math::clmm_log_rate_ticks(
+                            ref_a, sp, liq as f64, p.fee_rate, true, ticks,
+                        )
                     } else {
                         NEG_INF
                     }
@@ -252,7 +262,14 @@ pub fn build_log_matrix_from_pools(
                 PoolMathType::ConcentratedLiq => {
                     if let (Some(sp_x64), Some(liq)) = (p.sqrt_price_x64, p.liquidity) {
                         let sp = arb_math::clmm_math::sqrt_price_x64_to_f64(sp_x64);
-                        arb_math::clmm_math::clmm_log_rate(ref_b, sp, liq as f64, p.fee_rate, false)
+                        let empty = [];
+                        let ticks = p
+                            .clmm_tick_data
+                            .as_ref()
+                            .map_or(empty.as_slice(), |d| d.ticks.as_slice());
+                        arb_math::clmm_math::clmm_log_rate_ticks(
+                            ref_b, sp, liq as f64, p.fee_rate, false, ticks,
+                        )
                     } else {
                         NEG_INF
                     }
@@ -682,6 +699,7 @@ mod tests {
                 pool_program: String::new(),
                 vault_a: None,
                 vault_b: None,
+                clmm_tick_data: None,
             }],
         );
         // Pool 2: SOL=1, B=147 → SOL→B log-rate ≈ 4.99 (just under cap).
@@ -702,6 +720,7 @@ mod tests {
                 pool_program: String::new(),
                 vault_a: None,
                 vault_b: None,
+                clmm_tick_data: None,
             }],
         );
 
@@ -765,6 +784,7 @@ mod tests {
                     pool_program: String::new(),
                     vault_a: None,
                     vault_b: None,
+                    clmm_tick_data: None,
                 }],
             );
         }
@@ -819,6 +839,7 @@ mod tests {
                 pool_program: String::new(),
                 vault_a: None,
                 vault_b: None,
+                clmm_tick_data: None,
             }],
         );
         let result = build_log_matrix_from_pools(&mints, &pools, 1.0, &[], 0.0);
@@ -864,6 +885,7 @@ mod tests {
                 pool_math: PoolMathType::ConstantProduct,
                 sqrt_price_x64: None, liquidity: None,
                 pool_program: String::new(), vault_a: None, vault_b: None,
+                clmm_tick_data: None,
             }],
         );
         pools.insert(
@@ -880,6 +902,7 @@ mod tests {
                 pool_math: PoolMathType::ConstantProduct,
                 sqrt_price_x64: None, liquidity: None,
                 pool_program: String::new(), vault_a: None, vault_b: None,
+                clmm_tick_data: None,
             }],
         );
 
@@ -1088,6 +1111,7 @@ mod tests {
             pool_program: String::new(),
             vault_a: None,
             vault_b: None,
+            clmm_tick_data: None,
         };
         pools.insert("p_A_SOL".into(), vec![mk("p_AS", "A", "SOL")]);
         pools.insert("p_SOL_USDC".into(), vec![mk("p_SU", "SOL", "USDC")]);
@@ -1148,6 +1172,7 @@ mod tests {
                 pool_program: String::new(),
                 vault_a: None,
                 vault_b: None,
+                clmm_tick_data: None,
             }],
         );
         // SOL↔B pool
@@ -1168,6 +1193,7 @@ mod tests {
                 pool_program: String::new(),
                 vault_a: None,
                 vault_b: None,
+                clmm_tick_data: None,
             }],
         );
 
