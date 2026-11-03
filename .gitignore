@@ -74,3 +74,11 @@ vendor/
 
 # Risk state persistence — session-local, never committed.
 risk_state*.json
+
+# Debug/diagnostic artifacts — live payload dumps, decode probes, stray
+# cmd-redirect files. Never part of the source tree.
+*.bin
+shred_*.bin
+nul
+tests/shred_probe.rs
+smoke.bat
