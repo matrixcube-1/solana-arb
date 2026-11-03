@@ -505,9 +505,78 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 std::time::Duration::from_millis(config.execution.stale_pool_ttl_ms),
             )
         });
+        // [AUDIT: shred-following latency] The full n×n tropical build
+        // costs ~30 s — any spread it sees is already closed. Ordinary
+        // ticks rescan only the star neighbourhood of pools whose price
+        // moved recently (their mints + every pool sharing those mints);
+        // the full sweep still runs every HOT_FULL_SCAN_EVERY ticks to
+        // catch standing gaps and refresh the map.
+        const HOT_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+        const HOT_POOL_CAP: usize = 200;
+        const HOT_FULL_SCAN_EVERY: u64 = 150; // ticks (~30 s @ 200 ms)
+
+        let full_scan = tick_count % HOT_FULL_SCAN_EVERY == 0;
+        let mut scoped_mints: Vec<String> = Vec::new();
+        let mut scoped_pools: std::collections::HashMap<
+            String, Vec<arb_graph::PoolReserves>,
+        > = std::collections::HashMap::new();
+        let (mints_view, pools_view): (&[String], &std::collections::HashMap<String, Vec<arb_graph::PoolReserves>>) =
+        if full_scan {
+            (snapshot_svc.mints_ref(), snapshot_svc.pools_ref())
+        } else {
+            let now = std::time::Instant::now();
+            let mut hot: Vec<(&String, &std::time::Instant)> = snapshot_svc
+                .price_updated_at_ref()
+                .iter()
+                .filter(|(_, t)| now.duration_since(**t) <= HOT_WINDOW)
+                .collect();
+            hot.sort_by(|a, b| b.1.cmp(a.1));
+            let hot_addrs: std::collections::HashSet<&str> =
+                hot.iter().take(HOT_POOL_CAP).map(|(a, _)| a.as_str()).collect();
+            if hot_addrs.is_empty() {
+                sleep_remaining(t0, interval).await;
+                continue;
+            }
+            let mut hot_mints: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            for pool in snapshot_svc.pools_ref().values().flatten() {
+                if hot_addrs.contains(pool.pool_address.as_str()) {
+                    hot_mints.insert(pool.token_a_mint.as_str());
+                    hot_mints.insert(pool.token_b_mint.as_str());
+                }
+            }
+            for (key, plist) in snapshot_svc.pools_ref() {
+                let sel: Vec<arb_graph::PoolReserves> = plist
+                    .iter()
+                    .filter(|p| {
+                        hot_mints.contains(p.token_a_mint.as_str())
+                            || hot_mints.contains(p.token_b_mint.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                if !sel.is_empty() {
+                    scoped_pools.insert(key.clone(), sel);
+                }
+            }
+            let mut seen = std::collections::HashSet::new();
+            scoped_mints.push(config.hub.sol_mint.clone());
+            scoped_mints.push(arb_config::USDC_MINT.to_string());
+            seen.insert(config.hub.sol_mint.clone());
+            seen.insert(arb_config::USDC_MINT.to_string());
+            for p in scoped_pools.values().flatten() {
+                if seen.insert(p.token_a_mint.clone()) {
+                    scoped_mints.push(p.token_a_mint.clone());
+                }
+                if seen.insert(p.token_b_mint.clone()) {
+                    scoped_mints.push(p.token_b_mint.clone());
+                }
+            }
+            (&scoped_mints, &scoped_pools)
+        };
+
         let graph = arb_graph::build_log_matrix_from_pools(
-            snapshot_svc.mints_ref(),
-            snapshot_svc.pools_ref(),
+            mints_view,
+            pools_view,
             config.brain.reference_trade_sol,
             &hub_indices,
             config.synth_penalty_log(),
@@ -559,8 +628,10 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         // (see pipeline::candidates_to_solver_inputs doc). The SOL mint
         // is seeded at index 0; we still look it up by config in case
         // the seeding order ever changes.
-        let sol_idx = snapshot_svc
-            .mints_ref()
+        // [AUDIT] Index into the SCOPED mint vector — on hot ticks the
+        // graph is built on a subset, so graph.n/matrix indices are
+        // subset-local (SOL is seeded at 0 by construction).
+        let sol_idx = mints_view
             .iter()
             .position(|m| m == &config.hub.sol_mint)
             .unwrap_or(0);
