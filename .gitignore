@@ -82,3 +82,5 @@ shred_*.bin
 nul
 tests/shred_probe.rs
 smoke.bat
+config_live*.toml
+id_boot_tmp*
