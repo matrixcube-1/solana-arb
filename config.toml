@@ -61,6 +61,10 @@ kill_switch_path = "kill.txt"
 # Skip cycles containing a pool touched by a shredstream tx whose state
 # Geyser hasn't re-confirmed yet (pre-block staleness). ~2 slots; 0 = off.
 preblock_skip_window_ms = 800
+# A pool whose price-relevant data is older than this is excluded from
+# edge-build — stale prices produce phantom top_k candidates (observed
+# live: +98 trillion% "best", depth=3e4 SOL). 0 = disable.
+stale_pool_ttl_ms = 60000
 
 [risk]
 min_hub_balance_sol = 0.5

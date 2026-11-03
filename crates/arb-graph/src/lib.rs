@@ -17,6 +17,7 @@ pub use pipeline::{filter_non_overlapping_cycles, extract_cycle_pools};
 
 use arb_math::NEG_INF;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// [JX/M5 PROD 2026-04-27 PHASE G' — TR2 fix] Maximum allowed
 /// per-edge log-rate. Values above this are mathematically possible
@@ -198,6 +199,7 @@ pub fn build_log_matrix_from_pools(
     hub_indices: &[usize],
     synth_penalty_log: f64,
     mlofi_k: f64,
+    price_fresh: Option<(&HashMap<String, Instant>, Duration)>,
 ) -> GraphBuildResult {
     let n = mints.len();
     let mint_to_idx: HashMap<_, _> = mints
@@ -230,6 +232,21 @@ pub fn build_log_matrix_from_pools(
             // re-enters once `set_decimals` normalises both mints.
             if !p.reserves_normalized {
                 continue;
+            }
+
+            // [AUDIT 2026-11-03] Freshness bound: skip pools whose
+            // price-relevant data is older than the TTL — stale prices
+            // produce phantom cycles that fill the scan top_k (live:
+            // +98 trillion% "best" candidates, phantom depth=3e4 SOL).
+            // Missing timestamp = never refreshed → also excluded
+            // (fail-closed). `Duration::ZERO` disables the check.
+            if let Some((updated, max_age)) = price_fresh {
+                if !max_age.is_zero() {
+                    match updated.get(&p.pool_address) {
+                        Some(t) if t.elapsed() <= max_age => {}
+                        _ => continue,
+                    }
+                }
             }
 
             // A → B — reserves normalised to human units.
@@ -789,7 +806,7 @@ mod tests {
         );
 
         // ref_amount=0.01 keeps slippage low so both directions hit ~4.99.
-        let result = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0, 0.0);
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0, 0.0, None);
 
         // Property: NO entry of W exceeds MAX_LOG_RATE. The synthetic
         // `A→B via SOL` is the canary — pre-TR3 it would be ≈ 9.98.
@@ -854,7 +871,7 @@ mod tests {
             );
         }
 
-        let result = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0, 0.0);
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0, 0.0, None);
 
         // Every edge ≤ MAX_LOG_RATE. Therefore any L-length cycle in W
         // has total log-weight ≤ L * MAX_LOG_RATE, i.e. roi ≤ exp(L*5)
@@ -908,7 +925,7 @@ mod tests {
                 clmm_tick_data: None,
             }],
         );
-        let result = build_log_matrix_from_pools(&mints, &pools, 1.0, &[], 0.0, 0.0);
+        let result = build_log_matrix_from_pools(&mints, &pools, 1.0, &[], 0.0, 0.0, None);
         // A→B direction: ratio = 1e18 / 1 → log ≈ +41 → must be clamped.
         let w_ab = result.w[0 * 2 + 1];
         assert!(
@@ -962,8 +979,8 @@ mod tests {
         let mut pools = HashMap::new();
         pools.insert("SOL-A".into(), vec![mlofi_test_pool(100.0)]);
 
-        let off = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0);
-        let on = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 1.0);
+        let off = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None);
+        let on = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 1.0, None);
         let w_off = off.w[0 * 2 + 1];
         let w_on = on.w[0 * 2 + 1];
         // Hub edge: ref_a = ref_amount = 1.0, ra = 100 → penalty = ln(1+0.1) ≈ 0.0953
@@ -976,10 +993,10 @@ mod tests {
         // Same pool at 10 000× the input depth → penalty shrinks ~100×
         // (√(1/1e6) = 1e-3 vs √(1/100) = 0.1).
         pools.insert("SOL-A".into(), vec![mlofi_test_pool(1_000_000.0)]);
-        let deep = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 1.0);
+        let deep = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 1.0, None);
         let w_deep = deep.w[0 * 2 + 1];
         let expected_deep = (1.0_f64 + 0.001).ln();
-        let w_deep_off = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0).w[1];
+        let w_deep_off = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None).w[1];
         assert!(
             (w_deep_off - w_deep - expected_deep).abs() < 1e-9,
             "deep pool: penalty must be ln(1.001), got {}",
@@ -992,8 +1009,8 @@ mod tests {
         let mints = vec!["SOL".into(), "A".into()];
         let mut pools = HashMap::new();
         pools.insert("SOL-A".into(), vec![mlofi_test_pool(100.0)]);
-        let a = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0);
-        let b = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0);
+        let a = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None);
+        let b = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None);
         assert_eq!(a.w, b.w);
         // Degenerate inputs: k<0, zero depth, zero trade → all zero penalty.
         assert_eq!(mlofi_log_penalty(10.0, 100.0, -1.0), 0.0);
@@ -1018,7 +1035,7 @@ mod tests {
         raw.reserve_b = 1e8;  // raw units of a 6-dec mint → bogus implied rate
         let mut pools = HashMap::new();
         pools.insert("SOL-A".into(), vec![raw]);
-        let res = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0);
+        let res = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None);
         assert!(
             arb_math::is_dead_edge(res.w[0 * 2 + 1]),
             "raw-unit pool must not create SOL→A edge"
@@ -1043,12 +1060,77 @@ mod tests {
         raw.reserve_b = 1e8;
         let mut pools = HashMap::new();
         pools.insert("SOL-A".into(), vec![mlofi_test_pool(100.0), raw]);
-        let res = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0);
+        let res = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None);
         assert!(
             !arb_math::is_dead_edge(res.w[0 * 2 + 1]),
             "normalized pool must still produce its edge"
         );
         assert_eq!(res.edge_info[&(0, 1)].pool_ref, "p_shallow");
+    }
+
+    // ── Price freshness (stale-pool TTL, AUDIT 2026-11-03) ────────
+    // Stale-normalized pools produce phantom cycles that dominate the
+    // scan top_k (live: +98 trillion% "best" candidates, depth=3e4 SOL).
+    // A TTL on price-relevant data drops them at edge-build time.
+
+    #[test]
+    fn test_stale_pool_produces_no_edges() {
+        use std::time::{Duration, Instant};
+        let mints = vec!["SOL".into(), "A".into()];
+        let mut pools = HashMap::new();
+        pools.insert("SOL-A".into(), vec![mlofi_test_pool(100.0)]);
+        let mut updated = HashMap::new();
+        updated.insert(
+            "p_shallow".to_string(),
+            Instant::now() - Duration::from_secs(600),
+        );
+        let res = build_log_matrix_from_pools(
+            &mints, &pools, 1.0, &[0], 0.0, 0.0,
+            Some((&updated, Duration::from_secs(60))),
+        );
+        assert!(
+            arb_math::is_dead_edge(res.w[0 * 2 + 1]),
+            "stale pool must not create edges"
+        );
+        assert!(res.edge_info.is_empty());
+    }
+
+    #[test]
+    fn test_fresh_pool_and_disabled_ttl_still_build() {
+        use std::time::{Duration, Instant};
+        let mints = vec!["SOL".into(), "A".into()];
+        let mut pools = HashMap::new();
+        pools.insert("SOL-A".into(), vec![mlofi_test_pool(100.0)]);
+        let mut updated = HashMap::new();
+        updated.insert("p_shallow".to_string(), Instant::now());
+        let res = build_log_matrix_from_pools(
+            &mints, &pools, 1.0, &[0], 0.0, 0.0,
+            Some((&updated, Duration::from_secs(60))),
+        );
+        assert!(!arb_math::is_dead_edge(res.w[0 * 2 + 1]));
+        // TTL disabled (zero) → stale-looking pool still contributes.
+        let mut stale = HashMap::new();
+        stale.insert(
+            "p_shallow".to_string(),
+            Instant::now() - Duration::from_secs(600),
+        );
+        let res = build_log_matrix_from_pools(
+            &mints, &pools, 1.0, &[0], 0.0, 0.0,
+            Some((&stale, Duration::ZERO)),
+        );
+        assert!(
+            !arb_math::is_dead_edge(res.w[0 * 2 + 1]),
+            "TTL=0 must disable freshness filtering"
+        );
+        // Missing timestamp = never refreshed → fail-closed exclusion.
+        let res = build_log_matrix_from_pools(
+            &mints, &pools, 1.0, &[0], 0.0, 0.0,
+            Some((&HashMap::new(), Duration::from_secs(60))),
+        );
+        assert!(
+            arb_math::is_dead_edge(res.w[0 * 2 + 1]),
+            "pool absent from price_updated_at must be excluded"
+        );
     }
 
     #[test]
@@ -1092,7 +1174,7 @@ mod tests {
             }],
         );
 
-        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0);
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0, None);
 
         // A→B synthetic should exist (via SOL hub)
         let w_ab = result.w[1 * 3 + 2];
@@ -1304,7 +1386,7 @@ mod tests {
         pools.insert("p_SOL_USDC".into(), vec![mk("p_SU", "SOL", "USDC")]);
         pools.insert("p_USDC_B".into(), vec![mk("p_UB", "USDC", "B")]);
 
-        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0, 1], -0.00025, 0.0);
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0, 1], -0.00025, 0.0, None);
 
         // (A=2, USDC=1) synthetic via SOL=0 — single-level synth, allowed.
         let edge_a_usdc = result
@@ -1386,7 +1468,7 @@ mod tests {
             }],
         );
 
-        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0);
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0, None);
 
         // Synthetic A=1 → B=2 must exist with synth_hub_idx == Some(0=SOL).
         let synth_edge = result

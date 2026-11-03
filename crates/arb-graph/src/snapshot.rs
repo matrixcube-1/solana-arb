@@ -84,6 +84,13 @@ pub struct SnapshotService {
     /// touch observed on the shredstream (directly, or through one of
     /// its vault accounts). Bounded by `PREBLOCK_TOUCH_CAP`.
     preblock_touched: HashMap<String, Instant>,
+    /// [AUDIT 2026-11-03] pool_address → Instant of the last write to
+    /// **price-relevant** data: any `apply_update` (account fields —
+    /// the CLMM price/tick source), plus vault-balance repricing for
+    /// reserve-priced pools (CP/DLMM — vault updates do NOT refresh
+    /// `sqrt_price`/`liquidity`/ticks on `ConcentratedLiq`). Drives the
+    /// stale-pool TTL filter at graph-build time.
+    price_updated_at: HashMap<String, Instant>,
 }
 
 impl SnapshotService {
@@ -108,6 +115,7 @@ impl SnapshotService {
             tick_arrays: HashMap::with_capacity(64),
             confirmed_at: HashMap::with_capacity(1024),
             preblock_touched: HashMap::with_capacity(1024),
+            price_updated_at: HashMap::with_capacity(1024),
         };
         // Hub SOL always index 0
         s.get_or_create_index(arb_config::SOL_MINT, "SOL");
@@ -260,6 +268,11 @@ impl SnapshotService {
         }
         self.confirmed_at
             .insert(update.pool_address.clone(), Instant::now());
+        // [AUDIT 2026-11-03] account fields are the CLMM price source
+        // and the CP reserve source — every pool_account update is
+        // price-relevant regardless of pool_math.
+        self.price_updated_at
+            .insert(update.pool_address.clone(), Instant::now());
 
         // [AUDIT #2] Tick ranges that arrived before this pool's own
         // update can now be flattened in (they sit in `tick_arrays`).
@@ -386,6 +399,13 @@ impl SnapshotService {
                 continue;
             };
             let normalized = pool.reserves_normalized;
+            // [AUDIT 2026-11-03] Vault balances only reprice pools whose
+            // edge math reads reserves (CP / DLMM-bin). ConcentratedLiq
+            // prices from sqrt_price/liquidity/ticks — account fields a
+            // vault update does not refresh — so it must NOT bump the
+            // freshness timestamp or stale CLMM pricing looks alive.
+            let reserve_priced =
+                !matches!(pool.pool_math, crate::PoolMathType::ConcentratedLiq);
             let (dec_a, dec_b) = if normalized {
                 (
                     self.resolve_decimals(&pool.token_a_mint),
@@ -403,6 +423,10 @@ impl SnapshotService {
                     pool.reserve_b = rb as f64;
                 }
                 self.confirmed_at.insert(pool_addr.clone(), Instant::now());
+                if reserve_priced {
+                    self.price_updated_at
+                        .insert(pool_addr.clone(), Instant::now());
+                }
             }
         }
         true
@@ -631,6 +655,12 @@ impl SnapshotService {
 
     pub fn pool_count(&self) -> usize {
         self.pools.values().map(|v| v.len()).sum()
+    }
+
+    /// [AUDIT 2026-11-03] Borrow the per-pool price-freshness map for the
+    /// graph-build TTL filter (zero-clone, like `pools_ref`).
+    pub fn price_updated_at_ref(&self) -> &HashMap<String, Instant> {
+        &self.price_updated_at
     }
 
     // M6 FIX: Direct reference accessors — avoids cloning pools every 200ms
@@ -1077,6 +1107,62 @@ mod tests {
         // Fresh vault balance → live pool re-priced in place.
         ss.apply_vault_account("vA", &spl_vault_account(3_500_000_000));
         assert_eq!(pool_reserves(&ss, "p_dlmm").unwrap().0, 3.5);
+    }
+
+    // ── Price freshness (stale-pool TTL, AUDIT 2026-11-03) ────────
+    // `price_updated_at` tracks when price-relevant data last changed
+    // per pool: account fields for every pool_math, plus vault-balance
+    // repricing for CP/DLMM pools (their edge math reads reserves —
+    // a vault update IS fresh price data). CLMM pools price from
+    // sqrt_price/liquidity/ticks which vault updates do NOT refresh.
+
+    #[test]
+    fn price_updated_at_set_on_apply_update() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_update("p1", "ray", "A", "B", 1000, 5000));
+        assert!(ss.price_updated_at_ref().contains_key("p1"));
+    }
+
+    #[test]
+    fn vault_reprice_refreshes_price_time_for_reserve_math() {
+        // pool_type=2 (DLMM/bin) prices from reserve_a/b — a vault
+        // balance update is fresh price data.
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_vault_update("p_dlmm", "vA", "vB"));
+        ss.apply_vault_account("vA", &spl_vault_account(1_000_000_000));
+        ss.apply_vault_account("vB", &spl_vault_account(10_000_000));
+        assert!(pool_reserves(&ss, "p_dlmm").is_some());
+        // Backdate, then reprice via a fresh vault balance.
+        ss.price_updated_at.insert(
+            "p_dlmm".into(),
+            Instant::now() - Duration::from_secs(600),
+        );
+        ss.apply_vault_account("vA", &spl_vault_account(2_000_000_000));
+        let age = ss.price_updated_at_ref()["p_dlmm"].elapsed();
+        assert!(age < Duration::from_secs(60), "vault reprice must refresh, age={age:?}");
+    }
+
+    #[test]
+    fn vault_reprice_does_not_refresh_clmm_price_time() {
+        // pool_type=1 (CLMM) prices from sqrt_price/liquidity/ticks —
+        // a vault balance does NOT refresh them. The pool stays stale
+        // and gets excluded by the freshness TTL.
+        let mut upd = make_vault_update("p_clmm", "vC", "vD");
+        upd.pool_type = 1;
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&upd);
+        ss.apply_vault_account("vC", &spl_vault_account(1_000_000_000));
+        ss.apply_vault_account("vD", &spl_vault_account(10_000_000));
+        ss.price_updated_at.insert(
+            "p_clmm".into(),
+            Instant::now() - Duration::from_secs(600),
+        );
+        ss.apply_vault_account("vC", &spl_vault_account(3_000_000_000));
+        let age = ss.price_updated_at_ref()["p_clmm"].elapsed();
+        assert!(
+            age >= Duration::from_secs(600),
+            "CLMM price fields untouched by vault reprice, age={age:?}"
+        );
     }
 
     #[test]

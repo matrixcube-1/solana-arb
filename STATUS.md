@@ -63,6 +63,20 @@ Tests : arb-graph **85/85** (+3 : edge skip, twin normalisé, drop alpha-cap). `
 
 **Réponse chiffrée** (question profit moyen) : régime fantôme exclu, les cycles normalisés du run montraient `qty≈0.035-0.08 SOL`, `pnl≈+0.002-0.011 SOL` simulé (~5-13% marge modélisée) — échantillon petit, dry_run, à revalider post-décimales.
 
+### Suite — TTL de fraîcheur des pools (3e couche anti-fantôme)
+
+Le scan continuait de produire des `best=+98 billion%` : les coupables sont des pools **normalisées mais prix stale** — dont les CLMM (Whirlpool) repricées en vaults alors que `sqrt_price`/ticks restent vieux.
+
+- `price_updated_at` : timestamp des données **prix** — posé à `apply_update` (tous pool_math) et à `apply_vault_account` **sauf ConcentratedLiq** (les vaults ne rafraîchissent pas les champs CLMM).
+- `build_log_matrix_from_pools` : nouveau param `Option<(&HashMap<String, Instant>, Duration)>` — `None` ou `Duration::ZERO` = off ; timestamp manquant = fail-closed.
+- `[execution] stale_pool_ttl_ms` défaut **60 000**, `0` = off (même convention que `preblock_skip_window_ms`).
+
+Live9 : `solver_inputs=0` sur ~98% des ticks ; 2 entrées réalistes (`alpha=0.068`/`0.185`, `depth≈1.5k`) — le `best=+99T%` reste visible au scan mais **filtré à l'input** (cosmétique, pas de fuite).
+
+**Résiduel découvert** : `min_pool_liquidity_usd=1000` existe en config mais `liquidity_usd` est **hardcodé 0.0** à l'ingest — jamais appliqué (nécessite un oracle USD par token — bloqué sur l'edge décimales).
+
+Défense en profondeur finale : (1) pool non-normalisée → pas d'edge · (2) TTL fraîcheur → pas d'edge · (3) `alpha>0.20` → drop. Tests : arb-config **49/49**, arb-graph **90/90**.
+
 ---
 
 ### 🕐 3 novembre 2026 — 07:05 UTC+1 — **Résiduels traités : watch incrémental, config Frankfurt rebasée, PoolInfo résolu**

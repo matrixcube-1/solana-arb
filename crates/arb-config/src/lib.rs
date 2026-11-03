@@ -185,6 +185,14 @@ pub struct ExecutionConfig {
     /// Set to 0 to disable (signal is still logged, never gated).
     #[serde(default = "default_preblock_skip_window_ms")]
     pub preblock_skip_window_ms: u64,
+    /// [AUDIT 2026-11-03] Stale-pool TTL. A pool whose price-relevant
+    /// data (account fields for CLMM; reserves incl. vault repricing
+    /// for CP/DLMM) is older than this is excluded from edge-build —
+    /// stale prices produce phantom cycles that fill the scan top_k
+    /// (live: +98 trillion% "best" candidates, phantom depth=3e4 SOL).
+    /// Default 60 s; set to 0 to disable freshness filtering.
+    #[serde(default = "default_stale_pool_ttl_ms")]
+    pub stale_pool_ttl_ms: u64,
 }
 
 fn default_bundle_rate_limit_ms() -> u64 {
@@ -218,6 +226,10 @@ fn default_kill_switch_path() -> String {
 
 fn default_preblock_skip_window_ms() -> u64 {
     800
+}
+
+fn default_stale_pool_ttl_ms() -> u64 {
+    60_000
 }
 
 /// eRPC (erpc.global) — Yellowstone/Geyser gRPC provider.
@@ -904,6 +916,7 @@ mod tests {
             bundle_rate_limit_ms: rate_ms,
             kill_switch_path: "/tmp/x".into(),
             preblock_skip_window_ms: 800,
+            stale_pool_ttl_ms: 60_000,
         }
     }
 
@@ -943,6 +956,30 @@ preblock_skip_window_ms=1500"#,
         )
         .unwrap();
         assert_eq!(toml_set.preblock_skip_window_ms, 1500);
+    }
+
+    #[test]
+    fn test_stale_pool_ttl_defaults_and_disable() {
+        // [AUDIT 2026-11-03] Missing key → 60 000 ms default; explicit
+        // values pass through; 0 disables freshness filtering entirely.
+        let toml_default: ExecutionConfig = toml::from_str(
+            r#"max_slippage_bps=50
+timeout_ms=250
+compute_unit_limit=400000
+dry_run=true"#,
+        )
+        .unwrap();
+        assert_eq!(toml_default.stale_pool_ttl_ms, 60_000);
+
+        let toml_off: ExecutionConfig = toml::from_str(
+            r#"max_slippage_bps=50
+timeout_ms=250
+compute_unit_limit=400000
+dry_run=true
+stale_pool_ttl_ms=0"#,
+        )
+        .unwrap();
+        assert_eq!(toml_off.stale_pool_ttl_ms, 0);
     }
 
     #[test]

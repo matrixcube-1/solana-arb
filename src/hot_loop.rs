@@ -409,6 +409,15 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
 
         // 5c. Build W matrix (M6 FIX: direct ref, no snapshot clone)
         let hub_indices = vec![0, 1]; // W4 FIX: SOL=0 + USDC=1 as hubs (more synthetic routes)
+        // [AUDIT 2026-11-03] Stale-pool TTL: pools whose price-relevant
+        // data is older than the configured window are excluded at
+        // edge-build — stale prices produce phantom top_k candidates.
+        let price_fresh = (config.execution.stale_pool_ttl_ms > 0).then(|| {
+            (
+                snapshot_svc.price_updated_at_ref(),
+                std::time::Duration::from_millis(config.execution.stale_pool_ttl_ms),
+            )
+        });
         let graph = arb_graph::build_log_matrix_from_pools(
             snapshot_svc.mints_ref(),
             snapshot_svc.pools_ref(),
@@ -416,6 +425,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             &hub_indices,
             config.synth_penalty_log(),
             config.brain.mlofi_k,
+            price_fresh,
         );
 
         // 5d. Tropical scan (single L, rotating)

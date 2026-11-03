@@ -84,6 +84,9 @@ kill_switch_path = "/opt/solana-arb/stop.txt"
 # shredstream tx not yet confirmed by Geyser. ~2 slots; 0 = off.
 # Proven live: [PREBLOCK] skips of 2-6 stale-leg cycles.
 preblock_skip_window_ms = 800
+# Stale-pool TTL: pools with price-relevant data older than this are
+# excluded at edge-build (phantom top_k protection). 0 = disable.
+stale_pool_ttl_ms = 60000
 
 [risk]
 min_hub_balance_sol = 0.5
