@@ -61,6 +61,13 @@ pub struct SnapshotService {
     /// Vault addresses seen on updates but not yet announced to the
     /// subscription layer; drained via `drain_new_vault_addrs`.
     new_vault_addrs: Vec<String>,
+    /// [AUDIT 2026-11-03] Addresses that became tracked since the last
+    /// drain — newly indexed pools and newly registered vaults. Feeds
+    /// the shredstream account filter incrementally: pools/vaults are
+    /// append-only, so this queue is the exact watch-set delta and
+    /// removes the O(n) clear+rebuild (which also left an empty-watch
+    /// window where in-flight touches were missed).
+    watch_dirty: Vec<String>,
     /// [AUDIT #2] pool_address → (array start_tick_index → initialized
     /// ticks). The authoritative tick store: each streamed tick-array
     /// account owns a fixed index range, so re-updates replace *their*
@@ -97,6 +104,7 @@ impl SnapshotService {
             pending_vault_pools: HashMap::with_capacity(64),
             vault_to_pools: HashMap::with_capacity(128),
             new_vault_addrs: Vec::with_capacity(64),
+            watch_dirty: Vec::with_capacity(128),
             tick_arrays: HashMap::with_capacity(64),
             confirmed_at: HashMap::with_capacity(1024),
             preblock_touched: HashMap::with_capacity(1024),
@@ -245,6 +253,9 @@ impl SnapshotService {
             let pos = pool_list.len();
             self.pool_index
                 .insert(reserves.pool_address.clone(), (key, pos));
+            // First time this pool is indexed → announce to the
+            // incremental watch feed (shredstream pre-block filter).
+            self.watch_dirty.push(reserves.pool_address.clone());
             pool_list.push(reserves);
         }
         self.confirmed_at
@@ -305,6 +316,9 @@ impl SnapshotService {
         let new = self
             .vault_tracker
             .register_vaults(&[(va.to_string(), vb.to_string())]);
+        // Vault accounts are watched by the pre-block filter too — a
+        // swap touching a vault moves the pool's reserves.
+        self.watch_dirty.extend(new.iter().cloned());
         self.new_vault_addrs.extend(new);
         self.vault_to_pools
             .entry(va.to_string())
@@ -398,6 +412,13 @@ impl SnapshotService {
     /// subscribes to these so DLMM reserves start flowing.
     pub fn drain_new_vault_addrs(&mut self) -> Vec<String> {
         std::mem::take(&mut self.new_vault_addrs)
+    }
+
+    /// Addresses that became tracked since last drain — the exact
+    /// incremental delta for the shredstream watch filter (pools and
+    /// vaults are append-only).
+    pub fn drain_watch_dirty_addrs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.watch_dirty)
     }
 
     /// Every account whose mutation can move a tracked pool's price:
@@ -1145,5 +1166,53 @@ mod tests {
         }
         ss.mark_preblock_touched(["x".to_string()].into_iter());
         assert!(ss.preblock_touched_len() <= SnapshotService::PREBLOCK_TOUCH_CAP);
+    }
+
+    // ── Incremental watch-set feed (shredstream filter) ──────────
+    // The shred consumer's account filter must grow with tracked
+    // addresses WITHOUT a full clear+rebuild every pool-count change —
+    // at ~8k entries each rebuild also leaves an empty-watch window
+    // where in-flight touches are missed. The dirty queue announces
+    // each newly tracked address exactly once.
+
+    #[test]
+    fn watch_dirty_enqueues_new_pool_address() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_update("p1", "ray", "A", "B", 1000, 5000));
+        let dirty = ss.drain_watch_dirty_addrs();
+        assert_eq!(dirty, vec!["p1".to_string()]);
+        // Announce-once: a reserve update on the same pool is not new.
+        ss.apply_update(&make_update("p1", "ray", "A", "B", 2000, 9000));
+        assert!(ss.drain_watch_dirty_addrs().is_empty());
+    }
+
+    #[test]
+    fn watch_dirty_enqueues_vault_addresses() {
+        let mut ss = SnapshotService::new(100);
+        // A vault-reserved pool announces its vault accounts (the
+        // accounts a swap actually writes to) even before materialise.
+        ss.apply_update(&make_vault_update("p_dlmm", "vA", "vB"));
+        let dirty = ss.drain_watch_dirty_addrs();
+        assert!(dirty.contains(&"vA".to_string()));
+        assert!(dirty.contains(&"vB".to_string()));
+        assert!(ss.drain_watch_dirty_addrs().is_empty());
+    }
+
+    #[test]
+    fn watch_dirty_materialised_pool_enqueues_pool_addr() {
+        let mut ss = SnapshotService::new(100);
+        // Live order: pool update first (vaults announced), then vault
+        // balances land and the pool materialises.
+        ss.apply_update(&make_vault_update("p_dlmm", "vA", "vB"));
+        let dirty = ss.drain_watch_dirty_addrs();
+        assert!(dirty.contains(&"vA".to_string()));
+        assert!(dirty.contains(&"vB".to_string()));
+        // First vault balance alone can't materialise (needs both).
+        ss.apply_vault_account("vA", &spl_vault_account(1_000_000_000));
+        assert!(!ss.drain_watch_dirty_addrs().contains(&"p_dlmm".to_string()));
+        // Second balance completes the pair → pool indexes → enqueued.
+        ss.apply_vault_account("vB", &spl_vault_account(10_000_000));
+        assert!(ss.drain_watch_dirty_addrs().contains(&"p_dlmm".to_string()));
+        assert!(ss.drain_watch_dirty_addrs().is_empty());
     }
 }

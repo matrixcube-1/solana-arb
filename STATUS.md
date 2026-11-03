@@ -48,7 +48,19 @@ Sémantique chirurgicale : une pool déjà rafraîchie par Geyser post-swap n'es
 
 **Découverte bonus** : `~/.config/solana/id.json` est **corrompu** (moitié publique ne correspond pas au secret — `Keypair::from_bytes` le rejette). live4 tournait sans `--features solana`, d'où le boot réussi. Le fail-fast boot a fait son travail. Run courant : keypair jetable `id_boot_tmp.json` (dry_run, rien n'est signé). **Action requise** : restaurer/régénérer le vrai wallet avant toute exécution réelle.
 
-⚠️ Reste : décimales long-tail toujours tributaires de l'edge RPC (quota free épuisé — reset mensuel ou plan payant) ; tuner `preblock_skip_window_ms` sur le taux de skip observé ; `Registered 0 new vaults` log spam préexistant à calmer.
+### 🕐 3 novembre 2026 — 07:05 UTC+1 — **Résiduels traités : watch incrémental, config Frankfurt rebasée, PoolInfo résolu**
+
+| Résiduel | Traitement | Preuve |
+|---|---|---|
+| Watch-set perf bound | Rebuild O(n) → **queue `watch_dirty` incrémentale** (pool_index insert + register_vault enqueuent ; reconcile complet tous les ~3000 ticks en filet). Plus de fenêtre watch-vide ni de write-lock 8k-addrs par tick | live: watch 1052→1167 incrémental, 0 erreur |
+| `PoolInfo`/`EdgeInfo` (soak blocker #3) | **RÉSOLU** — résolution via SnapshotService : `0` partial-resolution en ~3h de live ; `MILP status=optimal cycles_selected=2` ~45ms | live5.log |
+| Rebase `config_frankfurt_rt.toml` | Réécrit complet sur le schéma actuel : eRPC far-point, BlockRazor Frankfurt, `[rt] enabled+mlockall`, chemins Linux, `vault_rpc_poller=false`, metrics loopback | test `test_shipped_configs_parse` (6 fichiers) |
+| Log spam `Registered 0 new vaults` | Log seulement si `new > 0` | live6.log: 0 occurrence |
+| Smoke edge-RPC décimales | **Bloqué quota** — reset mensuel free ou plan payant ; non-code | — |
+
+Nouveau gate observé en live : `[H-5] tx_size > 1232B cap` — cycles de 74-98 comptes dépassent la taille tx sans ALT ; attend le funding du payer wallet (hors scope code).
+
+Tests : arb-config **48/48** (+1 shipped-configs), arb-graph **82/82** (+3 dirty-queue), arb-network **115/115**.
 
 ---
 

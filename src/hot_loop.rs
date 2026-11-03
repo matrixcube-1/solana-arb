@@ -130,10 +130,11 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     let mut vault_updates_applied: u64 = 0;
     let mut vault_updates_unparsed: u64 = 0;
     let mut vault_log_next: u64 = 512;
-    // Shredstream watch: rebuilt when the tracked-pool count changes —
-    // a pool is never removed from the snapshot during a session, so a
-    // growing count is the only rebuild trigger needed.
-    let mut last_watch_pools = 0usize;
+    // Shredstream watch: the snapshot's dirty queue announces every
+    // newly tracked address (pools AND vaults — vaults don't move
+    // pool_count). A full reconcile every ~3000 ticks self-heals any
+    // insert site ever missed; pools/vaults are append-only.
+    // (no persistent state needed — the queue drives everything)
     let mut total_candidates = 0u64;
     let mut total_executed = 0u64;
     let mut last_bundle_sent_ms: i64 = 0; // F5 FIX: rate limit tracking
@@ -338,13 +339,26 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
 
         // Shredstream watch set: keep the pre-block filter in sync with
         // the accounts whose mutation can move a tracked pool.
+        // INCREMENTAL: pools/vaults are append-only, so the dirty queue
+        // is the exact delta — no O(n) clear+rebuild per change (which
+        // also left an empty-watch window mid-rebuild). A periodic full
+        // reconcile self-heals any insert site ever missed.
         if let Some(watch) = shred_watch {
-            let n = snapshot_svc.pool_count();
-            if n != last_watch_pools {
-                last_watch_pools = n;
+            // The dirty queue is the trigger — it also carries vault
+            // addrs, which don't move pool_count.
+            let dirty = snapshot_svc.drain_watch_dirty_addrs();
+            let reconcile = tick_count % 3000 == 1;
+            if !dirty.is_empty() || reconcile {
                 if let Ok(mut w) = watch.write() {
-                    w.clear();
-                    for a in snapshot_svc.tracked_addresses() {
+                    if reconcile {
+                        w.clear();
+                        for a in snapshot_svc.tracked_addresses() {
+                            if let Some(k) = arb_network::account_from_base58(&a) {
+                                w.insert(k);
+                            }
+                        }
+                    }
+                    for a in dirty {
                         if let Some(k) = arb_network::account_from_base58(&a) {
                             w.insert(k);
                         }

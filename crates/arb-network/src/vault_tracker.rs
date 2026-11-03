@@ -67,7 +67,9 @@ impl VaultTracker {
                 }
             }
         }
-        info!("[VAULT] Registered {} new vaults ({} total)", all.len(), self.vault_count());
+        if !all.is_empty() {
+            info!("[VAULT] Registered {} new vaults ({} total)", all.len(), self.vault_count());
+        }
         all
     }
 

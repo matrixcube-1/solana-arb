@@ -1288,6 +1288,41 @@ preblock_skip_window_ms=1500"#,
         assert!(c.enabled);
         assert_eq!(c.bind, default_metrics_bind());
     }
+
+    // ─── Shipped config files must stay parseable ─────────────
+    // Regression guard: every config_*.toml shipped at the repo root
+    // must deserialize into AppConfig. Unknown/legacy sections are
+    // ignored by serde (no deny_unknown_fields); `{ENV_VAR}` strings
+    // are post-parse placeholders, valid TOML as-is.
+    #[test]
+    fn test_shipped_configs_parse() {
+        for (name, src) in [
+            ("config.toml", include_str!("../../../config.toml")),
+            (
+                "config_frankfurt_rt.toml",
+                include_str!("../../../config_frankfurt_rt.toml"),
+            ),
+            (
+                "config_devnet.toml",
+                include_str!("../../../config_devnet.toml"),
+            ),
+            (
+                "config_frankfurt.toml",
+                include_str!("../../../config_frankfurt.toml"),
+            ),
+            (
+                "config_mainnet_canary.toml",
+                include_str!("../../../config_mainnet_canary.toml"),
+            ),
+            (
+                "config_tokyo.toml",
+                include_str!("../../../config_tokyo.toml"),
+            ),
+        ] {
+            let _: AppConfig = toml::from_str(src)
+                .unwrap_or_else(|e| panic!("{name} failed to parse: {e}"));
+        }
+    }
 }
 
 // Allow `PartialEq` only inside the test module to avoid enlarging the
