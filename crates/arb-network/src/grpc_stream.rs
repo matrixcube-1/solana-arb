@@ -63,11 +63,67 @@ pub enum GrpcStreamError {
     ConsumerDisconnected,
 }
 
+/// Dynamic SPL-vault account subscription bundle.
+///
+/// DLMM/pumpswap pools carry `reserve_a/b = 0` — their real liquidity
+/// lives in separate SPL vault accounts owned by the Token program, not
+/// the DEX program, so they can't ride the owner filter. Instead we
+/// exact-match them via `SubscribeRequestFilterAccounts.account`, updated
+/// mid-stream through Yellowstone's request sink (`request_tx`): every
+/// vault address the snapshot discovers is appended and re-sent.
+/// Replaces the RPC `getMultipleAccounts` vault poller entirely — pushed
+/// updates are both real-time and free (the poller burned ~50k calls/h).
+pub struct VaultFeed {
+    /// Vault pubkeys (base58) currently subscribed on this connection.
+    /// Shared with the stream consumer for routing — any account update
+    /// whose pubkey is in this set is vault data, forwarded on `data_tx`.
+    pub watch:
+        std::sync::Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
+    /// `(pubkey, raw account data)` → `SnapshotService::apply_vault_account`.
+    pub data_tx: mpsc::Sender<(String, Vec<u8>)>,
+    /// Vault addresses discovered by the snapshot since last resubscribe.
+    pub new_vaults_rx: mpsc::Receiver<Vec<String>>,
+}
+
+/// Build the subscribe `accounts` filter map: DEX program owners plus an
+/// exact-account vault filter. Extracted for testability.
+#[cfg(feature = "grpc")]
+fn build_accounts_filter(
+    program_ids: &[String],
+    vaults: &std::collections::HashSet<String>,
+) -> std::collections::HashMap<
+    String,
+    yellowstone_grpc_proto::prelude::SubscribeRequestFilterAccounts,
+> {
+    use yellowstone_grpc_proto::prelude::SubscribeRequestFilterAccounts;
+    let mut m = std::collections::HashMap::new();
+    m.insert(
+        "dex_pools".to_string(),
+        SubscribeRequestFilterAccounts {
+            account: vec![],
+            owner: program_ids.to_vec(),
+            filters: vec![],
+            nonempty_txn_signature: None,
+        },
+    );
+    m.insert(
+        "vault_accounts".to_string(),
+        SubscribeRequestFilterAccounts {
+            account: vaults.iter().cloned().collect(),
+            owner: vec![],
+            filters: vec![],
+            nonempty_txn_signature: None,
+        },
+    );
+    m
+}
+
 /// Run the Yellowstone gRPC stream with automatic reconnection.
 /// This function never returns unless the consumer disconnects.
 pub async fn run_yellowstone_stream(
     config: &YellowstoneConfig,
     sender: mpsc::Sender<PoolUpdate>,
+    vault_feed: Option<std::sync::Arc<tokio::sync::Mutex<VaultFeed>>>,
 ) -> Result<(), GrpcStreamError> {
     let mut delay = Duration::from_millis(1000);
     let max_delay = Duration::from_millis(config.reconnect_delay_ms.max(1000));
@@ -75,7 +131,13 @@ pub async fn run_yellowstone_stream(
     loop {
         info!("[GRPC] Connecting to {}...", config.endpoint);
 
-        match connect_and_stream(config, &sender).await {
+        // The feed outlives individual connections — vault addresses
+        // learned on one session are re-subscribed on the next.
+        let mut guard = match &vault_feed {
+            Some(f) => Some(f.lock().await),
+            None => None,
+        };
+        match connect_and_stream(config, &sender, guard.as_deref_mut()).await {
             Ok(()) => {
                 warn!("[GRPC] Stream ended normally. Reconnecting immediately...");
                 delay = Duration::from_millis(100);
@@ -103,15 +165,17 @@ pub async fn run_yellowstone_stream(
 async fn connect_and_stream(
     config: &YellowstoneConfig,
     sender: &mpsc::Sender<PoolUpdate>,
+    mut vault_feed: Option<&mut VaultFeed>,
 ) -> Result<(), GrpcStreamError> {
     // AH11 — Yellowstone 6.0.0 API (`GeyserGrpcClient::build_from_uri`)
     use yellowstone_grpc_client::GeyserGrpcClient;
     use yellowstone_grpc_proto::prelude::{
-        CommitmentLevel, SubscribeRequest, SubscribeRequestFilterAccounts,
-        subscribe_update::UpdateOneof,
+        CommitmentLevel, SubscribeRequest, subscribe_update::UpdateOneof,
     };
-    use std::collections::HashMap;
     use tokio_stream::StreamExt; // already in deps, avoids pulling `futures`
+    // SinkExt::send on the subscribe request sink — Yellowstone applies
+    // each full request as the new live filter mid-stream.
+    use futures_util::SinkExt;
 
     // 1. Build & connect client.
     //    With AllenHark the caller passes an IP-whitelisted endpoint with no
@@ -145,18 +209,16 @@ async fn connect_and_stream(
 
     info!("[GRPC] Connected to {}", config.endpoint);
 
-    // 2. Build subscription: all DEX program accounts.
-    let program_ids = arb_dex_parsers::all_program_ids();
-    let mut accounts_filter = HashMap::new();
-    accounts_filter.insert(
-        "dex_pools".to_string(),
-        SubscribeRequestFilterAccounts {
-            account: vec![],
-            owner: program_ids.iter().map(|s| s.to_string()).collect(),
-            filters: vec![],
-            nonempty_txn_signature: None,
-        },
-    );
+    // 2. Build subscription: all DEX program accounts, plus every SPL
+    //    vault account discovered so far (survives reconnect — the watch
+    //    set persists in `vault_feed` outside this function's lifetime).
+    let program_ids: Vec<String> =
+        arb_dex_parsers::all_program_ids().iter().map(|s| s.to_string()).collect();
+    let initial_vaults: std::collections::HashSet<String> = vault_feed
+        .as_ref()
+        .and_then(|f| f.watch.read().ok().map(|g| g.clone()))
+        .unwrap_or_default();
+    let accounts_filter = build_accounts_filter(&program_ids, &initial_vaults);
 
     let commitment = match config.commitment.as_str() {
         "confirmed" => CommitmentLevel::Confirmed,
@@ -171,7 +233,10 @@ async fn connect_and_stream(
     };
 
     // 3. Subscribe with the request (AH11 — Yellowstone 6.0.0 ergonomics).
-    let (_request_tx, mut stream) = client
+    //    `request_tx` stays live: sending a new full SubscribeRequest
+    //    re-filters the running stream server-side — that's how new SPL
+    //    vault accounts join the subscription without a reconnect.
+    let (mut request_tx, mut stream) = client
         .subscribe_with_request(Some(request))
         .await
         .map_err(|e| GrpcStreamError::Connection(e.to_string()))?;
@@ -184,8 +249,55 @@ async fn connect_and_stream(
 
     let mut msg_count: u64 = 0;
     let mut parse_count: u64 = 0;
+    // One-shot: if the provider rejects mid-stream request updates the
+    // first resubscribe fails — warn once, then stop trying (the legacy
+    // RPC poller remains the documented fallback via
+    // `erpc.vault_rpc_poller`).
+    let mut resubscribe_broken = false;
 
     while let Some(msg_result) = stream.next().await {
+        // [AUDIT 2026-11-03] Vault feed: drain newly-discovered vault
+        // addresses → grow the subscription's exact-account filter.
+        // Non-blocking: updates keep flowing while a batch waits.
+        if !resubscribe_broken {
+            if let Some(feed) = vault_feed.as_mut() {
+                let mut changed = false;
+                while let Ok(batch) = feed.new_vaults_rx.try_recv() {
+                    if let Ok(mut w) = feed.watch.write() {
+                        for addr in batch {
+                            changed |= w.insert(addr);
+                        }
+                    }
+                }
+                if changed {
+                    let vaults: std::collections::HashSet<String> = feed
+                        .watch
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    let req = SubscribeRequest {
+                        accounts: build_accounts_filter(&program_ids, &vaults),
+                        commitment: Some(commitment as i32),
+                        ..Default::default()
+                    };
+                    if let Err(e) = request_tx.send(req).await {
+                        warn!(
+                            "[GRPC] vault resubscribe rejected ({}): provider \
+                             may not support mid-stream request updates — \
+                             keeping dex_pools subscription only",
+                            e
+                        );
+                        resubscribe_broken = true;
+                    } else {
+                        info!(
+                            "[GRPC] vault subscription now covering {} accounts",
+                            vaults.len()
+                        );
+                    }
+                }
+            }
+        }
+
         let msg = msg_result.map_err(|e| {
             error!("[GRPC] Stream error: {}", e);
             GrpcStreamError::StreamBroken
@@ -198,6 +310,35 @@ async fn connect_and_stream(
                     let pubkey = bs58::encode(&account_info.pubkey).into_string();
                     let owner = bs58::encode(&account_info.owner).into_string();
                     let slot = account_update.slot;
+
+                    // [AUDIT 2026-11-03] Vault account data: arrives via
+                    // the exact-account filter — pubkey ∈ watch set means
+                    // this update is an SPL vault balance, routed raw to
+                    // `apply_vault_account` (not a pool parser).
+                    if let Some(feed) = vault_feed.as_mut() {
+                        let is_vault = feed
+                            .watch
+                            .read()
+                            .map(|g| g.contains(&pubkey))
+                            .unwrap_or(false);
+                        if is_vault {
+                            let data = account_info.data.clone();
+                            if let Err(e) =
+                                feed.data_tx.try_send((pubkey.clone(), data))
+                            {
+                                use tokio::sync::mpsc::error::TrySendError;
+                                match e {
+                                    TrySendError::Full(_) => warn!(
+                                        "[GRPC] vault channel full, dropping balance update"
+                                    ),
+                                    TrySendError::Closed(_) => {
+                                        return Err(GrpcStreamError::ConsumerDisconnected);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
 
                     // [AUDIT #2] CLMM tick-array accounts share the DEX
                     // program owner filter — dispatch them *before* the
@@ -322,6 +463,7 @@ async fn connect_and_stream(
 async fn connect_and_stream(
     _config: &YellowstoneConfig,
     _sender: &mpsc::Sender<PoolUpdate>,
+    _vault_feed: Option<&mut VaultFeed>,
 ) -> Result<(), GrpcStreamError> {
     info!("[GRPC] Stub mode — compile with '--features grpc' for Yellowstone 4.1.x real-time streaming");
 
@@ -377,6 +519,37 @@ mod tests {
         // After OK, delay resets to 100ms (per run_yellowstone_stream logic)
         let reset = Duration::from_millis(100);
         assert!(reset < Duration::from_millis(1000));
+    }
+
+    #[cfg(feature = "grpc")]
+    #[test]
+    fn build_accounts_filter_includes_vault_accounts() {
+        use yellowstone_grpc_proto::prelude::*;
+        let programs = vec!["progA".to_string(), "progB".to_string()];
+        let vaults: std::collections::HashSet<String> =
+            ["v1".to_string(), "v2".to_string()].into_iter().collect();
+        let f = build_accounts_filter(&programs, &vaults);
+        assert_eq!(f.len(), 2);
+        let dex = &f["dex_pools"];
+        assert_eq!(dex.owner, programs);
+        assert!(dex.account.is_empty());
+        let v = &f["vault_accounts"];
+        assert!(v.owner.is_empty());
+        assert_eq!(
+            v.account.iter().cloned().collect::<std::collections::HashSet<_>>(),
+            vaults
+        );
+    }
+
+    #[cfg(feature = "grpc")]
+    #[test]
+    fn build_accounts_filter_empty_vaults_still_present() {
+        // The entry must exist even with zero vaults — the stream
+        // consumer routes vault payloads by set membership, and the
+        // resubscribe path only ever appends.
+        let f = build_accounts_filter(&["p".to_string()], &Default::default());
+        assert_eq!(f["vault_accounts"].account.len(), 0);
+        assert_eq!(f["dex_pools"].owner.len(), 1);
     }
 
     // ─── AH7 — endpoint resolution precedence ─────────────

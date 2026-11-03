@@ -243,6 +243,7 @@ dependencies = [
  "arb-dex-parsers",
  "base64 0.22.1",
  "bs58",
+ "futures-util",
  "libc",
  "parking_lot",
  "prost",

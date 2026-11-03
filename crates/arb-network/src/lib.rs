@@ -46,7 +46,7 @@ pub mod shredstream_grpc;
 pub mod allenhark_quic;
 
 pub use pool_update::PoolUpdate;
-pub use grpc_stream::run_yellowstone_stream;
+pub use grpc_stream::{run_yellowstone_stream, VaultFeed};
 pub use http_client::{build_router_client, fetch_router_quote};
 pub use jito_submitter::{submit_bundle, send_transaction, JitoSubmitError};
 pub use tip_oracle::{

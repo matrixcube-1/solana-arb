@@ -107,10 +107,15 @@ prefault_stack_bytes = 8388608
 enabled = true
 grpc_endpoint = "https://grpc-far-point.erpc.global"
 api_key_env = "ERPC_API_KEY"
-# HTTPS JSON-RPC edge (decimals oracle + vault poller). {ERPC_API_KEY}
+# HTTPS JSON-RPC edge (decimals oracle + optional vault poller). {ERPC_API_KEY}
 # expands from env — if eRPC issued a dedicated edge key (UUID format),
 # point the placeholder at a second env var instead.
 rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
+# Legacy getMultipleAccounts vault poller. Default false: vault balances
+# stream over Yellowstone (zero RPC credit). Keep true only as a fallback
+# when the Geyser vault feed is unavailable — a full poll of ~700 vaults
+# every 1.5s exhausted a free edge quota in ~1h.
+vault_rpc_poller = false
 # Direct Shreds (Jito ShredstreamProxy protocol) — pre-block entry feed.
 shredstream_endpoint = "https://shreds-far-point-2.erpc.global"
 

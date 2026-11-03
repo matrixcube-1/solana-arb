@@ -28,6 +28,10 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 bs58 = { workspace = true }
 base64 = { workspace = true }
+# futures-util: SinkExt::send on Yellowstone's subscribe request sink —
+# mid-stream filter updates (dynamic SPL vault subscription). `sink`
+# feature only; already resolved in the dep tree via tonic/yellowstone.
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 # AH16: shred reassembly ring uses parking_lot mutexes (lock-free on fast path).
 parking_lot = { workspace = true }
 # AH14: shredstream uses libc::setsockopt directly for SO_RCVBUF tuning

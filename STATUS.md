@@ -3,6 +3,42 @@
 
 ---
 
+### 🕐 3 novembre 2026 — 02:00 UTC+1 — **Gate pré-block validé live. Vaults migrés RPC → Geyser (quota edge protégé)**
+
+**Résultat session 03/11** : deux chantiers majeurs sur le stream temps réel.
+
+**1. Signal pré-block actionnable (`14cd302`)** — le Shredstream n'est plus un observateur passif :
+
+```
+tx touche pool/vault watché → tx_touched_accounts → base58 → canal borné(64)
+→ snapshot.mark_preblock_touched (vault → ses pools DLMM via vault_to_pools)
+→ confirmed_at[pool] stampé à chaque écriture réserves
+→ preblock_stale = touché récemment ET touch ≥ dernière confirmation
+→ gate post-expansion : ≥1 jambe stale → [PREBLOCK] skip (fail-closed)
+```
+
+Sémantique chirurgicale : une pool déjà rafraîchie par Geyser post-swap n'est **pas** pénalisée. Map bornée à 8 192 entrées (prune rétention + éviction dure sous flood). Config : `[execution] preblock_skip_window_ms = 800` (~2 slots, `0` = off).
+
+**Validation live** : `bad=0` stable, watch-set 8 347 comptes, `[PREBLOCK] skip cycle N: 2–6 stale leg(s)` — 31 skips observés en run.
+
+**2. Quota edge free épuisé → vaults sur Geyser** — diagnostic dashboard : **50 442 appels `getMultipleAccounts` × 420 crédits = 21,2M crédits** consommés en ~1h contre quota free de 4,26M. Coupable : le vault poller (~700 comptes SPL re-pollés toutes les 1,5s). Fix : les vaults sont des comptes on-chain — Yellowstone les pousse **en stream, zéro RPC** :
+
+- `VaultFeed` : watch-set partagé + canal `(pubkey, data)` + resubscribe mid-stream via `request_tx.send(SubscribeRequest)` quand `SnapshotService` découvre de nouveaux vaults (`drain_new_vault_addrs`)
+- Filtre `vault_accounts` (adresses exactes) + `dex_pools` (owners) dans une même souscription
+- `apply_vault_account` remplace le poller dans le hot loop
+- `erpc.vault_rpc_poller = false` par défaut — poller conservé comme fallback explicite
+
+| Suite | Résultat |
+|---|---|
+| arb-config | **47/47** (+1 vault_rpc_poller) |
+| arb-graph | **79/79** |
+| arb-network | **115/115** (+6 : filtre comptes exacts, backoff) |
+| `cargo check --bin solana-arb --features solana` | clean |
+
+⚠️ **Non encore prouvé** : le feed vault Geyser n'a pas tourné live — l'edge RPC reste utile pour les décimales. Prochaine fenêtre live (quota edge rechargé ou plan payant) : valider les balances vault par stream avec `vault_rpc_poller=false`, observer le taux `[PREBLOCK]` réel pour tuner la fenêtre.
+
+---
+
 ### 🕐 2 novembre 2026 — 23:50 UTC+1 — **eRPC + BlockRazor intégrés. Shredstream v1 décodé à 100%. Pipeline validé live end-to-end**
 
 **Résultat sessions 30/10–02/11** : migration complète du plan de remédiation (3 audits consolidés) + bascule fournisseurs AllenHark → **eRPC** (marché) et **BlockRazor** (exécution). 20+ commits locaux, pipeline sec validé sur données mainnet réelles.

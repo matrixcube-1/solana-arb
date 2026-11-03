@@ -470,12 +470,33 @@ async fn main() -> Result<()> {
     let last_grpc_event_ms_for_stream = last_grpc_event_ms.clone();
     let ys_tx_for_watchdog = ys_tx.clone();
     drop(ys_tx); // we keep only the watchdog clone — drop the local handle.
+
+    // [AUDIT 2026-11-03] Dynamic SPL-vault subscription: vault addresses
+    // discovered by the snapshot are pushed into the running Geyser
+    // subscription via Yellowstone's request sink — replaces the RPC
+    // vault poller (~50k getMultipleAccounts/h → 0). `vault_rx` carries
+    // raw SPL balances to `apply_vault_account`; `new_vaults_tx` carries
+    // newly-seen vault addresses to the resubscribe path.
+    let (vault_data_tx, vault_data_rx) =
+        tokio::sync::mpsc::channel::<(String, Vec<u8>)>(4096);
+    let (new_vaults_tx, new_vaults_rx) =
+        tokio::sync::mpsc::channel::<Vec<String>>(64);
+    let vault_feed = std::sync::Arc::new(tokio::sync::Mutex::new(
+        arb_network::VaultFeed {
+            watch: std::sync::Arc::new(std::sync::RwLock::new(
+                std::collections::HashSet::new(),
+            )),
+            data_tx: vault_data_tx,
+            new_vaults_rx,
+        },
+    ));
     tokio::spawn(async move {
         let mut backoff_ms: u64 = 500;
         const BACKOFF_MAX_MS: u64 = 30_000;
         loop {
             let tx_clone = ys_tx_for_watchdog.clone();
             let cfg_clone = ys_config.clone();
+            let feed_clone = vault_feed.clone();
             // Stamp a "stream-live" sentinel so the watchdog observer in
             // the hot loop knows the watcher itself is at least running
             // (even if no events have arrived yet).
@@ -485,7 +506,13 @@ async fn main() -> Result<()> {
                 .unwrap_or(0);
             last_grpc_event_ms_for_stream.store(now_ms, std::sync::atomic::Ordering::Relaxed);
 
-            match arb_network::run_yellowstone_stream(&cfg_clone, tx_clone).await {
+            match arb_network::run_yellowstone_stream(
+                &cfg_clone,
+                tx_clone,
+                Some(feed_clone),
+            )
+            .await
+            {
                 Ok(()) => {
                     error!(
                         "[MAIN] Yellowstone stream returned cleanly — restarting in {} ms",
@@ -815,6 +842,8 @@ async fn main() -> Result<()> {
         last_grpc_event_ms,
         shred_watch,
         shred_touch_rx,
+        new_vaults_tx: Some(new_vaults_tx),
+        vault_data_rx: Some(vault_data_rx),
         flash_router,
         kamino_static,
         #[cfg(feature = "solana")]

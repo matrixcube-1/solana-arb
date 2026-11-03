@@ -257,6 +257,13 @@ pub struct ErpcConfig {
     /// Empty => Shredstream ingestion disabled.
     #[serde(default)]
     pub shredstream_endpoint: String,
+    /// Legacy vault-balance RPC poller. Default OFF — vault accounts are
+    /// pushed by the Geyser stream's dynamic account subscription (zero
+    /// RPC cost). Set true only if the provider rejects mid-stream
+    /// request updates AND an RPC endpoint with quota is available —
+    /// the poller burns ~50k `getMultipleAccounts` calls per hour.
+    #[serde(default)]
+    pub vault_rpc_poller: bool,
 }
 
 /// Expand `{VAR_NAME}` placeholders from environment variables — lets
@@ -898,6 +905,20 @@ mod tests {
             kill_switch_path: "/tmp/x".into(),
             preblock_skip_window_ms: 800,
         }
+    }
+
+    #[test]
+    fn test_vault_rpc_poller_defaults_off() {
+        // The RPC vault poller is a legacy fallback — it must default to
+        // OFF so the dynamic Geyser subscription is the primary path
+        // (the poller burns ~50k getMultipleAccounts calls/h).
+        let cfg = ErpcConfig::default();
+        assert!(!cfg.vault_rpc_poller);
+        let parsed: ErpcConfig = toml::from_str(
+            "enabled = true\nvault_rpc_poller = true",
+        )
+        .unwrap();
+        assert!(parsed.vault_rpc_poller);
     }
 
     #[test]

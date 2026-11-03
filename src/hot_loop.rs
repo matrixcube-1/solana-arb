@@ -42,6 +42,12 @@ pub struct HotLoopCtx {
     /// the gate can skip cycles whose pools have unconfirmed in-flight
     /// state. `None` when Shredstream isn't configured.
     pub shred_touch_rx: Option<mpsc::Receiver<Vec<String>>>,
+    /// Vault addresses discovered by the snapshot — forwarded to the
+    /// Geyser stream's dynamic resubscribe (replaces the RPC poller).
+    pub new_vaults_tx: Option<mpsc::Sender<Vec<String>>>,
+    /// SPL vault balances pushed by the Geyser vault subscription —
+    /// `(pubkey, raw account data)` → `apply_vault_account`.
+    pub vault_data_rx: Option<mpsc::Receiver<(String, Vec<u8>)>>,
     pub flash_router: arb_executor::FlashloanRouter,
     pub kamino_static: Option<std::sync::Arc<arb_executor::KaminoFlashAccounts>>,
     #[cfg(feature = "solana")]
@@ -69,6 +75,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         ref last_grpc_event_ms,
         ref shred_watch,
         ref mut shred_touch_rx,
+        ref new_vaults_tx,
+        ref mut vault_data_rx,
         ref kamino_static,
         ref amm_gate,
         ref mut snapshot_svc,
@@ -112,6 +120,11 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     }
     let mut current_l = config.brain.l_min;
     let mut tick_count = 0u64;
+    // Vault addresses that failed to reach the Geyser resubscribe
+    // channel (full during a stream outage) — retried every tick so an
+    // announced-once vault is never lost.
+    let mut deferred_vaults: Vec<String> = Vec::new();
+    let mut deferred_vaults_warned = false;
     // Shredstream watch: rebuilt when the tracked-pool count changes —
     // a pool is never removed from the snapshot during a session, so a
     // growing count is the only rebuild trigger needed.
@@ -153,16 +166,17 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         });
     }
 
-    // [AUDIT B5] Vault-balance poller: DLMM/pumpswap pools keep reserves
-    // in SPL vault accounts that the pool-owner gRPC filter can't see.
-    // New vault addresses arrive from `drain_new_vault_addrs`; this task
-    // re-polls every known vault via `getMultipleAccounts` — balances are
-    // the live reserve feed, not a one-shot lookup. RPC batch cadence is
-    // deliberately modest (public RPC budget) and off the hot path.
+    // [AUDIT B5] Vault-balance poller (LEGACY fallback): DLMM/pumpswap
+    // pools keep reserves in SPL vault accounts the pool-owner gRPC
+    // filter can't see. The dynamic Geyser vault subscription now pushes
+    // these balances for free; this poller only runs when
+    // `erpc.vault_rpc_poller = true` (provider without mid-stream request
+    // update support). It burned ~50k getMultipleAccounts calls/h —
+    // keep it off unless the subscription path is unavailable.
     let (vault_req_tx, mut vault_req_rx) = mpsc::channel::<Vec<String>>(8);
     let (vault_res_tx, mut vault_res_rx) =
         mpsc::channel::<Vec<(String, Vec<u8>)>>(8);
-    {
+    if config.erpc.vault_rpc_poller {
         let client = http_client.clone();
         let rpc_url = config.effective_rpc_url();
         tokio::spawn(async move {
@@ -249,15 +263,47 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             }
         }
 
-        // Vault reserves: newly-discovered vault addresses go to the
-        // poller; landed balances materialise pending DLMM/pumpswap pools
-        // and re-price live ones.
-        if !vault_req_tx.is_closed() {
-            let vaults = snapshot_svc.drain_new_vault_addrs();
-            if !vaults.is_empty() {
+        // Vault reserves: newly-discovered addresses go to the Geyser
+        // subscription (preferred, free) or the legacy RPC poller when
+        // `vault_rpc_poller` is enabled. Landed balances materialise
+        // pending DLMM/pumpswap pools and re-price live ones.
+        // `drain_new_vault_addrs` announces each vault ONCE — a full
+        // channel would drop them forever (pool stuck pending), so
+        // failed sends park in `deferred_vaults` and retry next tick.
+        let mut vaults = snapshot_svc.drain_new_vault_addrs();
+        if !deferred_vaults.is_empty() {
+            let mut merged = std::mem::take(&mut deferred_vaults);
+            merged.append(&mut vaults);
+            vaults = merged;
+            deferred_vaults_warned = false;
+        }
+        if !vaults.is_empty() {
+            if let Some(tx) = new_vaults_tx {
+                if tx.try_send(vaults.clone()).is_err() {
+                    const DEFERRED_VAULT_CAP: usize = 8192;
+                    if !deferred_vaults_warned {
+                        warn!(
+                            "[VAULT] resubscribe channel full — deferring \
+                             {} vault address(es) for next tick",
+                            vaults.len()
+                        );
+                        deferred_vaults_warned = true;
+                    }
+                    let room = DEFERRED_VAULT_CAP.saturating_sub(deferred_vaults.len());
+                    deferred_vaults.extend(vaults.iter().take(room).cloned());
+                }
+            }
+            if config.erpc.vault_rpc_poller && !vault_req_tx.is_closed() {
                 let _ = vault_req_tx.try_send(vaults);
             }
         }
+        // Balances arrive from the Geyser vault subscription…
+        if let Some(rx) = vault_data_rx {
+            while let Ok((addr, bytes)) = rx.try_recv() {
+                snapshot_svc.apply_vault_account(&addr, &bytes);
+            }
+        }
+        // …or (fallback path only) from the RPC poller.
         while let Ok(datas) = vault_res_rx.try_recv() {
             for (addr, bytes) in datas {
                 snapshot_svc.apply_vault_account(&addr, &bytes);
