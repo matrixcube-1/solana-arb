@@ -1,0 +1,132 @@
+# Solana DEX Arbitrage — Runtime Configuration
+# Copy to config.toml and adjust values before running.
+
+[network]
+rpc_url = "https://api.mainnet-beta.solana.com"
+rpc_ws_url = "wss://api.mainnet-beta.solana.com"
+jito_block_engine_url = "https://mainnet.block-engine.jito.wtf"
+jito_tip_accounts = [
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4bVqkfRtQ7NmXwkiNPLArUT",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+    "ADaUMid9yfUytqMBgopwjb2DTLSrUUHTLS2A1xLo1JqZ",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSWMHLnkyS9VhHm4p1b",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+    "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+]
+okx_router_url = "http://127.0.0.1:8080"
+
+[wallet]
+keypair_path = "~/.config/solana/id_boot_tmp.json"
+
+[hub]
+sol_mint = "So11111111111111111111111111111111111111112"
+usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+[scanner]
+min_pool_liquidity_usd = 1000.0
+max_tokens = 5000
+poll_interval_ms = 200
+dexes = ["raydium_v4", "raydium_clmm", "raydium_cpmm", "orca_whirlpool", "meteora_dlmm", "meteora_pools"]
+mode = "yellowstone"
+
+[brain]
+l_min = 3
+l_max = 8
+min_profit_threshold_pct = 0.3
+max_candidates = 200
+top_k_for_solver = 30
+budget_sol = 10.0
+max_simultaneous_cycles = 5
+reference_trade_sol = 0.1
+mlofi_k = 0.01
+synth_penalty_bps = 2.5
+
+[fees]
+# C5: priority_fee = 0 for sendBundle (only Jito tip matters)
+base_tx_fee_sol = 0.000005
+priority_fee_lamports = 0
+# C4: tip_floor 75th percentile ≈ 40µSOL (was 0.001 = 100× too high)
+jito_tip_sol = 0.00004
+default_pool_fee_rate = 0.003
+kamino_flash_fee_bps = 9.0
+
+[execution]
+max_slippage_bps = 50
+timeout_ms = 2000
+compute_unit_limit = 800000
+dry_run = true
+kill_switch_path = "kill.txt"
+# Skip cycles containing a pool touched by a shredstream tx whose state
+# Geyser hasn't re-confirmed yet (pre-block staleness). ~2 slots; 0 = off.
+preblock_skip_window_ms = 800
+
+[risk]
+min_hub_balance_sol = 0.5
+max_consecutive_failures = 5
+failure_cooldown_ms = 10000
+# Persisted risk state (PnL, balance, failure counters, armed cooldown)
+# survives restarts. Empty string disables persistence.
+state_path = "risk_state.json"
+
+[solver]
+mip_time_limit = 0.05
+mip_rel_gap = 0.01
+min_profit_threshold_solver = 0.0001
+latency_budget_ms = 400.0  # C8: portfolio exec-latency budget; per-cycle est. >=80ms -> <80 silently selects nothing
+
+[yellowstone]
+endpoint = "http://your-yellowstone-grpc:10000"
+x_token = ""
+commitment = "processed"
+reconnect_delay_ms = 1000
+buffer_capacity = 32768  # C1: 8192 → 32768 to absorb shutdown backpressure
+grpc_timeout_ms = 5000
+http_timeout_ms = 200
+
+[oracle]
+pyth_sol_usd_feed = "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d"
+pyth_max_confidence_bps = 50.0
+pyth_max_age_ms = 2000
+
+[rt]
+enabled = false
+brain_cpu = 2
+network_cpu = 3
+execution_cpu = 4
+brain_priority = 90
+mlockall = false
+prefault_stack_bytes = 8388608
+
+# ── Providers ──
+# eRPC (erpc.global) — Yellowstone-compatible Geyser gRPC. When enabled it
+# is the preferred stream endpoint (over AllenHark / [yellowstone]).
+# Key goes in the ERPC_API_KEY env var (or IP-whitelist — never commit keys).
+[erpc]
+enabled = true
+grpc_endpoint = "https://grpc-far-point.erpc.global"
+api_key_env = "ERPC_API_KEY"
+# HTTPS JSON-RPC edge (decimals oracle + optional vault poller). {ERPC_API_KEY}
+# expands from env — if eRPC issued a dedicated edge key (UUID format),
+# point the placeholder at a second env var instead.
+rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
+# Legacy getMultipleAccounts vault poller. Default false: vault balances
+# stream over Yellowstone (zero RPC credit). Keep true only as a fallback
+# when the Geyser vault feed is unavailable — a full poll of ~700 vaults
+# every 1.5s exhausted a free edge quota in ~1h.
+vault_rpc_poller = false
+# Direct Shreds (Jito ShredstreamProxy protocol) — pre-block entry feed.
+shredstream_endpoint = "https://shreds-far-point-2.erpc.global"
+
+# BlockRazor (blockrazor.io) — low-latency TX submission backend. When
+# enabled, signed TX go through POST {endpoint}/sendTransaction and tip
+# accounts come from /getTipAccounts. Default rate limit: 3 TPS.
+# Key goes in the BLOCKRAZOR_API_KEY env var — never commit keys.
+[blockrazor]
+enabled = true
+endpoint = "https://frankfurt.solana.blockrazor.io"
+api_key_env = "BLOCKRAZOR_API_KEY"
+mode = "fast"               # "fast" | "sandwichMitigation"
+safe_window = 3             # sandwichMitigation only, range 3-13
+revert_protection = false

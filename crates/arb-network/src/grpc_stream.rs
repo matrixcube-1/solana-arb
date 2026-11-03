@@ -55,12 +55,38 @@ pub fn resolve_endpoint(
 
 #[derive(Error, Debug)]
 pub enum GrpcStreamError {
+    /// Second field carries a provider retry hint in seconds
+    /// (`x-erpc-retry-after-seconds`) when the server sends one —
+    /// eRPC's stream guard penalises clients that retry early.
     #[error("Connection failed: {0}")]
-    Connection(String),
+    Connection(String, Option<u64>),
+    /// Server-sent retry hint (seconds) attached when available.
     #[error("Stream broken")]
-    StreamBroken,
+    StreamBroken(Option<u64>),
     #[error("Consumer disconnected")]
     ConsumerDisconnected,
+}
+
+/// Extract `x-erpc-retry-after-seconds` from a gRPC status metadata —
+/// eRPC's STREAM_GUARD penalty sends it; honouring it breaks the
+/// punish loop where every early retry extends the penalty.
+#[cfg(feature = "grpc")]
+fn status_retry_secs(status: &tonic::Status) -> Option<u64> {
+    status
+        .metadata()
+        .get("x-erpc-retry-after-seconds")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// Retry hint in seconds carried by a client error, if any.
+#[cfg(feature = "grpc")]
+fn client_retry_secs(e: &yellowstone_grpc_client::GeyserGrpcClientError) -> Option<u64> {
+    use yellowstone_grpc_client::GeyserGrpcClientError;
+    match e {
+        GeyserGrpcClientError::TonicStatus(s) => status_retry_secs(s),
+        _ => None,
+    }
 }
 
 /// Dynamic SPL-vault account subscription bundle.
@@ -106,15 +132,21 @@ fn build_accounts_filter(
             nonempty_txn_signature: None,
         },
     );
-    m.insert(
-        "vault_accounts".to_string(),
-        SubscribeRequestFilterAccounts {
-            account: vaults.iter().cloned().collect(),
-            owner: vec![],
-            filters: vec![],
-            nonempty_txn_signature: None,
-        },
-    );
+    // A criterion-less filter entry (empty account+owner) is rejected by
+    // providers — eRPC closes the stream right after subscribe. Only
+    // emit `vault_accounts` when at least one vault is known; it joins
+    // via mid-stream resubscribe once the snapshot discovers vaults.
+    if !vaults.is_empty() {
+        m.insert(
+            "vault_accounts".to_string(),
+            SubscribeRequestFilterAccounts {
+                account: vaults.iter().cloned().collect(),
+                owner: vec![],
+                filters: vec![],
+                nonempty_txn_signature: None,
+            },
+        );
+    }
     m
 }
 
@@ -147,7 +179,21 @@ pub async fn run_yellowstone_stream(
                 return Err(GrpcStreamError::ConsumerDisconnected);
             }
             Err(e) => {
-                error!("[GRPC] Stream error: {}. Reconnecting in {:?}", e, delay);
+                // Honour provider retry hints (eRPC STREAM_GUARD sends
+                // x-erpc-retry-after-seconds): retrying early just
+                // extends the penalty window.
+                let hinted = match &e {
+                    GrpcStreamError::Connection(_, Some(s))
+                    | GrpcStreamError::StreamBroken(Some(s)) => {
+                        Duration::from_secs(*s) + Duration::from_millis(250)
+                    }
+                    _ => Duration::ZERO,
+                };
+                let wait = delay.max(hinted);
+                error!("[GRPC] Stream error: {}. Reconnecting in {:?}", e, wait);
+                sleep(wait).await;
+                delay = (delay * 2).min(max_delay);
+                continue;
             }
         }
 
@@ -181,9 +227,17 @@ async fn connect_and_stream(
     //    With AllenHark the caller passes an IP-whitelisted endpoint with no
     //    x-token; with external Yellowstone it includes the token.
     let mut builder = GeyserGrpcClient::build_from_shared(config.endpoint.clone())
-        .map_err(|e| GrpcStreamError::Connection(format!("invalid endpoint: {e}")))?
+        .map_err(|e| GrpcStreamError::Connection(format!("invalid endpoint: {e}"), None))?
         .connect_timeout(Duration::from_millis(config.grpc_timeout_ms))
-        .timeout(Duration::from_millis(config.grpc_timeout_ms));
+        .timeout(Duration::from_millis(config.grpc_timeout_ms))
+        // eRPC STREAM_GUARD penalises slow readers: their FAQ says to
+        // enlarge the client's HTTP/2 stream/connection receive windows.
+        // Defaults (~64KiB) are far too small for a 40k-updates/s
+        // accounts firehose — open them wide and let adaptive window
+        // tuning grow further under load.
+        .initial_stream_window_size(Some(8 * 1024 * 1024))
+        .initial_connection_window_size(Some(32 * 1024 * 1024))
+        .http2_adaptive_window(true);
 
     // HTTPS endpoints (eRPC, public Yellowstone providers) need an explicit
     // TLS config — tonic does NOT auto-TLS on https:// URIs and fails the
@@ -193,19 +247,19 @@ async fn connect_and_stream(
         use yellowstone_grpc_client::ClientTlsConfig;
         builder = builder
             .tls_config(ClientTlsConfig::new().with_webpki_roots())
-            .map_err(|e| GrpcStreamError::Connection(format!("tls_config: {e}")))?;
+            .map_err(|e| GrpcStreamError::Connection(format!("tls_config: {e}"), None))?;
     }
 
     if !config.x_token.is_empty() {
         builder = builder
             .x_token(Some(config.x_token.clone()))
-            .map_err(|e| GrpcStreamError::Connection(format!("x_token: {e}")))?;
+            .map_err(|e| GrpcStreamError::Connection(format!("x_token: {e}"), None))?;
     }
 
     let mut client = builder
         .connect()
         .await
-        .map_err(|e| GrpcStreamError::Connection(e.to_string()))?;
+        .map_err(|e| GrpcStreamError::Connection(e.to_string(), None))?;
 
     info!("[GRPC] Connected to {}", config.endpoint);
 
@@ -239,7 +293,9 @@ async fn connect_and_stream(
     let (mut request_tx, mut stream) = client
         .subscribe_with_request(Some(request))
         .await
-        .map_err(|e| GrpcStreamError::Connection(e.to_string()))?;
+        .map_err(|e| {
+            GrpcStreamError::Connection(e.to_string(), client_retry_secs(&e))
+        })?;
 
     info!(
         "[GRPC] Subscribed to {} DEX programs (commitment={:?})",
@@ -249,6 +305,11 @@ async fn connect_and_stream(
 
     let mut msg_count: u64 = 0;
     let mut parse_count: u64 = 0;
+    // Drop accounting: logging EVERY dropped update at 40k msg/s makes
+    // the stream loop itself the bottleneck (that's how eRPC's
+    // stream-guard slow-reader penalty triggered). Count silently,
+    // report once per 4096 drops.
+    let mut dropped_updates: u64 = 0;
     // One-shot: if the provider rejects mid-stream request updates the
     // first resubscribe fails — warn once, then stop trying (the legacy
     // RPC poller remains the documented fallback via
@@ -300,7 +361,7 @@ async fn connect_and_stream(
 
         let msg = msg_result.map_err(|e| {
             error!("[GRPC] Stream error: {}", e);
-            GrpcStreamError::StreamBroken
+            GrpcStreamError::StreamBroken(status_retry_secs(&e))
         })?;
 
         if let Some(update) = msg.update_oneof {
@@ -328,9 +389,15 @@ async fn connect_and_stream(
                             {
                                 use tokio::sync::mpsc::error::TrySendError;
                                 match e {
-                                    TrySendError::Full(_) => warn!(
-                                        "[GRPC] vault channel full, dropping balance update"
-                                    ),
+                                    TrySendError::Full(_) => {
+                                        dropped_updates += 1;
+                                        if dropped_updates % 4096 == 1 {
+                                            warn!(
+                                                "[GRPC] vault channel saturated — {} vault updates dropped so far",
+                                                dropped_updates
+                                            );
+                                        }
+                                    }
                                     TrySendError::Closed(_) => {
                                         return Err(GrpcStreamError::ConsumerDisconnected);
                                     }
@@ -381,7 +448,13 @@ async fn connect_and_stream(
                         match sender.try_send(update) {
                             Ok(()) => {}
                             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                warn!("[GRPC] Channel full, dropping tick-array update");
+                                dropped_updates += 1;
+                                if dropped_updates % 4096 == 1 {
+                                    warn!(
+                                        "[GRPC] Channel saturated — {} updates dropped so far (consumer behind)",
+                                        dropped_updates
+                                    );
+                                }
                             }
                             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                                 return Err(GrpcStreamError::ConsumerDisconnected);
@@ -440,7 +513,13 @@ async fn connect_and_stream(
                         match sender.try_send(pool_update) {
                             Ok(()) => {}
                             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                warn!("[GRPC] Channel full, dropping update");
+                                dropped_updates += 1;
+                                if dropped_updates % 4096 == 1 {
+                                    warn!(
+                                        "[GRPC] Channel saturated — {} updates dropped so far (consumer behind)",
+                                        dropped_updates
+                                    );
+                                }
                             }
                             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                                 return Err(GrpcStreamError::ConsumerDisconnected);
@@ -452,7 +531,7 @@ async fn connect_and_stream(
         }
     }
 
-    Err(GrpcStreamError::StreamBroken)
+    Err(GrpcStreamError::StreamBroken(None))
 }
 
 // ════════════════════════════════════════════════════════════
@@ -470,7 +549,7 @@ async fn connect_and_stream(
     // Stub: simulate waiting for stream data
     sleep(Duration::from_secs(3600)).await;
 
-    Err(GrpcStreamError::StreamBroken)
+    Err(GrpcStreamError::StreamBroken(None))
 }
 
 /// Compute backoff delay for testing.
@@ -543,13 +622,117 @@ mod tests {
 
     #[cfg(feature = "grpc")]
     #[test]
-    fn build_accounts_filter_empty_vaults_still_present() {
-        // The entry must exist even with zero vaults — the stream
-        // consumer routes vault payloads by set membership, and the
-        // resubscribe path only ever appends.
+    fn build_accounts_filter_empty_vaults_omitted() {
+        // A criterion-less filter entry is rejected by the provider —
+        // live evidence: eRPC closed the stream ~200ms after subscribe
+        // when `vault_accounts` was sent with an empty `account` list.
+        // With zero known vaults the entry must be ABSENT; it joins on
+        // the first mid-stream resubscribe once vaults are discovered.
         let f = build_accounts_filter(&["p".to_string()], &Default::default());
-        assert_eq!(f["vault_accounts"].account.len(), 0);
+        assert!(!f.contains_key("vault_accounts"));
         assert_eq!(f["dex_pools"].owner.len(), 1);
+    }
+
+    // ─── live diagnostic probe (run manually) ─────────────
+    // `cargo test -p arb-network erpc_probe -- --ignored --nocapture`
+    // with ERPC_API_KEY + endpoint env set. Isolates provider-side
+    // rejection from our request content.
+    #[cfg(feature = "grpc")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn erpc_probe_plain_vs_bidi_subscribe() {
+        use yellowstone_grpc_client::GeyserGrpcClient;
+        use yellowstone_grpc_proto::prelude::*;
+        use tokio_stream::StreamExt;
+
+        let endpoint = std::env::var("PROBE_ENDPOINT")
+            .unwrap_or_else(|_| "https://grpc-far-point.erpc.global".into());
+        let token = std::env::var("ERPC_API_KEY").unwrap_or_default();
+
+        let mk = || async {
+            let mut b = GeyserGrpcClient::build_from_shared(endpoint.clone())
+                .unwrap()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(10));
+            if endpoint.starts_with("https://") {
+                b = b.tls_config(
+                    yellowstone_grpc_client::ClientTlsConfig::new()
+                        .with_webpki_roots(),
+                )
+                .unwrap();
+            }
+            if !token.is_empty() {
+                b = b.x_token(Some(token.clone())).unwrap();
+            }
+            b.connect().await
+        };
+
+        // Probe 1: minimal legal request — slots only, no account data.
+        let mut slots = std::collections::HashMap::new();
+        slots.insert("s".to_string(), SubscribeRequestFilterSlots::default());
+        let req = SubscribeRequest {
+            slots: slots,
+            commitment: Some(CommitmentLevel::Processed as i32),
+            ..Default::default()
+        };
+        match mk().await {
+            Err(e) => println!("[PROBE] connect failed: {e}"),
+            Ok(mut c) => match c.subscribe_with_request(Some(req)).await {
+                Err(e) => println!("[PROBE] subscribe(slots) failed: {e}"),
+                Ok((_tx, mut s)) => {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        s.next(),
+                    )
+                    .await
+                    {
+                        Ok(Some(Ok(_))) => println!("[PROBE] slots OK — data flowing"),
+                        Ok(Some(Err(e))) => println!("[PROBE] slots stream err: {e}"),
+                        Ok(None) => println!("[PROBE] slots stream closed"),
+                        Err(_) => println!("[PROBE] slots timeout (no data in 15s)"),
+                    }
+                }
+            },
+        }
+
+        // Probe 2: our real accounts request via the bidi sink.
+        let mut accounts = std::collections::HashMap::new();
+        accounts.insert(
+            "dex_pools".to_string(),
+            SubscribeRequestFilterAccounts {
+                account: vec![],
+                owner: arb_dex_parsers::all_program_ids()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                filters: vec![],
+                nonempty_txn_signature: None,
+            },
+        );
+        let req2 = SubscribeRequest {
+            accounts,
+            commitment: Some(CommitmentLevel::Processed as i32),
+            ..Default::default()
+        };
+        match mk().await {
+            Err(e) => println!("[PROBE] connect2 failed: {e}"),
+            Ok(mut c) => match c.subscribe_with_request(Some(req2)).await {
+                Err(e) => println!("[PROBE] subscribe(accounts) failed: {e}"),
+                Ok((_tx, mut s)) => {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        s.next(),
+                    )
+                    .await
+                    {
+                        Ok(Some(Ok(_))) => println!("[PROBE] accounts OK — data flowing"),
+                        Ok(Some(Err(e))) => println!("[PROBE] accounts stream err: {e}"),
+                        Ok(None) => println!("[PROBE] accounts stream closed"),
+                        Err(_) => println!("[PROBE] accounts timeout (no data in 15s)"),
+                    }
+                }
+            },
+        }
     }
 
     // ─── AH7 — endpoint resolution precedence ─────────────

@@ -35,7 +35,20 @@ Sémantique chirurgicale : une pool déjà rafraîchie par Geyser post-swap n'es
 | arb-network | **115/115** (+6 : filtre comptes exacts, backoff) |
 | `cargo check --bin solana-arb --features solana` | clean |
 
-⚠️ **Non encore prouvé** : le feed vault Geyser n'a pas tourné live — l'edge RPC reste utile pour les décimales. Prochaine fenêtre live (quota edge rechargé ou plan payant) : valider les balances vault par stream avec `vault_rpc_poller=false`, observer le taux `[PREBLOCK]` réel pour tuner la fenêtre.
+### 🕐 3 novembre 2026 — 03:20 UTC+1 — **Feed vault Geyser VALIDÉ LIVE + stream-guard eRPC résolu**
+
+**Validation live du vault feed** : `[VAULT] Geyser vault feed: 16981 balances applied (0 unparsed)` — 800 comptes SPL souscrits via resubscribe mid-stream (`request_tx`), balances temps réel parse à 100%, **zéro appel RPC vault**. Le poller `getMultipleAccounts` est officiellement remplacé.
+
+**Incident découvert et résolu** — la boucle `Connected → transport error` n'était PAS notre request (sonde isolée : `slots` ET `accounts` passent) mais le **stream-guard eRPC** (`ResourceExhausted STREAM_GUARD_PENALTY_ACTIVE`, `x-erpc-retry-after-seconds`) : notre lecture tombait en retard car le warn-per-drop loguait ~40k lignes/s sous saturation. Fixes :
+
+1. `initial_stream_window_size=8MiB`, `initial_connection_window_size=32MiB`, `http2_adaptive_window` — la prescription littérale de la FAQ eRPC
+2. Honorer `x-erpc-retry-after-seconds` propagé via `GrpcStreamError` (retry précoce = prolongation de pénalité)
+3. Drop-warn throttlé (1 log / 4096 drops) — la boucle de lecture ne formate plus de logs sous pression
+4. Filtre `vault_accounts` omis quand le set est vide (filtre sans critère rejeté)
+
+**Découverte bonus** : `~/.config/solana/id.json` est **corrompu** (moitié publique ne correspond pas au secret — `Keypair::from_bytes` le rejette). live4 tournait sans `--features solana`, d'où le boot réussi. Le fail-fast boot a fait son travail. Run courant : keypair jetable `id_boot_tmp.json` (dry_run, rien n'est signé). **Action requise** : restaurer/régénérer le vrai wallet avant toute exécution réelle.
+
+⚠️ Reste : décimales long-tail toujours tributaires de l'edge RPC (quota free épuisé — reset mensuel ou plan payant) ; tuner `preblock_skip_window_ms` sur le taux de skip observé ; `Registered 0 new vaults` log spam préexistant à calmer.
 
 ---
 

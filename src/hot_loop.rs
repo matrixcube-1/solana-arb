@@ -125,6 +125,11 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     // announced-once vault is never lost.
     let mut deferred_vaults: Vec<String> = Vec::new();
     let mut deferred_vaults_warned = false;
+    // Geyser vault-feed observability: applied vs unparsed account
+    // payloads, logged every 512 successful applies.
+    let mut vault_updates_applied: u64 = 0;
+    let mut vault_updates_unparsed: u64 = 0;
+    let mut vault_log_next: u64 = 512;
     // Shredstream watch: rebuilt when the tracked-pool count changes —
     // a pool is never removed from the snapshot during a session, so a
     // growing count is the only rebuild trigger needed.
@@ -300,7 +305,18 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         // Balances arrive from the Geyser vault subscription…
         if let Some(rx) = vault_data_rx {
             while let Ok((addr, bytes)) = rx.try_recv() {
-                snapshot_svc.apply_vault_account(&addr, &bytes);
+                if snapshot_svc.apply_vault_account(&addr, &bytes) {
+                    vault_updates_applied += 1;
+                } else {
+                    vault_updates_unparsed += 1;
+                }
+            }
+            if vault_updates_applied >= vault_log_next {
+                info!(
+                    "[VAULT] Geyser vault feed: {} balances applied ({} unparsed)",
+                    vault_updates_applied, vault_updates_unparsed
+                );
+                vault_log_next = vault_updates_applied + 512;
             }
         }
         // …or (fallback path only) from the RPC poller.
