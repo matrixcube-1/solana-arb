@@ -77,6 +77,10 @@ pub const EXTEND_BATCH_LIMIT: usize = 30;
 /// with `TooManyAccountLocks` before execution. A v0+ALT message fits
 /// the 1232 B cap but still reverts past 64 keys — size is not the
 /// only cap. (accounts-db/src/account_locks.rs)
+///
+/// Counts READ+WRITE locks on the *total* key list — not per-instruction.
+/// `feature_set::increase_tx_account_lock_limit` (128) is declared but
+/// inactive on mainnet; bump this constant if it ever activates.
 pub const MAX_TX_ACCOUNT_LOCKS: usize = 64;
 
 /// Headroom below the 64-key cluster cap. `estimate_unique_accounts`
