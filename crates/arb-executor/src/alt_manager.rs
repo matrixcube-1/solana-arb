@@ -72,6 +72,27 @@ pub const ALT_MAX_ADDRESSES: usize = 256;
 /// Max addresses you can add per `ExtendLookupTable` instruction.
 pub const EXTEND_BATCH_LIMIT: usize = 30;
 
+/// Agave `DEFAULT_TX_ACCOUNT_LOCKS` — a transaction whose total account
+/// key list (static + ALT-loaded) exceeds 64 is rejected cluster-side
+/// with `TooManyAccountLocks` before execution. A v0+ALT message fits
+/// the 1232 B cap but still reverts past 64 keys — size is not the
+/// only cap. (accounts-db/src/account_locks.rs)
+pub const MAX_TX_ACCOUNT_LOCKS: usize = 64;
+
+/// Headroom below the 64-key cluster cap. `estimate_unique_accounts`
+/// uses per-instruction approximations (6/swap, 8/borrow, …) that miss
+/// CLMM tick arrays, extra ATAs, token-2022 programs, sysvars and the
+/// ALT table account itself — real transactions run a few keys over
+/// the estimate. Gating at 64−8 keeps borderline cycles honest.
+pub const ACCOUNT_LOCK_HEADROOM: usize = 8;
+
+/// True when `unique_accounts` (which already includes payer/tip/etc
+/// via `estimate_unique_accounts`) leaves too little lock headroom to
+/// compile safely under the cluster's 64-key cap.
+pub fn exceeds_account_lock_limit(unique_accounts: usize) -> bool {
+    unique_accounts + ACCOUNT_LOCK_HEADROOM > MAX_TX_ACCOUNT_LOCKS
+}
+
 /// Address Lookup Table program ID (mainnet & devnet identical).
 pub const ADDRESS_LOOKUP_TABLE_PROGRAM_ID: &str =
     "AddressLookupTab1e1111111111111111111111111";
@@ -765,6 +786,26 @@ mod tests {
         assert_eq!(ALT_MAX_ADDRESSES, 256);
         assert_eq!(EXTEND_BATCH_LIMIT, 30);
         assert_eq!(MAX_TX_SIZE, 1232);
+        assert_eq!(MAX_TX_ACCOUNT_LOCKS, 64);
+    }
+
+    // ─── Account-lock gate (agave DEFAULT_TX_ACCOUNT_LOCKS) ────────
+    // A v0+ALT tx fits the 1232 B cap but still reverts with
+    // `TooManyAccountLocks` when its total key list (static + loaded)
+    // exceeds 64 — verified in accounts-db/src/account_locks.rs.
+
+    #[test]
+    fn test_account_lock_limit_gate() {
+        // 56 unique + 8 headroom = 64 exactly → still passable.
+        assert!(!exceeds_account_lock_limit(56));
+        // 57+8 > 64 → dead on arrival, gate before even sizing.
+        assert!(exceeds_account_lock_limit(57));
+        // Live-observed unexecutable cycles.
+        assert!(exceeds_account_lock_limit(74));
+        assert!(exceeds_account_lock_limit(98));
+        // Small cycles are unaffected.
+        assert!(!exceeds_account_lock_limit(26));
+        assert!(!exceeds_account_lock_limit(38));
     }
 
     // ─── J1-E/M1: ensure_alt_or_create async ─────────────────────

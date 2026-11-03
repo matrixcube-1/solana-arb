@@ -77,6 +77,16 @@ Live9 : `solver_inputs=0` sur ~98% des ticks ; 2 entrées réalistes (`alpha=0.0
 
 Défense en profondeur finale : (1) pool non-normalisée → pas d'edge · (2) TTL fraîcheur → pas d'edge · (3) `alpha>0.20` → drop. Tests : arb-config **49/49**, arb-graph **90/90**.
 
+### Suite — gate compte-lock 64 (agave `DEFAULT_TX_ACCOUNT_LOCKS`)
+
+Vérification des liens (doc ALT v0 + `accounts-db/src/account_locks.rs` + token-2022 `state.rs`) : une tx v0+ALT rentre dans 1232 B mais **revert `TooManyAccountLocks` si >64 clés totales** (statiques+dynamiques confondues) — les cycles à 74-98 comptes observés en live étaient **inexécutables quoi qu'il arrive**. Le gate `[H-5]` ne vérifiait que la taille.
+
+- `MAX_TX_ACCOUNT_LOCKS = 64` + `ACCOUNT_LOCK_HEADROOM = 8` (l'estimate sous-compte tick-arrays CLMM, ATAs, token-2022, sysvars, table ALT) → `exceeds_account_lock_limit()` gate **avant** l'estimate taille dans hot_loop.
+- Bonus vérif : le parser `spl_token` (offsets 64/108) est compatible avec le layout token-2022 (165 B identiques, extensions après).
+- Live10 : 0 lock-skip (les 74-98 fantômes meurent en amont via l'alpha-drop), 2 size-skips `ix_accounts=38` (edge mort → ALT improvisionnable), entrées restantes `alpha≈0.185` à trancher post-décimales.
+
+Tests : arb-executor **112/112** (+1 gate). Limite mainnet réelle = **64 clés/tx** → budget utile ~56.
+
 ---
 
 ### 🕐 3 novembre 2026 — 07:05 UTC+1 — **Résiduels traités : watch incrémental, config Frankfurt rebasée, PoolInfo résolu**

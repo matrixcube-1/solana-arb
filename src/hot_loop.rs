@@ -1169,6 +1169,27 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             // the SDK rejected". Short cycles (path_len = 3-4)
                             // still compile fine without an ALT — that's the
                             // whole point of this fallback.
+                            // [AUDIT 2026-11-03] Account-lock cap: the
+                            // cluster rejects any tx whose total key
+                            // list (static + ALT-loaded) exceeds
+                            // agave's DEFAULT_TX_ACCOUNT_LOCKS=64 with
+                            // `TooManyAccountLocks` — a v0+ALT fits the
+                            // bytes yet still cannot execute. Gate on
+                            // lock count *before* the size estimate:
+                            // 74-98-account cycles observed live were
+                            // dead on arrival even with a funded ALT.
+                            if arb_executor::exceeds_account_lock_limit(ix_accounts) {
+                                warn!(
+                                    "[H-5] skip cycle {}: {} unique accounts + {} headroom > \
+                                     {}-key account-lock cap — unexecutable on mainnet regardless \
+                                     of ALT (TooManyAccountLocks). Wait for shorter cycles.",
+                                    selected.id,
+                                    ix_accounts,
+                                    arb_executor::alt_manager::ACCOUNT_LOCK_HEADROOM,
+                                    arb_executor::MAX_TX_ACCOUNT_LOCKS,
+                                );
+                                continue;
+                            }
                             let alt_addr_count = alts_vec
                                 .first()
                                 .map(|a| a.addresses.len())
