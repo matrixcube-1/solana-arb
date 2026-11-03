@@ -219,10 +219,20 @@ pub fn build_log_matrix_from_pools(
                 continue;
             };
 
-            // A → B — reserves already normalised to human units when
-            // `p.reserves_normalized` (see SnapshotService); raw base
-            // units otherwise. Ratios are correct either way for the
-            // rate; only depth/impact comparisons care about the flag.
+            // [AUDIT 2026-11-03] Fail-closed on unresolved decimals:
+            // a pool whose reserves are still raw base units has an
+            // implied rate off by 10^(dec_b - dec_a) per leg, and the
+            // error does NOT cancel on mixed cycles (normalized pool
+            // on one leg, raw on another) nor through `sol_contrib`
+            // hub pricing — live runs showed these as reproducible
+            // ≥20% alpha-cap phantoms (87/93 selected cycles on ~1 700
+            // unresolved-decimal pools). Skip at edge-build; the pool
+            // re-enters once `set_decimals` normalises both mints.
+            if !p.reserves_normalized {
+                continue;
+            }
+
+            // A → B — reserves normalised to human units.
             let ra = p.reserve_a;
             let rb = p.reserve_b;
             let ref_a = if hub_indices.contains(&ia) {
@@ -989,6 +999,56 @@ mod tests {
         assert_eq!(mlofi_log_penalty(10.0, 100.0, -1.0), 0.0);
         assert_eq!(mlofi_log_penalty(10.0, 0.0, 0.01), 0.0);
         assert_eq!(mlofi_log_penalty(0.0, 100.0, 0.01), 0.0);
+    }
+
+    // ── Fail-closed on unresolved decimals ──────────────────────
+    // A pool whose reserves are still raw base units has an implied
+    // rate off by 10^(dec_b - dec_a) — live runs showed these as
+    // reproducible ≥20% alpha-cap phantoms (87/93 selected cycles on
+    // ~1 700 unresolved-decimal pools). The graph must skip them at
+    // edge-build time; `set_decimals` re-includes them once both mints
+    // resolve.
+
+    #[test]
+    fn test_unnormalized_pool_produces_no_edges() {
+        let mints = vec!["SOL".into(), "A".into()];
+        let mut raw = mlofi_test_pool(1e11);
+        raw.reserves_normalized = false;
+        raw.reserve_a = 1e11; // raw lamports-looking depth
+        raw.reserve_b = 1e8;  // raw units of a 6-dec mint → bogus implied rate
+        let mut pools = HashMap::new();
+        pools.insert("SOL-A".into(), vec![raw]);
+        let res = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0);
+        assert!(
+            arb_math::is_dead_edge(res.w[0 * 2 + 1]),
+            "raw-unit pool must not create SOL→A edge"
+        );
+        assert!(
+            arb_math::is_dead_edge(res.w[1 * 2 + 0]),
+            "raw-unit pool must not create A→SOL edge"
+        );
+        assert!(!res.edge_info.contains_key(&(0, 1)));
+        assert!(!res.edge_info.contains_key(&(1, 0)));
+    }
+
+    #[test]
+    fn test_normalized_pool_wins_over_raw_twin() {
+        // Same pair: the normalized pool contributes, the raw twin is
+        // skipped — edge_info must reference the normalized pool.
+        let mints = vec!["SOL".into(), "A".into()];
+        let mut raw = mlofi_test_pool(1e11);
+        raw.reserves_normalized = false;
+        raw.pool_address = "p_raw".into();
+        raw.reserve_a = 1e11;
+        raw.reserve_b = 1e8;
+        let mut pools = HashMap::new();
+        pools.insert("SOL-A".into(), vec![mlofi_test_pool(100.0), raw]);
+        let res = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0);
+        assert!(
+            !arb_math::is_dead_edge(res.w[0 * 2 + 1]),
+            "normalized pool must still produce its edge"
+        );
+        assert_eq!(res.edge_info[&(0, 1)].pool_ref, "p_shallow");
     }
 
     #[test]

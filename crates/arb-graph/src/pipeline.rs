@@ -107,18 +107,19 @@ pub fn candidates_to_solver_inputs(
             if raw_alpha <= 0.0 {
                 return None;
             }
-            // [JX/M5 PROD CAP 2026-04-27] Cap alpha at 0.20 (20% gross ROI / cycle).
-            // Operator target: 15% NET ROI per cycle ⇒ 20% gross ceiling allows
-            // 5% headroom for fees (Kamino 9 bps + DEX ~30 bps × n_legs +
-            // priority + slippage). Values above 0.20 are mathematically
-            // cold-start artifacts: pools with tiny-but-nonzero reserves
-            // produce log_profit→∞. These cycles ALWAYS pair with tiny
-            // `depth` (same starved pools), so even if MILP selected them
-            // the solver post-filter `q_optimal < 1e-6` would drop them.
-            // Capping alpha at 0.20 makes cold-start cycles ineligible at
-            // MILP input stage (gamma > alpha * depth when depth < gamma/0.20)
-            // while letting legitimate 1-15% NET arbs win the selection.
-            let alpha = raw_alpha.min(0.20);
+            // [AUDIT 2026-11-03] Fail-closed above the 20% gross cap.
+            // The original JX/M5 design clamped alpha to 0.20 expecting
+            // cold-start phantoms to carry tiny depth — but stale-normalised
+            // pools produce BOTH absurd implied rates AND large sol_contrib
+            // depth (observed live: depth=3.0e4, alpha=0.200000 selected
+            // repeatedly, +100 000% "best" at L=3). A >20%/cycle arb on
+            // liquid mainnet pairs does not survive one 400 ms slot;
+            // anything measuring above is a data artifact. Drop it at
+            // input stage instead of letting it compete on phantom depth.
+            if raw_alpha > 0.20 {
+                return None;
+            }
+            let alpha = raw_alpha;
 
             // Count transactions (hub edges = 2 tx, direct = 1 tx)
             let n_txs = count_path_transactions(&c.path, edge_types, n);
@@ -299,6 +300,57 @@ mod tests {
             &candidates, &HashMap::new(), &vec![0u8; 9], 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[]);
 
         assert!(inputs.is_empty(), "Negative alpha should be filtered out");
+    }
+
+    #[test]
+    fn test_g3_drops_alpha_cap_phantom() {
+        // [AUDIT 2026-11-03] A candidate whose computed alpha exceeds the
+        // 20% cap is a stale/mispriced data artifact, not a tradeable
+        // opportunity — live runs showed raw-unit-priced cycles at
+        // +100 000% ROI being selected and only stopped downstream by
+        // PREBLOCK/H-5. It must be dropped at input stage instead of
+        // being clamped to alpha=0.20 and ranked by phantom depth.
+        let mk = |log_profit: f64| CycleCandidate {
+            hub: 0,
+            length: 3,
+            log_profit,
+            roi_pct: (log_profit.exp() - 1.0) * 100.0,
+            path: vec![0, 1, 2, 0],
+        };
+        let mut edge_info = HashMap::new();
+        for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
+            edge_info.insert((i, j), EdgeInfo {
+                log_rate: 0.01, dex: "ray".into(), pool_ref: "p".into(),
+                edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+                synth_hub_idx: None,
+            });
+        }
+        let mut et = vec![0u8; 9];
+        et[0 * 3 + 1] = 1;
+        et[1 * 3 + 2] = 1;
+        et[2 * 3 + 0] = 1;
+
+        let args = (3usize, 0.003f64, 0.000005f64, 0.001f64, 30usize, 0.0009f64);
+        let phantom = candidates_to_solver_inputs(
+            &[mk(1.5_f64.ln())], &edge_info, &et, args.0, args.1, args.2,
+            args.3, args.4, args.5, &[]);
+        assert!(
+            phantom.is_empty(),
+            "alpha=0.5 (>20% cap) cycle must be dropped, got {phantom:?}"
+        );
+
+        let sane = candidates_to_solver_inputs(
+            &[mk(0.15_f64.ln_1p())], &edge_info, &et, args.0, args.1,
+            args.2, args.3, args.4, args.5, &[]);
+        assert_eq!(sane.len(), 1, "alpha≈15% cycle must survive");
+        assert!((sane[0].alpha - 0.15).abs() < 1e-9);
+
+        // Just under the cap stays eligible (alpha≈0.19 is legitimate;
+        // strictly-above-0.20 is the artifact).
+        let at_cap = candidates_to_solver_inputs(
+            &[mk(0.1999_f64.ln_1p())], &edge_info, &et, args.0, args.1,
+            args.2, args.3, args.4, args.5, &[]);
+        assert_eq!(at_cap.len(), 1, "alpha≈0.19 must survive");
     }
 
     #[test]

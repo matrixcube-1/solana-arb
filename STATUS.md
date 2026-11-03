@@ -48,6 +48,23 @@ Sémantique chirurgicale : une pool déjà rafraîchie par Geyser post-swap n'es
 
 **Découverte bonus** : `~/.config/solana/id.json` est **corrompu** (moitié publique ne correspond pas au secret — `Keypair::from_bytes` le rejette). live4 tournait sans `--features solana`, d'où le boot réussi. Le fail-fast boot a fait son travail. Run courant : keypair jetable `id_boot_tmp.json` (dry_run, rien n'est signé). **Action requise** : restaurer/régénérer le vrai wallet avant toute exécution réelle.
 
+### 🕐 3 novembre 2026 — 08:20 UTC+1 — **Filtre anti-fantôme déployé : pools non-normalisés hors graphe + alpha >20% drop**
+
+Analyse des profits du run : 87/93 cycles sélectionnés affichaient `alpha=0.200000` exact — le cap `pipeline.rs` absorbait des `raw_alpha` massifs (>+100 000% "best" au scan) produits par des réserves en unités brutes. Deux filtres fail-closed ajoutés (TDD) :
+
+| Filtre | Mécanisme | Preuve live |
+|---|---|---|
+| **Pool non-normalisé → aucune edge** | `build_log_matrix_from_pools` skippe `!reserves_normalized`. Correction d'un commentaire faux : le ratio brut n'est PAS invariant (`rb/ra` faux ×10^(dec_b−dec_a)) | live7 : plus aucun cycle `qty=10/pnl=1.8` sur pools raw — cycles résiduels `qty=0.08 pnl≈0.01` |
+| **`raw_alpha > 0.20` → drop candidat** | `candidates_to_solver_inputs` retournait `alpha.min(0.20)` — les fantômes à `depth=3e4` SOL passaient le MILP. Désormais rejetés (un arb >20%/cycle sur pools liquides ne survit pas un slot) | live8 : `solver_inputs=0` sur tous les candidats fantômes — rien n'atteint MILP/gates |
+
+Effet de bord attendu : les cycles légitimes petits sont masqués dans le top_k tant que des pools **stales-normalisés** dominent le scan — résolution complète quand l'edge RPC permettra de résoudre les décimales + un filtre de fraîcheur des réserves (prochain chantier).
+
+Tests : arb-graph **85/85** (+3 : edge skip, twin normalisé, drop alpha-cap). `cargo check --features solana` clean.
+
+**Réponse chiffrée** (question profit moyen) : régime fantôme exclu, les cycles normalisés du run montraient `qty≈0.035-0.08 SOL`, `pnl≈+0.002-0.011 SOL` simulé (~5-13% marge modélisée) — échantillon petit, dry_run, à revalider post-décimales.
+
+---
+
 ### 🕐 3 novembre 2026 — 07:05 UTC+1 — **Résiduels traités : watch incrémental, config Frankfurt rebasée, PoolInfo résolu**
 
 | Résiduel | Traitement | Preuve |
