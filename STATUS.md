@@ -3,6 +3,23 @@
 
 ---
 
+### 🕐 3 novembre 2026 (soir) — Forensique live — **Racine des décimales non résolues trouvée et corrigée (`0e9f341`)**
+
+Run live sur le correctif `c7e2a43` (RPC public en fallback, eRPC streams actifs, 0,12 SOL on-chain) : la queue de résolution des décimales restait saturée d'échecs. Analyse par sondage `getMultipleAccounts` des adresses en queue :
+
+| Constat | Diagnostic |
+|---|---|
+| ~80 % des "mints" en queue = comptes SPL **165 o** (owner `Tokenkeg`) ou Token-2022 179 o — **pas des mints** ; leurs 32 premiers octets décodent en vrais mints (WSOL ×5, USD1, memecoin) | Des parsers émettaient des **vaults/token-accounts** dans `token_*_mint` |
+| Layout Whirlpool réel **entrelacé** (`mint_a@101, vault_a@133, fee_growth@165, mint_b@181, vault_b@213`) lu comme contigu → `token_b_mint` = `token_vault_a` | Fix `orca_whirlpool` — vérifié on-chain sur le pool SOL/USDC |
+| Raydium **CPMM** partage le disc Anchor `PoolState` du CLMM → routé dans `raydium_clmm::parse` → pubkeys décalés | Nouveau `raydium_cpmm.rs` (vaults@72/104, mints@168/200, `token_0_program@232=Tokenkeg`, len=637, `status@329` = bitmask de désactivation) — vérifié on-chain |
+| Les mints Token-2022 (374–474 o, extensions TLV) étaient **légitimes** mais échouaient : tout échec transport (429) mettait le batch entier à `None`, brûlant le budget de 3 retries | Worker décimales : 1 retry sur chunk tout-`None` + pacing 200 ms |
+
+Effet attendu : whirlpools (~DEX majeur) et pools CPMM (241k pools on-chain) redeviennent normalisables → edges du graphe. `arb-dex-parsers` 38/38 tests dont fixtures aux offsets on-chain réels.
+
+⚠️ Incident externe : `STREAM_GUARD_PENALTY_ACTIVE` eRPC (slow-reader, ~29 min) déclenché par les redémarrages rapprochés live11→13 — reconnexion auto programmée.
+
+---
+
 ### 🕐 3 novembre 2026 — Session audit-correctif — **Findings de l'audit arborescence corrigés un par un (TDD)**
 
 Audit complet de l'arborescence demandé par l'utilisateur (« vérifier que les bugs sont résolus et que le système est correctement câblé »). L'audit a réfuté l'affirmation « seuls des blocages externes restent » : plusieurs défauts de câblage internes existaient. Tous corrigés, chacun avec tests.
