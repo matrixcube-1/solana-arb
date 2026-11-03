@@ -14,6 +14,7 @@ pub mod raydium_clmm;
 pub mod orca_whirlpool;
 pub mod meteora_dlmm;
 pub mod pumpswap;
+pub mod raydium_cpmm;
 pub mod spl_token;
 pub mod tick_array;
 
@@ -183,7 +184,8 @@ pub fn total_drops() -> u64 {
 pub fn parse_account(owner: &str, pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
     let parsed = match owner {
         RAYDIUM_V4_PROGRAM => raydium_v4::parse(pubkey, data, slot),
-        RAYDIUM_CLMM_PROGRAM | RAYDIUM_CPMM_PROGRAM => raydium_clmm::parse(pubkey, data, slot),
+        RAYDIUM_CLMM_PROGRAM => raydium_clmm::parse(pubkey, data, slot),
+        RAYDIUM_CPMM_PROGRAM => raydium_cpmm::parse(pubkey, data, slot),
         ORCA_WHIRLPOOL_PROGRAM => orca_whirlpool::parse(pubkey, data, slot),
         METEORA_DLMM_PROGRAM | METEORA_POOLS_PROGRAM => meteora_dlmm::parse(pubkey, data, slot),
         PUMPSWAP_PROGRAM => pumpswap::parse(pubkey, data, slot),

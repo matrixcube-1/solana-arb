@@ -170,11 +170,21 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         tokio::spawn(async move {
             while let Some(mints) = dec_req_rx.recv().await {
                 for chunk in mints.chunks(arb_network::MINTS_PER_RPC_BATCH) {
-                    let res =
+                    let mut res =
                         arb_network::fetch_mint_decimals(&client, &rpc_url, chunk).await;
+                    // [AUDIT-FIX DEC] An all-None chunk is almost always a
+                    // transport failure (429/timeout) — `fetch_*` maps any
+                    // HTTP error to all-None. One retry after a pause is
+                    // cheap and saves the mint's limited retry budget.
+                    if !chunk.is_empty() && res.iter().all(|(_, d)| d.is_none()) {
+                        tokio::time::sleep(Duration::from_millis(1000)).await;
+                        res = arb_network::fetch_mint_decimals(&client, &rpc_url, chunk).await;
+                    }
                     if dec_res_tx.send(res).await.is_err() {
                         return;
                     }
+                    // Public RPC rate-limits bursts — pace the chunks.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }
         });
