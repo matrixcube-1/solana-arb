@@ -6,6 +6,7 @@
 use crate::PoolReserves;
 use arb_network::PoolUpdate;
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 /// Live market snapshot built from accumulated pool updates.
 pub struct MarketSnapshot {
@@ -67,6 +68,15 @@ pub struct SnapshotService {
     /// as the stash for arrays that arrive before their pool account.
     /// Flattened into `PoolReserves.clmm_tick_data.ticks` on write.
     tick_arrays: HashMap<String, HashMap<i32, Vec<(i32, i128)>>>,
+    /// [AUDIT 2026-11-02] pool_address → Instant of the last confirmed
+    /// reserves write (Geyser apply_update or vault re-price). Compared
+    /// against `preblock_touched` to tell "pool swapped but already
+    /// re-confirmed" (fresh) from "swap still in flight" (stale).
+    confirmed_at: HashMap<String, Instant>,
+    /// [AUDIT 2026-11-02] pool_address → Instant of the latest pre-block
+    /// touch observed on the shredstream (directly, or through one of
+    /// its vault accounts). Bounded by `PREBLOCK_TOUCH_CAP`.
+    preblock_touched: HashMap<String, Instant>,
 }
 
 impl SnapshotService {
@@ -88,6 +98,8 @@ impl SnapshotService {
             vault_to_pools: HashMap::with_capacity(128),
             new_vault_addrs: Vec::with_capacity(64),
             tick_arrays: HashMap::with_capacity(64),
+            confirmed_at: HashMap::with_capacity(1024),
+            preblock_touched: HashMap::with_capacity(1024),
         };
         // Hub SOL always index 0
         s.get_or_create_index(arb_config::SOL_MINT, "SOL");
@@ -235,6 +247,8 @@ impl SnapshotService {
                 .insert(reserves.pool_address.clone(), (key, pos));
             pool_list.push(reserves);
         }
+        self.confirmed_at
+            .insert(update.pool_address.clone(), Instant::now());
 
         // [AUDIT #2] Tick ranges that arrived before this pool's own
         // update can now be flattened in (they sit in `tick_arrays`).
@@ -374,6 +388,7 @@ impl SnapshotService {
                     pool.reserve_a = ra as f64;
                     pool.reserve_b = rb as f64;
                 }
+                self.confirmed_at.insert(pool_addr.clone(), Instant::now());
             }
         }
         true
@@ -395,6 +410,78 @@ impl SnapshotService {
             .chain(self.vault_to_pools.keys())
             .cloned()
             .collect()
+    }
+
+    // ── Pre-block staleness (Shredstream) ──────────────────────────
+
+    /// Upper bound on tracked pre-block touches. Beyond it the oldest
+    /// entries are pruned — touches older than any sane skip window are
+    /// useless anyway, and the map must never grow without bound.
+    pub const PREBLOCK_TOUCH_CAP: usize = 8192;
+    /// Retention used when pruning — comfortably above the configured
+    /// skip window (≤ a few seconds), touches past it can never fire.
+    const PREBLOCK_TOUCH_RETENTION: Duration = Duration::from_secs(30);
+
+    /// Record pre-block touches observed on the shredstream. `addrs`
+    /// are base58 accounts from `tracked_addresses()` — a *vault*
+    /// address marks every pool drawing reserves from it (a vault tx
+    /// is what actually mutates a DLMM pool's reserves).
+    pub fn mark_preblock_touched(&mut self, addrs: impl Iterator<Item = String>) {
+        if self.preblock_touched.len() >= Self::PREBLOCK_TOUCH_CAP {
+            self.preblock_touched
+                .retain(|_, t| t.elapsed() < Self::PREBLOCK_TOUCH_RETENTION);
+            if self.preblock_touched.len() >= Self::PREBLOCK_TOUCH_CAP {
+                // Retention alone didn't relieve the pressure — a flood
+                // of *fresh* touches. Hard bound: keep the newest half,
+                // drop the oldest (the newest signal is what the gate
+                // acts on; an old entry that survived a flood is the
+                // least valuable).
+                let mut by_age: Vec<(String, Instant)> =
+                    self.preblock_touched.drain().collect();
+                by_age.sort_unstable_by_key(|(_, t)| *t);
+                for (k, t) in by_age.drain(Self::PREBLOCK_TOUCH_CAP / 2..) {
+                    self.preblock_touched.insert(k, t);
+                }
+            }
+        }
+        let now = Instant::now();
+        for addr in addrs {
+            if self.pool_index.contains_key(&addr) {
+                self.preblock_touched.insert(addr.clone(), now);
+            }
+            if let Some(pools) = self.vault_to_pools.get(&addr) {
+                for p in pools.clone() {
+                    self.preblock_touched.insert(p, now);
+                }
+            }
+        }
+    }
+
+    /// True when `pool_addr` was touched pre-block within `window`
+    /// and no confirmed reserves write has landed since — i.e. the
+    /// snapshot may still be pricing the *pre-swap* state. `window`
+    /// of zero disables the check.
+    pub fn preblock_stale(&self, pool_addr: &str, window: Duration) -> bool {
+        if window.is_zero() {
+            return false;
+        }
+        let Some(&touch) = self.preblock_touched.get(pool_addr) else {
+            return false;
+        };
+        if touch.elapsed() > window {
+            return false;
+        }
+        match self.confirmed_at.get(pool_addr) {
+            // Fail closed on same-tick ambiguity (>= rather than >):
+            // if we cannot order touch vs. confirmation, assume stale.
+            Some(&c) => touch >= c,
+            None => true,
+        }
+    }
+
+    /// Size of the pre-block touch map (diagnostics/tests).
+    pub fn preblock_touched_len(&self) -> usize {
+        self.preblock_touched.len()
     }
 
     /// Shared vault-balance handle (diagnostics / subscription layer).
@@ -986,5 +1073,77 @@ mod tests {
         let mut ss = SnapshotService::new(100);
         assert!(!ss.apply_vault_account("vA", &[0u8; 10]));
         assert!(!ss.apply_vault_account("vA", &[]));
+    }
+
+    // ── Pre-block touch (Shredstream → staleness marking) ──────────
+    const WIN: std::time::Duration = std::time::Duration::from_millis(800);
+
+    #[test]
+    fn preblock_touch_marks_pool_stale() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_update("p1", "ray", "A", "B", 1000, 5000));
+        assert!(!ss.preblock_stale("p1", WIN));
+        ss.mark_preblock_touched(["p1".to_string()].into_iter());
+        assert!(ss.preblock_stale("p1", WIN));
+    }
+
+    #[test]
+    fn preblock_stale_respects_window() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_update("p1", "ray", "A", "B", 1000, 5000));
+        ss.mark_preblock_touched(["p1".to_string()].into_iter());
+        // A zero window means "disabled": even a just-landed touch is
+        // outside it, so nothing is reported stale.
+        assert!(!ss.preblock_stale("p1", std::time::Duration::ZERO));
+    }
+
+    #[test]
+    fn preblock_confirmed_refresh_clears_stale() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_update("p1", "ray", "A", "B", 1000, 5000));
+        ss.mark_preblock_touched(["p1".to_string()].into_iter());
+        // Geyser catches up: the confirmed write post-dates the touch,
+        // so the reserves are already the post-swap truth.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        ss.apply_update(&make_update("p1", "ray", "A", "B", 2000, 9000));
+        assert!(!ss.preblock_stale("p1", WIN));
+    }
+
+    #[test]
+    fn preblock_vault_touch_marks_its_pools() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_vault_account("vA", &spl_vault_account(1_000_000_000));
+        ss.apply_vault_account("vB", &spl_vault_account(10_000_000));
+        ss.apply_update(&make_vault_update("p_dlmm", "vA", "vB"));
+        assert!(!ss.preblock_stale("p_dlmm", WIN));
+        // A tx touching the vault account (not the pool) still moves
+        // the pool's reserves — the touch must route through.
+        ss.mark_preblock_touched(["vA".to_string()].into_iter());
+        assert!(ss.preblock_stale("p_dlmm", WIN));
+    }
+
+    #[test]
+    fn preblock_untracked_and_unknown_are_noop() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_update(&make_update("p1", "ray", "A", "B", 1000, 5000));
+        ss.mark_preblock_touched(
+            ["random_addr".to_string(), "other".to_string()].into_iter(),
+        );
+        assert!(!ss.preblock_stale("p1", WIN));
+        assert!(!ss.preblock_stale("never_seen", WIN));
+        assert_eq!(ss.preblock_touched_len(), 0);
+    }
+
+    #[test]
+    fn preblock_map_is_bounded() {
+        let mut ss = SnapshotService::new(100);
+        // Direct inserts past the cap must trigger pruning instead of
+        // unbounded growth — entries are Instant-stamped and expire.
+        for i in 0..(SnapshotService::PREBLOCK_TOUCH_CAP + 10) {
+            ss.preblock_touched
+                .insert(format!("pool_{i}"), std::time::Instant::now());
+        }
+        ss.mark_preblock_touched(["x".to_string()].into_iter());
+        assert!(ss.preblock_touched_len() <= SnapshotService::PREBLOCK_TOUCH_CAP);
     }
 }

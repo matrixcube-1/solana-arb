@@ -176,6 +176,15 @@ pub struct ExecutionConfig {
     /// containers/k8s — now configurable; default preserves legacy behavior.
     #[serde(default = "default_kill_switch_path")]
     pub kill_switch_path: String,
+    /// [AUDIT 2026-11-02] Pre-block staleness gate. A pool touched by a
+    /// shredstream transaction has unconfirmed in-flight state — the
+    /// reserves the MILP priced may already be stale. Cycles whose
+    /// expanded path contains a pool touched within this window AND not
+    /// yet re-confirmed by Geyser are skipped this tick. Default 800 ms
+    /// ≈ 2 slots (the observed shred→confirm lag is ~300-500 ms).
+    /// Set to 0 to disable (signal is still logged, never gated).
+    #[serde(default = "default_preblock_skip_window_ms")]
+    pub preblock_skip_window_ms: u64,
 }
 
 fn default_bundle_rate_limit_ms() -> u64 {
@@ -205,6 +214,10 @@ impl ExecutionConfig {
 
 fn default_kill_switch_path() -> String {
     "/opt/solana-arb/stop.txt".to_string()
+}
+
+fn default_preblock_skip_window_ms() -> u64 {
+    800
 }
 
 /// eRPC (erpc.global) — Yellowstone/Geyser gRPC provider.
@@ -883,7 +896,32 @@ mod tests {
             dry_run: true,
             bundle_rate_limit_ms: rate_ms,
             kill_switch_path: "/tmp/x".into(),
+            preblock_skip_window_ms: 800,
         }
+    }
+
+    #[test]
+    fn test_preblock_skip_window_defaults_and_explicit() {
+        // Missing key → 800 ms default (~2 slots, the shred→Geyser
+        // confirmation lag). Explicit values pass through; 0 disables.
+        let toml_default: ExecutionConfig = toml::from_str(
+            r#"max_slippage_bps=50
+timeout_ms=250
+compute_unit_limit=400000
+dry_run=true"#,
+        )
+        .unwrap();
+        assert_eq!(toml_default.preblock_skip_window_ms, 800);
+
+        let toml_set: ExecutionConfig = toml::from_str(
+            r#"max_slippage_bps=50
+timeout_ms=250
+compute_unit_limit=400000
+dry_run=true
+preblock_skip_window_ms=1500"#,
+        )
+        .unwrap();
+        assert_eq!(toml_set.preblock_skip_window_ms, 1500);
     }
 
     #[test]

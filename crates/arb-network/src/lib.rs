@@ -63,7 +63,8 @@ pub use blockrazor::{BlockrazorClient, BlockrazorError};
 pub use mint_decimals::{fetch_account_datas, fetch_mint_decimals, spl_mint_decimals, spl_mint_decimals_checked, MINTS_PER_RPC_BATCH};
 pub use shred_entries::{
     account_from_base58, decode_probe_offset, decode_tx_account_keys,
-    decode_tx_account_keys_probe, dex_program_filter, tx_touches, AccountFilter,
+    decode_tx_account_keys_probe, dex_program_filter, tx_touched_accounts,
+    tx_touches, AccountFilter,
 };
 #[cfg(feature = "grpc")]
 pub use shredstream_grpc::{run_shredstream, ShredBatch};

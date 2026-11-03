@@ -693,6 +693,8 @@ async fn main() -> Result<()> {
     let mut shred_watch: Option<
         std::sync::Arc<std::sync::RwLock<arb_network::AccountFilter>>,
     > = None;
+    let mut shred_touch_rx: Option<tokio::sync::mpsc::Receiver<Vec<String>>> =
+        None;
     if config.erpc.enabled && !config.erpc.shredstream_endpoint.is_empty() {
         let endpoint = config.erpc.shredstream_endpoint.clone();
         let key = config.erpc.resolve_api_key();
@@ -705,6 +707,12 @@ async fn main() -> Result<()> {
             arb_network::AccountFilter::new(),
         ));
         shred_watch = Some(watch.clone());
+        // Pre-block touched accounts → snapshot staleness marking. Lossy
+        // under pressure (try_send): touches expire in ms anyway, so a
+        // dropped batch only narrows the staleness window momentarily.
+        let (touch_tx, touch_rx) =
+            tokio::sync::mpsc::channel::<Vec<String>>(64);
+        shred_touch_rx = Some(touch_rx);
         info!("[MAIN] eRPC Shredstream enabled → {}", endpoint);
         tokio::spawn(async move {
             arb_network::run_shredstream(endpoint, token, batch_tx).await;
@@ -722,6 +730,8 @@ async fn main() -> Result<()> {
                 max_slot = max_slot.max(batch.slot);
                 match arb_network::decode_tx_account_keys(&batch.entries) {
                     Some(tx_keys) => {
+                        let mut touched: std::collections::HashSet<[u8; 32]> =
+                            std::collections::HashSet::new();
                         if let Ok(pools) = watch.read() {
                             for keys in &tx_keys {
                                 n_txs += 1;
@@ -730,8 +740,21 @@ async fn main() -> Result<()> {
                                 }
                                 if arb_network::tx_touches(keys, &pools) {
                                     n_pool += 1;
+                                    touched.extend(
+                                        arb_network::tx_touched_accounts(
+                                            keys, &pools,
+                                        )
+                                        .copied(),
+                                    );
                                 }
                             }
+                        }
+                        if !touched.is_empty() {
+                            let addrs: Vec<String> = touched
+                                .iter()
+                                .map(|k| bs58::encode(k).into_string())
+                                .collect();
+                            let _ = touch_tx.try_send(addrs);
                         }
                     }
                     None => {
@@ -791,6 +814,7 @@ async fn main() -> Result<()> {
         blockrazor_tip_accounts,
         last_grpc_event_ms,
         shred_watch,
+        shred_touch_rx,
         flash_router,
         kamino_static,
         #[cfg(feature = "solana")]

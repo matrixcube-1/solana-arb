@@ -75,6 +75,7 @@ solana-sdk = { workspace = true }
 # builds stay light.
 solana-client = { workspace = true, optional = true }
 bincode = { workspace = true }
+bs58 = { workspace = true }
 
 [workspace.package]
 version = "0.1.0"

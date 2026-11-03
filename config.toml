@@ -58,6 +58,9 @@ timeout_ms = 2000
 compute_unit_limit = 800000
 dry_run = true
 kill_switch_path = "kill.txt"
+# Skip cycles containing a pool touched by a shredstream tx whose state
+# Geyser hasn't re-confirmed yet (pre-block staleness). ~2 slots; 0 = off.
+preblock_skip_window_ms = 800
 
 [risk]
 min_hub_balance_sol = 0.5

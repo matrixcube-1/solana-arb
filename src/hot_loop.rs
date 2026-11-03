@@ -37,6 +37,11 @@ pub struct HotLoopCtx {
     /// eRPC Shredstream endpoint isn't configured.
     pub shred_watch:
         Option<std::sync::Arc<std::sync::RwLock<arb_network::AccountFilter>>>,
+    /// Pre-block touched pool/vault addresses from the shred consumer —
+    /// drained into `SnapshotService::mark_preblock_touched` each tick so
+    /// the gate can skip cycles whose pools have unconfirmed in-flight
+    /// state. `None` when Shredstream isn't configured.
+    pub shred_touch_rx: Option<mpsc::Receiver<Vec<String>>>,
     pub flash_router: arb_executor::FlashloanRouter,
     pub kamino_static: Option<std::sync::Arc<arb_executor::KaminoFlashAccounts>>,
     #[cfg(feature = "solana")]
@@ -63,6 +68,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         ref blockrazor_tip_accounts,
         ref last_grpc_event_ms,
         ref shred_watch,
+        ref mut shred_touch_rx,
         ref kamino_static,
         ref amm_gate,
         ref mut snapshot_svc,
@@ -255,6 +261,16 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         while let Ok(datas) = vault_res_rx.try_recv() {
             for (addr, bytes) in datas {
                 snapshot_svc.apply_vault_account(&addr, &bytes);
+            }
+        }
+
+        // Pre-block touches (Shredstream): mark pools/vaults observed in
+        // in-flight transactions so the gate below can skip cycles whose
+        // priced reserves may already be stale. Vault addrs resolve to
+        // their pools inside mark_preblock_touched.
+        if let Some(rx) = shred_touch_rx {
+            while let Ok(addrs) = rx.try_recv() {
+                snapshot_svc.mark_preblock_touched(addrs.into_iter());
             }
         }
 
@@ -625,6 +641,39 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     expanded_path.len(),
                 );
                 continue;
+            }
+
+            // [AUDIT 2026-11-02] Pre-block staleness gate: any leg pool
+            // observed in a shredstream tx within the skip window AND not
+            // yet re-confirmed by Geyser may have stale reserves — the
+            // MILP priced the pre-swap state. Fail closed this tick; the
+            // confirmed update lands within ~500 ms and the cycle is
+            // re-evaluated on fresh state.
+            let preblock_win = std::time::Duration::from_millis(
+                config.execution.preblock_skip_window_ms,
+            );
+            if preblock_win > std::time::Duration::ZERO {
+                let stale_legs = (0..expanded_path.len().saturating_sub(1))
+                    .filter(|&i| {
+                        let e = graph.edge_info.get(&(
+                            expanded_path[i] as usize,
+                            expanded_path[i + 1] as usize,
+                        ));
+                        e.map(|ei| {
+                            snapshot_svc.preblock_stale(&ei.pool_ref, preblock_win)
+                        })
+                        .unwrap_or(false)
+                    })
+                    .count();
+                if stale_legs > 0 {
+                    info!(
+                        "[PREBLOCK] skip cycle {}: {} stale leg(s) touched within {}ms window",
+                        selected.id,
+                        stale_legs,
+                        config.execution.preblock_skip_window_ms,
+                    );
+                    continue;
+                }
             }
 
             // Route mapping — reuse the per-tick mapper hoisted at line 776

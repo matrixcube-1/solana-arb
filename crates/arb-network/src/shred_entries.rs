@@ -72,6 +72,17 @@ pub fn tx_touches(keys: &[[u8; 32]], filter: &AccountFilter) -> bool {
     keys.iter().any(|k| filter.contains(k))
 }
 
+/// The transaction's static account keys that are in `filter` — the
+/// pool/vault addresses a pre-block tx actually mutates. May repeat a
+/// key when it appears twice in the tx; the consumer dedupes before
+/// forwarding to the snapshot's staleness map.
+pub fn tx_touched_accounts<'a>(
+    keys: &'a [[u8; 32]],
+    filter: &'a AccountFilter,
+) -> impl Iterator<Item = &'a [u8; 32]> {
+    keys.iter().filter(|k| filter.contains(*k))
+}
+
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -475,5 +486,26 @@ mod tests {
         assert!(!tx_touches(&[[0xAA; 32], [0xBB; 32]], &f));
         assert!(!tx_touches(&[], &f));
         assert!(!tx_touches(&[[0x11; 32]], &AccountFilter::new()));
+    }
+
+    #[test]
+    fn tx_touched_accounts_returns_only_matches() {
+        let mut f = AccountFilter::new();
+        f.insert([0x11; 32]);
+        f.insert([0x22; 32]);
+        let keys = vec![
+            [0xAA; 32],
+            [0x11; 32],
+            [0xBB; 32],
+            [0x22; 32],
+            [0x11; 32], // duplicate hit — caller dedupes
+        ];
+        let hits: Vec<[u8; 32]> = tx_touched_accounts(&keys, &f).copied().collect();
+        assert_eq!(hits, vec![[0x11; 32], [0x22; 32], [0x11; 32]]);
+        assert!(tx_touched_accounts(&[[0xAA; 32]], &f).next().is_none());
+        assert!(tx_touched_accounts(&[], &f).next().is_none());
+        assert!(tx_touched_accounts(&[[0x11; 32]], &AccountFilter::new())
+            .next()
+            .is_none());
     }
 }
