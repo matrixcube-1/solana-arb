@@ -105,15 +105,17 @@ pub fn resolve_kamino_accounts(
 
 /// Resolve DEX Router swap accounts for a single leg.
 ///
-/// Requires: parsed pool data (vault addresses from parser).
+/// `source_vault` / `destination_vault` must ALREADY be oriented by swap
+/// direction (callers pick `vault_a`/`vault_b` according to whether the
+/// leg is A→B or B→A — see `resolve_cycle_accounts`).
 pub fn resolve_swap_accounts(
     wallet: &str,
     input_mint: &str,
     output_mint: &str,
     pool_address: &str,
     pool_program: &str,
-    vault_a: &str,
-    vault_b: &str,
+    source_vault: &str,
+    destination_vault: &str,
     pool_authority: &str,
     fee_account: Option<&str>,
 ) -> Result<DexRouterSwapAccounts, ResolveError> {
@@ -126,8 +128,8 @@ pub fn resolve_swap_accounts(
         user_destination_token_account: user_dst,
         pool_program: pool_program.to_string(),
         pool_account: pool_address.to_string(),
-        pool_source_vault: vault_a.to_string(),
-        pool_destination_vault: vault_b.to_string(),
+        pool_source_vault: source_vault.to_string(),
+        pool_destination_vault: destination_vault.to_string(),
         pool_authority: pool_authority.to_string(),
         pool_fee_account: fee_account.map(|s| s.to_string()),
     })
@@ -157,10 +159,25 @@ pub fn resolve_cycle_accounts(
             return Err(ResolveError::VaultNotFound(format!("leg {} missing pool info", i)));
         }
         let pi = &pool_infos[i];
+        // [AUDIT-FIX D] Orient vaults by swap direction. Parser convention
+        // is vault_a ↔ token_a_mint and vault_b ↔ token_b_mint; a B→A leg
+        // must therefore present vault_b as the SOURCE and vault_a as the
+        // DESTINATION (previously always vault_a→vault_b, mis-wiring every
+        // reverse-direction leg).
+        let (src_vault, dst_vault) = if input_mint == &pi.token_a_mint {
+            (&pi.vault_a, &pi.vault_b)
+        } else if input_mint == &pi.token_b_mint {
+            (&pi.vault_b, &pi.vault_a)
+        } else {
+            return Err(ResolveError::VaultNotFound(format!(
+                "leg {} input mint '{}' is neither token_a '{}' nor token_b '{}' of pool {}",
+                i, input_mint, pi.token_a_mint, pi.token_b_mint, pi.pool_address,
+            )));
+        };
         let accts = resolve_swap_accounts(
             wallet, input_mint, output_mint,
             &pi.pool_address, &pi.pool_program,
-            &pi.vault_a, &pi.vault_b, &pi.pool_authority,
+            src_vault, dst_vault, &pi.pool_authority,
             pi.fee_account.as_deref(),
         )?;
         swap_legs.push(accts);
@@ -178,9 +195,17 @@ pub fn resolve_cycle_accounts(
 pub struct PoolInfo {
     pub pool_address: String,
     pub pool_program: String,
+    /// Vault holding `token_a` (parser convention: `vault_a` ↔
+    /// `token_a_mint`, `vault_b` ↔ `token_b_mint` for every supported
+    /// parser — raydium_v4/clmm, whirlpool, dlmm, pumpswap).
     pub vault_a: String,
     pub vault_b: String,
     pub pool_authority: String,
+    /// [AUDIT-FIX D] Mint addresses so `resolve_cycle_accounts` can pick
+    /// the source/destination vault matching each leg's direction —
+    /// a B→A swap must present `vault_b` as source, not `vault_a`.
+    pub token_a_mint: String,
+    pub token_b_mint: String,
     pub fee_account: Option<String>,
 }
 
@@ -343,6 +368,86 @@ pub mod real {
 // JX/M2c-hot-loop (2026-04-26) — PoolInfo construction helper
 // ════════════════════════════════════════════════════════════
 
+/// [AUDIT-FIX D] Raydium AMM V4 **global** pool authority PDA —
+/// `Pubkey::find_program_address(&[b"amm authority"], RAYDIUM_V4_PROGRAM)`
+/// (verified against docs.raydium.io / on-chain program source). One PDA
+/// signs vault moves for every V4 pool.
+pub const RAYDIUM_V4_AUTHORITY: &str = "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1";
+
+/// Raydium CPMM program — needed to derive its global vault authority.
+pub const RAYDIUM_CPMM_PROGRAM: &str = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
+
+/// pump.fun AMM ("PumpSwap") program — pool authority is a per-base-mint
+/// PDA `["pool-authority", base_mint]` under this program.
+pub const PUMP_PROGRAM: &str = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
+
+/// [AUDIT-FIX D] Resolve the **real** pool authority for a parser-level
+/// dex name. Verified against official docs / program source:
+///
+/// | dex (parser name)   | authority                                        |
+/// |---------------------|--------------------------------------------------|
+/// | `raydium_v4`        | global PDA `["amm authority"]` → [`RAYDIUM_V4_AUTHORITY`] |
+/// | `raydium_cpmm`      | global PDA `["vault_and_lp_mint_auth_seed"]` under CPMM |
+/// | `raydium_clmm`      | the pool-state account itself (vaults are pool-PDAs)  |
+/// | `orca_whirlpool`    | the whirlpool account itself                     |
+/// | `meteora_dlmm`      | the `lb_pair` account itself (reserves are pool-PDAs) |
+/// | `meteora_pools`     | the pool account itself                          |
+/// | `pumpswap`          | PDA `["pool-authority", base_mint]` under pump program  |
+/// | anything else       | `""` — fail closed (downstream `Pubkey::from_str`
+///   rejects the leg instead of silently signing with a bogus
+///   authority)                                                 |
+pub fn pool_authority_for_dex(dex_name: &str, pool_address: &str, base_mint: &str) -> String {
+    match dex_name {
+        "raydium_v4" => RAYDIUM_V4_AUTHORITY.to_string(),
+        "raydium_cpmm" => derive_global_pda(b"vault_and_lp_mint_auth_seed", RAYDIUM_CPMM_PROGRAM),
+        // CLMM / Whirlpool / DLMM / Dynamic-AMM: the pool account IS the
+        // authority over its vaults — no separate PDA exists.
+        "raydium_clmm" | "orca_whirlpool" | "meteora_dlmm" | "meteora_pools" => {
+            pool_address.to_string()
+        }
+        "pumpswap" => derive_pump_pool_authority(base_mint),
+        _ => String::new(), // fail closed — never a placeholder System Program
+    }
+}
+
+#[cfg(feature = "solana")]
+fn derive_global_pda(seed: &[u8], program: &str) -> String {
+    use solana_sdk::pubkey::Pubkey;
+    use std::str::FromStr;
+    match Pubkey::from_str(program) {
+        Ok(prog) => Pubkey::find_program_address(&[seed], &prog).0.to_string(),
+        Err(e) => format!("INVALID_GLOBAL_PDA({})", e),
+    }
+}
+
+#[cfg(not(feature = "solana"))]
+fn derive_global_pda(seed: &[u8], program: &str) -> String {
+    format!(
+        "PDA_GLOBAL({},{})",
+        String::from_utf8_lossy(seed),
+        &program[..program.len().min(8)]
+    )
+}
+
+#[cfg(feature = "solana")]
+fn derive_pump_pool_authority(base_mint: &str) -> String {
+    use solana_sdk::pubkey::Pubkey;
+    use std::str::FromStr;
+    match (Pubkey::from_str(base_mint), Pubkey::from_str(PUMP_PROGRAM)) {
+        (Ok(mint), Ok(prog)) => {
+            Pubkey::find_program_address(&[b"pool-authority", mint.as_ref()], &prog)
+                .0
+                .to_string()
+        }
+        _ => String::new(), // unparsable inputs → fail closed
+    }
+}
+
+#[cfg(not(feature = "solana"))]
+fn derive_pump_pool_authority(base_mint: &str) -> String {
+    format!("PDA_PUMPAUTH({})", &base_mint[..base_mint.len().min(8)])
+}
+
 /// JX/M2c-hot-loop: build a [`PoolInfo`] from the minimal fields the
 /// `SnapshotService` already persists per `PoolReserves`, **without**
 /// pulling `arb-graph` into `arb-executor` as a dependency.
@@ -362,30 +467,33 @@ pub mod real {
 ///   dry-run observability (JX/M4) where we only validate that the
 ///   pipeline reaches the signing stage; swap-side correctness will be
 ///   tightened in a follow-up once a CLMM vault resolver lands.
-/// - `pool_authority`: not part of the snapshot (different PDA seeds per
-///   DEX). For now the field is set to the empty string — same dry-run
-///   tradeoff. Tightening will happen in a dedicated milestone.
+/// - [AUDIT-FIX D] `pool_authority`: now resolved per-DEX via
+///   [`pool_authority_for_dex`] (global PDA for Raydium V4/CPMM, the
+///   pool account itself for CLMM/Whirlpool/DLMM, per-mint PDA for
+///   PumpSwap). Unknown dexes yield `""` → the leg fails closed at
+///   `Pubkey::from_str` instead of silently signing with the System
+///   Program placeholder the previous version used.
+/// - `token_a_mint` / `token_b_mint`: carried so `resolve_cycle_accounts`
+///   can orient source/destination vaults by swap direction (B→A legs
+///   were previously mis-wired with vault_a as source).
 /// - `fee_account`: always `None` here — same rationale.
 pub fn pool_info_from_pool_data(
     pool_address: &str,
     pool_program: &str,
     vault_a: Option<&str>,
     vault_b: Option<&str>,
+    dex: &str,
+    token_a_mint: &str,
+    token_b_mint: &str,
 ) -> PoolInfo {
     PoolInfo {
         pool_address: pool_address.to_string(),
         pool_program: pool_program.to_string(),
         vault_a: vault_a.unwrap_or("").to_string(),
         vault_b: vault_b.unwrap_or("").to_string(),
-        // [JX/M5 PROD 2026-04-27 PHASE H — H-2c fix] Empty string here
-        // becomes `Pubkey::from_str("")` downstream, which the message
-        // compiler reports as `Invalid pubkey:`. Use System Program ID
-        // (Pubkey::default in base58) as a dry-run placeholder so the
-        // compile pipeline never crashes on this leg. The swap would
-        // not land on-chain with this authority, but we are in
-        // `[JX/M2c-DRY]` mode — the simulation never broadcasts. Once a
-        // per-DEX PDA derivation pass lands, drop this placeholder.
-        pool_authority: "11111111111111111111111111111111".to_string(),
+        pool_authority: pool_authority_for_dex(dex, pool_address, token_a_mint),
+        token_a_mint: token_a_mint.to_string(),
+        token_b_mint: token_b_mint.to_string(),
         fee_account: None,
     }
 }
@@ -451,12 +559,16 @@ mod tests {
             PoolInfo {
                 pool_address: "p1".into(), pool_program: "ray".into(),
                 vault_a: "va1".into(), vault_b: "vb1".into(),
-                pool_authority: "auth1".into(), fee_account: None,
+                pool_authority: "auth1".into(),
+                token_a_mint: "SOL".into(), token_b_mint: "WIF".into(),
+                fee_account: None,
             },
             PoolInfo {
                 pool_address: "p2".into(), pool_program: "orca".into(),
                 vault_a: "va2".into(), vault_b: "vb2".into(),
-                pool_authority: "auth2".into(), fee_account: Some("fee2".into()),
+                pool_authority: "auth2".into(),
+                token_a_mint: "SOL".into(), token_b_mint: "WIF".into(),
+                fee_account: Some("fee2".into()),
             },
         ];
         let mints = vec![
@@ -472,6 +584,63 @@ mod tests {
         assert_eq!(resolved.swap_legs.len(), 2);
         assert_eq!(resolved.jito_tip_account, "jito_tip_acct");
         assert_eq!(resolved.kamino.reserve, "reserve");
+        // [AUDIT-FIX D] Vault orientation: leg 1 is A→B (SOL=a, WIF=b)
+        // → source va1/dest vb1; leg 2 is B→A on p2 → source vb2/dest va2.
+        assert_eq!(resolved.swap_legs[0].pool_source_vault, "va1");
+        assert_eq!(resolved.swap_legs[0].pool_destination_vault, "vb1");
+        assert_eq!(resolved.swap_legs[1].pool_source_vault, "vb2");
+        assert_eq!(resolved.swap_legs[1].pool_destination_vault, "va2");
+    }
+
+    /// [AUDIT-FIX D] A leg whose input mint belongs to neither side of
+    /// the resolved pool is a wiring inconsistency — fail closed.
+    #[test]
+    fn test_resolve_cycle_rejects_mint_outside_pool() {
+        let pool_infos = vec![PoolInfo {
+            pool_address: "p1".into(), pool_program: "ray".into(),
+            vault_a: "va1".into(), vault_b: "vb1".into(),
+            pool_authority: "auth1".into(),
+            token_a_mint: "SOL".into(), token_b_mint: "WIF".into(),
+            fee_account: None,
+        }];
+        let mints = vec![("BONK".into(), "SOL".into())]; // BONK ∉ pool
+        let err = resolve_cycle_accounts(
+            "w", WSOL_MINT, "r", "sv", "fv", &mints, &pool_infos, "tip",
+        )
+        .expect_err("input mint outside pool sides must error");
+        match err {
+            ResolveError::VaultNotFound(msg) => {
+                assert!(msg.contains("BONK") && msg.contains("p1"));
+            }
+            other => panic!("expected VaultNotFound, got {:?}", other),
+        }
+    }
+
+    /// [AUDIT-FIX D] Per-DEX pool authority table — verified against
+    /// official docs / on-chain program source. The System Program
+    /// placeholder is gone; unknown dexes return "" (fail closed).
+    #[test]
+    fn test_pool_authority_for_dex_table() {
+        // Raydium V4: global PDA — same for every pool.
+        assert_eq!(
+            pool_authority_for_dex("raydium_v4", "poolX", "mintA"),
+            RAYDIUM_V4_AUTHORITY
+        );
+        // CLMM / Whirlpool / DLMM / dynamic pools: pool account itself.
+        for dex in ["raydium_clmm", "orca_whirlpool", "meteora_dlmm", "meteora_pools"] {
+            assert_eq!(
+                pool_authority_for_dex(dex, "poolY", "mintB"),
+                "poolY",
+                "{dex}"
+            );
+        }
+        // PumpSwap: derived per base_mint — never the pool itself, never
+        // empty for a valid mint (under `solana` this is a real PDA).
+        let pump = pool_authority_for_dex("pumpswap", "poolZ", WSOL_MINT);
+        assert!(!pump.is_empty() && pump != "poolZ");
+        // Unknown dex → "" so downstream Pubkey::from_str fails closed.
+        assert_eq!(pool_authority_for_dex("unknown_dex", "pool", "m"), "");
+        assert_ne!(RAYDIUM_V4_AUTHORITY, "11111111111111111111111111111111");
     }
 
     #[test]
@@ -540,6 +709,8 @@ mod tests {
                 vault_a: "va1".into(),
                 vault_b: "vb1".into(),
                 pool_authority: "auth1".into(),
+                token_a_mint: "SOL".into(),
+                token_b_mint: "WIF".into(),
                 fee_account: None,
             },
             PoolInfo {
@@ -548,6 +719,8 @@ mod tests {
                 vault_a: "va2".into(),
                 vault_b: "vb2".into(),
                 pool_authority: "auth2".into(),
+                token_a_mint: "SOL".into(),
+                token_b_mint: "WIF".into(),
                 fee_account: Some("fee2".into()),
             },
         ];
@@ -629,18 +802,51 @@ mod tests {
             "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
             Some("VaultA222"),
             Some("VaultB333"),
+            "raydium_v4",
+            "MintA",
+            "MintB",
         );
         assert_eq!(pi.pool_address, "PoolAddr111");
         assert_eq!(pi.pool_program, "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
         assert_eq!(pi.vault_a, "VaultA222");
         assert_eq!(pi.vault_b, "VaultB333");
-        // [JX/M5 PROD 2026-04-27 PHASE H — H-2c] pool_authority is set
-        // to the System Program ID placeholder so the dry-run compile
-        // pipeline does not blow up on `Pubkey::from_str("")`. Once a
-        // per-DEX PDA derivation pass lands, this assertion will need
-        // to switch to the real PDA.
-        assert_eq!(pi.pool_authority, "11111111111111111111111111111111");
+        // [AUDIT-FIX D] Real V4 global authority PDA — no more System
+        // Program placeholder.
+        assert_eq!(pi.pool_authority, RAYDIUM_V4_AUTHORITY);
+        assert_eq!(pi.token_a_mint, "MintA");
+        assert_eq!(pi.token_b_mint, "MintB");
         assert!(pi.fee_account.is_none());
+    }
+
+    /// [AUDIT-FIX D] A CLMM pool carries its own account as authority.
+    #[test]
+    fn test_pool_info_clmm_authority_is_pool_itself() {
+        let pi = pool_info_from_pool_data(
+            "ClmmPool9",
+            "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",
+            Some("vA"),
+            Some("vB"),
+            "raydium_clmm",
+            "MintA",
+            "MintB",
+        );
+        assert_eq!(pi.pool_authority, "ClmmPool9");
+    }
+
+    /// [AUDIT-FIX D] Unknown dex → empty authority so the leg fails
+    /// closed at Pubkey::from_str — never a fake signer.
+    #[test]
+    fn test_pool_info_unknown_dex_fails_closed() {
+        let pi = pool_info_from_pool_data(
+            "Pool",
+            "Prog",
+            Some("vA"),
+            Some("vB"),
+            "totally_unknown",
+            "MintA",
+            "MintB",
+        );
+        assert_eq!(pi.pool_authority, "");
     }
 
     #[test]
@@ -653,6 +859,9 @@ mod tests {
             "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",
             None,
             None,
+            "raydium_clmm",
+            "MintA",
+            "MintB",
         );
         assert_eq!(pi.vault_a, "");
         assert_eq!(pi.vault_b, "");

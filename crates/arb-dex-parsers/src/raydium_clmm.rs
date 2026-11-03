@@ -50,6 +50,7 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
             ticks: Vec::new(),
             array_start: None,
         }),
+        active_id: None, bin_step: None,
     })
 }
 

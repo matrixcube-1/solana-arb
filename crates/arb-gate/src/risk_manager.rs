@@ -130,6 +130,13 @@ impl RiskManager {
         self.hub_balance_sol
     }
 
+    /// Sync the tracked hub balance to a value read on-chain. Used at
+    /// boot (and optionally by a periodic resync) so the ledger reflects
+    /// the wallet's real funds rather than the configured `budget_sol`.
+    pub fn set_hub_balance(&mut self, balance_sol: f64) {
+        self.hub_balance_sol = balance_sol;
+    }
+
     pub fn cycles_executed(&self) -> u64 {
         self.cycles_executed
     }
@@ -295,6 +302,18 @@ mod tests {
         assert!(ok, "simulated losses must not trigger a real cooldown: {}", reason);
         assert_eq!(rm.sim_cycles(), 5);
         assert!((rm.sim_pnl() + 2.0).abs() < 1e-9); // 0.5+0.5-3×1.0
+    }
+
+    #[test]
+    fn test_set_hub_balance_resyncs_ledger() {
+        // AUDIT-FIX E: boot must seed the ledger from the wallet's real
+        // balance — starting from `budget_sol` let the min-balance gate
+        // pass against funds the payer doesn't hold.
+        let mut rm = RiskManager::new(10.0, 0.5, 5, 10_000);
+        rm.set_hub_balance(0.03);
+        assert!((rm.balance() - 0.03).abs() < 1e-9);
+        let (ok, reason) = rm.can_trade();
+        assert!(!ok && reason == "INSUFFICIENT_BALANCE");
     }
 
     #[test]

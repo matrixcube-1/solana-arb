@@ -164,7 +164,7 @@ pub mod real {
     };
     use solana_client::rpc_client::RpcClient;
     use std::str::FromStr;
-    use tracing::{info, warn};
+    use tracing::info;
 
     /// Load a Solana Keypair from a JSON file (array of 64 bytes).
     pub fn load_keypair(path: &str) -> Result<Keypair, TxCompileError> {
@@ -412,6 +412,27 @@ pub mod real {
             lookup_tables,
             recent_blockhash,
         ).map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
+
+        // [AUDIT-FIX G] Exact account-lock check: agave counts static +
+        // ALT-loaded keys (read AND write) against the 64-key cluster cap
+        // — an ALT compresses bytes, never locks. The hot-loop gate only
+        // estimates; this is the authoritative post-compile bound.
+        let total_locks = message.account_keys.len()
+            + message
+                .address_table_lookups
+                .iter()
+                .map(|l| l.writable_indexes.len() + l.readonly_indexes.len())
+                .sum::<usize>();
+        if total_locks > crate::alt_manager::MAX_TX_ACCOUNT_LOCKS {
+            return Err(TxCompileError::CompileFailed(format!(
+                "{} total account locks ({} static + {} ALT-loaded) exceeds the {}-key \
+                 cluster cap — TooManyAccountLocks on mainnet regardless of byte size",
+                total_locks,
+                message.account_keys.len(),
+                total_locks - message.account_keys.len(),
+                crate::alt_manager::MAX_TX_ACCOUNT_LOCKS,
+            )));
+        }
 
         let num_accounts = message.account_keys.len();
         let num_instructions = instructions.len();
@@ -763,6 +784,87 @@ mod tests {
             1 + recipients.len() + 1,
             "empty-ALT path must keep all metas inline",
         );
+    }
+
+    /// [AUDIT-FIX G] The 64-key cluster lock cap counts static + ALT-loaded
+    /// keys — an ALT shrinks bytes, not locks. The compiler must reject a
+    /// message whose total lock count exceeds `MAX_TX_ACCOUNT_LOCKS` —
+    /// the hot-loop `exceeds_account_lock_limit` gate is only an estimate.
+    ///
+    /// Fixture: ONE instruction carrying N readonly metas — keeps the tx
+    /// under the 1232 B cap so the lock check is what isolates, not size.
+    #[cfg(feature = "solana")]
+    fn lock_test_ix(
+        payer: &solana_sdk::pubkey::Pubkey,
+        n_metas: usize,
+    ) -> (Vec<solana_sdk::instruction::Instruction>, Vec<solana_sdk::pubkey::Pubkey>) {
+        use solana_sdk::instruction::{AccountMeta, Instruction};
+        use solana_sdk::signer::Signer;
+        let program = j1e_test_kp(250).pubkey();
+        let metas: Vec<solana_sdk::pubkey::Pubkey> = (0..n_metas)
+            .map(|i| j1e_test_kp(i as u8).pubkey())
+            .collect();
+        let ix = Instruction {
+            program_id: program,
+            accounts: metas
+                .iter()
+                .map(|pk| AccountMeta::new_readonly(*pk, false))
+                .collect(),
+            data: vec![0u8],
+        };
+        let _ = payer;
+        (vec![ix], metas)
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_compile_rejects_over_64_total_locks_even_with_alt() {
+        use solana_sdk::address_lookup_table::AddressLookupTableAccount;
+        use solana_sdk::{hash::Hash, signer::Signer};
+        // Seed 240: payer must NOT collide with the 0..63 meta seeds —
+        // a shared seed dedupes and silently drops the lock count by 1.
+        let kp = j1e_test_kp(240);
+        // 63 metas + payer + program = 65 unique keys > 64.
+        let (ixs, metas) = lock_test_ix(&kp.pubkey(), 63);
+        let err = real::compile_sign_encode_with_alts(
+            ixs.clone(), &kp, Hash::default(), &[],
+        )
+        .expect_err("65 static keys must exceed the 64-key lock cap");
+        assert!(
+            format!("{}", err).contains("lock"),
+            "error must name the account-lock cap: {}",
+            err
+        );
+        // ALT covering every meta: static shrinks to payer+program (2),
+        // but the 63 loaded keys still count → 65 total → still reject.
+        let alt = AddressLookupTableAccount {
+            key: j1e_test_kp(200).pubkey(),
+            addresses: metas.clone(),
+        };
+        let err = real::compile_sign_encode_with_alts(ixs, &kp, Hash::default(), &[alt])
+            .expect_err("ALT-loaded keys must not evade the 64-key lock cap");
+        assert!(
+            format!("{}", err).contains("lock"),
+            "error must name the account-lock cap: {}",
+            err
+        );
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_compile_accepts_exactly_64_total_locks() {
+        use solana_sdk::address_lookup_table::AddressLookupTableAccount;
+        use solana_sdk::{hash::Hash, signer::Signer};
+        let kp = j1e_test_kp(241);
+        // 62 metas + payer + program = 64 = cap → must pass when the 62
+        // are ALT-loaded (bytes stay under 1232 so only locks bind).
+        let (ixs, metas) = lock_test_ix(&kp.pubkey(), 62);
+        let alt = AddressLookupTableAccount {
+            key: j1e_test_kp(200).pubkey(),
+            addresses: metas.clone(),
+        };
+        real::compile_sign_encode_with_alts(ixs, &kp, Hash::default(), &[alt])
+            .expect("64 total keys is exactly at the cap and must compile");
     }
 
     /// JX/M1: structural test — `SignContext` must hold every field the

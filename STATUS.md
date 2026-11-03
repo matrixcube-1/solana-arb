@@ -3,6 +3,33 @@
 
 ---
 
+### 🕐 3 novembre 2026 — Session audit-correctif — **Findings de l'audit arborescence corrigés un par un (TDD)**
+
+Audit complet de l'arborescence demandé par l'utilisateur (« vérifier que les bugs sont résolus et que le système est correctement câblé »). L'audit a réfuté l'affirmation « seuls des blocages externes restent » : plusieurs défauts de câblage internes existaient. Tous corrigés, chacun avec tests.
+
+| Finding audit | Correctif livré | Preuve |
+|---|---|---|
+| Suites `integration`/`pre_deploy_audit` cassées (param `price_fresh` manquant sur 6 appels) | Appels migrés | compilent + passent |
+| `dry_run=true` pouvait provisionner des ALT on-chain | Provisionnement ALT sous `!dry_run` ; dry-run = lecture seule du cache ALT | hot_loop reorder |
+| TX réelle compilée jamais soumise (façade deprecated renvoyait Err / tx factice) | `real_signed` hissé hors du bloc `cfg(solana)` → `base64_tx` réel vers BlockRazor/legacy | hot_loop |
+| PnL **estimé** crédité au solde dès acceptation backend | `confirmation.rs` (feature solana) : file `pending_txs`, drain par tick, **delta SOL réalisé** on-chain | module + tests |
+| Solde hub boot = `budget_sol` (pas le solde on-chain) | Récupération du solde payer on-chain au boot | main.rs |
+| Gate 64-clés placé **après** provisionnement ALT | Déplacé **avant** ; + vérification exacte des clés totales au `try_compile` (même avec ALT) | tx_compiler + tests |
+| Toutes les jambes encodées `RaydiumSwap` | `build_tx_plan_for_provider_with_dex` + vecteur dex par jambe depuis `edge_info` ; mismatch longueur → `DexTypeMismatch` ; legacy vide → Raydium par défaut | 15/15 builder |
+| `min_return=1` dernière jambe (aucune garantie éco) | Retour au hub mint → `min_return ≥ flash_repay_amount` | tests hub/foreign/no-hub |
+| `pool_authority` = placeholder System Program ; vaults non inversés en B→A | Autorités réelles par DEX (V4 PDA global `5Q544f…`, CLMM/CPMM PDA seeds, Whirlpool/lb_pair = pool lui-même) ; orientation source/dest par direction | 127/127 resolver |
+| CLMM : probe human-unit dans des formules raw-unit | `clmm_log_rate_scaled` (raw↔human via `decimals_a/b` dans `PoolReserves`) ; dispatch dans le graphe | tests mix-decimals |
+| DLMM pricé en CPMM sur totaux vaults | `active_id`/`bin_step` propagés parser→`PoolUpdate`→`PoolReserves` ; `dlmm_active_bin_price` = `(1+step/10⁴)^id`, directions ±ln P | tests direction/fee/fail-closed |
+| Un seul vault update rafraîchissait la paire | `VaultTracker` stocke un `Instant` par vault ; fraîcheur pool = **min(ts_a, ts_b)** ; vault manquant → pas de timestamp (reste stale) | `test_reserve_pair_oldest_update` |
+| `liquidity_usd` hardcodé `0.0` → `min_pool_liquidity_usd` inerte (TR5) | `pool_liquidity_usd` = 2× côté ancré (USDC au pair, SOL × `sol_usd_price` opérateur) ; filtre `min_liquidity_usd` en param du graph build ; pools non-mesurables exclus sous floor positif (fail-closed) | tests anchors/gate |
+| `pyth_sol_usd_feed` déclaré, jamais lu | `[scanner] sol_usd_price` (config opérateur, `0` = inconnu → SOL non-mesurable) → `set_sol_price` au boot ; lecteur Pyth on-chain reste un sprint externe documenté | main.rs + warn log |
+
+**État opérationnel honnête** : la chaîne ingestion→graphe→solver→plan→comptes→compile est désormais cohérente de bout en bout *en code*. **Pas de validation d'exécution réelle** — les blocages externes restants : keypair payer corrompu/non-fundé, quota edge RPC épuisé (décimales long-tail + ALT provisioning), smoke edge-RPC en attente. Dry-run reste sûr : aucune écriture on-chain possible.
+
+Tests cette session : arb-math **45/45** · arb-graph **95/95** · arb-network **110/110** · arb-executor **127/127** (+ tests précédents session : 15/15 builder, 117/117 compile-gate).
+
+---
+
 ### 🕐 3 novembre 2026 — 02:00 UTC+1 — **Gate pré-block validé live. Vaults migrés RPC → Geyser (quota edge protégé)**
 
 **Résultat session 03/11** : deux chantiers majeurs sur le stream temps réel.

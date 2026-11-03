@@ -8,12 +8,17 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 use tracing::info;
 
 /// Thread-safe vault balance cache.
+///
+/// [AUDIT-FIX VAULT-FRESHNESS] Entries are `(balance, Option<Instant>)`:
+/// a vault registered-but-never-updated carries `None` so a one-sided
+/// update can never make a stale paired vault look fresh.
 #[derive(Debug, Clone)]
 pub struct VaultTracker {
-    balances: Arc<RwLock<HashMap<String, u64>>>,
+    balances: Arc<RwLock<HashMap<String, (u64, Option<Instant>)>>>,
 }
 
 impl VaultTracker {
@@ -26,13 +31,13 @@ impl VaultTracker {
     /// Update a vault balance (called from gRPC account subscription or RPC poll).
     pub fn update_balance(&self, vault_address: &str, balance: u64) {
         if let Ok(mut map) = self.balances.write() {
-            map.insert(vault_address.to_string(), balance);
+            map.insert(vault_address.to_string(), (balance, Some(Instant::now())));
         }
     }
 
     /// Get a vault balance. Returns None if not tracked.
     pub fn get_balance(&self, vault_address: &str) -> Option<u64> {
-        self.balances.read().ok()?.get(vault_address).copied()
+        self.balances.read().ok()?.get(vault_address).map(|e| e.0)
     }
 
     /// Get reserve pair for a pool given its vault_a and vault_b addresses.
@@ -46,6 +51,24 @@ impl VaultTracker {
         }
     }
 
+    /// [AUDIT-FIX VAULT-FRESHNESS] The freshness of a vault-reserved pool
+    /// is the OLDER of its two vault timestamps (`min`) — a single-sided
+    /// vault update must not make stale paired liquidity appear fresh.
+    /// `None` when either vault has no recorded update (fail closed:
+    /// missing freshness = stale).
+    pub fn reserve_pair_oldest_update(
+        &self,
+        vault_a: &str,
+        vault_b: &str,
+    ) -> Option<Instant> {
+        let map = self.balances.read().ok()?;
+        let (ta, tb) = (map.get(vault_a)?.1, map.get(vault_b)?.1);
+        match (ta, tb) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => None,
+        }
+    }
+
     /// Number of tracked vaults.
     pub fn vault_count(&self) -> usize {
         self.balances.read().map(|m| m.len()).unwrap_or(0)
@@ -53,16 +76,17 @@ impl VaultTracker {
 
     /// Register vault addresses to track (collected from parsed DLMM pools).
     /// Returns the list of unique vault addresses for gRPC subscription.
+    /// New entries carry `None` freshness until their first real update.
     pub fn register_vaults(&self, vaults: &[(String, String)]) -> Vec<String> {
         let mut all = Vec::with_capacity(vaults.len() * 2);
         if let Ok(mut map) = self.balances.write() {
             for (va, vb) in vaults {
                 if !map.contains_key(va.as_str()) {
-                    map.insert(va.clone(), 0);
+                    map.insert(va.clone(), (0, None));
                     all.push(va.clone());
                 }
                 if !map.contains_key(vb.as_str()) {
-                    map.insert(vb.clone(), 0);
+                    map.insert(vb.clone(), (0, None));
                     all.push(vb.clone());
                 }
             }
@@ -142,6 +166,31 @@ mod tests {
         data[108] = 1; // initialized
         vt.process_account_update("vault_x", &data);
         assert_eq!(vt.get_balance("vault_x"), Some(42));
+    }
+
+    /// [AUDIT-FIX VAULT-FRESHNESS] The pair freshness is the OLDER of
+    /// the two vault timestamps. A one-sided update must NOT refresh
+    /// the pair, and a registered-but-never-updated vault counts as
+    /// no-freshness (fail closed).
+    #[test]
+    fn test_reserve_pair_oldest_update() {
+        let vt = VaultTracker::new();
+        vt.register_vaults(&[("va".into(), "vb".into())]);
+        // Registered but never updated → no freshness at all.
+        assert!(vt.reserve_pair_oldest_update("va", "vb").is_none());
+
+        let t0 = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        vt.update_balance("va", 100);
+        let t1 = Instant::now();
+        // One-sided update → still no pair freshness.
+        assert!(vt.reserve_pair_oldest_update("va", "vb").is_none());
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        vt.update_balance("vb", 200);
+        let oldest = vt.reserve_pair_oldest_update("va", "vb").unwrap();
+        // min(va_ts, vb_ts) = va's timestamp (in [t0, t1], before vb's).
+        assert!(oldest >= t0 && oldest <= t1, "oldest must be va's ts");
     }
 
     #[test]

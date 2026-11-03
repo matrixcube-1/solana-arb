@@ -336,6 +336,48 @@ pub fn clmm_log_rate_ticks(
     }
 }
 
+/// [AUDIT-FIX CLMM] Decimal-aware log-rate.
+///
+/// On-chain CLMM fields — `sqrt_price_x64`, `liquidity`, tick
+/// `liquidity_net` — live in **raw base units** of each mint, while the
+/// graph's probe `amount_in` is denominated in human units. Feeding a
+/// human-unit input into the raw-unit V3 formulas understates slippage
+/// by ~10^dec_in and overstates `out/in` by ~10^dec_in — the source of
+/// phantom CLMM edges observed in the audit.
+///
+/// This wrapper converts `amount_in` to raw (`× 10^dec_in`), runs the
+/// native tick traversal, then reports `ln(y_human / amount_in)` with
+/// `y_human = y_raw × 10^-dec_out`. `dec_in`/`dec_out` are the input /
+/// output mint decimals for the chosen direction.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn clmm_log_rate_scaled(
+    amount_in: f64,
+    sqrt_price: f64,
+    liquidity: f64,
+    fee_rate: f64,
+    zero_for_one: bool,
+    ticks: &[(i32, i128)],
+    dec_in: u8,
+    dec_out: u8,
+) -> f64 {
+    if amount_in < 1e-12 {
+        return crate::NEG_INF;
+    }
+    let x_raw = amount_in * 10f64.powi(dec_in as i32);
+    let y_raw = if zero_for_one {
+        clmm_amount_out_0_to_1_ticks(x_raw, sqrt_price, liquidity, fee_rate, ticks)
+    } else {
+        clmm_amount_out_1_to_0_ticks(x_raw, sqrt_price, liquidity, fee_rate, ticks)
+    };
+    if y_raw <= 0.0 {
+        crate::NEG_INF
+    } else {
+        let y_human = y_raw / 10f64.powi(dec_out as i32);
+        (y_human / amount_in).ln()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,6 +446,54 @@ mod tests {
 
         assert!(out_10 < amount,
             "Roundtrip must lose money: in={}, out={}", amount, out_10);
+    }
+
+    // ── [AUDIT-FIX CLMM] Decimal-aware scaled log-rate ────────────────
+
+    #[test]
+    fn test_scaled_mixed_decimals_shifts_by_dec_diff() {
+        // Hold the RAW input size constant so both traversals produce
+        // the identical y_raw; then the human-unit log rate must differ
+        // by exactly (dec_in − dec_out)·ln10:
+        //   rate_h = ln(y_raw/x_raw) + (dec_in − dec_out)·ln10.
+        // 1e-6 human @ 6 dec = 1 raw unit; 1e-9 human @ 9 dec = 1 raw.
+        let (sp, liq, fee) = (100.0, 1e15, 0.003);
+        let ticks: &[(i32, i128)] = &[];
+        let r_69 = clmm_log_rate_scaled(1e-6, sp, liq, fee, true, ticks, 6, 9);
+        let r_99 = clmm_log_rate_scaled(1e-9, sp, liq, fee, true, ticks, 9, 9);
+        let expect = -3.0 * std::f64::consts::LN_10;
+        assert!(
+            (r_69 - r_99 - expect).abs() < 1e-9,
+            "dec mismatch must shift rate by (dec_in-dec_out)·ln10: \
+             r69={r_69} r99={r_99} diff={} expect={expect}",
+            r_69 - r_99
+        );
+    }
+
+    #[test]
+    fn test_scaled_equals_unscaled_when_decimals_match_zero() {
+        // dec_in = dec_out = 0 → human == raw; scaled must equal the
+        // raw traversal rate exactly.
+        let (sp, liq, fee) = (100.0, 10000.0, 0.003);
+        let ticks: &[(i32, i128)] = &[];
+        let scaled = clmm_log_rate_scaled(1.0, sp, liq, fee, true, ticks, 0, 0);
+        let raw = clmm_log_rate_ticks(1.0, sp, liq, fee, true, ticks);
+        assert_eq!(scaled, raw, "0/0 decimals must not rescale the rate");
+    }
+
+    #[test]
+    fn test_scaled_guards() {
+        let ticks: &[(i32, i128)] = &[];
+        assert_eq!(
+            clmm_log_rate_scaled(0.0, 100.0, 1e6, 0.003, true, ticks, 6, 9),
+            crate::NEG_INF,
+            "zero amount → dead edge"
+        );
+        assert_eq!(
+            clmm_log_rate_scaled(1.0, 100.0, 0.0, 0.003, true, ticks, 6, 9),
+            crate::NEG_INF,
+            "zero liquidity → dead edge"
+        );
     }
 
     // ── [AUDIT #2] Tick traversal (Uniswap V3 semantics) ──────────────

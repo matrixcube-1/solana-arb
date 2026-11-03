@@ -28,6 +28,10 @@ pub struct PoolUpdate {
     /// [AUDIT #2] Initialized ticks for CLMM multi-range swap math.
     /// `None` or empty `ticks` → single-range fallback.
     pub clmm_tick_data: Option<arb_dex_parsers::ClmmTickData>,
+    /// [AUDIT-FIX DLMM] Active bin id + step from the LbPair account —
+    /// required for bin-price DLMM edge math. `None` for non-DLMM pools.
+    pub active_id: Option<i32>,
+    pub bin_step: Option<u16>,
 }
 
 impl PoolUpdate {
@@ -56,6 +60,7 @@ mod tests {
             timestamp_ms: 1000,
             sqrt_price_x64: None, liquidity: None, pool_type: 0,
             pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
+            active_id: None, bin_step: None,
         };
         assert!(pu.is_valid());
     }
@@ -74,6 +79,7 @@ mod tests {
             timestamp_ms: 1000,
             sqrt_price_x64: None, liquidity: None, pool_type: 0,
             pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
+            active_id: None, bin_step: None,
         };
         assert!(!pu.is_valid());
     }

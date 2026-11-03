@@ -54,6 +54,40 @@ impl DexType {
             other => Err(DexRouterError::UnsupportedDex(other.into())),
         }
     }
+
+    /// Canonical router name for this variant — what `TxInstruction::
+    /// DexRouterSwap::dex_type` should carry so `parse_dex_type` round-trips.
+    pub fn router_name(self) -> &'static str {
+        match self {
+            Self::SplTokenSwap => "SplTokenSwap",
+            Self::StableSwap => "StableSwap",
+            Self::RaydiumSwap => "RaydiumSwap",
+            Self::RaydiumClmmSwap => "RaydiumClmmSwap",
+            Self::Whirlpool => "Whirlpool",
+            Self::MeteoraDynamicpool => "MeteoraDynamicpool",
+            Self::MeteoraDlmm => "MeteoraDlmm",
+        }
+    }
+}
+
+/// [AUDIT-FIX C] Map a **parser-level** dex name (snake_case, what
+/// `PoolReserves::dex` / `EdgeInfo::dex` carry: "raydium_v4",
+/// "orca_whirlpool", …) to the router `DexType`.
+///
+/// Returns `None` for DEXes the OKX router cannot execute (e.g. PumpSwap —
+/// no DexType variant exists) so the caller can drop the leg
+/// fail-closed instead of mis-encoding it as a Raydium swap.
+pub fn dex_name_to_router_type(dex_name: &str) -> Option<DexType> {
+    match dex_name {
+        "raydium_v4" | "raydium_cpmm" => Some(DexType::RaydiumSwap),
+        "raydium_clmm" => Some(DexType::RaydiumClmmSwap),
+        "orca_whirlpool" => Some(DexType::Whirlpool),
+        "meteora_pools" => Some(DexType::MeteoraDynamicpool),
+        "meteora_dlmm" => Some(DexType::MeteoraDlmm),
+        "spl_token_swap" => Some(DexType::SplTokenSwap),
+        "stable_swap" => Some(DexType::StableSwap),
+        _ => None, // "pumpswap" & unknowns — no router support
+    }
 }
 
 /// A single swap leg within a route.
@@ -255,6 +289,35 @@ mod tests {
         assert_eq!(DexType::from_str_name("Orca").unwrap(), DexType::Whirlpool);
         assert_eq!(DexType::from_str_name("MeteoraDLMM").unwrap(), DexType::MeteoraDlmm);
         assert!(DexType::from_str_name("UnknownDex").is_err());
+    }
+
+    /// [AUDIT-FIX C] Parser snake_case names must map to the right router
+    /// type, and the resulting `router_name()` must round-trip through
+    /// `from_str_name` — otherwise `parse_dex_type` downstream rejects
+    /// what we just produced.
+    #[test]
+    fn test_dex_name_to_router_type_mapping_and_roundtrip() {
+        let cases = [
+            ("raydium_v4", DexType::RaydiumSwap),
+            ("raydium_cpmm", DexType::RaydiumSwap),
+            ("raydium_clmm", DexType::RaydiumClmmSwap),
+            ("orca_whirlpool", DexType::Whirlpool),
+            ("meteora_pools", DexType::MeteoraDynamicpool),
+            ("meteora_dlmm", DexType::MeteoraDlmm),
+        ];
+        for (name, expected) in cases {
+            let dt = dex_name_to_router_type(name)
+                .unwrap_or_else(|| panic!("{name} should map"));
+            assert_eq!(dt, expected, "{name}");
+            // Round-trip: router_name → from_str_name must succeed.
+            assert_eq!(
+                DexType::from_str_name(dt.router_name()).unwrap(),
+                expected
+            );
+        }
+        // Unsupported DEXes fail closed.
+        assert!(dex_name_to_router_type("pumpswap").is_none());
+        assert!(dex_name_to_router_type("unknown_dex").is_none());
     }
 
     #[test]

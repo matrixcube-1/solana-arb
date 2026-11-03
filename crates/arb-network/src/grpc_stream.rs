@@ -444,6 +444,7 @@ async fn connect_and_stream(
                                 ticks,
                                 array_start: Some(start),
                             }),
+                            active_id: None, bin_step: None,
                         };
                         match sender.try_send(update) {
                             Ok(()) => {}
@@ -500,6 +501,8 @@ async fn connect_and_stream(
                             // [AUDIT #2] Forward initialized-tick data so
                             // the graph can run multi-range CLMM math.
                             clmm_tick_data: parsed.clmm_tick_data,
+                            active_id: parsed.active_id,
+                            bin_step: parsed.bin_step,
                         };
 
                         parse_count += 1;

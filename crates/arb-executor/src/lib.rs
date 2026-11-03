@@ -22,12 +22,13 @@ pub mod dex_router_cpi;
 pub mod tx_compiler;
 pub mod account_resolver;
 pub mod alt_manager;
+pub mod confirmation;
 pub mod flashloan;
 
 pub use route_mapper::RouteMapper;
 pub use tx_builder::{
     TxPlan, TxInstruction, TxBuildError, build_tx_plan, build_tx_plan_for_provider,
-    KAMINO_PROVIDER_NAME, KAMINO_FEE_BPS,
+    build_tx_plan_for_provider_with_dex, KAMINO_PROVIDER_NAME, KAMINO_FEE_BPS,
 };
 pub use keypair::load_keypair_path;
 pub use solana_tx::{
@@ -37,11 +38,12 @@ pub use solana_tx::{
 };
 pub use kamino_flash::KaminoFlashAccounts;
 pub use solend_flash::{SolendFlashAccounts, SolendError, SOLEND_PROGRAM};
-pub use dex_router_cpi::{DexType, SwapLeg, DexRouterSwapAccounts};
+pub use dex_router_cpi::{DexType, SwapLeg, DexRouterSwapAccounts, dex_name_to_router_type};
 pub use tx_compiler::SignedTxResult;
 pub use account_resolver::{
     ResolvedAccounts, PoolInfo, ResolveError, resolve_cycle_accounts,
     extract_swap_bundles_from_plan, parse_dex_type, pool_info_from_pool_data,
+    pool_authority_for_dex, RAYDIUM_V4_AUTHORITY, RAYDIUM_CPMM_PROGRAM, PUMP_PROGRAM,
 };
 pub use alt_manager::{
     AltManager, AltRecord, AltError, should_use_alt, estimate_tx_size_no_alt,
@@ -49,6 +51,7 @@ pub use alt_manager::{
     ADDRESS_LOOKUP_TABLE_PROGRAM_ID, ALT_MAX_ADDRESSES,
     EXTEND_BATCH_LIMIT, MAX_TX_SIZE, MAX_TX_ACCOUNT_LOCKS,
 };
+pub use confirmation::{realized_delta_sol, OwnedTokenDelta, CONFIRM_TIMEOUT};
 pub use flashloan::{
     FlashloanError, FlashloanProvider, FlashloanRouter, KaminoProvider,
     ProviderStats, ScoreWeights, SolendProvider,

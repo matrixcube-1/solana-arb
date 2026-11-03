@@ -77,6 +77,12 @@ pub struct ParsedPool {
     pub liquidity: Option<u128>,      // B1: CLMM pools only (active liquidity)
     /// [AUDIT #2] Initialized ticks for multi-range CLMM swap math.
     pub clmm_tick_data: Option<ClmmTickData>,
+    /// [AUDIT-FIX DLMM] Active bin id (LbPair @76) — the only bin whose
+    /// price `(1 + bin_step/10_000)^active_id` is guaranteed on-chain.
+    /// `None` for non-DLMM pools.
+    pub active_id: Option<i32>,
+    /// [AUDIT-FIX DLMM] Bin step in basis points (LbPair @80).
+    pub bin_step: Option<u16>,
 }
 
 // ── [JX/M5 PROD 2026-04-27 PHASE G' — GR1] Drop diagnostic ──

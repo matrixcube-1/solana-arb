@@ -9,6 +9,8 @@ use arb_config::AppConfig;
 use arb_graph::pipeline;
 use arb_graph::snapshot::SnapshotService;
 use arb_network::PoolUpdate;
+#[cfg(feature = "solana")]
+use solana_sdk::signature::Signer;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -139,6 +141,12 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     let mut total_executed = 0u64;
     let mut last_bundle_sent_ms: i64 = 0; // F5 FIX: rate limit tracking
 
+    // [AUDIT-FIX E] Submitted-but-unsettled signatures. PnL is credited
+    // ONLY after the tx lands and its on-chain balance delta is read
+    // back — never on submission acceptance alone.
+    #[cfg(feature = "solana")]
+    let mut pending_txs: Vec<arb_executor::confirmation::real::PendingTx> = Vec::new();
+
     // [JX/M4 KILL_SWITCH 2026-04-26] Operator-controlled graceful shutdown.
     // Touch `/opt/solana-arb/stop.txt` (or whatever path is configured) to
     // stop the main loop at the next tick boundary. The bot exits cleanly:
@@ -226,6 +234,75 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 tick_count
             );
             break;
+        }
+
+        // [AUDIT-FIX E] Settle submitted txs against the cluster. For each
+        // pending sig: still in-flight → keep (until CONFIRM_TIMEOUT);
+        // landed → read realized hub delta from the tx meta and record
+        // THAT as the cycle result (a reverted tx yields exactly -fee);
+        // expired with no status → never landed → zero cost, just warn.
+        #[cfg(feature = "solana")]
+        if !pending_txs.is_empty() && !config.execution.dry_run {
+            let payer_pk = keypair_arc.as_ref().map(|k| k.pubkey());
+            let mut still_open: Vec<arb_executor::confirmation::real::PendingTx> =
+                Vec::with_capacity(pending_txs.len());
+            for tx in pending_txs.drain(..) {
+                use arb_executor::confirmation::real::{
+                    fetch_realized_delta_sol, probe_status, SigVerdict,
+                };
+                let verdict = probe_status(&rpc_client_arc, &tx.sig).await;
+                match verdict {
+                    SigVerdict::Pending if !tx.expired() => still_open.push(tx),
+                    SigVerdict::Pending => {
+                        warn!(
+                            "[CONFIRM] tx {} expired with no status — never landed, \
+                             zero cost (expected_pnl={:+.6} was NOT credited)",
+                            tx.sig_str, tx.expected_pnl
+                        );
+                    }
+                    v @ (SigVerdict::ConfirmedOk | SigVerdict::ConfirmedErr(_)) => {
+                        let failed = matches!(v, SigVerdict::ConfirmedErr(_));
+                        let realized = match payer_pk {
+                            Some(pk) => fetch_realized_delta_sol(
+                                &rpc_client_arc, &tx.sig, &pk,
+                                arb_config::SOL_MINT,
+                            ).await,
+                            None => Err("no keypair — cannot attribute delta".into()),
+                        };
+                        match realized {
+                            Ok(delta) => {
+                                info!(
+                                    "[CONFIRM] tx {} settled: realized={:+.6} SOL \
+                                     (expected={:+.6})",
+                                    tx.sig_str, delta, tx.expected_pnl
+                                );
+                                risk.record_cycle(delta, risk.balance() + delta);
+                                save_risk_state(risk, &config.risk.state_path);
+                            }
+                            Err(e) if failed => {
+                                // Meta unreadable but the tx provably landed
+                                // and reverted → fee definitely charged.
+                                let loss = -config.fees.base_tx_fee_sol;
+                                warn!(
+                                    "[CONFIRM] tx {} reverted, meta unread ({}); \
+                                     recording -base_fee {} SOL",
+                                    tx.sig_str, e, config.fees.base_tx_fee_sol
+                                );
+                                risk.record_cycle(loss, risk.balance() + loss);
+                                save_risk_state(risk, &config.risk.state_path);
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "[CONFIRM] tx {} confirmed but meta unread: {} — \
+                                     realized PnL unknown, nothing recorded",
+                                    tx.sig_str, e
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            pending_txs = still_open;
         }
 
         // 5a. Drain Yellowstone updates (non-blocking)
@@ -426,6 +503,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             config.synth_penalty_log(),
             config.brain.mlofi_k,
             price_fresh,
+            config.scanner.min_pool_liquidity_usd,
         );
 
         // 5d. Tropical scan (single L, rotating)
@@ -773,6 +851,37 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 }
             };
 
+            // [AUDIT-FIX C] Per-leg DEX from graph edges — the plan must
+            // encode each leg with its real router DexType, not the legacy
+            // blanket "RaydiumSwap". An edge-info miss or a router-
+            // unsupported DEX (e.g. PumpSwap — no DexType variant) fails
+            // the cycle closed here instead of compiling garbage accounts.
+            let mut leg_dex_types: Vec<String> = Vec::with_capacity(swap_pairs.len());
+            let mut dex_resolvable = true;
+            for i in 0..expanded_path.len().saturating_sub(1) {
+                let key = (expanded_path[i] as usize, expanded_path[i + 1] as usize);
+                let ei = graph.edge_info.get(&key);
+                match ei
+                    .and_then(|e| arb_executor::dex_name_to_router_type(&e.dex))
+                    .map(|dt| dt.router_name())
+                {
+                    Some(name) => leg_dex_types.push(name.to_string()),
+                    None => {
+                        warn!(
+                            "[ROUTE] leg {}/{} dex='{}' has no router mapping — cycle skipped",
+                            i,
+                            swap_pairs.len(),
+                            ei.map(|e| e.dex.as_str()).unwrap_or("<edge-miss>"),
+                        );
+                        dex_resolvable = false;
+                        break;
+                    }
+                }
+            }
+            if !dex_resolvable {
+                continue;
+            }
+
             // TX plan — use dynamic tip (W8 FIX)
             // BlockRazor: when enabled and `/getTipAccounts` returned wallets
             // at boot, the tip SystemTransfer MUST target a BlockRazor tip
@@ -843,15 +952,19 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 }
             };
 
-            let tx_plan = match arb_executor::build_tx_plan_for_provider(
+            // [AUDIT-FIX C + E2] Build with the real per-leg DEX names and
+            // raise the LAST leg's min_return to the repay amount whenever
+            // the cycle closes back into wSOL (the borrowed mint).
+            let tx_plan = match arb_executor::build_tx_plan_for_provider_with_dex(
                 &swap_pairs,
+                &leg_dex_types,
                 borrow_lamports,
                 dynamic_tip,
                 tip_account,
                 config.execution.compute_unit_limit,
-                config.fees.priority_fee_lamports,
                 &flash_provider_name,
                 flash_fee_bps,
+                arb_executor::solana_tx::WSOL_MINT,
             ) {
                 Ok(plan) => plan,
                 Err(e) => {
@@ -903,6 +1016,15 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             //
             // Default features: this whole block is compiled out;
             // behaviour is unchanged.
+            // [AUDIT-FIX A] The real compile result is hoisted out of the
+            // solana-feature block so the live branch below can submit the
+            // REAL signed tx. Before this, the signed bytes were only
+            // logged and the submit path re-invoked the deprecated
+            // `compile_and_sign` facade — which returns Err under the
+            // solana feature (and a fake stub tx without it).
+            #[allow(unused_mut)]
+            let mut real_signed: Option<arb_executor::SignedTxResult> = None;
+
             #[cfg(feature = "solana")]
             if let Some(ref kamino_arc) = kamino_static {
                 let mut pool_infos: Vec<arb_executor::PoolInfo> =
@@ -966,6 +1088,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 &pr.pool_program,
                                 pr.vault_a.as_deref(),
                                 pr.vault_b.as_deref(),
+                                &pr.dex,
+                                &pr.token_a_mint,
+                                &pr.token_b_mint,
                             ));
                         }
                         None => {
@@ -1005,6 +1130,24 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             .map(|(legs, accts)| (r, legs, accts))
                     }) {
                         Ok((resolved, swap_legs, swap_accts)) => {
+                            // [AUDIT-FIX G] Account-lock gate FIRST — before
+                            // any ALT work. The check only needs `ix_accounts`,
+                            // so running it after `ensure_alt_or_create` wasted
+                            // RPC round-trips (and, pre-fix, on-chain writes)
+                            // on cycles already condemned by the 64-key cap.
+                            if arb_executor::exceeds_account_lock_limit(ix_accounts) {
+                                warn!(
+                                    "[H-5] skip cycle {}: {} unique accounts + {} headroom > \
+                                     {}-key account-lock cap — unexecutable on mainnet regardless \
+                                     of ALT (TooManyAccountLocks). Wait for shorter cycles.",
+                                    selected.id,
+                                    ix_accounts,
+                                    arb_executor::alt_manager::ACCOUNT_LOCK_HEADROOM,
+                                    arb_executor::MAX_TX_ACCOUNT_LOCKS,
+                                );
+                                continue;
+                            }
+
                             // ── JX/M3 (2026-04-26) — ALT provisioning ──
                             //
                             // When `should_use_alt(...)` flags this plan,
@@ -1026,7 +1169,28 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             // these lines to compute cache-hit ratios and
                             // bytes-saved histograms.
                             let alts_vec: Vec<solana_sdk::address_lookup_table::AddressLookupTableAccount> =
-                                if arb_executor::should_use_alt(ix_accounts, ix_data_bytes) {
+                                if arb_executor::should_use_alt(ix_accounts, ix_data_bytes)
+                                    && config.execution.dry_run
+                                {
+                                    // [AUDIT-FIX B] dry_run must never write
+                                    // on-chain. `ensure_alt_or_create` issues
+                                    // `send_and_confirm_transaction` — running
+                                    // it here let a soak spend real SOL. In
+                                    // dry-run we only *read* the cached
+                                    // AltRecord (created by an earlier live
+                                    // run) so the size estimate and the V0
+                                    // compile still see a realistic ALT.
+                                    let payer_str = &kamino_arc.user_authority;
+                                    let cached = {
+                                        let mgr = alt_manager.read().await;
+                                        mgr.get(payer_str)
+                                            .and_then(|r| r.to_lookup_account().ok())
+                                    };
+                                    match cached {
+                                        Some(acct) => vec![acct],
+                                        None => Vec::new(),
+                                    }
+                                } else if arb_executor::should_use_alt(ix_accounts, ix_data_bytes) {
                                     use solana_sdk::pubkey::Pubkey;
                                     use std::collections::HashSet;
 
@@ -1169,27 +1333,6 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             // the SDK rejected". Short cycles (path_len = 3-4)
                             // still compile fine without an ALT — that's the
                             // whole point of this fallback.
-                            // [AUDIT 2026-11-03] Account-lock cap: the
-                            // cluster rejects any tx whose total key
-                            // list (static + ALT-loaded) exceeds
-                            // agave's DEFAULT_TX_ACCOUNT_LOCKS=64 with
-                            // `TooManyAccountLocks` — a v0+ALT fits the
-                            // bytes yet still cannot execute. Gate on
-                            // lock count *before* the size estimate:
-                            // 74-98-account cycles observed live were
-                            // dead on arrival even with a funded ALT.
-                            if arb_executor::exceeds_account_lock_limit(ix_accounts) {
-                                warn!(
-                                    "[H-5] skip cycle {}: {} unique accounts + {} headroom > \
-                                     {}-key account-lock cap — unexecutable on mainnet regardless \
-                                     of ALT (TooManyAccountLocks). Wait for shorter cycles.",
-                                    selected.id,
-                                    ix_accounts,
-                                    arb_executor::alt_manager::ACCOUNT_LOCK_HEADROOM,
-                                    arb_executor::MAX_TX_ACCOUNT_LOCKS,
-                                );
-                                continue;
-                            }
                             let alt_addr_count = alts_vec
                                 .first()
                                 .map(|a| a.addresses.len())
@@ -1240,14 +1383,19 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 ),
                             };
                             match compile_result {
-                                Ok(r) => info!(
-                                    "[JX/M2c-DRY] real TX compiled: \
-                                     {} bytes, {} ixs, sig={} (alts={})",
-                                    r.tx_size_bytes,
-                                    r.num_instructions,
-                                    &r.signature[..r.signature.len().min(16)],
-                                    alts_vec.len(),
-                                ),
+                                Ok(r) => {
+                                    info!(
+                                        "[JX/M2c-DRY] real TX compiled: \
+                                         {} bytes, {} ixs, sig={} (alts={})",
+                                        r.tx_size_bytes,
+                                        r.num_instructions,
+                                        &r.signature[..r.signature.len().min(16)],
+                                        alts_vec.len(),
+                                    );
+                                    // [AUDIT-FIX A] Keep the real signed tx —
+                                    // the live branch submits THESE bytes.
+                                    real_signed = Some(r);
+                                }
                                 Err(e) => warn!(
                                     "[JX/M2c-DRY] compile_and_sign_real failed: {}", e
                                 ),
@@ -1310,19 +1458,13 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 risk.record_simulated(selected.pnl_net_sol);
                 last_bundle_sent_ms = now_ms;
             } else {
-                // F6 FIX: Real execution path (stub on Windows, real on RHEL with feature "solana")
-                // AH8: use the effective RPC URL (AllenHark whitelist when enabled).
-                // FX-MAIN-BIN-SOLANA-DISPATCH (2026-04-24): route through the
-                // feature-dispatched facade so the binary compiles under any
-                // feature combination. Under --features solana the facade
-                // returns an explicit "pending J2-E" error that is logged via
-                // the existing `Err(e) => warn!(...)` branch below.
-                let rpc_url = config.effective_rpc_url();
-                let signed = arb_executor::tx_compiler::compile_and_sign(
-                    &tx_plan, kp_path, &rpc_url,
-                );
-                match signed {
-                    Ok(result) => {
+                // [AUDIT-FIX A] Submit the REAL signed tx produced above by
+                // `compile_and_sign_real_with_keypair` — never the deprecated
+                // `compile_and_sign` facade (Err under `--features solana`,
+                // a fake stub signature otherwise, which would have been
+                // pushed to BlockRazor and scored as a rejected cycle).
+                match real_signed {
+                    Some(result) => {
                         info!("[TX] Compiled: {} bytes, {} ixs, sig={}", result.tx_size_bytes, result.num_instructions, &result.signature[..16]);
                         // J0-M (2026-04-24): Submit via Slipstream cascade when
                         // configured; fall back to the legacy direct `send_transaction`
@@ -1372,20 +1514,45 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     Some(l) => format!("slipstream/{:?} in {:?}", l, elapsed),
                                     None => "direct-jito".to_string(),
                                 };
-                                info!("[EXEC] ✓ TX sent via {}: {} | pnl={:+.6} SOL", via, sig, selected.pnl_net_sol);
-                                risk.record_cycle(selected.pnl_net_sol, risk.balance() + selected.pnl_net_sol);
-                                save_risk_state(risk, &config.risk.state_path);
+                                info!(
+                                    "[EXEC] ✓ TX submitted via {}: {} — awaiting confirmation \
+                                     (expected_pnl={:+.6} NOT credited yet)",
+                                    via, sig, selected.pnl_net_sol
+                                );
+                                // [AUDIT-FIX E] Queue for confirmation —
+                                // realized PnL is read from the tx meta at
+                                // settle time. A submit-reject costs nothing
+                                // (tx never landed) → no cycle recorded.
+                                #[cfg(feature = "solana")]
+                                match arb_executor::confirmation::real::PendingTx::new(
+                                    &sig, selected.pnl_net_sol,
+                                ) {
+                                    Some(p) => pending_txs.push(p),
+                                    None => warn!(
+                                        "[CONFIRM] unparseable signature '{}' — cannot settle; \
+                                         not recorded",
+                                        sig
+                                    ),
+                                }
                                 last_bundle_sent_ms = now_ms;
                             }
                             Err(e) => {
-                                warn!("[EXEC] ✗ TX rejected: {}", e);
-                                risk.record_cycle(-config.fees.base_tx_fee_sol, risk.balance() - config.fees.base_tx_fee_sol);
-                                save_risk_state(risk, &config.risk.state_path);
+                                // Submission rejected at API level → tx never
+                                // landed → zero cost. Previously a -base_fee
+                                // loss was invented here.
+                                warn!("[EXEC] ✗ TX submission rejected (no cost, no record): {}", e);
                             }
                         }
                     }
-                    Err(e) => {
-                        warn!("[TX] Compile failed: {}", e);
+                    None => {
+                        // Either the solana feature is off (no signer), the
+                        // pool-info resolution failed above, or the real
+                        // compile already logged its error.
+                        warn!(
+                            "[TX] cycle {} not submitted: no real signed TX available \
+                             (solana feature off, unresolved pools, or compile failed)",
+                            selected.id
+                        );
                     }
                 }
             }

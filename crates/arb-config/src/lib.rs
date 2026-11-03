@@ -104,7 +104,16 @@ pub struct HubConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScannerConfig {
+    /// Minimum measurable USD depth for a pool to emit graph edges.
+    /// `0.0` disables. Pools with no SOL/USDC side are unmeasurable and
+    /// carry `liquidity_usd = 0` — a positive floor therefore excludes
+    /// them (fail-closed by design).
     pub min_pool_liquidity_usd: f64,
+    /// [AUDIT-FIX LIQ] Operator-set SOL→USD price used to express pool
+    /// depth in USD until the Pyth oracle lands. `0.0` (default) means
+    /// "unknown": SOL-sided pools are then unmeasurable too.
+    #[serde(default)]
+    pub sol_usd_price: f64,
     pub max_tokens: usize,
     pub poll_interval_ms: u64,
     pub dexes: Vec<String>,

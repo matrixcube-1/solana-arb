@@ -61,7 +61,7 @@ fn audit_b1_snapshot_produces_pool_reserves() {
     let snap = svc.build_snapshot();
     // Verify the types match: snap.pools is HashMap<String, Vec<PoolReserves>>
     let _graph = arb_graph::build_log_matrix_from_pools(
-        &snap.mints, &snap.pools, 0.1, &[0], -0.00025, 0.0,
+        &snap.mints, &snap.pools, 0.1, &[0], -0.00025, 0.0, None, 0.0,
     );
 }
 

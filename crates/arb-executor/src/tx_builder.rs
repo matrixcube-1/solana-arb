@@ -41,6 +41,8 @@ pub enum TxBuildError {
     InvalidFeeBps(u16),
     #[error("Empty provider name")]
     EmptyProvider,
+    #[error("dex_types length {0} does not match swap legs {1}")]
+    DexTypeMismatch(usize, usize),
 }
 
 /// Instruction type in the atomic TX plan.
@@ -142,6 +144,41 @@ pub fn build_tx_plan_for_provider(
     provider_name: &str,
     fee_bps: u16,
 ) -> Result<TxPlan, TxBuildError> {
+    build_tx_plan_for_provider_with_dex(
+        swap_pairs,
+        &[],
+        borrow_lamports,
+        jito_tip_lamports,
+        tip_account,
+        compute_unit_limit,
+        provider_name,
+        fee_bps,
+        "",
+    )
+}
+
+/// [AUDIT-FIX C] DEX-aware plan builder. `dex_types[i]` carries the router
+/// `DexType` NAME for leg `i` (see `DexType::from_str_name` and
+/// `dex_name_to_router_type`); an empty slice keeps the legacy
+/// `"RaydiumSwap"` default for every leg.
+///
+/// [AUDIT-FIX E2] `hub_mint`: when non-empty and the LAST swap outputs the
+/// hub/borrow mint, that leg's `min_return` is raised to the repay amount —
+/// an under-returning final swap then fails at the swap ix itself (same
+/// atomicity, better error signal) instead of relying solely on the repay
+/// ix. Intermediate legs keep `min_return = 1` (see TB2 rationale below).
+#[allow(clippy::too_many_arguments)]
+pub fn build_tx_plan_for_provider_with_dex(
+    swap_pairs: &[(String, String)],
+    dex_types: &[String],
+    borrow_lamports: u64,
+    jito_tip_lamports: u64,
+    tip_account: &str,
+    compute_unit_limit: u32,
+    provider_name: &str,
+    fee_bps: u16,
+    hub_mint: &str,
+) -> Result<TxPlan, TxBuildError> {
     if swap_pairs.is_empty() {
         return Err(TxBuildError::EmptyRoute);
     }
@@ -157,6 +194,9 @@ pub fn build_tx_plan_for_provider(
     // 1 bps = 0.01 %, 1000 bps = 10 %. Reject 0 and anything unrealistic.
     if fee_bps == 0 || fee_bps > 1000 {
         return Err(TxBuildError::InvalidFeeBps(fee_bps));
+    }
+    if !dex_types.is_empty() && dex_types.len() != swap_pairs.len() {
+        return Err(TxBuildError::DexTypeMismatch(dex_types.len(), swap_pairs.len()));
     }
 
     // Integer-ceiling fee math: equivalent to (borrow * fee_bps as f64 / 10_000).ceil()
@@ -200,28 +240,35 @@ pub fn build_tx_plan_for_provider(
     // For tighter per-leg slippage (e.g. to prevent sandwich attacks
     // when a single mempool watcher front-runs us), pass a non-default
     // `min_return_per_leg` via a future overload — out of scope here.
-    for (input, output) in swap_pairs.iter() {
+    for (i, (input, output)) in swap_pairs.iter().enumerate() {
         // M10: amount_in=0 means "use full balance from previous swap".
         // First leg gets the borrowed amount; rest cascade via balance.
-        let amount_in = if instructions
-            .iter()
-            .filter(|ix| matches!(ix, TxInstruction::DexRouterSwap { .. }))
-            .count()
-            == 0
+        let amount_in = if i == 0 { borrow_lamports } else { 0 };
+        // [AUDIT-FIX E2] Last-leg floor: when the cycle returns to the
+        // borrowed mint, require the swap to produce at least the repay.
+        // Atomicity already protects principal — this just turns the
+        // failure into a swap-ix revert with a meaningful error instead
+        // of a cryptic repay-ix shortfall.
+        let min_return = if i + 1 == swap_pairs.len()
+            && !hub_mint.is_empty()
+            && output == hub_mint
         {
-            borrow_lamports
+            repay_amount
         } else {
-            0
+            1
         };
         instructions.push(TxInstruction::DexRouterSwap {
             program_id: DEX_ROUTER_PROGRAM.to_string(),
             input_mint: input.clone(),
             output_mint: output.clone(),
             amount_in,
-            // TB2 fix: see header comment. 1 lamport floor; real slippage
-            // protection is at MILP + flash_repay atomicity layer.
-            min_return: 1,
-            dex_type: "RaydiumSwap".to_string(), // default, refined by route optimizer
+            min_return,
+            // [AUDIT-FIX C] Per-leg DEX — the graph's edge dex carried up
+            // from the snapshot, not a blanket "RaydiumSwap".
+            dex_type: dex_types
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| "RaydiumSwap".to_string()),
         });
     }
 
@@ -249,6 +296,136 @@ pub fn build_tx_plan_for_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [AUDIT-FIX C] Per-leg dex_type must come from `dex_types[i]`, not a
+    /// blanket "RaydiumSwap" — a Whirlpool leg encoded as RaydiumSwap
+    /// produces garbage accounts.
+    #[test]
+    fn test_dex_types_propagate_per_leg() {
+        let pairs = vec![
+            ("SOL".into(), "A".into()),
+            ("A".into(), "B".into()),
+            ("B".into(), "SOL".into()),
+        ];
+        let dex = vec![
+            "MeteoraDlmm".to_string(),
+            "Whirlpool".to_string(),
+            "RaydiumClmmSwap".to_string(),
+        ];
+        let plan = build_tx_plan_for_provider_with_dex(
+            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9, "",
+        )
+        .unwrap();
+        let got: Vec<String> = plan
+            .instructions
+            .iter()
+            .filter_map(|ix| match ix {
+                TxInstruction::DexRouterSwap { dex_type, .. } => Some(dex_type.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, dex);
+    }
+
+    /// [AUDIT-FIX C] Empty dex_types keeps the legacy default — back-compat.
+    #[test]
+    fn test_dex_types_empty_defaults_raydium() {
+        let pairs = vec![("SOL".into(), "A".into()), ("A".into(), "SOL".into())];
+        let plan = build_tx_plan_for_provider_with_dex(
+            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9, "",
+        )
+        .unwrap();
+        for ix in &plan.instructions {
+            if let TxInstruction::DexRouterSwap { dex_type, .. } = ix {
+                assert_eq!(dex_type, "RaydiumSwap");
+            }
+        }
+    }
+
+    #[test]
+    fn test_dex_types_length_mismatch_errors() {
+        let pairs = vec![("SOL".into(), "A".into()), ("A".into(), "SOL".into())];
+        let dex = vec!["Whirlpool".to_string()];
+        let err = build_tx_plan_for_provider_with_dex(
+            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9, "",
+        )
+        .expect_err("1 dex for 2 legs must error");
+        assert!(matches!(err, TxBuildError::DexTypeMismatch(1, 2)));
+    }
+
+    /// [AUDIT-FIX E2] Final leg returning to the hub mint must demand the
+    /// repay amount — intermediate legs keep the 1-lamport floor.
+    #[test]
+    fn test_last_leg_min_return_is_repay_when_output_is_hub() {
+        let pairs = vec![
+            ("SOL".into(), "A".into()),
+            ("A".into(), "SOL".into()),
+        ];
+        let borrow = 1_000_000_000u64;
+        let plan = build_tx_plan_for_provider_with_dex(
+            &pairs, &[], borrow, 10_000, "TIP", 800_000, "kamino", 9,
+            "SOL",
+        )
+        .unwrap();
+        let repay = plan.flash_repay_amount;
+        let swaps: Vec<&TxInstruction> = plan
+            .instructions
+            .iter()
+            .filter(|ix| matches!(ix, TxInstruction::DexRouterSwap { .. }))
+            .collect();
+        assert!(matches!(
+            swaps[0],
+            TxInstruction::DexRouterSwap { min_return: 1, .. }
+        ));
+        assert!(matches!(
+            swaps[1],
+            TxInstruction::DexRouterSwap { min_return, .. } if *min_return == repay
+        ));
+    }
+
+    /// Hub-floor must NOT fire when the last leg outputs a different mint
+    /// (arbs ending in a non-hub token are settled elsewhere — leaving a
+    /// repay-sized floor would falsely reject them).
+    #[test]
+    fn test_last_leg_min_return_stays_1_on_foreign_mint() {
+        let pairs = vec![
+            ("SOL".into(), "A".into()),
+            ("A".into(), "B".into()), // ends in B, not the hub
+        ];
+        let plan = build_tx_plan_for_provider_with_dex(
+            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9,
+            "SOL",
+        )
+        .unwrap();
+        let last = plan
+            .instructions
+            .iter()
+            .filter(|ix| matches!(ix, TxInstruction::DexRouterSwap { .. }))
+            .last()
+            .unwrap();
+        assert!(matches!(
+            last,
+            TxInstruction::DexRouterSwap { min_return: 1, .. }
+        ));
+    }
+
+    /// hub_mint = "" disables the raise entirely (back-compat).
+    #[test]
+    fn test_last_leg_min_return_stays_1_without_hub() {
+        let pairs = vec![
+            ("SOL".into(), "A".into()),
+            ("A".into(), "SOL".into()),
+        ];
+        let plan = build_tx_plan_for_provider_with_dex(
+            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9, "",
+        )
+        .unwrap();
+        for ix in &plan.instructions {
+            if let TxInstruction::DexRouterSwap { min_return, .. } = ix {
+                assert_eq!(*min_return, 1);
+            }
+        }
+    }
 
     #[test]
     fn test_tx_plan_instruction_order() {

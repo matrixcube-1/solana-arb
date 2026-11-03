@@ -143,6 +143,7 @@ shellexpand = "3.1"
 
 # Solana extra
 solana-transaction-status = "2.1"
+solana-rpc-client-api = "2.1"
 
 # NOTE: protobuf-src (build-dep of yellowstone-grpc-proto) needs autotools;
 # Windows devs patch it via the LOCAL .cargo/config.toml (gitignored) which

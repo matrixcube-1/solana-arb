@@ -11,7 +11,12 @@ const LBPAIR_DISC: [u8; 8] = [0x21, 0x0b, 0x31, 0x62, 0xb5, 0x65, 0xb1, 0x0d];
 pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
     if data.len() < 232 || data[..8] != LBPAIR_DISC { return None; }
 
-    let _active_id = read_i32_le(data, 76)?;
+    // [AUDIT-FIX DLMM] active_id is REQUIRED for bin pricing — it picks
+    // the active bin whose price is (1 + bin_step/10_000)^active_id.
+    // Previously read-and-discarded, which forced a constant-product
+    // fallback on aggregate vault totals (wrong function shape AND a
+    // wrong marginal price on asymmetric reserves).
+    let active_id = read_i32_le(data, 76)?;
     let bin_step = read_u16_le(data, 80)?;
     let status = *data.get(82)?;
     if status == 0 { return None; }
@@ -38,6 +43,7 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
         vault_a: Some(vault_a), vault_b: Some(vault_b), slot,
         sqrt_price_x64: None, liquidity: None,
         clmm_tick_data: None,
+        active_id: Some(active_id), bin_step: Some(bin_step),
     })
 }
 

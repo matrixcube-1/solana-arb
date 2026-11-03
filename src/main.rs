@@ -260,7 +260,20 @@ async fn main() -> Result<()> {
 
     // ── 3. Initialize components ──
     let (ys_tx, ys_rx) = mpsc::channel::<PoolUpdate>(config.yellowstone.buffer_capacity);
-    let snapshot_svc = SnapshotService::new(config.scanner.max_tokens);
+    let mut snapshot_svc = SnapshotService::new(config.scanner.max_tokens);
+    // [AUDIT-FIX LIQ] Operator-set SOL→USD price expresses pool depth
+    // in USD for the min_pool_liquidity_usd gate until the on-chain
+    // Pyth reader lands. 0.0 → SOL-sided pools stay unmeasurable and
+    // are excluded by a positive floor (fail-closed).
+    snapshot_svc.set_sol_price(config.scanner.sol_usd_price);
+    if config.scanner.sol_usd_price > 0.0 {
+        info!("sol_usd_price = ${:.2} (operator-set)", config.scanner.sol_usd_price);
+    } else {
+        warn!(
+            "sol_usd_price unset — SOL-sided pools are unmeasurable; \
+             a positive min_pool_liquidity_usd will exclude them"
+        );
+    }
 
     // Risk state persistence: restore accumulated PnL, balance, failure
     // counters and any armed cooldown so a restart (deploy, crash, or
@@ -295,6 +308,43 @@ async fn main() -> Result<()> {
                 config.risk.failure_cooldown_ms,
             ),
         }
+    };
+
+    // [AUDIT-FIX E] Seed the risk ledger from the wallet's REAL on-chain
+    // hub balance (native lamports + wSOL ATAs) when the solana feature,
+    // RPC and keypair are all live. Fallback keeps the configured budget
+    // with an explicit warning — better stale than fabricated.
+    #[cfg(feature = "solana")]
+    let risk = {
+        let mut risk = risk;
+        match keypair_arc.as_ref() {
+            Some(kp) => {
+                use solana_sdk::signer::Signer;
+                let payer = kp.pubkey();
+                match arb_config::SOL_MINT.parse::<solana_sdk::pubkey::Pubkey>() {
+                    Ok(wsol) => {
+                        match arb_executor::confirmation::real::fetch_hub_balance_sol(
+                            &rpc_client_arc, &payer, &wsol,
+                        ).await {
+                            Ok(onchain) => {
+                                info!(
+                                    "[RISK] on-chain hub balance: {:.6} SOL (was seeded with budget {:.4})",
+                                    onchain, risk.balance()
+                                );
+                                risk.set_hub_balance(onchain);
+                            }
+                            Err(e) => warn!(
+                                "[RISK] on-chain balance fetch failed ({}) — keeping configured {:.4} SOL",
+                                e, risk.balance()
+                            ),
+                        }
+                    }
+                    Err(e) => warn!("[RISK] bad SOL_MINT constant: {}", e),
+                }
+            }
+            None => warn!("[RISK] no keypair — balance stays at configured {:.4} SOL", risk.balance()),
+        }
+        risk
     };
 
     let _gate = arb_gate::PreTradeChecker::default();

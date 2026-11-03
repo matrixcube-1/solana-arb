@@ -111,6 +111,53 @@ pub fn cp_log_rate_approx(reserve_in: f64, reserve_out: f64, fee_rate: f64) -> f
     (reserve_out / reserve_in).ln() + (1.0 - fee).ln()
 }
 
+/// [AUDIT-FIX DLMM] Meteora DLMM bin price — verified against the DLMM
+/// program's `price_math`: bin `i` prices
+///   P_i = (1 + bin_step/10_000)^i   raw Y per raw X.
+/// Inside a bin the price is CONSTANT (linear fill, NOT constant
+/// product): every raw X swapped into the active bin returns
+/// `x_raw × P_active` of raw Y. `None` on corrupt inputs.
+#[inline]
+pub fn dlmm_active_bin_price(bin_step: u16, active_id: i32) -> Option<f64> {
+    if bin_step == 0 || bin_step > 10_000 {
+        return None;
+    }
+    let s = bin_step as f64 / 10_000.0;
+    let p = (1.0 + s).powi(active_id);
+    (p.is_finite() && p > 0.0).then_some(p)
+}
+
+/// Log-rate of a swap through the DLMM **active bin**, in human units.
+/// `x_to_y = true` prices X→Y at `+ln P`; `false` prices Y→X at `−ln P`.
+///   ln(out_h / in_h) = ±ln P + (dec_in − dec_out)·ln 10 + ln(1 − f)
+/// where `dec_in`/`dec_out` are the input/output mint decimals.
+///
+/// Scope note (documented audit limitation): the marginal rate is exact
+/// but a probe larger than the active bin's balance keeps filling at
+/// progressively worse bin prices, so the realizable average rate is
+/// strictly ≤ this value. Until per-bin depth arrives via bin-array
+/// subscriptions, the graph's MLOFI penalty + aggregate-vault reserve
+/// bound discipline that gap. Returns `NEG_INF` on corrupt state.
+#[inline]
+pub fn dlmm_active_bin_log_rate(
+    bin_step: u16,
+    active_id: i32,
+    fee_rate: f64,
+    dec_in: u8,
+    dec_out: u8,
+    x_to_y: bool,
+) -> f64 {
+    let Some(p) = dlmm_active_bin_price(bin_step, active_id) else {
+        return NEG_INF;
+    };
+    let Some(fee) = sane_fee(fee_rate) else {
+        return NEG_INF;
+    };
+    let signed = if x_to_y { p.ln() } else { -p.ln() };
+    signed + ((dec_in as f64 - dec_out as f64) * std::f64::consts::LN_10)
+        + (1.0 - fee).ln()
+}
+
 /// F4: Slippage in basis points.
 ///
 ///   slippage_bps = (1 - actual_rate / ideal_rate) × 10000
@@ -410,6 +457,74 @@ mod tests {
     fn test_f2_neg_inf_guards() {
         assert_eq!(cp_log_rate(0.0, 1000.0, 50000.0, 0.003), NEG_INF);
         assert_eq!(cp_log_rate(1.0, 0.0, 50000.0, 0.003), NEG_INF);
+    }
+
+    // ── [AUDIT-FIX DLMM] Active-bin pricing ──
+
+    #[test]
+    fn test_dlmm_bin_price_formula() {
+        // P_i = (1 + s)^i — bin_step=100 (1%), id=100 → 1.01^100.
+        let p = dlmm_active_bin_price(100, 100).unwrap();
+        assert!((p - 1.01f64.powi(100)).abs() < 1e-9, "got {p}");
+        // id=0 → price 1.0.
+        assert_eq!(dlmm_active_bin_price(100, 0), Some(1.0));
+        // Negative ids price below 1.
+        let p_neg = dlmm_active_bin_price(100, -50).unwrap();
+        assert!(p_neg < 1.0 && p_neg > 0.0, "got {p_neg}");
+    }
+
+    #[test]
+    fn test_dlmm_bin_price_corrupt_inputs() {
+        assert_eq!(dlmm_active_bin_price(0, 10), None, "step=0 corrupt");
+        assert_eq!(dlmm_active_bin_price(10_001, 10), None, "step>100%");
+        // Extreme id → overflow → None (fail-closed).
+        assert_eq!(dlmm_active_bin_price(500, 100_000), None);
+    }
+
+    #[test]
+    fn test_dlmm_log_rate_direction_and_fee() {
+        // Equal decimals: X→Y = ln P + ln(1−f); Y→X = −ln P + ln(1−f).
+        let (step, id, fee) = (100u16, 100i32, 0.001f64);
+        let ln_p = 100.0 * 1.01f64.ln();
+        let r_xy = dlmm_active_bin_log_rate(step, id, fee, 9, 9, true);
+        let r_yx = dlmm_active_bin_log_rate(step, id, fee, 9, 9, false);
+        assert!(
+            (r_xy - (ln_p + (1.0 - fee).ln())).abs() < 1e-12,
+            "X→Y rate: got {r_xy}"
+        );
+        assert!(
+            (r_yx - (-ln_p + (1.0 - fee).ln())).abs() < 1e-12,
+            "Y→X must price at 1/P: got {r_yx}"
+        );
+    }
+
+    #[test]
+    fn test_dlmm_log_rate_decimal_shift() {
+        // 6-dec in → 9-dec out: rate gains (6−9)·ln10 vs 9→9.
+        let (step, id) = (100u16, 50i32);
+        let r_eq = dlmm_active_bin_log_rate(step, id, 0.0, 9, 9, true);
+        let r_sh = dlmm_active_bin_log_rate(step, id, 0.0, 6, 9, true);
+        let expect = -3.0 * std::f64::consts::LN_10;
+        assert!(
+            (r_sh - r_eq - expect).abs() < 1e-12,
+            "decimal shift: got {} expect {expect}",
+            r_sh - r_eq
+        );
+    }
+
+    #[test]
+    fn test_dlmm_log_rate_fail_closed() {
+        // Missing/corrupt bin state or fee → NEG_INF, never a rate.
+        assert_eq!(dlmm_active_bin_log_rate(0, 10, 0.001, 9, 9, true), NEG_INF);
+        assert_eq!(
+            dlmm_active_bin_log_rate(100, 10, f64::NAN, 9, 9, true),
+            NEG_INF
+        );
+        assert_eq!(
+            dlmm_active_bin_log_rate(100, 10, 1.5, 9, 9, true),
+            NEG_INF,
+            "fee > 1 must fail closed"
+        );
     }
 
     #[test]

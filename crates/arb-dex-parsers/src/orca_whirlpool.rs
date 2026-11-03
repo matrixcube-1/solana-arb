@@ -45,6 +45,7 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
         clmm_tick_data: read_u16_le(data, 41).map(|tick_spacing| {
             crate::ClmmTickData { tick_spacing, ticks: Vec::new(), array_start: None }
         }),
+        active_id: None, bin_step: None,
     })
 }
 

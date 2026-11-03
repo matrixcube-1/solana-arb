@@ -57,6 +57,7 @@ fn n2_full_pipeline_profitable() {
         reserves_normalized: true,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
         pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
+        decimals_a: None, decimals_b: None, active_id: None, bin_step: None,
     }]);
     // A(1)→B(2): rate = 0.5 (2 A buys 1 B)
     pools.insert("A-B".into(), vec![arb_graph::PoolReserves {
@@ -66,6 +67,7 @@ fn n2_full_pipeline_profitable() {
         reserves_normalized: true,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
         pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
+        decimals_a: None, decimals_b: None, active_id: None, bin_step: None,
     }]);
     // B(2)→SOL(0): rate = 0.042 (1 B buys 0.042 SOL) → total: 50*0.5*0.042 = 1.05 > 1.0
     pools.insert("B-SOL".into(), vec![arb_graph::PoolReserves {
@@ -75,10 +77,11 @@ fn n2_full_pipeline_profitable() {
         reserves_normalized: true,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
         pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
+        decimals_a: None, decimals_b: None, active_id: None, bin_step: None,
     }]);
 
     let mints = vec!["SOL".into(), "A".into(), "B".into()];
-    let graph = arb_graph::build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0);
+    let graph = arb_graph::build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0, None, 0.0);
     let candidates = arb_tropical::scan_all_lengths(&graph.w, graph.n, 3, 3, 0.0);
 
     // Should detect at least one profitable cycle
@@ -97,6 +100,7 @@ fn n2_full_pipeline_no_opportunity() {
         reserves_normalized: true,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
         pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
+        decimals_a: None, decimals_b: None, active_id: None, bin_step: None,
     }]);
     pools.insert("A-SOL".into(), vec![arb_graph::PoolReserves {
         pool_address: "p2".into(), dex: "orca".into(),
@@ -105,10 +109,11 @@ fn n2_full_pipeline_no_opportunity() {
         reserves_normalized: true,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
         pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
+        decimals_a: None, decimals_b: None, active_id: None, bin_step: None,
     }]);
 
     let mints = vec!["SOL".into(), "A".into()];
-    let graph = arb_graph::build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0);
+    let graph = arb_graph::build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0, None, 0.0);
     let candidates = arb_tropical::scan_all_lengths(&graph.w, graph.n, 3, 8, 0.0);
     assert!(candidates.is_empty(), "No profitable cycle should exist");
 }
@@ -139,6 +144,7 @@ fn n2_snapshot_to_graph_pipeline() {
         reserve_a: 1000, reserve_b: 50000, fee_rate: 0.003, slot: 100, timestamp_ms: 1000,
         sqrt_price_x64: None, liquidity: None, pool_type: 0,
         pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
+        active_id: None, bin_step: None,
     });
 
     let snap = svc.build_snapshot();
@@ -146,7 +152,7 @@ fn n2_snapshot_to_graph_pipeline() {
     assert!(!snap.pools.is_empty());
 
     let graph = arb_graph::build_log_matrix_from_pools(
-        &snap.mints, &snap.pools, 0.1, &[0], -0.00025, 0.0,
+        &snap.mints, &snap.pools, 0.1, &[0], -0.00025, 0.0, None, 0.0,
     );
     assert!(graph.n >= 3);
 }
@@ -160,7 +166,7 @@ fn n3_empty_snapshot() {
     let svc = arb_graph::snapshot::SnapshotService::new(100);
     let snap = svc.build_snapshot();
     let graph = arb_graph::build_log_matrix_from_pools(
-        &snap.mints, &snap.pools, 0.1, &[0], -0.00025, 0.0,
+        &snap.mints, &snap.pools, 0.1, &[0], -0.00025, 0.0, None, 0.0,
     );
     // 2 tokens (SOL, USDC) but no pools → no valid edges
     assert_eq!(arb_graph::count_valid_edges(&graph.w, graph.n), 0);
@@ -178,9 +184,10 @@ fn n3_single_pool_no_cycle() {
         reserves_normalized: true,
         pool_math: arb_graph::PoolMathType::ConstantProduct, sqrt_price_x64: None, liquidity: None,
         pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
+        decimals_a: None, decimals_b: None, active_id: None, bin_step: None,
     }]);
     let mints = vec!["SOL".into(), "A".into()];
-    let graph = arb_graph::build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0);
+    let graph = arb_graph::build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0, None, 0.0);
     let candidates = arb_tropical::scan_all_lengths(&graph.w, graph.n, 3, 8, 0.0);
     assert!(candidates.is_empty(), "Single pool cannot form a cycle");
 }

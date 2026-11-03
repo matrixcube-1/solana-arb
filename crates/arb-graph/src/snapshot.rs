@@ -126,6 +126,16 @@ impl SnapshotService {
 
     pub fn set_sol_price(&mut self, price: f64) {
         self.sol_price_usd = price;
+        // [AUDIT-FIX LIQ] Re-evaluate every known pool's measurable USD
+        // depth — pools ingested before the price landed carry 0.
+        for pool_list in self.pools.values_mut() {
+            for p in pool_list.iter_mut() {
+                p.liquidity_usd = pool_liquidity_usd(
+                    &p.token_a_mint, &p.token_b_mint,
+                    p.reserve_a, p.reserve_b, price,
+                );
+            }
+        }
     }
 
     /// Get or create a token index. Returns None if max_tokens reached.
@@ -239,7 +249,10 @@ impl SnapshotService {
             reserve_b,
             reserves_normalized: normalized,
             fee_rate: update.fee_rate,
-            liquidity_usd: 0.0,
+            liquidity_usd: pool_liquidity_usd(
+                &update.token_a_mint, &update.token_b_mint,
+                reserve_a, reserve_b, self.sol_price_usd,
+            ),
             pool_math,
             sqrt_price_x64: update.sqrt_price_x64,
             liquidity: update.liquidity,
@@ -249,6 +262,10 @@ impl SnapshotService {
             vault_a: update.vault_a.clone(),
             vault_b: update.vault_b.clone(),
             clmm_tick_data: update.clmm_tick_data.clone(),
+            decimals_a: dec_a,
+            decimals_b: dec_b,
+            active_id: update.active_id,
+            bin_step: update.bin_step,
         };
 
         // Replace or insert pool (keep latest per pool_address within same pair)
@@ -364,6 +381,14 @@ impl SnapshotService {
         materialized.reserve_a = ra;
         materialized.reserve_b = rb;
         self.apply_update(&materialized);
+        // [AUDIT-FIX VAULT-FRESHNESS] apply_update stamps `now`, but the
+        // true data age for a vault-reserved pool is the older of the
+        // two vault balances — restore the honest timestamp.
+        if let Some(oldest) =
+            self.vault_tracker.reserve_pair_oldest_update(&va, &vb)
+        {
+            self.price_updated_at.insert(pool_address.to_string(), oldest);
+        }
     }
 
     /// Entry point for a streamed SPL vault account: parse the balance,
@@ -399,6 +424,10 @@ impl SnapshotService {
                 continue;
             };
             let normalized = pool.reserves_normalized;
+            // [AUDIT-FIX LIQ] Mints + price captured before the mutable
+            // borrow so USD depth can be re-evaluated on reprice.
+            let (ta_mint, tb_mint) = (pool.token_a_mint.clone(), pool.token_b_mint.clone());
+            let sol_usd = self.sol_price_usd;
             // [AUDIT 2026-11-03] Vault balances only reprice pools whose
             // edge math reads reserves (CP / DLMM-bin). ConcentratedLiq
             // prices from sqrt_price/liquidity/ticks — account fields a
@@ -418,14 +447,28 @@ impl SnapshotService {
                 if let (Some(da), Some(db)) = (dec_a, dec_b) {
                     pool.reserve_a = ra as f64 / 10f64.powi(da as i32);
                     pool.reserve_b = rb as f64 / 10f64.powi(db as i32);
+                    pool.decimals_a = Some(da);
+                    pool.decimals_b = Some(db);
                 } else {
                     pool.reserve_a = ra as f64;
                     pool.reserve_b = rb as f64;
                 }
+                // [AUDIT-FIX LIQ] Vault repricing changes reserves →
+                // re-evaluate measurable USD depth.
+                pool.liquidity_usd = pool_liquidity_usd(
+                    &ta_mint, &tb_mint, pool.reserve_a, pool.reserve_b, sol_usd,
+                );
                 self.confirmed_at.insert(pool_addr.clone(), Instant::now());
                 if reserve_priced {
-                    self.price_updated_at
-                        .insert(pool_addr.clone(), Instant::now());
+                    // [AUDIT-FIX VAULT-FRESHNESS] The pool's freshness is
+                    // the OLDER of its two vault timestamps — a single
+                    // vault update must not mark stale paired liquidity
+                    // fresh. Missing side → no timestamp (stays stale).
+                    if let Some(oldest) =
+                        self.vault_tracker.reserve_pair_oldest_update(&va, &vb)
+                    {
+                        self.price_updated_at.insert(pool_addr.clone(), oldest);
+                    }
                 }
             }
         }
@@ -584,6 +627,7 @@ impl SnapshotService {
         self.decimals_cache.insert(mint.to_string(), decimals);
         self.decimals_pending.remove(mint);
         self.decimals_retries.remove(mint);
+        let sol_usd = self.sol_price_usd;
         for pool_list in self.pools.values_mut() {
             for p in pool_list.iter_mut() {
                 if p.reserves_normalized
@@ -608,6 +652,14 @@ impl SnapshotService {
                     p.reserve_a /= 10f64.powi(da as i32);
                     p.reserve_b /= 10f64.powi(db as i32);
                     p.reserves_normalized = true;
+                    p.decimals_a = Some(da);
+                    p.decimals_b = Some(db);
+                    // [AUDIT-FIX LIQ] Reserves just changed scale —
+                    // re-evaluate measurable USD depth.
+                    p.liquidity_usd = pool_liquidity_usd(
+                        &p.token_a_mint, &p.token_b_mint,
+                        p.reserve_a, p.reserve_b, sol_usd,
+                    );
                 }
             }
         }
@@ -706,6 +758,36 @@ fn abbreviate_mint(mint: &str) -> String {
     }
 }
 
+/// [AUDIT-FIX LIQ] Measurable USD depth of a pool: `2×` the USD value
+/// of its USD-anchored side (USDC counts at $1, SOL at `sol_usd`).
+///
+/// A pool with no SOL/USDC side is *unmeasurable* under this oracle and
+/// returns `0.0` — a positive `min_pool_liquidity_usd` floor therefore
+/// excludes it from graph edges (fail-closed by design: an arb bot
+/// should not route size through pools it cannot price).
+///
+/// `sol_usd = 0.0` (unset) additionally makes SOL-sided pools
+/// unmeasurable; USDC-sided pools still price at par.
+pub fn pool_liquidity_usd(
+    token_a: &str,
+    token_b: &str,
+    reserve_a: f64,
+    reserve_b: f64,
+    sol_usd: f64,
+) -> f64 {
+    if token_a == arb_config::USDC_MINT {
+        2.0 * reserve_a
+    } else if token_b == arb_config::USDC_MINT {
+        2.0 * reserve_b
+    } else if token_a == arb_config::SOL_MINT {
+        2.0 * reserve_a * sol_usd
+    } else if token_b == arb_config::SOL_MINT {
+        2.0 * reserve_b * sol_usd
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,6 +805,7 @@ mod tests {
             timestamp_ms: 1000,
             sqrt_price_x64: None, liquidity: None, pool_type: 0,
             pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
+            active_id: None, bin_step: None,
         }
     }
 
@@ -748,6 +831,7 @@ mod tests {
             vault_a: Some(va.into()),
             vault_b: Some(vb.into()),
             clmm_tick_data: None,
+            active_id: None, bin_step: None,
         }
     }
 
@@ -799,6 +883,7 @@ mod tests {
                 ticks: ticks.to_vec(),
                 array_start: Some(start),
             }),
+            active_id: None, bin_step: None,
         }
     }
 
@@ -913,6 +998,83 @@ mod tests {
     fn test_get_pool_reserves_returns_none_when_unknown() {
         let ss = SnapshotService::new(100);
         assert!(ss.get_pool_reserves("missing_pool_addr").is_none());
+    }
+
+    // ── [AUDIT-FIX LIQ] Measurable USD depth ──
+
+    #[test]
+    fn test_pool_liquidity_usd_anchors() {
+        let sol = arb_config::SOL_MINT;
+        let usdc = arb_config::USDC_MINT;
+        // USDC counts at $1 — either side, 2× that side's reserve.
+        assert_eq!(pool_liquidity_usd(usdc, "X", 500.0, 9.0, 0.0), 1000.0);
+        assert_eq!(pool_liquidity_usd("X", usdc, 9.0, 500.0, 0.0), 1000.0);
+        // SOL side scales with the operator price.
+        assert_eq!(pool_liquidity_usd(sol, "X", 10.0, 9.0, 150.0), 3000.0);
+        assert_eq!(pool_liquidity_usd("X", sol, 9.0, 10.0, 150.0), 3000.0);
+        // SOL side with unknown price → unmeasurable.
+        assert_eq!(pool_liquidity_usd(sol, "X", 10.0, 9.0, 0.0), 0.0);
+        // No anchor mint at all → unmeasurable even with a SOL price.
+        assert_eq!(pool_liquidity_usd("A", "B", 1e6, 1e6, 150.0), 0.0);
+    }
+
+    #[test]
+    fn test_apply_update_computes_liquidity_usd() {
+        let mut ss = SnapshotService::new(100);
+        ss.set_sol_price(150.0);
+        // SOL/USDC — USDC anchors at par (preferred over the SOL side):
+        // reserve_b = 500 USDC raw → 2×500 = $1000 measured depth.
+        let mut u = make_update_full(
+            "pool_sol_usdc", "raydium_v4",
+            arb_config::SOL_MINT, arb_config::USDC_MINT,
+            "prog", "vA", "vB",
+        );
+        u.reserve_a = 10_000_000_000; // 10 SOL (unused: USDC anchors)
+        u.reserve_b = 500_000_000;
+        ss.apply_update(&u);
+        let p = ss.get_pool_reserves("pool_sol_usdc").expect("pool");
+        assert!(p.reserves_normalized, "SOL/USDC normalises at ingest");
+        assert_eq!(p.liquidity_usd, 1000.0);
+        // SOL side when no USDC: MINT_X unregistered → reserves stay
+        // raw (pool can't produce edges until decimals resolve, but
+        // the SOL-side path must still price the stored units).
+        let mut u2 = make_update_full(
+            "pool_sol_x", "raydium_v4", arb_config::SOL_MINT, "MINT_X",
+            "prog", "vC", "vD",
+        );
+        u2.reserve_a = 100; // raw (un-normalised) → 2×100×150 = 30_000
+        ss.apply_update(&u2);
+        let p2 = ss.get_pool_reserves("pool_sol_x").expect("pool2");
+        assert_eq!(p2.liquidity_usd, 30_000.0);
+        // No anchor mint at all → unmeasurable even with a SOL price.
+        ss.apply_update(&make_update_full(
+            "pool_xy", "raydium_v4", "MINT_X", "MINT_Y",
+            "prog", "vE", "vF",
+        ));
+        let p3 = ss.get_pool_reserves("pool_xy").expect("pool3");
+        assert_eq!(p3.liquidity_usd, 0.0);
+    }
+
+    #[test]
+    fn test_set_sol_price_reprices_existing_pools() {
+        let mut ss = SnapshotService::new(100);
+        // SOL/X pool — unmeasurable while the SOL price is unknown.
+        let mut u = make_update_full(
+            "pool_sol_x", "raydium_v4", arb_config::SOL_MINT, "MINT_X",
+            "prog", "vA", "vB",
+        );
+        u.reserve_a = 100; // raw units (X unresolved)
+        ss.apply_update(&u);
+        assert_eq!(
+            ss.get_pool_reserves("pool_sol_x").unwrap().liquidity_usd,
+            0.0,
+            "no SOL price → SOL side unmeasurable"
+        );
+        ss.set_sol_price(100.0); // lands later → re-evaluates all pools
+        assert_eq!(
+            ss.get_pool_reserves("pool_sol_x").unwrap().liquidity_usd,
+            20_000.0
+        );
     }
 
     #[test]
@@ -1055,6 +1217,7 @@ mod tests {
             vault_a: Some(va.into()),
             vault_b: Some(vb.into()),
             clmm_tick_data: None,
+            active_id: None, bin_step: None,
         }
     }
 

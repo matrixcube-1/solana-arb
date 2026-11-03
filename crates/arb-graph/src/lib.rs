@@ -121,6 +121,21 @@ pub struct PoolReserves {
     /// [AUDIT #2] Initialized ticks for CLMM multi-range swap math.
     /// `None` or empty `ticks` → single-range fallback.
     pub clmm_tick_data: Option<arb_dex_parsers::ClmmTickData>,
+    /// [AUDIT-FIX CLMM] Mint decimals as resolved at ingest
+    /// (registry or RPC). CLMM math is dimensionally correct only in
+    /// raw base units — `sqrt_price_x64` and `liquidity` are raw — so
+    /// the graph converts human-unit probe amounts to raw, runs the
+    /// V3 formulas, and converts the output back. `None` → the CLMM
+    /// edge fails closed (a normalized pool always carries both).
+    pub decimals_a: Option<u8>,
+    pub decimals_b: Option<u8>,
+    /// [AUDIT-FIX DLMM] Active bin id + step from the LbPair account.
+    /// `BinLiquidity` edges price at the active bin
+    /// `(1 + bin_step/10_000)^active_id` instead of the legacy
+    /// constant-product fallback on aggregate vault totals.
+    /// `None` for non-DLMM pools → BinLiquidity edges fail closed.
+    pub active_id: Option<i32>,
+    pub bin_step: Option<u16>,
 }
 
 pub struct GraphBuildResult {
@@ -192,6 +207,12 @@ pub fn build_log_matrix_from_vectors(
 /// to disable. This prices an extra safety margin for impact not
 /// captured by the pool's own curve model (stale reserves, toxic flow,
 /// cross-venue depth uncertainty).
+///
+/// [AUDIT-FIX LIQ] `min_liquidity_usd`: pools whose measurable USD
+/// depth (`liquidity_usd`, computed at ingest from the SOL/USDC side)
+/// falls below the floor emit no edges. `0.0` disables. Unmeasurable
+/// pools carry `liquidity_usd = 0` — a positive floor excludes them
+/// (fail-closed: don't route size through pools we cannot price).
 pub fn build_log_matrix_from_pools(
     mints: &[String],
     pools: &HashMap<String, Vec<PoolReserves>>,
@@ -200,6 +221,7 @@ pub fn build_log_matrix_from_pools(
     synth_penalty_log: f64,
     mlofi_k: f64,
     price_fresh: Option<(&HashMap<String, Instant>, Duration)>,
+    min_liquidity_usd: f64,
 ) -> GraphBuildResult {
     let n = mints.len();
     let mint_to_idx: HashMap<_, _> = mints
@@ -249,6 +271,13 @@ pub fn build_log_matrix_from_pools(
                 }
             }
 
+            // [AUDIT-FIX LIQ] Depth floor — measurable USD liquidity
+            // only; 0 disables. Unmeasurable pools (liquidity_usd = 0)
+            // drop under any positive floor.
+            if min_liquidity_usd > 0.0 && p.liquidity_usd < min_liquidity_usd {
+                continue;
+            }
+
             // A → B — reserves normalised to human units.
             let ra = p.reserve_a;
             let rb = p.reserve_b;
@@ -262,18 +291,42 @@ pub fn build_log_matrix_from_pools(
             // B1: Dispatch to correct swap math based on pool type
             let w_ab = match p.pool_math {
                 PoolMathType::ConcentratedLiq => {
-                    if let (Some(sp_x64), Some(liq)) = (p.sqrt_price_x64, p.liquidity) {
+                    // [AUDIT-FIX CLMM] Raw-unit fields need the mint
+                    // decimals — `clmm_log_rate_scaled` converts the
+                    // human-unit probe to raw, traverses ticks, and
+                    // converts the output back. Missing decimals → the
+                    // edge fails closed (NEG_INF).
+                    if let (Some(sp_x64), Some(liq), Some(da), Some(db)) =
+                        (p.sqrt_price_x64, p.liquidity, p.decimals_a, p.decimals_b)
+                    {
                         let sp = arb_math::clmm_math::sqrt_price_x64_to_f64(sp_x64);
                         let empty = [];
                         let ticks = p
                             .clmm_tick_data
                             .as_ref()
                             .map_or(empty.as_slice(), |d| d.ticks.as_slice());
-                        arb_math::clmm_math::clmm_log_rate_ticks(
-                            ref_a, sp, liq as f64, p.fee_rate, true, ticks,
+                        arb_math::clmm_math::clmm_log_rate_scaled(
+                            ref_a, sp, liq as f64, p.fee_rate, true, ticks, da, db,
                         )
                     } else {
                         NEG_INF
+                    }
+                }
+                PoolMathType::BinLiquidity => {
+                    // [AUDIT-FIX DLMM] Active-bin price (1+s)^id — the
+                    // CPMM fallback on aggregate vault totals was both
+                    // the wrong curve and the wrong marginal price when
+                    // reserves were asymmetric. Missing bin state or
+                    // decimals → fail closed. Per-bin depth still awaits
+                    // bin-array subscriptions; MLOFI + reserve bound
+                    // discipline probe size meanwhile.
+                    match (p.active_id, p.bin_step, p.decimals_a, p.decimals_b) {
+                        (Some(id), Some(step), Some(da), Some(db)) => {
+                            arb_math::dlmm_active_bin_log_rate(
+                                step, id, p.fee_rate, da, db, true,
+                            )
+                        }
+                        _ => NEG_INF,
                     }
                 }
                 _ => arb_math::cp_log_rate(ref_a, ra, rb, p.fee_rate),
@@ -312,18 +365,34 @@ pub fn build_log_matrix_from_pools(
             // B1: Dispatch B→A (one_for_zero)
             let w_ba = match p.pool_math {
                 PoolMathType::ConcentratedLiq => {
-                    if let (Some(sp_x64), Some(liq)) = (p.sqrt_price_x64, p.liquidity) {
+                    // [AUDIT-FIX CLMM] B→A: input is token_b → dec_in =
+                    // decimals_b, output token_a → dec_out = decimals_a.
+                    if let (Some(sp_x64), Some(liq), Some(da), Some(db)) =
+                        (p.sqrt_price_x64, p.liquidity, p.decimals_a, p.decimals_b)
+                    {
                         let sp = arb_math::clmm_math::sqrt_price_x64_to_f64(sp_x64);
                         let empty = [];
                         let ticks = p
                             .clmm_tick_data
                             .as_ref()
                             .map_or(empty.as_slice(), |d| d.ticks.as_slice());
-                        arb_math::clmm_math::clmm_log_rate_ticks(
-                            ref_b, sp, liq as f64, p.fee_rate, false, ticks,
+                        arb_math::clmm_math::clmm_log_rate_scaled(
+                            ref_b, sp, liq as f64, p.fee_rate, false, ticks, db, da,
                         )
                     } else {
                         NEG_INF
+                    }
+                }
+                PoolMathType::BinLiquidity => {
+                    // [AUDIT-FIX DLMM] Y→X prices at 1/P_active —
+                    // dec_in = decimals_b, dec_out = decimals_a.
+                    match (p.active_id, p.bin_step, p.decimals_a, p.decimals_b) {
+                        (Some(id), Some(step), Some(da), Some(db)) => {
+                            arb_math::dlmm_active_bin_log_rate(
+                                step, id, p.fee_rate, db, da, false,
+                            )
+                        }
+                        _ => NEG_INF,
                     }
                 }
                 _ => arb_math::cp_log_rate(ref_b, rb, ra, p.fee_rate),
@@ -780,6 +849,8 @@ mod tests {
                 vault_a: None,
                 vault_b: None,
                 clmm_tick_data: None,
+                decimals_a: None, decimals_b: None,
+                active_id: None, bin_step: None,
             }],
         );
         // Pool 2: SOL=1, B=147 → SOL→B log-rate ≈ 4.99 (just under cap).
@@ -802,11 +873,13 @@ mod tests {
                 vault_a: None,
                 vault_b: None,
                 clmm_tick_data: None,
+                decimals_a: None, decimals_b: None,
+                active_id: None, bin_step: None,
             }],
         );
 
         // ref_amount=0.01 keeps slippage low so both directions hit ~4.99.
-        let result = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0, 0.0, None);
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0, 0.0, None, 0.0);
 
         // Property: NO entry of W exceeds MAX_LOG_RATE. The synthetic
         // `A→B via SOL` is the canary — pre-TR3 it would be ≈ 9.98.
@@ -867,11 +940,13 @@ mod tests {
                     vault_a: None,
                     vault_b: None,
                     clmm_tick_data: None,
+                decimals_a: None, decimals_b: None,
+                active_id: None, bin_step: None,
                 }],
             );
         }
 
-        let result = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0, 0.0, None);
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0, 0.0, None, 0.0);
 
         // Every edge ≤ MAX_LOG_RATE. Therefore any L-length cycle in W
         // has total log-weight ≤ L * MAX_LOG_RATE, i.e. roi ≤ exp(L*5)
@@ -923,9 +998,11 @@ mod tests {
                 vault_a: None,
                 vault_b: None,
                 clmm_tick_data: None,
+                decimals_a: None, decimals_b: None,
+                active_id: None, bin_step: None,
             }],
         );
-        let result = build_log_matrix_from_pools(&mints, &pools, 1.0, &[], 0.0, 0.0, None);
+        let result = build_log_matrix_from_pools(&mints, &pools, 1.0, &[], 0.0, 0.0, None, 0.0);
         // A→B direction: ratio = 1e18 / 1 → log ≈ +41 → must be clamped.
         let w_ab = result.w[0 * 2 + 1];
         assert!(
@@ -967,6 +1044,8 @@ mod tests {
             sqrt_price_x64: None, liquidity: None,
             pool_program: String::new(), vault_a: None, vault_b: None,
             clmm_tick_data: None,
+                decimals_a: None, decimals_b: None,
+                active_id: None, bin_step: None,
         }
     }
 
@@ -979,8 +1058,8 @@ mod tests {
         let mut pools = HashMap::new();
         pools.insert("SOL-A".into(), vec![mlofi_test_pool(100.0)]);
 
-        let off = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None);
-        let on = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 1.0, None);
+        let off = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None, 0.0);
+        let on = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 1.0, None, 0.0);
         let w_off = off.w[0 * 2 + 1];
         let w_on = on.w[0 * 2 + 1];
         // Hub edge: ref_a = ref_amount = 1.0, ra = 100 → penalty = ln(1+0.1) ≈ 0.0953
@@ -993,10 +1072,10 @@ mod tests {
         // Same pool at 10 000× the input depth → penalty shrinks ~100×
         // (√(1/1e6) = 1e-3 vs √(1/100) = 0.1).
         pools.insert("SOL-A".into(), vec![mlofi_test_pool(1_000_000.0)]);
-        let deep = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 1.0, None);
+        let deep = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 1.0, None, 0.0);
         let w_deep = deep.w[0 * 2 + 1];
         let expected_deep = (1.0_f64 + 0.001).ln();
-        let w_deep_off = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None).w[1];
+        let w_deep_off = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None, 0.0).w[1];
         assert!(
             (w_deep_off - w_deep - expected_deep).abs() < 1e-9,
             "deep pool: penalty must be ln(1.001), got {}",
@@ -1009,13 +1088,63 @@ mod tests {
         let mints = vec!["SOL".into(), "A".into()];
         let mut pools = HashMap::new();
         pools.insert("SOL-A".into(), vec![mlofi_test_pool(100.0)]);
-        let a = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None);
-        let b = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None);
+        let a = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None, 0.0);
+        let b = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None, 0.0);
         assert_eq!(a.w, b.w);
         // Degenerate inputs: k<0, zero depth, zero trade → all zero penalty.
         assert_eq!(mlofi_log_penalty(10.0, 100.0, -1.0), 0.0);
         assert_eq!(mlofi_log_penalty(10.0, 0.0, 0.01), 0.0);
         assert_eq!(mlofi_log_penalty(0.0, 100.0, 0.01), 0.0);
+    }
+
+    // ── [AUDIT-FIX LIQ] min_liquidity_usd depth floor ──
+
+    #[test]
+    fn test_min_liquidity_floor_excludes_shallow_pool() {
+        let mints = vec!["SOL".into(), "A".into()];
+        let mut pools = HashMap::new();
+        let mut shallow = mlofi_test_pool(100.0);
+        shallow.liquidity_usd = 500.0; // below a 1000 floor
+        pools.insert("SOL-A".into(), vec![shallow]);
+        let res = build_log_matrix_from_pools(
+            &mints, &pools, 1.0, &[0], 0.0, 0.0, None, 1000.0,
+        );
+        assert!(
+            arb_math::is_dead_edge(res.w[0 * 2 + 1]),
+            "pool under the USD floor must emit no edge"
+        );
+        assert!(res.edge_info.is_empty());
+        // Same pool, floor disabled → edge exists.
+        let res0 = build_log_matrix_from_pools(
+            &mints, &pools, 1.0, &[0], 0.0, 0.0, None, 0.0,
+        );
+        assert!(!arb_math::is_dead_edge(res0.w[0 * 2 + 1]));
+    }
+
+    #[test]
+    fn test_min_liquidity_floor_unmeasurable_excluded() {
+        // liquidity_usd = 0 = "cannot price" → positive floor drops it
+        // (fail-closed), while a deep measurable pool survives.
+        let mints = vec!["SOL".into(), "A".into(), "B".into()];
+        let mut pools = HashMap::new();
+        let unmeasurable = mlofi_test_pool(1e6); // liquidity_usd = 0
+        let mut deep = mlofi_test_pool(1e6);
+        deep.pool_address = "p_deep".into();
+        deep.token_b_mint = "B".into();
+        deep.liquidity_usd = 50_000.0;
+        pools.insert("SOL-A".into(), vec![unmeasurable]);
+        pools.insert("SOL-B".into(), vec![deep]);
+        let res = build_log_matrix_from_pools(
+            &mints, &pools, 1.0, &[0], 0.0, 0.0, None, 1000.0,
+        );
+        assert!(
+            arb_math::is_dead_edge(res.w[0 * 3 + 1]),
+            "unmeasurable pool must be excluded under a positive floor"
+        );
+        assert!(
+            !arb_math::is_dead_edge(res.w[0 * 3 + 2]),
+            "measurable deep pool must survive"
+        );
     }
 
     // ── Fail-closed on unresolved decimals ──────────────────────
@@ -1035,7 +1164,7 @@ mod tests {
         raw.reserve_b = 1e8;  // raw units of a 6-dec mint → bogus implied rate
         let mut pools = HashMap::new();
         pools.insert("SOL-A".into(), vec![raw]);
-        let res = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None);
+        let res = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None, 0.0);
         assert!(
             arb_math::is_dead_edge(res.w[0 * 2 + 1]),
             "raw-unit pool must not create SOL→A edge"
@@ -1060,7 +1189,7 @@ mod tests {
         raw.reserve_b = 1e8;
         let mut pools = HashMap::new();
         pools.insert("SOL-A".into(), vec![mlofi_test_pool(100.0), raw]);
-        let res = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None);
+        let res = build_log_matrix_from_pools(&mints, &pools, 1.0, &[0], 0.0, 0.0, None, 0.0);
         assert!(
             !arb_math::is_dead_edge(res.w[0 * 2 + 1]),
             "normalized pool must still produce its edge"
@@ -1087,6 +1216,7 @@ mod tests {
         let res = build_log_matrix_from_pools(
             &mints, &pools, 1.0, &[0], 0.0, 0.0,
             Some((&updated, Duration::from_secs(60))),
+            0.0,
         );
         assert!(
             arb_math::is_dead_edge(res.w[0 * 2 + 1]),
@@ -1106,6 +1236,7 @@ mod tests {
         let res = build_log_matrix_from_pools(
             &mints, &pools, 1.0, &[0], 0.0, 0.0,
             Some((&updated, Duration::from_secs(60))),
+            0.0,
         );
         assert!(!arb_math::is_dead_edge(res.w[0 * 2 + 1]));
         // TTL disabled (zero) → stale-looking pool still contributes.
@@ -1117,6 +1248,7 @@ mod tests {
         let res = build_log_matrix_from_pools(
             &mints, &pools, 1.0, &[0], 0.0, 0.0,
             Some((&stale, Duration::ZERO)),
+            0.0,
         );
         assert!(
             !arb_math::is_dead_edge(res.w[0 * 2 + 1]),
@@ -1126,6 +1258,7 @@ mod tests {
         let res = build_log_matrix_from_pools(
             &mints, &pools, 1.0, &[0], 0.0, 0.0,
             Some((&HashMap::new(), Duration::from_secs(60))),
+            0.0,
         );
         assert!(
             arb_math::is_dead_edge(res.w[0 * 2 + 1]),
@@ -1153,6 +1286,8 @@ mod tests {
                 sqrt_price_x64: None, liquidity: None,
                 pool_program: String::new(), vault_a: None, vault_b: None,
                 clmm_tick_data: None,
+                decimals_a: None, decimals_b: None,
+                active_id: None, bin_step: None,
             }],
         );
         pools.insert(
@@ -1171,10 +1306,12 @@ mod tests {
                 sqrt_price_x64: None, liquidity: None,
                 pool_program: String::new(), vault_a: None, vault_b: None,
                 clmm_tick_data: None,
+                decimals_a: None, decimals_b: None,
+                active_id: None, bin_step: None,
             }],
         );
 
-        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0, None);
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0, None, 0.0);
 
         // A→B synthetic should exist (via SOL hub)
         let w_ab = result.w[1 * 3 + 2];
@@ -1381,12 +1518,14 @@ mod tests {
             vault_a: None,
             vault_b: None,
             clmm_tick_data: None,
+                decimals_a: None, decimals_b: None,
+                active_id: None, bin_step: None,
         };
         pools.insert("p_A_SOL".into(), vec![mk("p_AS", "A", "SOL")]);
         pools.insert("p_SOL_USDC".into(), vec![mk("p_SU", "SOL", "USDC")]);
         pools.insert("p_USDC_B".into(), vec![mk("p_UB", "USDC", "B")]);
 
-        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0, 1], -0.00025, 0.0, None);
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0, 1], -0.00025, 0.0, None, 0.0);
 
         // (A=2, USDC=1) synthetic via SOL=0 — single-level synth, allowed.
         let edge_a_usdc = result
@@ -1443,6 +1582,8 @@ mod tests {
                 vault_a: None,
                 vault_b: None,
                 clmm_tick_data: None,
+                decimals_a: None, decimals_b: None,
+                active_id: None, bin_step: None,
             }],
         );
         // SOL↔B pool
@@ -1465,10 +1606,12 @@ mod tests {
                 vault_a: None,
                 vault_b: None,
                 clmm_tick_data: None,
+                decimals_a: None, decimals_b: None,
+                active_id: None, bin_step: None,
             }],
         );
 
-        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0, None);
+        let result = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0, None, 0.0);
 
         // Synthetic A=1 → B=2 must exist with synth_hub_idx == Some(0=SOL).
         let synth_edge = result
