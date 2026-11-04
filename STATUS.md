@@ -3,6 +3,28 @@
 
 ---
 
+### 🕐 4 novembre 2026 — **Phase calibrage historique : tape Substreams + binaire replay + Optuna** (`4891187`)
+
+Décision utilisateur : gRPC/Shared **coupés** — optimisation uniquement sur données extraites thegraph.market (quota 5 Gio / 7M blocs, clé `server_…`). Pas d'enregistrement live.
+
+| Étape | État |
+|---|---|
+| Endpoint | `accounts.mainnet.sol.streamingfast.io:443` + pkg `solana_accounts_foundational` (`filtered_accounts`, filtres `account:`/`owner:`, `\|\|`) |
+| Limites mesurées | ~140 KB/expression → chunks de 2 000 termes ; 2 sessions concurrentes/endpoint ; ~9 blocs/s/stream |
+| Watchset v2 | **8 039 adresses** : 2 458 pools + 665 tick-arrays CLMM + 4 916 vaults (bin-arrays Meteora exclus — non consommés par le DLMM) |
+| Extraction | 5 chunks séquentiels sur `[463000000, 463060000]` (60k blocs ≈ 6,7 h marché) — tmux `extract0`/`extract1`, ~4,5 h total |
+| Décimales | `~/substreams/decimals.json` : **1 184/1 187** mints (3 non résolus RPC public) |
+| `src/bin/replay.rs` | **Committé `4891187`** — tape JSONL.gz → parse_account → SnapshotService → graphe/oracle/MILP à horloge **virtuelle** (slot×400 ms : touch@+200, confirm@+500), ordre production touches→éval→confirmés. `--eval_start/end`, sondes stale multi-fenêtres {0,200,400,800,1600} ms. 6 tests parité gate |
+| Smoke mini-tape | 500 blocs discovery : 94 sélections, 83 exec (modèle), +3,16 SOL — mécanique OK, chiffres non représentatifs (vaults absents du discovery) |
+
+**Splits Convention A** : warmup `[463000000,463010000)` · train `[463010000,463040000)` · holdout `[463040000,463060000)` évalué UNE fois.
+
+**Optuna** (`~/optuna/optuna_arb.py`, env `~/optuna/optuna_env`) : TPE multivarié + Random baseline, SQLite `optuna_arb.db`, contrainte `executed_model ≥ 30`, `preblock_skip_window_ms` NON optimisé (coût adverse-selection non observable dans le tape → la sonde `stale_w` donne la courbe honnête).
+
+**Limites connues du replay** : coalescence intra-bloc, txs non-mutatrices invisibles (gate moins strict que live), cold-start comptes jamais touchés, PnL modélisé ≠ réalisé (landing/leader/tips = domaine canary).
+
+---
+
 ### 🕐 3 novembre 2026 (soir) — Forensique live — **Racine des décimales non résolues trouvée et corrigée (`0e9f341`)**
 
 Run live sur le correctif `c7e2a43` (RPC public en fallback, eRPC streams actifs, 0,12 SOL on-chain) : la queue de résolution des décimales restait saturée d'échecs. Analyse par sondage `getMultipleAccounts` des adresses en queue :
