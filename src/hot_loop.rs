@@ -58,6 +58,10 @@ pub struct HotLoopCtx {
     pub rpc_client_arc: std::sync::Arc<solana_client::nonblocking::rpc_client::RpcClient>,
     #[cfg(feature = "solana")]
     pub keypair_arc: Option<std::sync::Arc<solana_sdk::signer::keypair::Keypair>>,
+    /// Latest slot observed on the Shredstream (chain tip), fed by the
+    /// shred consumer in `main.rs`. `None` when Shredstream isn't
+    /// configured — slot-lag logging degrades to `svc_slot` only.
+    pub slot_tip: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// Per-tick arbitrage loop: drain updates → snapshot → graph → tropical
@@ -120,7 +124,6 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             }
         });
     }
-    let mut current_l = config.brain.l_min;
     let mut tick_count = 0u64;
     // Vault addresses that failed to reach the Geyser resubscribe
     // channel (full during a stream outage) — retried every tick so an
@@ -585,25 +588,100 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             config.scanner.min_pool_liquidity_usd,
         );
 
-        // 5d. Tropical scan (single L, rotating)
-        let candidates = arb_tropical::scan_all_lengths(
-            &graph.w,
-            graph.n,
-            current_l,
-            current_l, // single L per tick
-            config.profit_threshold_log(),
-        );
+        // 5d. Exact simple-cycle oracle (replaces the dense W^L walk
+        // scan): DFS from each hub with distinct intermediate nodes and
+        // distinct pools, pruned by admissible walk bounds b̄_r(v).
+        // One pass covers all lengths l_min..l_max — no rotation needed.
+        // Pool identity = `pool_ref` (the on-chain pool address), shared
+        // between the (u,v) and (v,u) entries of the same physical pool,
+        // so the oracle's distinct-pool constraint cannot be bypassed by
+        // traversing a pool in both directions.
+        //
+        // Routable mask (PDF A22): only DEXes whose swap instructions are
+        // verified end-to-end by the executor may carry an oracle leg.
+        // Non-routable pools stay in `w` — they still feed the admissible
+        // bounds b̄_r(v) — but can never be selected as an executable leg.
+        // `raydium_cpmm` is excluded until its RaydiumSwap mapping is
+        // verified against the OKX router IDL; `pumpswap` has no router
+        // DexType at all (dex_name_to_router_type → None).
+        let is_routable = |dex: &str| {
+            matches!(
+                dex,
+                "raydium_v4" | "raydium_clmm" | "orca_whirlpool" | "meteora_dlmm"
+            )
+        };
+        let mut edge_pool: std::collections::HashMap<(u32, u32), u32> =
+            std::collections::HashMap::with_capacity(graph.edge_info.len());
+        let mut pool_ids: std::collections::HashMap<&str, u32> =
+            std::collections::HashMap::new();
+        for (&(u, v), ei) in &graph.edge_info {
+            if ei.edge_type == 1 && is_routable(&ei.dex) {
+                let next = pool_ids.len() as u32;
+                let id = *pool_ids.entry(ei.pool_ref.as_str()).or_insert(next);
+                edge_pool.insert((u as u32, v as u32), id);
+            }
+        }
+        // Fail-closed hub anchor: if the SOL mint is absent from this
+        // view, no executable SOL→…→SOL cycle exists in it — skip the
+        // oracle rather than anchoring DFS on an unrelated mint.
+        let Some(hub_idx) = mints_view
+            .iter()
+            .position(|m| m == &config.hub.sol_mint)
+        else {
+            arb_metrics::record_latency(t0.elapsed().as_secs_f64() * 1000.0);
+            sleep_remaining(t0, interval).await;
+            continue;
+        };
+        let mut candidates: Vec<arb_tropical::CycleCandidate> = Vec::new();
+        let oracle_budget: u64 = if full_scan { 20_000_000 } else { 4_000_000 };
+        for hub in [hub_idx as u32] {
+            let res = arb_tropical::oracle::find_simple_cycles(
+                &graph.w,
+                &edge_pool,
+                graph.n,
+                hub as usize,
+                config.brain.l_min,
+                config.brain.l_max,
+                config.brain.top_k_for_solver.max(16),
+                config.profit_threshold_log(),
+                oracle_budget,
+            );
+            if res.truncated {
+                tracing::warn!(
+                    "[BRAIN] oracle expansion budget hit ({} kept, full_scan={})",
+                    res.cycles.len(),
+                    full_scan
+                );
+            }
+            for c in res.cycles {
+                candidates.push(arb_tropical::CycleCandidate {
+                    hub,
+                    length: (c.nodes.len() - 1) as u8,
+                    log_profit: c.log_profit,
+                    roi_pct: (c.log_profit.exp() - 1.0) * 100.0,
+                    path: c.nodes,
+                });
+            }
+        }
         let scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
         total_candidates += candidates.len() as u64;
-
-        // 5e. Advance L rotation
-        let this_l = current_l;
-        current_l = pipeline::advance_l(current_l, config.brain.l_min, config.brain.l_max);
 
         // P5.4 (2026-04-28): single-fetch_add per tick — records every
         // candidate Tropical produced at this length. Zero ops when
         // `candidates` is empty (guarded inside `record_cycles_detected`).
-        arb_metrics::record_cycles(this_l as u8, candidates.len() as u64);
+        {
+            let mut per_l = [0u64; 9];
+            for c in &candidates {
+                if (c.length as usize) < per_l.len() {
+                    per_l[c.length as usize] += 1;
+                }
+            }
+            for (l, cnt) in per_l.iter().enumerate().skip(1) {
+                if *cnt > 0 {
+                    arb_metrics::record_cycles(l as u8, *cnt);
+                }
+            }
+        }
 
         if candidates.is_empty() {
             // P5.4: still capture tick latency for empty-result ticks so
@@ -615,9 +693,45 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             continue;
         }
 
+        // [SLOT-LAG] Per candidate batch: how far the graph data sits
+        // behind the Shredstream chain tip, in slots, plus the leader
+        // scheduled for that tip (one RPC call per non-empty scan).
+        // `svc_slot` is the newest Geyser slot stamped into the snapshot
+        // — lag_slots ≈ (tip − svc_slot) is the opportunity's age in
+        // slot units; ×400 ms gives the wall-clock estimate.
+        {
+            let svc_slot = snapshot_svc.last_slot();
+            let tip = ctx
+                .slot_tip
+                .as_ref()
+                .map(|t| t.load(std::sync::atomic::Ordering::Relaxed))
+                .unwrap_or(0);
+            #[cfg(feature = "solana")]
+            let leader = {
+                match rpc_client_arc.get_slot_leaders(tip.max(svc_slot), 1).await {
+                    Ok(v) => v
+                        .first()
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "?".into()),
+                    Err(_) => "?".into(),
+                }
+            };
+            #[cfg(not(feature = "solana"))]
+            let leader = "?".to_string();
+            let lag = tip.saturating_sub(svc_slot);
+            info!(
+                "[SLOT] tip={} svc_slot={} lag_slots={} (~{:.0}ms) leader={} scan={:.1}ms",
+                tip,
+                svc_slot,
+                lag,
+                lag as f64 * 400.0,
+                leader,
+                scan_ms
+            );
+        }
+
         info!(
-            "[BRAIN] L={}: {} candidates (best={:+.4}%) [{:.1}ms]",
-            this_l,
+            "[BRAIN] oracle: {} candidates (best={:+.4}%) [{:.1}ms]",
             candidates.len(),
             candidates[0].roi_pct,
             scan_ms
@@ -1521,7 +1635,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     "[DRY] L={} | q={:.4} SOL | pnl={:+.6} SOL | ixs={} | accounts={} | \
                      flash_fee={} lamports | tip={} lamports | \
                      tx_size: no_alt={}B with_alt={}B max={}B fits_no_alt={} fits_with_alt={}",
-                    this_l, selected.quantity_sol, selected.pnl_net_sol,
+                    selected.path.len().saturating_sub(1), selected.quantity_sol, selected.pnl_net_sol,
                     tx_plan.instructions.len(),
                     ix_accounts,
                     tx_plan.flash_repay_amount - tx_plan.flash_borrow_amount,

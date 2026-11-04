@@ -772,6 +772,7 @@ async fn main() -> Result<()> {
     > = None;
     let mut shred_touch_rx: Option<tokio::sync::mpsc::Receiver<Vec<String>>> =
         None;
+    let mut slot_tip = None;
     if config.erpc.enabled && !config.erpc.shredstream_endpoint.is_empty() {
         let endpoint = config.erpc.shredstream_endpoint.clone();
         let key = config.erpc.resolve_api_key();
@@ -790,6 +791,10 @@ async fn main() -> Result<()> {
         let (touch_tx, touch_rx) =
             tokio::sync::mpsc::channel::<Vec<String>>(64);
         shred_touch_rx = Some(touch_rx);
+        // Shared chain tip: the newest slot seen on the Shredstream,
+        // consumed by the hot loop's [SLOT-LAG] diagnostics.
+        let tip = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        slot_tip = Some(tip.clone());
         info!("[MAIN] eRPC Shredstream enabled → {}", endpoint);
         tokio::spawn(async move {
             arb_network::run_shredstream(endpoint, token, batch_tx).await;
@@ -805,6 +810,7 @@ async fn main() -> Result<()> {
             while let Some(batch) = batch_rx.recv().await {
                 n_entries += 1;
                 max_slot = max_slot.max(batch.slot);
+                tip.store(max_slot, std::sync::atomic::Ordering::Relaxed);
                 match arb_network::decode_tx_account_keys(&batch.entries) {
                     Some(tx_keys) => {
                         let mut touched: std::collections::HashSet<[u8; 32]> =
@@ -902,6 +908,7 @@ async fn main() -> Result<()> {
         rpc_client_arc,
         #[cfg(feature = "solana")]
         keypair_arc,
+        slot_tip,
     };
     hot_loop::run(&mut ctx).await
 }

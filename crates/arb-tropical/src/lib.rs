@@ -10,6 +10,8 @@
 
 use rayon::prelude::*;
 
+pub mod oracle;
+
 #[derive(Clone, Debug)]
 pub struct CycleCandidate {
     pub hub: u32,
