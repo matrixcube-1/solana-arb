@@ -136,21 +136,8 @@ pub fn candidates_to_solver_inputs(
             // log_rate) belongs in beta.
             let beta = kamino_flash_fee_rate;
 
-            // Gamma: fixed costs per cycle
-            // F2 FIX: use higher tip estimate (50% of alpha as dynamic tip floor).
-            // [JX/M4 HOTFIX 2026-04-26] Clamp estimated_tip to [jito_tip_sol, 100×jito_tip_sol].
-            // Rationale: `alpha` is a per-unit profit RATE (not an absolute SOL amount).
-            // During cold-start, pools with tiny-but-nonzero reserves produce log_profit→∞
-            // → alpha ≈ 1e8+ → `alpha * 0.5` ≈ 5e7 SOL of "estimated tip" → gamma dominates
-            // the objective → MILP optimally sets z_i=0 for ALL cycles (observed
-            // `cycles_selected=0` despite 30 solver_inputs in run 2026-04-26 19:24).
-            // The real tip is resolved ex-post in main.rs via `min_tip_lamports` (fixed
-            // floor) + dynamic `tip_profit_share_pct` (in network layer), so this estimate
-            // only needs to be a reasonable upper bound for MILP inclusion decisions.
-            // Cap 100×jito_tip_sol ≈ 0.004 SOL ≈ $0.60 is above any realistic tip.
-            let tip_cap = jito_tip_sol * 100.0;
-            let estimated_tip = (alpha * 0.5).max(jito_tip_sol).min(tip_cap);
-            let gamma = base_tx_fee_sol * n_txs as f64 + estimated_tip;
+            // Depth is computed first because gamma's tip term needs the
+            // q bound (tip is charged on the *modeled net pnl at real q*).
 
             // Depth: min SOL-equivalent reserve across all path edges.
             // reserve_in is in units of the edge's INPUT token `i`;
@@ -193,6 +180,23 @@ pub fn candidates_to_solver_inputs(
             } else {
                 return None; // F18 FIX: no depth info → exclude cycle (was 0.01 = too generous)
             };
+
+            // Gamma: fixed costs per cycle.
+            // [FEE-AUDIT 2026-11-04 — T1 FIX] Model the REAL tip formula:
+            // execution charges `tip = max(share·pnl_net, floor, min_tip)`
+            // (tip_oracle::calculate_dynamic_tip). The old estimate clamped at
+            // 100×jito_tip_sol = 0.004 SOL — a +0.5 SOL cycle pays ~0.24 SOL
+            // real tip vs 0.004 modeled (60× undercount, pnl overstated ~2×).
+            // Closed form when the share branch binds (share=0.5):
+            //   pnl = (α−β)q − base − tip,  tip = share·pnl
+            //   → tip = share·((α−β)q − base) / (1+share)
+            // Using q = depth (upper bound of real q) slightly overestimates
+            // the tip when optimal q < depth — conservative direction.
+            let base = base_tx_fee_sol * n_txs as f64;
+            let tip_share = 0.5f64; // tip_profit_share_pct = 50.0 default
+            let tip_share_est = tip_share * ((alpha - beta) * depth - base) / (1.0 + tip_share);
+            let estimated_tip = tip_share_est.max(jito_tip_sol).max(0.0);
+            let gamma = base + estimated_tip;
 
             // [JX/M5 PROD 2026-04-27] Estimated latency: realistic floor.
             // gRPC ingestion ~3-5 ms + MILP ~0.2 ms + tx_compile ~5-10 ms +

@@ -19,7 +19,11 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
     let active_id = read_i32_le(data, 76)?;
     let bin_step = read_u16_le(data, 80)?;
     let status = *data.get(82)?;
-    if status == 0 { return None; }
+    // [FEE-AUDIT 2026-11-04 — D1 FIX] Meteora PairStatus: 0 = Enabled
+    // ("0 as enabled for backward compatibility"), 1 = Disabled. The gate
+    // was inverted: it rejected every enabled pool and only let disabled
+    // (non-swappable) pools through.
+    if status != 0 { return None; }
 
     // [AUDIT] LbPair real offsets (verified against dlmm program):
     // token_x_mint @ 88, token_y_mint @ 120, reserve_x @ 152,
@@ -55,7 +59,7 @@ mod tests {
     fn test_parse_disabled_pool() {
         let mut data = vec![1u8; 300];
         data[..8].copy_from_slice(&LBPAIR_DISC);
-        data[82] = 0; // status disabled
+        data[82] = 1; // status disabled (Meteora PairStatus: 0=Enabled, 1=Disabled)
         assert!(parse("p", &data, 0).is_none());
     }
 
