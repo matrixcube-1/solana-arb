@@ -524,13 +524,17 @@ mod tests {
             });
         }
 
+        // Post-A7: beta is flash-fee only; n_txs still feeds gamma via
+        // base_tx_fee_sol × n_txs. Pass a large base fee so the ×4 is
+        // visible against the tip floor.
         let inputs = candidates_to_solver_inputs(
-            &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[]);
+            &candidates, &edge_info, &et, 3, 0.003, 0.01, 0.001, 30, 0.0009, &[]);
 
         // 1(direct) + 2(hub) + 1(direct) = 4 transactions
-        // beta = 0.003 × 4 + 0.0009 = 0.0129
-        assert!((inputs[0].beta - 0.0129).abs() < 0.001,
-            "Hub edge should count as 2 tx: beta={}", inputs[0].beta);
+        assert!((inputs[0].beta - 0.0009).abs() < 1e-9,
+            "beta should be flash fee only: beta={}", inputs[0].beta);
+        assert!(inputs[0].gamma >= 0.04,
+            "gamma should include base_tx_fee × 4 tx: gamma={}", inputs[0].gamma);
     }
 
     // ═══════════════════════════════════════════════════════
