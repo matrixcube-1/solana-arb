@@ -192,7 +192,11 @@ pub fn candidates_to_solver_inputs(
             //   → tip = share·((α−β)q − base) / (1+share)
             // Using q = depth (upper bound of real q) slightly overestimates
             // the tip when optimal q < depth — conservative direction.
-            let base = base_tx_fee_sol * n_txs as f64;
+            // [FEE-AUDIT 2026-11-04 — T2 FIX] The atomic arb TX has exactly
+            // ONE signature → ONE base fee (5k lamports), not n_txs per leg.
+            // n_txs counts path legs/synthetic decompositions; multiplying
+            // here overcharged 2-4× the real signature cost.
+            let base = base_tx_fee_sol;
             let tip_share = 0.5f64; // tip_profit_share_pct = 50.0 default
             let tip_share_est = tip_share * ((alpha - beta) * depth - base) / (1.0 + tip_share);
             let estimated_tip = tip_share_est.max(jito_tip_sol).max(0.0);

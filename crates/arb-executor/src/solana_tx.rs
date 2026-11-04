@@ -268,8 +268,11 @@ impl ProductionTxPlan {
         }
 
         // 6. Flash repay (J2-M: same provider tag as the borrow)
+        // [FEE-AUDIT 2026-11-04 — K1 FIX] liquidity_amount = principal
+        // only; the Kamino program adds the fee itself and the borrow
+        // symmetry check requires the same amount as the borrow ix.
         ixs.push(InstructionDesc::FlashRepay {
-            amount_lamports: self.flash_repay_amount,
+            amount_lamports: self.flash_borrow_amount,
             provider: flash_provider,
         });
 

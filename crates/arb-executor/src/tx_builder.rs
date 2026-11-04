@@ -274,8 +274,15 @@ pub fn build_tx_plan_for_provider_with_dex(
     }
 
     // 4. Flash repay (J2-M: same provider tag as the borrow)
+    // [FEE-AUDIT 2026-11-04 — K1 FIX] Kamino `flash_repay_reserve_liquidity`
+    // expects liquidity_amount == the ORIGINAL BORROWED PRINCIPAL: the
+    // program computes principal+fee itself and the sysvar introspection
+    // check requires symmetry with the borrow ix. Passing borrow+fee made
+    // the repay argument mismatch the borrow → revert (InvalidFlashRepay)
+    // or double fee. `repay_amount` (borrow+fee) stays correct for the
+    // last-swap min_return floor and `flash_repay_amount` accounting.
     instructions.push(TxInstruction::FlashRepay {
-        amount_lamports: repay_amount,
+        amount_lamports: borrow_lamports,
         provider: provider_name.to_string(),
     });
 
