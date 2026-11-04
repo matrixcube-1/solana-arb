@@ -2,7 +2,7 @@
 //!
 //! # Purpose
 //!
-//! Kamino (`KLend2g3…`) is our primary flashloan source (9 bps fee, proven
+//! Kamino (`KLend2g3…`) is our primary flashloan source (0.1 bp fee, on-chain verified
 //! via the P4.2 validation against `@kamino-finance/klend-sdk@3.2.18`).
 //! Solend (`So1endDq2…`) is our backup for when a Kamino reserve is dry,
 //! paused, or rate-limited. Both programs expose **borrow + repay** pairs
@@ -26,7 +26,7 @@
 //!                        │                                 │
 //!                 ┌──────────────┐                 ┌──────────────┐
 //!                 │ KaminoFlash  │                 │ SolendFlash  │
-//!                 │ (9 bps)      │                 │ (≈ 30 bps)   │
+//!                 │ (0.1 bp)      │                 │ (≈ 30 bps)   │
 //!                 └──────────────┘                 └──────────────┘
 //! ```
 //!
@@ -79,10 +79,11 @@ pub trait FlashloanProvider: Send + Sync + std::fmt::Debug {
     /// [`Instruction`] on the real path.
     fn program_id(&self) -> &'static str;
 
-    /// Fee expressed in basis points (1 bps = 0.01 %). Kamino = 9,
-    /// Solend ≈ 30 on mainnet. Callers add this to their PnL
-    /// pre-checks — see `pipeline::candidates_to_solver_inputs`.
-    fn fee_bps(&self) -> u16;
+    /// Fee expressed in basis points (1 bps = 0.01 %), fractional allowed.
+    /// Kamino = 0.1 bp (`flashLoanFeeSf = 1e-5` read on-chain, slot
+    /// 465 234 483/484), Solend ≈ 30 on mainnet. Callers add this to
+    /// their PnL pre-checks — see `pipeline::candidates_to_solver_inputs`.
+    fn fee_bps(&self) -> f64;
 
     /// Build the opaque instruction data (discriminator + args) for the
     /// borrow leg. The real-mode adaptor wraps this in an `Instruction`.
@@ -100,11 +101,10 @@ pub trait FlashloanProvider: Send + Sync + std::fmt::Debug {
     ) -> Result<Vec<u8>, FlashloanError>;
 
     /// Convenience: compute the fee due on a given principal.
-    /// `(principal * fee_bps) / 10_000` with saturating arithmetic.
+    /// `ceil(principal * fee_bps / 10_000)` — ceiling matches the on-chain
+    /// repay amount (programs round the fee up to the lamport).
     fn compute_fee_lamports(&self, principal_lamports: u64) -> u64 {
-        (principal_lamports as u128)
-            .saturating_mul(self.fee_bps() as u128)
-            .saturating_div(10_000) as u64
+        (principal_lamports as f64 * self.fee_bps() / 10_000.0).ceil() as u64
     }
 }
 
@@ -112,7 +112,8 @@ pub trait FlashloanProvider: Send + Sync + std::fmt::Debug {
 // Kamino implementation — delegates to `kamino_flash` module
 // ════════════════════════════════════════════════════════════
 
-/// Kamino KLend v2 (9 bps flashloan). Program: `KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD`.
+/// Kamino KLend v2 (0.1 bp flashloan, `flashLoanFeeSf = 1e-5` on-chain).
+/// Program: `KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KaminoProvider;
 
@@ -126,8 +127,8 @@ impl FlashloanProvider for KaminoProvider {
         "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
     }
 
-    fn fee_bps(&self) -> u16 {
-        9
+    fn fee_bps(&self) -> f64 {
+        0.1
     }
 
     fn borrow_ix_data(&self, amount_lamports: u64) -> Result<Vec<u8>, FlashloanError> {
@@ -192,8 +193,8 @@ impl FlashloanProvider for SolendProvider {
         "So1endDq2YkqhipRh3WViPa8hdiSpxWy6z3Z6tMCpAo"
     }
 
-    fn fee_bps(&self) -> u16 {
-        Self::FEE_BPS
+    fn fee_bps(&self) -> f64 {
+        Self::FEE_BPS as f64
     }
 
     fn borrow_ix_data(&self, amount_lamports: u64) -> Result<Vec<u8>, FlashloanError> {
@@ -439,7 +440,7 @@ mod tests {
     fn test_kamino_name_and_fee() {
         let p = KaminoProvider;
         assert_eq!(p.name(), "kamino");
-        assert_eq!(p.fee_bps(), 9);
+        assert_eq!(p.fee_bps(), 0.1);
         assert_eq!(p.program_id(), "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
     }
 
@@ -481,10 +482,10 @@ mod tests {
     }
 
     #[test]
-    fn test_kamino_compute_fee_9bps() {
+    fn test_kamino_compute_fee_0_1bp() {
         let p = KaminoProvider;
-        // 1 SOL * 0.09 % = 900_000 lamports
-        assert_eq!(p.compute_fee_lamports(1_000_000_000), 900_000);
+        // 1 SOL * 0.001 % = 10_000 lamports (flashLoanFeeSf = 1e-5 on-chain)
+        assert_eq!(p.compute_fee_lamports(1_000_000_000), 10_000);
     }
 
     // ─── Solend provider ─────────────────────────────────────────────
@@ -499,7 +500,7 @@ mod tests {
     #[test]
     fn test_solend_fee_constant_matches_trait() {
         assert_eq!(SolendProvider::FEE_BPS, 30);
-        assert_eq!(SolendProvider.fee_bps(), 30);
+        assert_eq!(SolendProvider.fee_bps(), 30.0);
     }
 
     #[test]
@@ -586,7 +587,7 @@ mod tests {
         // [JX/M5 PROD 2026-04-27] FL4 update: default reserve is now 0
         // (failover-safe), so we must explicitly update both providers
         // with sufficient reserve before they can be picked. With equal
-        // reserves, Kamino still wins because 9 bps < 30 bps.
+        // reserves, Kamino still wins because 0.1 bp < 30 bps.
         let mut router = FlashloanRouter::new();
         router.register(Box::new(KaminoProvider));
         router.register(Box::new(SolendProvider));

@@ -501,7 +501,7 @@ mod tests {
 
         // Explicit provider path (using build_tx_plan_for_provider with Solend fee)
         let plan_s = tx_builder::build_tx_plan_for_provider(
-            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0, "solend", 30,
+            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0, "solend", 30.0,
         ).unwrap();
         let prod_s = build_production_instructions(
             &plan_s, "W", &[], &SandwichProtection::default(),

@@ -10,7 +10,7 @@
 //!
 //! Run with: cargo run --release --example p42_flash_test --features solana -p arb-executor
 //!
-//! Loops 10 × (flash_borrow 0.01 SOL + flash_repay 0.01 SOL + 9bps fee) and logs CSV.
+//! Loops 10 × (flash_borrow 0.01 SOL + flash_repay 0.01 SOL + 0.1bp fee) and logs CSV.
 
 use std::str::FromStr;
 use std::time::Instant;
@@ -218,10 +218,10 @@ fn main() {
     // 5. Loop N_LOOPS flash loans
     // Kamino contract constraint (checked in flash_ixs.rs:158):
     //   flash_repay.liquidity_amount == flash_borrow.liquidity_amount (the PRINCIPAL only).
-    // The 9 bps fee is auto-transferred from user ATA to fee_receiver by Kamino
+    // The 0.1 bp fee is auto-transferred from user ATA to fee_receiver by Kamino
     // during the repay handler, so the user ATA just needs to hold BORROW + fee
     // tokens when the repay executes. We passed PREFUND_LAMPORTS > fee, so fine.
-    let fee_amt = ((BORROW_LAMPORTS as f64) * 0.0009).ceil() as u64;
+    let fee_amt = ((BORROW_LAMPORTS as f64) * 0.00001).ceil() as u64;
     println!(
         "\n[4] Loop {} × flash_borrow {} / flash_repay (principal only, fee {} auto-debited)",
         N_LOOPS, BORROW_LAMPORTS, fee_amt

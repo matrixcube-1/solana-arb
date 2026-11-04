@@ -101,7 +101,7 @@ async fn main() -> Result<()> {
     //
     // Invariant preserved: when no live stats are present (current state,
     // AH8 provisioning pending), the router's scoring favours the lower
-    // `fee_bps`, which means Kamino (9) wins over Solend (30) and the hot
+    // `fee_bps`, which means Kamino (0.1) wins over Solend (30) and the hot
     // loop behaviour is bit-identical to pre-J2-E/M3.
     let mut flash_router = arb_executor::FlashloanRouter::new();
     flash_router.register(Box::new(arb_executor::KaminoProvider));

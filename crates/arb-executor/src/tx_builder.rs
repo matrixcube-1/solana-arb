@@ -27,7 +27,8 @@ pub const KAMINO_BORROW_IX_INDEX: u8 = 2; // After ix[0] compute_limit + ix[1] c
 /// Downstream dispatch in `tx_compiler::real::plan_to_instructions` matches on this.
 pub const KAMINO_PROVIDER_NAME: &str = "kamino";
 /// J2-M: Default fee bps for Kamino (matches `FlashloanProvider::fee_bps` for `KaminoProvider`).
-pub const KAMINO_FEE_BPS: u16 = 9;
+/// Measured on-chain: `flashLoanFeeSf = 1e-5` = 0.1 bp (SOL/USDC reserves, offset 4904).
+pub const KAMINO_FEE_BPS: f64 = 0.1;
 
 #[derive(Error, Debug)]
 pub enum TxBuildError {
@@ -37,8 +38,8 @@ pub enum TxBuildError {
     InvalidAmount,
     #[error("Tip account required")]
     NoTipAccount,
-    #[error("Invalid fee_bps: {0} (must be between 1 and 1000)")]
-    InvalidFeeBps(u16),
+    #[error("Invalid fee_bps: {0} (must be in (0, 1000])")]
+    InvalidFeeBps(f64),
     #[error("Empty provider name")]
     EmptyProvider,
     #[error("dex_types length {0} does not match swap legs {1}")]
@@ -88,7 +89,7 @@ pub struct TxPlan {
     pub total_compute_units: u32,
 }
 
-/// Build an atomic TX plan from swap pairs, **hard-coded to Kamino 9 bps**.
+/// Build an atomic TX plan from swap pairs, **hard-coded to Kamino 0.1 bp**.
 ///
 /// This is the legacy entry point kept for backwards compatibility with
 /// all existing callers (main.rs pre-J2-M, 22 test call-sites). It
@@ -131,8 +132,8 @@ pub fn build_tx_plan(
 /// * `provider_name` must be non-empty.
 ///
 /// Fee math uses integer ceiling: `(principal * fee_bps + 9_999) / 10_000`.
-/// This preserves the current 9 bps → `(1 SOL * 9) / 10_000 = 900_000`
-/// result byte-for-byte with the legacy `(principal as f64 * 0.0009).ceil()`.
+/// This preserves ceiling semantics: `(1 SOL * 0.1) / 10_000 = 10_000`
+/// (previously 9 bps → 900_000; fee corrected to on-chain `flashLoanFeeSf`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_tx_plan_for_provider(
     swap_pairs: &[(String, String)],
@@ -142,7 +143,7 @@ pub fn build_tx_plan_for_provider(
     compute_unit_limit: u32,
     _priority_fee_micro_lamports: u64,
     provider_name: &str,
-    fee_bps: u16,
+    fee_bps: f64,
 ) -> Result<TxPlan, TxBuildError> {
     build_tx_plan_for_provider_with_dex(
         swap_pairs,
@@ -176,7 +177,7 @@ pub fn build_tx_plan_for_provider_with_dex(
     tip_account: &str,
     compute_unit_limit: u32,
     provider_name: &str,
-    fee_bps: u16,
+    fee_bps: f64,
     hub_mint: &str,
 ) -> Result<TxPlan, TxBuildError> {
     if swap_pairs.is_empty() {
@@ -192,16 +193,16 @@ pub fn build_tx_plan_for_provider_with_dex(
         return Err(TxBuildError::EmptyProvider);
     }
     // 1 bps = 0.01 %, 1000 bps = 10 %. Reject 0 and anything unrealistic.
-    if fee_bps == 0 || fee_bps > 1000 {
+    if !(fee_bps > 0.0) || fee_bps > 1000.0 {
         return Err(TxBuildError::InvalidFeeBps(fee_bps));
     }
     if !dex_types.is_empty() && dex_types.len() != swap_pairs.len() {
         return Err(TxBuildError::DexTypeMismatch(dex_types.len(), swap_pairs.len()));
     }
 
-    // Integer-ceiling fee math: equivalent to (borrow * fee_bps as f64 / 10_000).ceil()
+    // Ceiling fee math: ceil(borrow * fee_bps / 10_000), matching the
     // but avoids FP rounding quirks for very large principals.
-    let flash_fee = ((borrow_lamports as u128 * fee_bps as u128 + 9_999) / 10_000) as u64;
+    let flash_fee = (borrow_lamports as f64 * fee_bps / 10_000.0).ceil() as u64;
     let repay_amount = borrow_lamports.saturating_add(flash_fee);
 
     let mut instructions = Vec::with_capacity(swap_pairs.len() + 5);
@@ -313,7 +314,7 @@ mod tests {
             "RaydiumClmmSwap".to_string(),
         ];
         let plan = build_tx_plan_for_provider_with_dex(
-            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9, "",
+            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "",
         )
         .unwrap();
         let got: Vec<String> = plan
@@ -332,7 +333,7 @@ mod tests {
     fn test_dex_types_empty_defaults_raydium() {
         let pairs = vec![("SOL".into(), "A".into()), ("A".into(), "SOL".into())];
         let plan = build_tx_plan_for_provider_with_dex(
-            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9, "",
+            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "",
         )
         .unwrap();
         for ix in &plan.instructions {
@@ -347,7 +348,7 @@ mod tests {
         let pairs = vec![("SOL".into(), "A".into()), ("A".into(), "SOL".into())];
         let dex = vec!["Whirlpool".to_string()];
         let err = build_tx_plan_for_provider_with_dex(
-            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9, "",
+            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "",
         )
         .expect_err("1 dex for 2 legs must error");
         assert!(matches!(err, TxBuildError::DexTypeMismatch(1, 2)));
@@ -363,7 +364,7 @@ mod tests {
         ];
         let borrow = 1_000_000_000u64;
         let plan = build_tx_plan_for_provider_with_dex(
-            &pairs, &[], borrow, 10_000, "TIP", 800_000, "kamino", 9,
+            &pairs, &[], borrow, 10_000, "TIP", 800_000, "kamino", 9.0,
             "SOL",
         )
         .unwrap();
@@ -393,7 +394,7 @@ mod tests {
             ("A".into(), "B".into()), // ends in B, not the hub
         ];
         let plan = build_tx_plan_for_provider_with_dex(
-            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9,
+            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0,
             "SOL",
         )
         .unwrap();
@@ -417,7 +418,7 @@ mod tests {
             ("A".into(), "SOL".into()),
         ];
         let plan = build_tx_plan_for_provider_with_dex(
-            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9, "",
+            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "",
         )
         .unwrap();
         for ix in &plan.instructions {
@@ -449,13 +450,14 @@ mod tests {
     }
 
     #[test]
-    fn test_flash_fee_9bps() {
+    fn test_flash_fee_0_1bp() {
         let pairs = vec![("A".into(), "B".into()), ("B".into(), "A".into())];
         let plan = build_tx_plan(&pairs, 1_000_000_000, 10_000, "TIP", 800_000, 0).unwrap();
 
-        // 1 SOL = 1_000_000_000 lamports. Fee = 0.09% = 900_000 lamports
+        // 1 SOL = 1_000_000_000 lamports. Fee = 0.001% = 10_000 lamports
+        // (flashLoanFeeSf = 1e-5, verified on-chain at offset 4904).
         assert_eq!(plan.flash_borrow_amount, 1_000_000_000);
-        assert_eq!(plan.flash_repay_amount, 1_000_900_000);
+        assert_eq!(plan.flash_repay_amount, 1_000_010_000);
     }
 
     #[test]
@@ -527,14 +529,14 @@ mod tests {
 
         // 9 bps baseline (Kamino)
         let plan_9 = build_tx_plan_for_provider(
-            &pairs, 1_000_000_000, 10_000, "TIP", 800_000, 0, "kamino", 9,
+            &pairs, 1_000_000_000, 10_000, "TIP", 800_000, 0, "kamino", 9.0,
         ).unwrap();
         let fee_9 = plan_9.flash_repay_amount - plan_9.flash_borrow_amount;
         assert_eq!(fee_9, 900_000, "Kamino 9 bps on 1 SOL = 900_000 lamports");
 
         // 30 bps (Solend mainnet reference)
         let plan_30 = build_tx_plan_for_provider(
-            &pairs, 1_000_000_000, 10_000, "TIP", 800_000, 0, "solend", 30,
+            &pairs, 1_000_000_000, 10_000, "TIP", 800_000, 0, "solend", 30.0,
         ).unwrap();
         let fee_30 = plan_30.flash_repay_amount - plan_30.flash_borrow_amount;
         assert_eq!(fee_30, 3_000_000, "Solend 30 bps on 1 SOL = 3_000_000 lamports");
@@ -555,19 +557,19 @@ mod tests {
 
         // fee_bps = 0 → invalid (flashloans always have a fee).
         let err = build_tx_plan_for_provider(
-            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0, "kamino", 0,
+            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0, "kamino", 0.0,
         ).unwrap_err();
-        assert!(matches!(err, TxBuildError::InvalidFeeBps(0)));
+        assert!(matches!(err, TxBuildError::InvalidFeeBps(x) if x == 0.0));
 
         // fee_bps > 1000 (> 10 %) → reject as misconfig.
         let err = build_tx_plan_for_provider(
-            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0, "kamino", 5_000,
+            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0, "kamino", 5_000.0,
         ).unwrap_err();
-        assert!(matches!(err, TxBuildError::InvalidFeeBps(5_000)));
+        assert!(matches!(err, TxBuildError::InvalidFeeBps(x) if x == 5_000.0));
 
         // Empty provider name → reject (would silently skip dispatch downstream).
         let err = build_tx_plan_for_provider(
-            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0, "", 9,
+            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0, "", 9.0,
         ).unwrap_err();
         assert!(matches!(err, TxBuildError::EmptyProvider));
     }
