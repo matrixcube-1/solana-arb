@@ -278,6 +278,15 @@ pub fn build_log_matrix_from_pools(
                 continue;
             }
 
+            // [FEE-AUDIT 2026-11-04 — F0 FIX] Fail closed on unproven fee.
+            // A leg priced with fee_rate==0 undercharges the swap → phantom
+            // alpha in the graph. None of the routed DEXes charges zero; a
+            // pool whose parser emitted 0 (unparsed/absent fee field) is
+            // excluded until a real fee is proven. `!(>0)` also fails NaN.
+            if !(p.fee_rate > 0.0) {
+                continue;
+            }
+
             // A → B — reserves normalised to human units.
             let ra = p.reserve_a;
             let rb = p.reserve_b;
@@ -931,7 +940,7 @@ mod tests {
                     reserve_a: ra as f64,
                     reserve_b: rb as f64,
                     reserves_normalized: true,
-                    fee_rate: 0.0,
+                    fee_rate: 0.003, // non-zero: F0 fix excludes unproven zero-fee edges
                     liquidity_usd: 0.0,
                     pool_math: PoolMathType::ConstantProduct,
                     sqrt_price_x64: None,
@@ -964,9 +973,46 @@ mod tests {
         );
         assert!(
             max_edge <= MAX_LOG_RATE + 1e-9,
-            "TR3: max edge in W is {} but the contract bounds it to {}",
-            max_edge,
-            MAX_LOG_RATE
+            "edges must stay under MAX_LOG_RATE"
+        );
+    }
+
+    /// [FEE-AUDIT 2026-11-04 — F0] Fail closed: a pool whose fee_rate is 0
+    /// (unproven/absent fee field) must NOT produce routable edges — a
+    /// zero-charged leg underprices the swap and fabricates alpha.
+    #[test]
+    fn test_f0_zero_fee_pool_produces_no_edge() {
+        let mints = vec!["SOL".to_string(), "A".to_string()];
+        let mut pools: HashMap<String, Vec<PoolReserves>> = HashMap::new();
+        pools.insert(
+            "p1".into(),
+            vec![PoolReserves {
+                pool_address: "addr1".into(),
+                dex: "test".into(),
+                token_a_mint: "SOL".into(),
+                token_b_mint: "A".into(),
+                reserve_a: 100.0,
+                reserve_b: 100.0,
+                reserves_normalized: true,
+                fee_rate: 0.0, // unproven → must be excluded
+                liquidity_usd: 0.0,
+                pool_math: PoolMathType::ConstantProduct,
+                pool_program: String::new(),
+                sqrt_price_x64: None,
+                liquidity: None,
+                vault_a: None,
+                vault_b: None,
+                clmm_tick_data: None,
+                decimals_a: None,
+                decimals_b: None,
+                active_id: None,
+                bin_step: None,
+            }],
+        );
+        let r = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0, 0.0, None, 0.0);
+        assert!(
+            r.w.iter().all(|v| !arb_math::is_live_edge(*v)),
+            "zero-fee pool must not create any live edge"
         );
     }
 

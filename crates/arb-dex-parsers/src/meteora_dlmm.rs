@@ -35,7 +35,15 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
     let vault_a = read_pubkey_bs58(data, 152)?;
     let vault_b = read_pubkey_bs58(data, 184)?;
 
-    let fee_bps = ((bin_step as f64 * 0.01 * 100.0) as u16).clamp(1, 1000);
+    // [FEE-AUDIT 2026-11-04 — D2 FIX] Exact Meteora base fee:
+    // base_fee_bps = base_factor * bin_step / 10_000. Verified on-chain
+    // (LbPair BN7C…Gakf): base_factor@8=10000, bin_step@80=80 → 80 bps.
+    // The old `bin_step` approximation coincides only when
+    // base_factor==10000; a 20000-factor pool was undercharged 2×.
+    // Variable fee (volatility-dependent) is NOT included — residual
+    // undercharge on high-vol pools documented in FEE_AUDIT_MAPPING §5.
+    let base_factor = read_u16_le(data, 8)?;
+    let fee_bps = ((base_factor as u32 * bin_step as u32) / 10_000).clamp(1, 1000) as u16;
 
     Some(ParsedPool {
         pool_address: pubkey.to_string(),
