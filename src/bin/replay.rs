@@ -1,0 +1,804 @@
+//! arb-replay — offline historical tape driver.
+//!
+//! Feeds a Substreams `filtered_accounts` JSONL tape (one JSON object per
+//! block: `{"@block":N,"@data":{"accounts":[{"address","owner","data","deleted"?}]}}`)
+//! through the SAME pipeline as the live hot loop: `parse_account` /
+//! tick-array envelope → `SnapshotService` → `build_log_matrix_from_pools`
+//! → simple-cycle DFS oracle → `candidates_to_solver_inputs` → MILP →
+//! synthetic-expansion + pre-block freshness gate. Output: metrics JSONL.
+//!
+//! Virtual clock (no wall-clock dependence, replay is time-compressed):
+//!   block X occupies [X*400, X*400+400) virtual ms
+//!   shred-equivalent touch at +200 ms, Geyser-equivalent confirm at +500 ms,
+//!   evaluation at +300 ms — i.e. an eval sees confirmed state through the
+//!   previous block and in-flight touches of the current block, matching
+//!   the live pipeline (Geyser ≈ half-slot lag, shreds ahead).
+//!
+//! The freshness gate is re-implemented driver-side on the virtual clock
+//! (same semantics as SnapshotService::preblock_stale: touched within
+//! window AND confirmed_at <= touched_at → stale, fail-closed on equal).
+//! Instant-based internals of the snapshot are NOT used for gating.
+
+use anyhow::{Context, Result};
+use arb_config::AppConfig;
+use arb_dex_parsers::{parse_account, PoolType};
+use arb_graph::pipeline;
+use arb_graph::snapshot::SnapshotService;
+use arb_network::PoolUpdate;
+use flate2::read::GzDecoder;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::time::{Duration, Instant};
+
+const SLOT_MS: u64 = 400;
+const TOUCH_MS: u64 = 200;
+const EVAL_MS: u64 = 300;
+const CONFIRM_MS: u64 = 500;
+const SPL_TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const SPL_TOKEN_2022: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+
+#[derive(Deserialize)]
+struct TapeAcct {
+    address: String,
+    owner: String,
+    #[serde(default)]
+    data: String,
+    #[serde(default)]
+    deleted: bool,
+}
+#[derive(Deserialize)]
+struct TapeData {
+    accounts: Vec<TapeAcct>,
+}
+#[derive(Deserialize)]
+struct TapeLine {
+    #[serde(rename = "@block")]
+    block: u64,
+    #[serde(rename = "@data")]
+    data: TapeData,
+}
+
+#[derive(Default)]
+struct Stats {
+    blocks: u64,
+    evals: u64,
+    pool_updates: u64,
+    vault_updates: u64,
+    tick_updates: u64,
+    parse_drops: u64,
+    candidates: u64,
+    solver_inputs: u64,
+    selected: u64,
+    gated_stale: u64,
+    gated_synth: u64,
+    executed_model: u64,
+    pnl_sum: f64,
+    scan_ms_sum: f64,
+    scan_ms_max: f64,
+}
+
+fn parse_args() -> Result<HashMap<String, String>> {
+    let mut m = HashMap::new();
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        if let Some(k) = a.strip_prefix("--") {
+            let v = it.next().context(format!("missing value for {}", a))?;
+            m.insert(k.to_string(), v);
+        }
+    }
+    Ok(m)
+}
+
+fn open_tape(path: &str) -> Result<Box<dyn BufRead>> {
+    let f = std::fs::File::open(path).with_context(|| format!("open {}", path))?;
+    if path.ends_with(".gz") {
+        Ok(Box::new(BufReader::with_capacity(
+            1 << 22,
+            GzDecoder::new(f),
+        )))
+    } else {
+        Ok(Box::new(BufReader::with_capacity(1 << 22, f)))
+    }
+}
+
+/// JSON params overlay on AppConfig + driver params.
+fn overlay(cfg: &mut AppConfig, p: &serde_json::Value) {
+    let f = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_f64());
+    if let Some(v) = f(p, "l_min") {
+        cfg.brain.l_min = v as usize;
+    }
+    if let Some(v) = f(p, "l_max") {
+        cfg.brain.l_max = v as usize;
+    }
+    if let Some(v) = f(p, "top_k_for_solver") {
+        cfg.brain.top_k_for_solver = v as usize;
+    }
+    if let Some(v) = f(p, "budget_sol") {
+        cfg.brain.budget_sol = v;
+    }
+    if let Some(v) = f(p, "max_simultaneous_cycles") {
+        cfg.brain.max_simultaneous_cycles = v as usize;
+    }
+    if let Some(v) = f(p, "reference_trade_sol") {
+        cfg.brain.reference_trade_sol = v;
+    }
+    if let Some(v) = f(p, "mlofi_k") {
+        cfg.brain.mlofi_k = v;
+    }
+    if let Some(v) = f(p, "min_profit_threshold_pct") {
+        cfg.brain.min_profit_threshold_pct = v;
+    }
+    if let Some(v) = f(p, "stale_pool_ttl_ms") {
+        cfg.execution.stale_pool_ttl_ms = v as u64;
+    }
+    if let Some(v) = f(p, "preblock_skip_window_ms") {
+        cfg.execution.preblock_skip_window_ms = v as u64;
+    }
+    if let Some(v) = f(p, "latency_budget_ms") {
+        cfg.solver.latency_budget_ms = v;
+    }
+    if let Some(v) = f(p, "min_profit_threshold_solver") {
+        cfg.solver.min_profit_threshold_solver = v;
+    }
+    if let Some(v) = f(p, "mip_time_limit") {
+        cfg.solver.mip_time_limit = v;
+    }
+    if let Some(v) = f(p, "min_pool_liquidity_usd") {
+        cfg.scanner.min_pool_liquidity_usd = v;
+    }
+    if let Some(v) = f(p, "sol_usd_price") {
+        cfg.scanner.sol_usd_price = v;
+    }
+}
+
+fn pool_update_from_parsed(
+    parsed: arb_dex_parsers::ParsedPool,
+    owner: &str,
+    slot: u64,
+    vms: u64,
+) -> PoolUpdate {
+    let pool_type_u8 = match parsed.pool_type {
+        PoolType::ConstantProduct => 0u8,
+        PoolType::ConcentratedLiq => 1u8,
+        PoolType::BinLiquidity => 2u8,
+    };
+    PoolUpdate {
+        pool_address: parsed.pool_address,
+        dex: parsed.dex_name.to_string(),
+        token_a_mint: parsed.token_a_mint,
+        token_b_mint: parsed.token_b_mint,
+        reserve_a: parsed.reserve_a,
+        reserve_b: parsed.reserve_b,
+        fee_rate: parsed.fee_rate_bps as f64 / 10_000.0,
+        slot,
+        timestamp_ms: vms as i64,
+        sqrt_price_x64: parsed.sqrt_price_x64,
+        liquidity: parsed.liquidity,
+        pool_type: pool_type_u8,
+        pool_program: owner.to_string(),
+        vault_a: parsed.vault_a,
+        vault_b: parsed.vault_b,
+        clmm_tick_data: parsed.clmm_tick_data,
+        active_id: parsed.active_id,
+        bin_step: parsed.bin_step,
+    }
+}
+
+fn tick_envelope(
+    pool: String,
+    start: i32,
+    ticks: Vec<(i32, i128)>,
+    owner: &str,
+    slot: u64,
+    vms: u64,
+) -> PoolUpdate {
+    PoolUpdate {
+        pool_address: pool,
+        dex: "tick-array".to_string(),
+        token_a_mint: String::new(),
+        token_b_mint: String::new(),
+        reserve_a: 0,
+        reserve_b: 0,
+        fee_rate: 0.0,
+        slot,
+        timestamp_ms: vms as i64,
+        sqrt_price_x64: None,
+        liquidity: None,
+        pool_type: 0,
+        pool_program: owner.to_string(),
+        vault_a: None,
+        vault_b: None,
+        clmm_tick_data: Some(arb_dex_parsers::ClmmTickData {
+            tick_spacing: 0,
+            ticks,
+            array_start: Some(start),
+        }),
+        active_id: None,
+        bin_step: None,
+    }
+}
+
+struct DriveState {
+    svc: SnapshotService,
+    touched_ms: HashMap<String, u64>,
+    confirmed_ms: HashMap<String, u64>,
+    last_price_ms: HashMap<String, u64>,
+    vault_pools: HashMap<String, Vec<String>>,
+    stats: Stats,
+}
+
+impl DriveState {
+    /// Apply one block's confirmed changes at virtual time `block*400+500`
+    /// (Geyser-equivalent). Touches for this block were already marked by
+    /// `mark_touches` at +200.
+    fn apply_block(&mut self, block: u64, accts: &mut Vec<TapeAcct>) {
+        let confirm_t = block * SLOT_MS + CONFIRM_MS;
+        for a in accts.drain(..) {
+            if a.deleted {
+                continue;
+            }
+            let raw = match bs58::decode(&a.data).into_vec() {
+                Ok(v) => v,
+                Err(_) => {
+                    self.stats.parse_drops += 1;
+                    continue;
+                }
+            };
+            if a.owner == SPL_TOKEN_PROGRAM || a.owner == SPL_TOKEN_2022 {
+                if raw.len() >= 165 && self.svc.apply_vault_account(&a.address, &raw) {
+                    self.stats.vault_updates += 1;
+                    if let Some(ps) = self.vault_pools.get(&a.address) {
+                        for p in ps.clone() {
+                            self.confirmed_ms.insert(p.clone(), confirm_t);
+                            self.last_price_ms.insert(p, confirm_t);
+                        }
+                    }
+                }
+                continue;
+            }
+            // DEX program account: tick-array envelope first (same order
+            // as grpc_stream.rs — they share the DEX owner filter).
+            if let Some((pool, start, ticks)) =
+                arb_dex_parsers::tick_array::try_parse_tick_array(&a.owner, &raw)
+            {
+                let u = tick_envelope(pool, start, ticks, &a.owner, block, confirm_t);
+                self.svc.apply_update(&u);
+                self.stats.tick_updates += 1;
+                continue;
+            }
+            if let Some(parsed) = parse_account(&a.owner, &a.address, &raw, block) {
+                if let Some(v) = &parsed.vault_a {
+                    self.vault_pools
+                        .entry(v.clone())
+                        .or_default()
+                        .push(parsed.pool_address.clone());
+                }
+                if let Some(v) = &parsed.vault_b {
+                    self.vault_pools
+                        .entry(v.clone())
+                        .or_default()
+                        .push(parsed.pool_address.clone());
+                }
+                let pool_addr = parsed.pool_address.clone();
+                let u = pool_update_from_parsed(parsed, &a.owner, block, confirm_t);
+                self.svc.apply_update(&u);
+                self.stats.pool_updates += 1;
+                self.confirmed_ms.insert(pool_addr.clone(), confirm_t);
+                self.last_price_ms.insert(pool_addr, confirm_t);
+            } else {
+                self.stats.parse_drops += 1;
+            }
+        }
+        self.stats.blocks += 1;
+    }
+
+    /// Shred-equivalent touches for a block: pool addresses + every pool
+    /// whose tracked vault changed (a vault tx is what mutates reserves).
+    fn mark_touches(&mut self, block: u64, accts: &[TapeAcct]) {
+        let touch_t = block * SLOT_MS + TOUCH_MS;
+        for a in accts {
+            if a.deleted {
+                continue;
+            }
+            self.touched_ms.insert(a.address.clone(), touch_t);
+            if let Some(ps) = self.vault_pools.get(&a.address) {
+                for p in ps.clone() {
+                    self.touched_ms.insert(p, touch_t);
+                }
+            }
+        }
+    }
+}
+
+/// Staleness check identical to `SnapshotService::preblock_stale` but on
+/// the virtual slot clock: touched within `window` AND no confirm strictly
+/// after the touch → stale. Fail-closed on equality (t >= c → stale).
+fn stale(
+    pool: &str,
+    t_eval: u64,
+    window_ms: u64,
+    touched: &HashMap<String, u64>,
+    confirmed: &HashMap<String, u64>,
+) -> bool {
+    if window_ms == 0 {
+        return false;
+    }
+    let Some(&t) = touched.get(pool) else { return false };
+    if t_eval.saturating_sub(t) > window_ms {
+        return false;
+    }
+    match confirmed.get(pool) {
+        Some(&c) => t >= c,
+        None => true,
+    }
+}
+
+fn cfg_genesis(path: &str) -> Result<u64> {
+    let mut r = open_tape(path)?;
+    let mut buf = String::new();
+    r.read_line(&mut buf)?;
+    let tl: serde_json::Value = serde_json::from_str(&buf)?;
+    Ok(tl["@block"].as_u64().unwrap_or(0))
+}
+
+fn main() -> Result<()> {
+    let args = parse_args()?;
+    let tape_path = args.get("tape").context("--tape required")?.clone();
+    let config_path = args.get("config").context("--config required")?.clone();
+    let out_path = args.get("out").context("--out required")?.clone();
+    let warmup_slots: u64 = arg_u64(&args, "warmup_slots", 0)?;
+    let eval_start_arg: u64 = arg_u64(&args, "eval_start", 0)?;
+    let eval_end_arg: u64 = arg_u64(&args, "eval_end", u64::MAX)?;
+    let eval_every: u64 = arg_u64(&args, "eval_every", 1)?;
+    let hot_window_ms: u64 = arg_u64(&args, "hot_window_ms", 2000)?;
+    let hot_pool_cap: usize = arg_u64(&args, "hot_pool_cap", 200)? as usize;
+    let full_scan_every: u64 = arg_u64(&args, "full_scan_every", 150)?;
+    let oracle_budget_full: u64 = arg_u64(&args, "oracle_budget_full", 20_000_000)?;
+    let oracle_budget_scoped: u64 = arg_u64(&args, "oracle_budget_scoped", 4_000_000)?;
+
+    let mut cfg = AppConfig::load(std::path::Path::new(&config_path))?;
+    if let Some(pp) = args.get("params") {
+        let p: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(pp)?)?;
+        overlay(&mut cfg, &p);
+    }
+
+    let first_slot = cfg_genesis(&tape_path)?;
+    let eval_start = if eval_start_arg > 0 {
+        eval_start_arg
+    } else {
+        first_slot + warmup_slots
+    };
+    let eval_end = eval_end_arg;
+    let mut ds = DriveState {
+        svc: SnapshotService::new(cfg.scanner.max_tokens),
+        touched_ms: HashMap::new(),
+        confirmed_ms: HashMap::new(),
+        last_price_ms: HashMap::new(),
+        vault_pools: HashMap::new(),
+        stats: Stats::default(),
+    };
+    ds.svc.set_sol_price(cfg.scanner.sol_usd_price);
+
+    // Decimals preload (decimals.json = {mint: dec})
+    if let Some(dp) = args.get("decimals") {
+        let m: HashMap<String, u8> = serde_json::from_str(&std::fs::read_to_string(dp)?)?;
+        for (mint, dec) in &m {
+            ds.svc.set_decimals(mint, *dec);
+        }
+        eprintln!("[replay] decimals preloaded: {}", m.len());
+    }
+
+    let out = std::fs::File::create(&out_path)?;
+    let mut w = BufWriter::new(out);
+
+    eprintln!(
+        "[replay] first_slot={} warmup={} eval_every={}",
+        first_slot, warmup_slots, eval_every
+    );
+
+    let reader = open_tape(&tape_path)?;
+    let mut pending: Vec<TapeAcct> = Vec::new();
+    let mut cur_block: Option<u64> = None;
+
+    for line in reader.lines() {
+        let line = line?;
+        if !line.starts_with('{') {
+            continue;
+        }
+        let tl: TapeLine = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if cur_block != Some(tl.block) {
+            if let Some(b) = cur_block {
+                // Shred-equivalent touches of block b are visible mid-slot,
+                // before the eval at +300 — mark them, evaluate, then apply
+                // the confirmed changes at +500.
+                ds.mark_touches(b, &pending);
+                eval_block(
+                    b,
+                    &mut ds,
+                    &cfg,
+                    &mut w,
+                    eval_start,
+                    eval_end,
+                    eval_every,
+                    hot_window_ms,
+                    hot_pool_cap,
+                    full_scan_every,
+                    oracle_budget_full,
+                    oracle_budget_scoped,
+                )?;
+                ds.apply_block(b, &mut pending);
+            }
+            cur_block = Some(tl.block);
+            pending.clear();
+        }
+        pending.extend(tl.data.accounts);
+    }
+    if let Some(b) = cur_block {
+        ds.mark_touches(b, &pending);
+        eval_block(
+            b,
+            &mut ds,
+            &cfg,
+            &mut w,
+            eval_start,
+            eval_end,
+            eval_every,
+            hot_window_ms,
+            hot_pool_cap,
+            full_scan_every,
+            oracle_budget_full,
+            oracle_budget_scoped,
+        )?;
+        ds.apply_block(b, &mut pending);
+    }
+
+    let s = &ds.stats;
+    let summary = serde_json::json!({
+        "type": "summary", "blocks": s.blocks, "evals": s.evals,
+        "pool_updates": s.pool_updates, "vault_updates": s.vault_updates,
+        "tick_updates": s.tick_updates, "parse_drops": s.parse_drops,
+        "candidates": s.candidates, "solver_inputs": s.solver_inputs,
+        "selected": s.selected, "gated_stale": s.gated_stale,
+        "gated_synth": s.gated_synth, "executed_model": s.executed_model,
+        "pnl_sum": s.pnl_sum,
+        "scan_ms_avg": if s.evals>0 {s.scan_ms_sum/s.evals as f64} else {0.0},
+        "scan_ms_max": s.scan_ms_max,
+    });
+    writeln!(w, "{}", summary)?;
+    w.flush()?;
+    eprintln!("[replay] DONE {}", summary);
+    Ok(())
+}
+
+fn arg_u64(args: &HashMap<String, String>, k: &str, dflt: u64) -> Result<u64> {
+    args.get(k)
+        .map(|s| s.parse().with_context(|| format!("--{} parse", k)))
+        .unwrap_or(Ok(dflt))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Parity with `SnapshotService::preblock_stale` (snapshot.rs tests):
+    //! never touched → fresh; touched, no confirm → stale; confirm strictly
+    //! after touch → fresh; confirm == touch → stale (fail-closed);
+    //! touch outside window → fresh.
+    use super::*;
+
+    fn maps(
+        touched: &[(&str, u64)],
+        confirmed: &[(&str, u64)],
+    ) -> (HashMap<String, u64>, HashMap<String, u64>) {
+        (
+            touched.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            confirmed.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+        )
+    }
+
+    #[test]
+    fn never_touched_is_fresh() {
+        let (t, c) = maps(&[], &[]);
+        assert!(!stale("p", 10_000, 800, &t, &c));
+    }
+
+    #[test]
+    fn touched_unconfirmed_is_stale() {
+        let (t, c) = maps(&[("p", 9_500)], &[]);
+        assert!(stale("p", 10_000, 800, &t, &c));
+    }
+
+    #[test]
+    fn confirm_after_touch_clears() {
+        let (t, c) = maps(&[("p", 9_500)], &[("p", 9_800)]);
+        assert!(!stale("p", 10_000, 800, &t, &c));
+    }
+
+    #[test]
+    fn equal_touch_confirm_fails_closed() {
+        let (t, c) = maps(&[("p", 9_500)], &[("p", 9_500)]);
+        assert!(stale("p", 10_000, 800, &t, &c));
+    }
+
+    #[test]
+    fn touch_outside_window_is_fresh() {
+        let (t, c) = maps(&[("p", 9_000)], &[]);
+        assert!(!stale("p", 10_000, 800, &t, &c));
+    }
+
+    #[test]
+    fn zero_window_disables() {
+        let (t, c) = maps(&[("p", 10_000)], &[]);
+        assert!(!stale("p", 10_000, 0, &t, &c));
+    }
+}
+
+fn eval_block(
+    block: u64,
+    ds: &mut DriveState,
+    cfg: &AppConfig,
+    w: &mut impl Write,
+    eval_start: u64,
+    eval_end: u64,
+    eval_every: u64,
+    hot_window_ms: u64,
+    hot_pool_cap: usize,
+    full_scan_every: u64,
+    oracle_budget_full: u64,
+    oracle_budget_scoped: u64,
+) -> Result<()> {
+    if block < eval_start || block > eval_end || block % eval_every != 0 {
+        return Ok(());
+    }
+    ds.stats.evals += 1;
+    let t_eval = block * SLOT_MS + EVAL_MS;
+    let t0 = Instant::now();
+
+    if ds.svc.mints_ref().len() < cfg.brain.l_min + 1 {
+        return Ok(());
+    }
+
+    // price_fresh adapter: map virtual ages to synthetic Instants so the
+    // library's elapsed()-based TTL check sees virtual-time ages.
+    let now = Instant::now();
+    let fresh_map: HashMap<String, Instant> = ds
+        .last_price_ms
+        .iter()
+        .map(|(p, &t)| {
+            (
+                p.clone(),
+                now - Duration::from_millis(t_eval.saturating_sub(t)),
+            )
+        })
+        .collect();
+    let price_fresh = (cfg.execution.stale_pool_ttl_ms > 0).then(|| {
+        (
+            &fresh_map,
+            Duration::from_millis(cfg.execution.stale_pool_ttl_ms),
+        )
+    });
+
+    // Hot-window scoping (virtual time) — same shape as hot_loop.
+    let full_scan = ds.stats.evals % full_scan_every == 0;
+    let mut scoped_mints: Vec<String> = Vec::new();
+    let mut scoped_pools: HashMap<String, Vec<arb_graph::PoolReserves>> = HashMap::new();
+    let (mints_view, pools_view): (&[String], &HashMap<String, Vec<arb_graph::PoolReserves>>) =
+        if full_scan {
+            (ds.svc.mints_ref(), ds.svc.pools_ref())
+        } else {
+            let mut hot: Vec<(&String, u64)> = ds
+                .last_price_ms
+                .iter()
+                .filter(|(_, t)| t_eval.saturating_sub(**t) <= hot_window_ms)
+                .map(|(a, t)| (a, *t))
+                .collect();
+            hot.sort_by(|a, b| b.1.cmp(&a.1));
+            let hot_addrs: HashSet<&str> = hot
+                .iter()
+                .take(hot_pool_cap)
+                .map(|(a, _)| a.as_str())
+                .collect();
+            if hot_addrs.is_empty() {
+                return Ok(());
+            }
+            let mut hot_mints: HashSet<&str> = HashSet::new();
+            for pool in ds.svc.pools_ref().values().flatten() {
+                if hot_addrs.contains(pool.pool_address.as_str()) {
+                    hot_mints.insert(pool.token_a_mint.as_str());
+                    hot_mints.insert(pool.token_b_mint.as_str());
+                }
+            }
+            for (key, plist) in ds.svc.pools_ref() {
+                let sel: Vec<arb_graph::PoolReserves> = plist
+                    .iter()
+                    .filter(|p| {
+                        hot_mints.contains(p.token_a_mint.as_str())
+                            || hot_mints.contains(p.token_b_mint.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                if !sel.is_empty() {
+                    scoped_pools.insert(key.clone(), sel);
+                }
+            }
+            scoped_mints.push(cfg.hub.sol_mint.clone());
+            scoped_mints.push(arb_config::USDC_MINT.to_string());
+            let mut seen: HashSet<String> = scoped_mints.iter().cloned().collect();
+            for p in scoped_pools.values().flatten() {
+                if seen.insert(p.token_a_mint.clone()) {
+                    scoped_mints.push(p.token_a_mint.clone());
+                }
+                if seen.insert(p.token_b_mint.clone()) {
+                    scoped_mints.push(p.token_b_mint.clone());
+                }
+            }
+            (&scoped_mints, &scoped_pools)
+        };
+
+    let hub_indices = vec![0usize, 1];
+    let graph = arb_graph::build_log_matrix_from_pools(
+        mints_view,
+        pools_view,
+        cfg.brain.reference_trade_sol,
+        &hub_indices,
+        cfg.synth_penalty_log(),
+        cfg.brain.mlofi_k,
+        price_fresh,
+        cfg.scanner.min_pool_liquidity_usd,
+    );
+
+    let is_routable = |dex: &str| {
+        matches!(
+            dex,
+            "raydium_v4" | "raydium_clmm" | "orca_whirlpool" | "meteora_dlmm"
+        )
+    };
+    let mut edge_pool: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut pool_ids: HashMap<&str, u32> = HashMap::new();
+    for (&(u, v), ei) in &graph.edge_info {
+        if ei.edge_type == 1 && is_routable(&ei.dex) {
+            let next = pool_ids.len() as u32;
+            let id = *pool_ids.entry(ei.pool_ref.as_str()).or_insert(next);
+            edge_pool.insert((u as u32, v as u32), id);
+        }
+    }
+    let Some(hub_idx) = mints_view.iter().position(|m| m == &cfg.hub.sol_mint) else {
+        return Ok(());
+    };
+    let oracle_budget = if full_scan {
+        oracle_budget_full
+    } else {
+        oracle_budget_scoped
+    };
+    let res = arb_tropical::oracle::find_simple_cycles(
+        &graph.w,
+        &edge_pool,
+        graph.n,
+        hub_idx,
+        cfg.brain.l_min,
+        cfg.brain.l_max,
+        cfg.brain.top_k_for_solver.max(16),
+        cfg.profit_threshold_log(),
+        oracle_budget,
+    );
+    let mut candidates = Vec::new();
+    for c in res.cycles {
+        candidates.push(arb_tropical::CycleCandidate {
+            hub: hub_idx as u32,
+            length: (c.nodes.len() - 1) as u8,
+            log_profit: c.log_profit,
+            roi_pct: (c.log_profit.exp() - 1.0) * 100.0,
+            path: c.nodes,
+        });
+    }
+    ds.stats.candidates += candidates.len() as u64;
+
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    let sol_idx = mints_view
+        .iter()
+        .position(|m| m == &cfg.hub.sol_mint)
+        .unwrap_or(0);
+    let sol_log_prices: Vec<f64> = (0..graph.n).map(|i| graph.w[i * graph.n + sol_idx]).collect();
+    let solver_inputs = pipeline::candidates_to_solver_inputs(
+        &candidates,
+        &graph.edge_info,
+        &graph.edge_types,
+        graph.n,
+        cfg.fees.default_pool_fee_rate,
+        cfg.fees.base_tx_fee_sol,
+        cfg.fees.jito_tip_sol,
+        cfg.brain.top_k_for_solver,
+        cfg.fees.kamino_flash_fee_bps / 10_000.0,
+        &sol_log_prices,
+    );
+    ds.stats.solver_inputs += solver_inputs.len() as u64;
+    if solver_inputs.is_empty() {
+        return Ok(());
+    }
+
+    let result = arb_solver::solve_mip_with_timeout(
+        &solver_inputs,
+        cfg.brain.budget_sol,
+        cfg.brain.max_simultaneous_cycles,
+        cfg.solver.min_profit_threshold_solver,
+        cfg.solver.latency_budget_ms,
+        cfg.solver.mip_time_limit * 1000.0,
+    );
+    ds.stats.selected += result.cycles.len() as u64;
+
+    let preblock_win = cfg.execution.preblock_skip_window_ms;
+    // Sensitivity probe: for every selected cycle, stale-leg counts at a
+    // fixed grid of windows — reconstructs the full gate trade-off curve
+    // post-hoc without re-running the tape.
+    const PROBE_WINS: [u64; 5] = [0, 200, 400, 800, 1600];
+    let mut exec_rows = Vec::new();
+    let mut sel_probe: Vec<serde_json::Value> = Vec::new();
+    for sel in &result.cycles {
+        let expanded = arb_graph::expand_synthetic_path(&sel.path, &graph.edge_info);
+        let still_synth = (0..expanded.len().saturating_sub(1)).any(|i| {
+            graph
+                .edge_info
+                .get(&(expanded[i] as usize, expanded[i + 1] as usize))
+                .map(|ei| ei.edge_type == 2)
+                .unwrap_or(false)
+        });
+        if still_synth {
+            ds.stats.gated_synth += 1;
+            continue;
+        }
+        let stale_at = |win: u64| {
+            (0..expanded.len().saturating_sub(1))
+                .filter(|&i| {
+                    graph
+                        .edge_info
+                        .get(&(expanded[i] as usize, expanded[i + 1] as usize))
+                        .map(|ei| {
+                            stale(
+                                &ei.pool_ref,
+                                t_eval,
+                                win,
+                                &ds.touched_ms,
+                                &ds.confirmed_ms,
+                            )
+                        })
+                        .unwrap_or(false)
+                })
+                .count()
+        };
+        let probe: Vec<u64> = PROBE_WINS.iter().map(|&wn| stale_at(wn) as u64).collect();
+        sel_probe.push(serde_json::json!({
+            "id": sel.id, "pnl": sel.pnl_net_sol, "qty": sel.quantity_sol,
+            "stale_w": probe,
+        }));
+        if stale_at(preblock_win) > 0 {
+            ds.stats.gated_stale += 1;
+            continue;
+        }
+        ds.stats.executed_model += 1;
+        ds.stats.pnl_sum += sel.pnl_net_sol;
+        exec_rows.push(serde_json::json!({
+            "id": sel.id, "qty": sel.quantity_sol, "pnl": sel.pnl_net_sol,
+            "legs": expanded.len().saturating_sub(1),
+        }));
+    }
+
+    let scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    ds.stats.scan_ms_sum += scan_ms;
+    ds.stats.scan_ms_max = ds.stats.scan_ms_max.max(scan_ms);
+    let row = serde_json::json!({
+        "type": "eval", "slot": block, "pools": ds.svc.pools_ref().len(),
+        "mints": ds.svc.mints_ref().len(), "candidates": candidates.len(),
+        "best_roi": candidates.first().map(|c| c.roi_pct).unwrap_or(0.0),
+        "solver_inputs": solver_inputs.len(), "milp_status": result.status,
+        "selected": result.cycles.len(), "executed": exec_rows,
+        "sel_probe": sel_probe,
+        "full_scan": full_scan, "scan_ms": scan_ms,
+    });
+    writeln!(w, "{}", row)?;
+    Ok(())
+}

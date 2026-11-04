@@ -76,6 +76,9 @@ solana-sdk = { workspace = true }
 solana-client = { workspace = true, optional = true }
 bincode = { workspace = true }
 bs58 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+flate2 = "1"
 
 [workspace.package]
 version = "0.1.0"
