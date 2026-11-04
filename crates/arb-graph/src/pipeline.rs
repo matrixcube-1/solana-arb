@@ -86,7 +86,7 @@ pub fn candidates_to_solver_inputs(
     edge_info: &HashMap<(usize, usize), EdgeInfo>,
     edge_types: &[u8],
     n: usize,
-    default_fee_rate: f64,
+    _default_fee_rate: f64,   // A7: unused — pool fees are already inside log_rate
     base_tx_fee_sol: f64,
     jito_tip_sol: f64,
     top_k: usize,
@@ -124,8 +124,17 @@ pub fn candidates_to_solver_inputs(
             // Count transactions (hub edges = 2 tx, direct = 1 tx)
             let n_txs = count_path_transactions(&c.path, edge_types, n);
 
-            // Beta: variable fees + F3 FIX: include Kamino flash fee
-            let beta = default_fee_rate * n_txs as f64 + kamino_flash_fee_rate;
+            // Beta: variable fees NOT already inside log_rate.
+            // [AUDIT 2026-11-04 — A7 FIX] Every leg's `log_rate` is computed
+            // net of that pool's actual `fee_rate` (cp_log_rate /
+            // clmm_log_rate_scaled / dlmm_active_bin_log_rate all fold the
+            // fee into amount_out). Subtracting `default_fee_rate × n_txs`
+            // here charged the DEX fee a second time — observed live: a
+            // +0.78% gross cycle scored net −0.13% and was rejected while
+            // carrying ~+0.07 SOL of realizable profit. Only the Kamino
+            // flash-loan fee (charged on the loan leg, absent from any
+            // log_rate) belongs in beta.
+            let beta = kamino_flash_fee_rate;
 
             // Gamma: fixed costs per cycle
             // F2 FIX: use higher tip estimate (50% of alpha as dynamic tip floor).
@@ -282,7 +291,8 @@ mod tests {
         assert_eq!(inputs.len(), 1);
         let inp = &inputs[0];
         assert!(inp.alpha > 0.04, "alpha should be ~0.05, got {}", inp.alpha);
-        assert!((inp.beta - 0.0099).abs() < 0.001, "beta = 0.003×3 + 0.0009 = 0.0099");
+        // A7 FIX: pool fees are already inside log_rate — beta is flash fee only.
+        assert!((inp.beta - 0.0009).abs() < 1e-9, "beta = kamino flash fee only, got {}", inp.beta);
         assert!((inp.depth - 50.0).abs() < 0.01, "depth = min(100, 50, 200) = 50");
         assert!(inp.gamma > 0.001, "gamma should include jito tip");
     }
