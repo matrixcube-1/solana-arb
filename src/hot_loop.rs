@@ -1614,8 +1614,41 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             // the SDK rejected". Short cycles (path_len = 3-4)
                             // still compile fine without an ALT — that's the
                             // whole point of this fallback.
-                            let alt_addr_count =
-                                alts_vec.first().map(|a| a.addresses.len()).unwrap_or(0);
+                            // [AUDIT-FIX ALT-COUNT] Count ALT addresses
+                            // *actually referenced by this TX*, not the
+                            // whole table length. `alts_vec[0].addresses`
+                            // grows with every provisioned cycle — using
+                            // its raw len both underestimated the tx size
+                            // estimate and broke the max_accounts_per_tx
+                            // gate (explicit = ix_accounts - table_len
+                            // could go ~0 even when few accounts were
+                            // covered). The ALT only ever contains the
+                            // candidate set: per-leg pool_program +
+                            // pool_authority + the three Kamino fields.
+                            let alt_addr_count = alts_vec
+                                .first()
+                                .map(|a| {
+                                    let table: std::collections::HashSet<&str> = a
+                                        .addresses
+                                        .iter()
+                                        .map(String::as_str)
+                                        .collect();
+                                    let mut used: std::collections::HashSet<&str> =
+                                        std::collections::HashSet::new();
+                                    for leg in swap_accts.iter() {
+                                        used.insert(leg.pool_program.as_str());
+                                        used.insert(leg.pool_authority.as_str());
+                                    }
+                                    used.insert(
+                                        resolved.kamino.lending_market_authority.as_str(),
+                                    );
+                                    used.insert(resolved.kamino.lending_market.as_str());
+                                    used.insert(
+                                        resolved.kamino.reserve_liquidity_mint.as_str(),
+                                    );
+                                    used.iter().filter(|a| table.contains(**a)).count()
+                                })
+                                .unwrap_or(0);
                             let estimated_size = if alt_addr_count > 0 {
                                 arb_executor::estimate_tx_size_with_alt(
                                     ix_accounts,

@@ -187,7 +187,12 @@ pub fn parse_account(owner: &str, pubkey: &str, data: &[u8], slot: u64) -> Optio
         RAYDIUM_CLMM_PROGRAM => raydium_clmm::parse(pubkey, data, slot),
         RAYDIUM_CPMM_PROGRAM => raydium_cpmm::parse(pubkey, data, slot),
         ORCA_WHIRLPOOL_PROGRAM => orca_whirlpool::parse(pubkey, data, slot),
-        METEORA_DLMM_PROGRAM | METEORA_POOLS_PROGRAM => meteora_dlmm::parse(pubkey, data, slot),
+        // NOTE: METEORA_POOLS_PROGRAM (dynamic vault pools) is NOT parsed —
+        // its `Pool` layout differs from `LbPair` and always fails the
+        // DLMM discriminator. The program id is deliberately left out of
+        // `all_program_ids` so we don't pay ingestion bandwidth for
+        // unparsable accounts. A dedicated parser can re-add it.
+        METEORA_DLMM_PROGRAM => meteora_dlmm::parse(pubkey, data, slot),
         PUMPSWAP_PROGRAM => pumpswap::parse(pubkey, data, slot),
         _ => {
             record_drop(DropCategory::UnknownOwner, owner);
@@ -208,7 +213,6 @@ pub fn all_program_ids() -> Vec<&'static str> {
         RAYDIUM_CPMM_PROGRAM,
         ORCA_WHIRLPOOL_PROGRAM,
         METEORA_DLMM_PROGRAM,
-        METEORA_POOLS_PROGRAM,
         PUMPSWAP_PROGRAM,
     ]
 }
