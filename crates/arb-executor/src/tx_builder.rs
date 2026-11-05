@@ -455,7 +455,9 @@ mod tests {
         // Order: CU_limit, CU_price, borrow, swap×3, repay, tip = 8 instructions
         assert_eq!(plan.instructions.len(), 8);
         assert!(matches!(plan.instructions[0], TxInstruction::ComputeUnitLimit(800_000)));
-        assert!(matches!(plan.instructions[1], TxInstruction::ComputeUnitPrice(0))); // C5: 0 for bundles
+        // Priority fee is the caller-supplied lamports/CU (was hardcoded 0 —
+        // config `priority_fee_lamports` now reaches this ix; bundles keep 0).
+        assert!(matches!(plan.instructions[1], TxInstruction::ComputeUnitPrice(5000)));
         assert!(matches!(plan.instructions[2], TxInstruction::FlashBorrow { .. }));
         assert!(matches!(plan.instructions[3], TxInstruction::DexRouterSwap { .. }));
         assert!(matches!(plan.instructions[4], TxInstruction::DexRouterSwap { .. }));
