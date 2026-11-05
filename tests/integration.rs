@@ -38,7 +38,7 @@ fn n2_tropical_to_solver_pipeline() {
     }
     let et = vec![1u8; 9];
     let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
-        &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[]);
+        &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000);
     assert!(!inputs.is_empty());
 
     let result = arb_solver::solve_mip(&inputs, 10.0, 5, 0.0001, 5.0);

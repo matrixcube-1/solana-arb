@@ -715,6 +715,7 @@ fn eval_block(
         cfg.brain.top_k_for_solver,
         cfg.fees.kamino_flash_fee_bps / 10_000.0,
         &sol_log_prices,
+        cfg.execution.compute_unit_limit,
     );
     ds.stats.solver_inputs += solver_inputs.len() as u64;
     if solver_inputs.is_empty() {

@@ -22,10 +22,13 @@ pub enum KeypairError {
 /// Resolve the keypair path: expand ~ and check existence.
 /// Returns the resolved absolute path.
 pub fn load_keypair_path(config_path: &str) -> Result<String, KeypairError> {
-    // Try env first
+    // Try env first. The variable holds a filesystem path (same semantics
+    // as `config_path`). [AUDIT H2] It previously returned a decorative
+    // "env:SOLANA_KEYPAIR(...)" string that no loader could open → signing
+    // silently never worked when the path came from the environment.
     if let Ok(env_key) = std::env::var("SOLANA_KEYPAIR") {
         if !env_key.is_empty() {
-            return Ok(format!("env:SOLANA_KEYPAIR({}...)", &env_key[..env_key.len().min(8)]));
+            return Ok(env_key);
         }
     }
 

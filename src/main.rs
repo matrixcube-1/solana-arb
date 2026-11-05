@@ -360,7 +360,9 @@ async fn main() -> Result<()> {
     let amm_gate: arb_gate::PreTradeChecker = arb_gate::PreTradeChecker {
         min_levels: 0,
         min_wall_usd: 0.0, // AMM pools: no orderbook wall
-        max_slippage_bps: 500.0, // wider for AMM (CPMM slippage handled separately)
+        // [AUDIT 8.7] Was hardcoded 500.0 — the config key existed but was
+        // never read. Now wired: operator controls the AMM slippage gate.
+        max_slippage_bps: config.execution.max_slippage_bps as f64,
         flashloan_mode: true, // PT7: skip margin check in flashloan mode
         ..arb_gate::PreTradeChecker::default()
     };

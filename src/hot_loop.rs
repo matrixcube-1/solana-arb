@@ -763,6 +763,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             config.brain.top_k_for_solver,
             config.fees.kamino_flash_fee_bps / 10_000.0, // W1 FIX: from config
             &sol_log_prices,
+            config.execution.compute_unit_limit,
         );
 
         // [JX/M4-DBG] Trace cycle drops between tropical scan and MILP solver.
@@ -899,11 +900,19 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 .find(|c| c.id == selected.id)
                 .map(|c| c.depth)
                 .unwrap_or(0.0);
+            // [AUDIT H4] SOL→USD for the USD-denominated gates: use the
+            // operator-set `sol_usd_price` (scanner config), falling back
+            // to the previous 150.0 constant when unset (0.0 = unknown).
+            let sol_usd = if config.scanner.sol_usd_price > 0.0 {
+                config.scanner.sol_usd_price
+            } else {
+                150.0
+            };
             let gate_result = amm_gate.check(
                 selected.quantity_sol,
-                flash_risk_sol * 150.0,    // notional_usd = risk capital, not borrowed
+                flash_risk_sol * sol_usd,    // notional_usd = risk capital, not borrowed
                 0.0,
-                risk.balance() * 150.0,
+                risk.balance() * sol_usd,
                 1.0, // best_price (AMM: mid price)
                 1.0, // exec_price (AMM: same, slippage is in math layer)
                 Some(&[]), // empty book = skip book checks with min_levels=0
@@ -1105,8 +1114,20 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             };
             let tip_account: &str = match &tip_account_owned {
                 Some(s) => s.as_str(),
-                None => &config.network.jito_tip_accounts
-                    [tick_count as usize % config.network.jito_tip_accounts.len()],
+                None => match config
+                    .network
+                    .jito_tip_accounts
+                    .get(tick_count as usize % config.network.jito_tip_accounts.len().max(1))
+                {
+                    Some(t) => t.as_str(),
+                    // [AUDIT H1] Empty tip-account list → skip the cycle:
+                    // no recipient for the tip instruction, and the modulo
+                    // above would divide-by-zero → panic=abort kills loop.
+                    None => {
+                        warn!("[TIP] no tip account configured — cycle skipped");
+                        continue;
+                    }
+                },
             };
             // AH4: When AllenHark is enabled, enforce the spec-mandated
             // minimum of 0.001 SOL (1_000_000 lamports) as the floor.

@@ -92,9 +92,19 @@ pub fn candidates_to_solver_inputs(
     top_k: usize,
     kamino_flash_fee_rate: f64, // W1 FIX: from config, not hardcoded
     sol_log_prices: &[f64],     // log price token→SOL per node index; len == n
+    compute_unit_limit: u32,    // C9: declared ComputeUnitLimit for the compiled TX
 ) -> Vec<CycleInput> {
     candidates
         .iter()
+        // [AUDIT-PDF K1 FIX] Apply the alpha band BEFORE the top-k cut.
+        // A candidate the alpha gate will drop must not consume a solver
+        // slot: with take-first-then-filter, aberrant-alpha cycles (data
+        // artifacts above the 20% cap) saturated the top-k and were then
+        // dropped, evicting legitimate cycles that ranked just below.
+        .filter(|c| {
+            let a = if c.log_profit > -10.0 { c.log_profit.exp() - 1.0 } else { 0.0 };
+            a > 0.0 && a <= 0.20
+        })
         .take(top_k)
         .enumerate()
         .filter_map(|(idx, c)| {
@@ -123,6 +133,19 @@ pub fn candidates_to_solver_inputs(
 
             // Count transactions (hub edges = 2 tx, direct = 1 tx)
             let n_txs = count_path_transactions(&c.path, edge_types, n);
+
+            // [AUDIT-PDF C9 FIX] Per-cycle compute-unit gate. The compiled
+            // TX is stamped with ComputeUnitLimit = compute_unit_limit; a
+            // cycle whose estimated CU exceeds it reverts on-chain with
+            // ProgramFailedToComplete and burns base fee + tip for nothing.
+            // Model (arb-executor::estimate_compute_units family):
+            //   flash borrow+repay 100k + 120k/swap + 30k fixed.
+            if compute_unit_limit > 0 {
+                let cu_est = 100_000u64 + 120_000u64 * n_txs as u64 + 30_000u64;
+                if cu_est > compute_unit_limit as u64 {
+                    return None;
+                }
+            }
 
             // Beta: variable fees NOT already inside log_rate.
             // [AUDIT 2026-11-04 — A7 FIX] Every leg's `log_rate` is computed
@@ -313,7 +336,7 @@ mod tests {
         et[2 * 3 + 0] = 1;
 
         let inputs = candidates_to_solver_inputs(
-            &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[]);
+            &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000);
 
         assert_eq!(inputs.len(), 1);
         let inp = &inputs[0];
@@ -338,7 +361,7 @@ mod tests {
         }];
 
         let inputs = candidates_to_solver_inputs(
-            &candidates, &HashMap::new(), &vec![0u8; 9], 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[]);
+            &candidates, &HashMap::new(), &vec![0u8; 9], 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000);
 
         assert!(inputs.is_empty(), "Negative alpha should be filtered out");
     }
@@ -423,7 +446,7 @@ mod tests {
         let sol_log_prices = [0.0, 2.0f64.ln(), 0.5f64.ln()];
         let inputs = candidates_to_solver_inputs(
             &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001,
-            30, 0.0009, &sol_log_prices);
+            30, 0.0009, &sol_log_prices, 800_000);
         assert!((inputs[0].depth - 100.0).abs() < 1e-9,
             "depth should be 100 SOL-equivalent, got {}", inputs[0].depth);
     }
@@ -453,7 +476,7 @@ mod tests {
         let sol_log_prices = [0.0, f64::NEG_INFINITY, 0.0];
         let inputs = candidates_to_solver_inputs(
             &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001,
-            30, 0.0009, &sol_log_prices);
+            30, 0.0009, &sol_log_prices, 800_000);
         assert!((inputs[0].depth - 7.0).abs() < 1e-9);
     }
 
@@ -495,7 +518,7 @@ mod tests {
         let sol_log_prices = [0.0, 2.0f64.ln(), 0.5f64.ln()];
         let inputs = candidates_to_solver_inputs(
             &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001,
-            30, 0.0009, &sol_log_prices);
+            30, 0.0009, &sol_log_prices, 800_000);
         assert!((inputs[0].depth - 40.0).abs() < 1e-9,
             "synth legs priced per input token: min(300×1, 20×2, 1000×0.5)=40, got {}",
             inputs[0].depth);
@@ -528,7 +551,7 @@ mod tests {
         });
 
         let inputs = candidates_to_solver_inputs(
-            &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001, 5, 0.0009, &[]);
+            &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001, 5, 0.0009, &[], 800_000);
 
         assert_eq!(inputs.len(), 5, "Should respect top_k=5");
     }
@@ -560,7 +583,7 @@ mod tests {
         // (atomic TX) regardless of leg count — n_txs no longer charges
         // base fee per leg. Share-tip regime divides base by 1.5.
         let inputs = candidates_to_solver_inputs(
-            &candidates, &edge_info, &et, 3, 0.003, 0.01, 0.001, 30, 0.0009, &[]);
+            &candidates, &edge_info, &et, 3, 0.003, 0.01, 0.001, 30, 0.0009, &[], 800_000);
 
         assert!((inputs[0].beta - 0.0009).abs() < 1e-9,
             "beta should be flash fee only: beta={}", inputs[0].beta);
@@ -731,5 +754,92 @@ mod tests {
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0].id, 1);
         assert_eq!(filtered[1].id, 4);
+    }
+
+    #[test]
+    fn test_k1_alpha_band_filter_before_topk() {
+        // [AUDIT-PDF K1] The alpha band must be applied BEFORE the top-k
+        // cut: a phantom-alpha cycle sorted first must not consume the
+        // solver slot of a legitimate cycle ranked behind it.
+        let phantom = CycleCandidate {
+            hub: 0, length: 3,
+            log_profit: 1.5_f64.ln(), // alpha = 0.50 → above the 0.20 cap
+            roi_pct: 50.0,
+            path: vec![0, 1, 2, 0],
+        };
+        let legit = CycleCandidate {
+            hub: 0, length: 3,
+            log_profit: 0.05_f64.ln_1p(), // alpha ≈ 0.05 → legitimate
+            roi_pct: 5.0,
+            path: vec![0, 1, 2, 0],
+        };
+        // Candidates arrive sorted by log_profit desc: phantom first.
+        let candidates = vec![phantom, legit];
+        let mut edge_info = HashMap::new();
+        for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
+            edge_info.insert((i, j), EdgeInfo {
+                log_rate: 0.01, dex: "r".into(), pool_ref: "p".into(),
+                edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+                synth_hub_idx: None,
+            });
+        }
+        let et = vec![1u8; 9];
+        // top_k=1: with filter-after-take the phantom eats the slot and
+        // is dropped → 0 inputs. With filter-before-take, legit enters.
+        let inputs = candidates_to_solver_inputs(
+            &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001,
+            1, 0.0009, &[], 800_000);
+        assert_eq!(inputs.len(), 1,
+            "K1: legit cycle must enter top_k after phantom is filtered, got {}", inputs.len());
+    }
+
+    #[test]
+    fn test_c9_cu_gate_drops_over_limit_cycle() {
+        // [AUDIT-PDF C9] A cycle whose estimated CU exceeds the declared
+        // ComputeUnitLimit would revert on-chain (ProgramFailedToComplete)
+        // burning base fee + tip. It must be excluded at input stage.
+        // Model: flash 100k + 120k/swap + 30k → 6 swaps = 850k > 800k.
+        let mk = |legs: usize| {
+            let mut path: Vec<u32> = (0..legs as u32).collect();
+            path.push(0);
+            CycleCandidate {
+                hub: 0, length: legs,
+                log_profit: 0.05_f64.ln_1p(),
+                roi_pct: 5.0,
+                path,
+            }
+        };
+        let mut edge_info = HashMap::new();
+        let mut et = vec![0u8; 49]; // 7×7
+        for i in 0..6usize {
+            let j = if i == 5 { 0 } else { i + 1 };
+            edge_info.insert((i, j), EdgeInfo {
+                log_rate: 0.01, dex: "r".into(), pool_ref: "p".into(),
+                edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+                synth_hub_idx: None,
+            });
+            et[i * 7 + j] = 1;
+        }
+        // 6-swap cycle: cu_est = 100k + 720k + 30k = 850k > 800k → drop
+        let over = candidates_to_solver_inputs(
+            &[mk(6)], &edge_info, &et, 7, 0.003, 0.000005, 0.001,
+            30, 0.0009, &[], 800_000);
+        assert!(over.is_empty(), "C9: 850k-CU cycle must be excluded at 800k limit");
+        // 5-swap cycle: cu_est = 100k + 600k + 30k = 730k ≤ 800k → keep
+        let mut ei5 = HashMap::new();
+        let mut et5 = vec![0u8; 36];
+        for i in 0..5usize {
+            let j = if i == 4 { 0 } else { i + 1 };
+            ei5.insert((i, j), EdgeInfo {
+                log_rate: 0.01, dex: "r".into(), pool_ref: "p".into(),
+                edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+                synth_hub_idx: None,
+            });
+            et5[i * 6 + j] = 1;
+        }
+        let under = candidates_to_solver_inputs(
+            &[mk(5)], &ei5, &et5, 6, 0.003, 0.000005, 0.001,
+            30, 0.0009, &[], 800_000);
+        assert_eq!(under.len(), 1, "C9: 730k-CU cycle must survive");
     }
 }

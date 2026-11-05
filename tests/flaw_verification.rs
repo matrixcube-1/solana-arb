@@ -19,7 +19,7 @@ fn flaw_f1_gamma_includes_tip_estimate() {
         });
     }
     let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
-        &candidates, &ei, &vec![1u8; 9], 3, 0.003, 0.000005, 0.00004, 30, 0.0009, &[]);
+        &candidates, &ei, &vec![1u8; 9], 3, 0.003, 0.000005, 0.00004, 30, 0.0009, &[], 800_000);
     let gamma = inputs[0].gamma;
     let alpha = inputs[0].alpha;
     // F1: gamma must include the tip estimate. The JX/M4 hotfix clamps
@@ -59,7 +59,7 @@ fn flaw_f3_beta_includes_kamino_flash_fee() {
         });
     }
     let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
-        &candidates, &ei, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[]);
+        &candidates, &ei, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000);
     let beta = inputs[0].beta;
     // Must include pool fees (0.003 × 3 = 0.009) + Kamino flash fee (0.0009)
     assert!(beta > 0.009, "Beta must include flash fee: got {}", beta);
@@ -222,7 +222,7 @@ fn flaw_f18_no_depth_excludes_cycle() {
     // Empty edge_info = no depth data for any edge
     let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
         &candidates, &std::collections::HashMap::new(), &vec![1u8; 9], 3,
-        0.003, 0.000005, 0.001, 30, 0.0009, &[]);
+        0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000);
     assert!(inputs.is_empty(), "F18: Cycles with no depth info must be excluded");
 }
 
