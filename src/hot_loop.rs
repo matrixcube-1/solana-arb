@@ -1628,11 +1628,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             let alt_addr_count = alts_vec
                                 .first()
                                 .map(|a| {
-                                    let table: std::collections::HashSet<&str> = a
-                                        .addresses
-                                        .iter()
-                                        .map(String::as_str)
-                                        .collect();
+                                    use solana_sdk::pubkey::Pubkey;
+                                    let table: std::collections::HashSet<Pubkey> =
+                                        a.addresses.iter().copied().collect();
                                     let mut used: std::collections::HashSet<&str> =
                                         std::collections::HashSet::new();
                                     for leg in swap_accts.iter() {
@@ -1646,7 +1644,13 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     used.insert(
                                         resolved.kamino.reserve_liquidity_mint.as_str(),
                                     );
-                                    used.iter().filter(|a| table.contains(**a)).count()
+                                    used.iter()
+                                        .filter(|s| {
+                                            s.parse::<Pubkey>()
+                                                .map(|pk| table.contains(&pk))
+                                                .unwrap_or(false)
+                                        })
+                                        .count()
                                 })
                                 .unwrap_or(0);
                             let estimated_size = if alt_addr_count > 0 {
