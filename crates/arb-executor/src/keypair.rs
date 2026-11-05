@@ -2,7 +2,7 @@
 //!
 //! G10: NEVER use Keypair::new() in production. Always load from:
 //!   1. File path (e.g., ~/.config/solana/id.json)
-//!   2. Environment variable SOLANA_KEYPAIR (base58)
+//!   2. Environment variable SOLANA_KEYPAIR (path to the same JSON file)
 //!
 //! The actual Solana Keypair type requires the "solana" feature.
 //! Without it, we validate the path/env and return the raw path.
@@ -78,11 +78,14 @@ mod tests {
     #[test]
     fn test_keypair_env_override() {
         let _guard = ENV_LOCK.lock().unwrap();
-        // Temporarily set env (won't affect other tests since test runs are isolated)
-        std::env::set_var("SOLANA_KEYPAIR", "5K1fake_base58_key_for_test");
+        // [AUDIT H2] The env var is a PATH: it must be returned verbatim
+        // so `tx_compiler::real::load_keypair` can open the JSON file.
+        // The previous "env:SOLANA_KEYPAIR(...)" decorative string could
+        // never be opened → signing silently never worked via env.
+        std::env::set_var("SOLANA_KEYPAIR", "/tmp/fake_keypair_for_test.json");
         let result = load_keypair_path("/any/path");
         assert!(result.is_ok());
-        assert!(result.unwrap().starts_with("env:"));
+        assert_eq!(result.unwrap(), "/tmp/fake_keypair_for_test.json");
         std::env::remove_var("SOLANA_KEYPAIR");
     }
 
