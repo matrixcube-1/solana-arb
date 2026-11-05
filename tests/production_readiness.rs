@@ -341,7 +341,7 @@ fn p12_flash_fee_exactly_01bp() {
         let pairs = vec![("A".into(), "B".into())];
         let plan = arb_executor::build_tx_plan(&pairs, amount, 1000, "T", 800_000, 0).unwrap();
         let fee = plan.flash_repay_amount - plan.flash_borrow_amount;
-        let expected = (amount as f64 * 0.00001).ceil() as u64;
+        let expected = (amount + 99_999) / 100_000; // integer ceil of amount×1e-5
         assert_eq!(fee, expected, "Flash fee mismatch for amount {}: got {}, expected {}", amount, fee, expected);
     }
 }

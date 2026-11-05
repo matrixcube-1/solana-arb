@@ -144,7 +144,7 @@ fn t2_flash_loan_repay_always_exceeds_borrow() {
         assert!(saw_borrow, "Must have seen a borrow");
         assert!(saw_repay, "Must have seen a repay");
         let fee_actual = plan.flash_repay_amount - plan.flash_borrow_amount;
-        let fee_expected = (amount as f64 * 0.00001).ceil() as u64; // 0.1 bp
+        let fee_expected = (amount + 99_999) / 100_000; // integer ceil of amount×1e-5 (0.1 bp)
         assert_eq!(fee_actual, fee_expected, "Fee mismatch for amount {}", amount);
     }
 }
