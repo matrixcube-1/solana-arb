@@ -331,8 +331,10 @@ fn n4_flash_loan_accounting() {
     let pairs = vec![("A".into(), "B".into())];
     let plan = arb_executor::build_tx_plan(&pairs, 1_000_000_000, 10_000, "TIP", 800_000, 0).unwrap();
     let fee = plan.flash_repay_amount - plan.flash_borrow_amount;
-    let expected_fee = (1_000_000_000.0_f64 * 0.0009).ceil() as u64; // 9 bps
-    assert_eq!(fee, expected_fee, "Flash fee should be exactly 9 bps");
+    // [FEE-AUDIT] Real on-chain Kamino flashLoanFeeSf = 1e-5 = 0.1 bp,
+    // not the 9 bps the old constant asserted.
+    let expected_fee = (1_000_000_000.0_f64 * 0.00001).ceil() as u64; // 0.1 bp
+    assert_eq!(fee, expected_fee, "Flash fee should be exactly 0.1 bp");
 }
 
 // ═══════════════════════════════════════════════════════
