@@ -963,6 +963,9 @@ mod tests {
             kill_switch_path: "/tmp/x".into(),
             preblock_skip_window_ms: 800,
             stale_pool_ttl_ms: 60_000,
+            simulate_before_send: false,
+            max_accounts_per_tx: 0,
+            jitodontfront_enabled: false,
         }
     }
 
