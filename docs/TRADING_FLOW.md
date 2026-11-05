@@ -40,7 +40,7 @@ sequenceDiagram
 
     loop every 200 ms (hot tick)
         Snap->>Trop: build matrix W (n×n log-rates)
-        Trop->>Trop: scan W^L for L=3..8
+        Trop->>Trop: DFS find_simple_cycles L=l_min..l_max_eff<br/>(direct edges only, CU-capped)
         Trop-->>Pipe: Vec<Candidate>
         Pipe->>Pipe: drop α>0.20, latency>5ms,<br/>depth<budget
         Pipe-->>MILP: solver_inputs
@@ -380,8 +380,10 @@ flowchart TD
 ```
 
 The expansion is iterative (`MAX_PASSES = 4`) so chained synthetics
-unroll fully. After Phase H-3 the *builder* only ever creates synthetics
-atop direct edges (`et[i*n+h] == 1`), so the defensive `still_synth`
+unroll fully. Since the synth-guard fix the *builder* inserts a
+synthetic edge **only where no direct edge exists** (`et[i,j] == 0`) —
+it fills coverage gaps but can never overwrite a real direct route —
+so the defensive `still_synth`
 branch fires nearly never; the warn line lets ops detect any new
 multi-hub topology corner case before it pollutes the on-chain compile
 path. See `crates/arb-graph/src/lib.rs::expand_synthetic_path`.

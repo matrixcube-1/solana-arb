@@ -115,7 +115,7 @@ are published as zero-runtime-dep utilities, while the heavy ones
 | `arb-dex-parsers` | Pool account layouts (Raydium V4, Orca v1/v2, Meteora, Whirlpool, Phoenix) | `parse_pool(program_id, data) -> Option<PoolInfo>` | Yes (read-only) |
 | `arb-network` | gRPC Yellowstone client, Slipstream cascade (QUIC/HTTPS/Jito), Shredstream UDP listener | `YellowstoneClient`, `SlipstreamClient`, `ShredstreamReceiver` | Yes |
 | `arb-graph` | `SnapshotService` (mint registry + pool index), `RouteMapper` (cycle → leg list), `pipeline::candidates_to_solver_inputs` | mostly types | Yes (Pubkey only) |
-| `arb-tropical` | Max-plus matrix mul, scan over `L=L_min..L_max`, path reconstruction | `tropical_multiply`, `scan_all_lengths`, `Candidate` | No |
+| `arb-tropical` | Max-plus matrix mul, **production: DFS simple-cycle oracle** (`find_simple_cycles`), legacy dense scan kept for tests | `oracle::find_simple_cycles`, `tropical_multiply`, `scan_all_lengths` (test-only), `Candidate` | No |
 | `arb-solver` | HiGHS MILP wrapper, tropical top-1 fallback, time-limit guard | `solve_mip(inputs, budget, …)`, `solve_mip_with_timeout` | No |
 | `arb-gate` | `PreTradeChecker` 9 checks + AMM slippage, `flashloan_mode` flag | `PreTradeChecker::check(…) -> CheckResult` | No |
 | `arb-executor` | `TxBuilder`, `tx_compiler::compile_and_sign[_real]`, `AltManager`, `KaminoFlashAccounts`, `SolendFlashAccounts`, `FlashloanRouter`, `AccountResolver`, `RouteMapper` (re-export) | many | Yes |
@@ -169,8 +169,9 @@ every tick, costing ~1 ms per cycle in pure allocator pressure.
         │                     │                                   │
         │                     ▼                                   │
         │    ┌──────────────────────────────────────┐             │
-        │    │ 2. tropical::scan_all_lengths(W,3,8) │  arb-tropical
-        │    │    → Vec<Candidate> per L            │             │
+        │    │ 2. oracle::find_simple_cycles(W,     │  arb-tropical
+        │    │    l_min..=l_max_eff) DFS over direct │             │
+        │    │    edges (edge_type==1) → top-k      │             │
         │    └────────────────┬─────────────────────┘             │
         │                     │                                   │
         │                     ▼                                   │
@@ -281,9 +282,13 @@ isolated core on `c5n.xlarge`); auxiliary tasks share the housekeeping cores.
 - `W[i][j] = max log_rate(swap mint_i → mint_j)` after fees.
 - Re-derived from `SnapshotService` on every tick (fast: O(P) where P = pool
   count, P ≤ 5000 in prod).
-- `tropical::scan_all_lengths(W, 3, 8)` performs `W^L` for `L ∈ [3,8]` and
-  reads the diagonal: `W^L[i][i] > 0 ⇒ profit cycle of length L starting/
-  ending at mint i`.
+- `oracle::find_simple_cycles(W, edge_pool, n, hub, l_min, l_max, top_k, τ)`
+  runs the production detector: a bounded DFS over **direct edges only**
+  (`edge_type == 1`) enumerating simple cycles hub→…→hub, pruned by
+  max-plus bounds and capped by `l_max_eff = min(l_max, cu_max_swaps(CU_limit))`
+  — lengths that could never fit the compute budget are not enumerated.
+  The legacy dense `scan_all_lengths(W, 3, 8)` (`W^L` diagonal read) remains
+  for tests only.
 - **TR2 guard (Phase G')**: `clamp_log_rate(r) = NEG_INF if r > 5.0 || !r.is_finite()`.
   Filters cold-start pools where `(reserve_a, reserve_b) = (ε, very_large)`
   produced log-rates near +∞; without it, the scan latency degraded from
@@ -310,8 +315,10 @@ pub struct EdgeInfo {
 `expand_synthetic_path(path, edge_info)` walks each consecutive pair of the
 cycle and, if `edge_info[(i,j)].edge_type == 2`, splices `synth_hub_idx`
 between `i` and `j`. The expansion runs iteratively up to `MAX_PASSES = 4`
-so chained synthetics (synth-of-synth) are also unrolled. After Phase H-3,
-the builder only ever creates synthetics atop *direct* edges
+so chained synthetics (synth-of-synth) are also unrolled. Since the
+synth-guard fix, a synthetic edge is inserted **only where no direct edge
+exists** (`et[i,j] == 0`) — synthetics fill coverage gaps but can never
+displace a real direct route from the DFS edge pool
 (`et[i*n+h] == 1`), making the chained case extremely rare in practice;
 when it still happens, `main.rs` skips the cycle with a `[G1] skip` log
 to keep the on-chain compile path clean.

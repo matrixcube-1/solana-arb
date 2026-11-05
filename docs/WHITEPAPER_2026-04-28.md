@@ -786,7 +786,9 @@ min_hub_balance_sol         = 0.05
 * `src/main.rs::hot_loop` — twelve-stage trade decision loop.
 * `crates/arb-graph/src/lib.rs::expand_synthetic_path` — G1 fix.
 * `crates/arb-graph/src/lib.rs::clamp_log_rate` — TR2 fix.
-* `crates/arb-tropical/src/lib.rs::scan_all_lengths` — `W^L` scanner.
+* `crates/arb-tropical/src/oracle.rs::find_simple_cycles` — production DFS
+  simple-cycle oracle (direct edges only, CU-capped length);
+  `src/lib.rs::scan_all_lengths` (`W^L` dense scanner) is test-only.
 * `crates/arb-solver/src/lib.rs::solve_mip_with_timeout` — HiGHS + tropical fallback.
 * `crates/arb-executor/src/tx_compiler.rs::compile_and_sign_real_with_keypair` — TC1 fix (Arc-shared RpcClient).
 * `crates/arb-executor/src/dex_router_cpi.rs::encode_swap_data` — H-4 M10 cascade contract.

@@ -178,7 +178,7 @@ with a measured `80 + 10 × (extra_legs)` ms.
 ```
 crates/arb-tropical/
 ├── Cargo.toml
-└── src/lib.rs                                   # tropical_multiply, scan_all_lengths, Candidate, reconstruct_path
+└── src/lib.rs                                   # tropical_multiply, Candidate, reconstruct_path (+ oracle.rs: find_simple_cycles — production DFS; scan_all_lengths — test-only)
 ```
 
 Hot-path module: every cycle re-runs `W^L`. Accepts pre-allocated buffers
