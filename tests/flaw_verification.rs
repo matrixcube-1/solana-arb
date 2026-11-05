@@ -43,7 +43,7 @@ fn flaw_f1_gamma_includes_tip_estimate() {
 }
 
 // ═══════════════════════════════════════════════════════
-// F3: Flash fee (9bps) included in beta
+// F3: Flash fee (0.1bp, on-chain flashLoanFeeSf) included in beta
 // ═══════════════════════════════════════════════════════
 
 #[test]

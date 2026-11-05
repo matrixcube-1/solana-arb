@@ -7,7 +7,7 @@
 //! Pattern: [compute_budget×2, flash_borrow, swap×N, flash_repay, tip]
 //! borrowIxIndex = 2 (position of borrow ix in the TX, after 2× compute budget)
 //!
-//! Kamino flash fee: 9 bps (0.09%)
+//! Kamino flash fee: 0.1 bp (0.001%) — on-chain flashLoanFeeSf = 1e-5
 //! Accounts derived from Kamino KLend IDL v2.0.
 
 #[cfg(feature = "solana")]

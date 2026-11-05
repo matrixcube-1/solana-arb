@@ -335,12 +335,13 @@ fn p11_all_tiers_populated() {
 // ═══════════════════════════════════════════════════════
 
 #[test]
-fn p12_flash_fee_exactly_9bps() {
+fn p12_flash_fee_exactly_01bp() {
+    // [FEE-AUDIT] On-chain Kamino flashLoanFeeSf = 1e-5 = 0.1 bp.
     for &amount in &[1_000_000u64, 1_000_000_000, 10_000_000_000, 500_000_000_000] {
         let pairs = vec![("A".into(), "B".into())];
         let plan = arb_executor::build_tx_plan(&pairs, amount, 1000, "T", 800_000, 0).unwrap();
         let fee = plan.flash_repay_amount - plan.flash_borrow_amount;
-        let expected = (amount as f64 * 0.0009).ceil() as u64;
+        let expected = (amount as f64 * 0.00001).ceil() as u64;
         assert_eq!(fee, expected, "Flash fee mismatch for amount {}: got {}, expected {}", amount, fee, expected);
     }
 }

@@ -144,7 +144,7 @@ fn t2_flash_loan_repay_always_exceeds_borrow() {
         assert!(saw_borrow, "Must have seen a borrow");
         assert!(saw_repay, "Must have seen a repay");
         let fee_actual = plan.flash_repay_amount - plan.flash_borrow_amount;
-        let fee_expected = (amount as f64 * 0.0009).ceil() as u64;
+        let fee_expected = (amount as f64 * 0.00001).ceil() as u64; // 0.1 bp
         assert_eq!(fee_actual, fee_expected, "Fee mismatch for amount {}", amount);
     }
 }
@@ -382,9 +382,9 @@ fn t6_flash_loan_large_amount_no_overflow() {
     let pairs = vec![("A".into(), "B".into())];
     let plan = arb_executor::build_tx_plan(&pairs, 500_000_000_000, 1_000_000, "TIP", 800_000, 0).unwrap();
     assert!(plan.flash_repay_amount > plan.flash_borrow_amount);
-    // Fee should be 500B × 0.0009 = 450M lamports
+    // Fee should be 500B × 0.00001 (0.1 bp) = 5M lamports
     let fee = plan.flash_repay_amount - plan.flash_borrow_amount;
-    assert_eq!(fee, 450_000_000, "Fee for 500 SOL should be 0.45 SOL");
+    assert_eq!(fee, 5_000_000, "Fee for 500 SOL should be 0.005 SOL");
 }
 
 // ═══════════════════════════════════════════════════════
@@ -443,7 +443,7 @@ fn t8_kamino_fee_reduces_profit() {
     // After flash loan: real profit = gross_pnl - kamino_fee - jito_tip - gas
     let borrow = 10.0; // 10 SOL
     let gross_return = 10.05; // 0.5% gross profit
-    let kamino_fee = borrow * 0.0009; // 9 bps = 0.009 SOL
+    let kamino_fee = borrow * 0.00001; // 0.1 bp = 0.0001 SOL
     let jito_tip = 0.001;
     let gas = 0.000005;
 

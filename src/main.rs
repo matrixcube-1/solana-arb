@@ -85,7 +85,7 @@ async fn main() -> Result<()> {
 
     // ── 2b. FlashloanRouter (J2-M: Kamino primary. J2-E/M3: Solend added) ──
     //
-    // Both KaminoProvider (9 bps, always) and SolendProvider (30 bps, backup
+    // Both KaminoProvider (0.1 bp, always) and SolendProvider (30 bps, backup
     // when a Kamino reserve is dry or paused) are registered. The router's
     // `pick()` method scores them on live stats (reserve_available_lamports,
     // recent fail rate, fee_bps) and returns the highest-scoring provider
@@ -107,7 +107,7 @@ async fn main() -> Result<()> {
     flash_router.register(Box::new(arb_executor::KaminoProvider));
     flash_router.register(Box::new(arb_executor::SolendProvider));
     info!(
-        "FlashLoan: router with {} provider(s) — Kamino (9 bps, primary) + Solend (30 bps, backup)",
+        "FlashLoan: router with {} provider(s) — Kamino (0.1 bp, primary) + Solend (30 bps, backup)",
         flash_router.len()
     );
 
