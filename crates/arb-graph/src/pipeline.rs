@@ -397,7 +397,7 @@ mod tests {
         let args = (3usize, 0.003f64, 0.000005f64, 0.001f64, 30usize, 0.0009f64);
         let phantom = candidates_to_solver_inputs(
             &[mk(1.5_f64.ln())], &edge_info, &et, args.0, args.1, args.2,
-            args.3, args.4, args.5, &[]);
+            args.3, args.4, args.5, &[], 800_000);
         assert!(
             phantom.is_empty(),
             "alpha=0.5 (>20% cap) cycle must be dropped, got {phantom:?}"
@@ -405,7 +405,7 @@ mod tests {
 
         let sane = candidates_to_solver_inputs(
             &[mk(0.15_f64.ln_1p())], &edge_info, &et, args.0, args.1,
-            args.2, args.3, args.4, args.5, &[]);
+            args.2, args.3, args.4, args.5, &[], 800_000);
         assert_eq!(sane.len(), 1, "alpha≈15% cycle must survive");
         // [T1b] Share-adjusted: (0.15−0.0009)/1.5 + 0.0009 ≈ 0.1003.
         assert!((sane[0].alpha - 0.1003).abs() < 1e-4);
@@ -414,7 +414,7 @@ mod tests {
         // strictly-above-0.20 is the artifact).
         let at_cap = candidates_to_solver_inputs(
             &[mk(0.1999_f64.ln_1p())], &edge_info, &et, args.0, args.1,
-            args.2, args.3, args.4, args.5, &[]);
+            args.2, args.3, args.4, args.5, &[], 800_000);
         assert_eq!(at_cap.len(), 1, "alpha≈0.19 must survive");
     }
 
@@ -803,7 +803,7 @@ mod tests {
             let mut path: Vec<u32> = (0..legs as u32).collect();
             path.push(0);
             CycleCandidate {
-                hub: 0, length: legs,
+                hub: 0, length: legs as u8,
                 log_profit: 0.05_f64.ln_1p(),
                 roi_pct: 5.0,
                 path,

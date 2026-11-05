@@ -22,23 +22,24 @@ fn flaw_f1_gamma_includes_tip_estimate() {
         &candidates, &ei, &vec![1u8; 9], 3, 0.003, 0.000005, 0.00004, 30, 0.0009, &[], 800_000);
     let gamma = inputs[0].gamma;
     let alpha = inputs[0].alpha;
-    // F1: gamma must include the tip estimate. The JX/M4 hotfix clamps
-    // it to [jito_tip_sol, 100×jito_tip_sol] — `alpha*0.5` would inject
-    // up to 5e7 SOL of phantom tip on cold-start alpha spikes, which the
-    // clamp bounds at 0.004 SOL. Assert the *contract* (tip present and
-    // bounded), not the pre-clamp behaviour this test used to encode.
-    let base_only = 0.000005 * 3.0; // base_tx_fee_sol × n_txs
-    let tip_component = gamma - base_only;
+    // [FEE-AUDIT T1b] Share-tip regime: the tip is encoded in alpha'
+    // (α' = (α−β)/k + β, k=1.5), and gamma carries ONE signature fee
+    // divided by k — not n_txs signatures, not the old JX/M4
+    // [tip, 100×tip] clamp this test used to assert. With α≈0.0513,
+    // β=0.0009, depth=100 SOL the share branch binds (estimated tip
+    // ~1.68 SOL >> 0.00004 floor), so gamma = base/k.
+    let k = 1.5f64;
     assert!(
-        tip_component >= 0.00004 - 1e-9,
-        "tip must be >= jito_tip_sol floor: tip_component={tip_component}"
+        (gamma - 0.000005 / k).abs() < 1e-9,
+        "gamma = one signature / 1.5 under share regime, got {gamma}"
     );
+    // alpha' carries the share scaling: (α−β)/k + β.
+    let raw_alpha = 0.05f64.exp() - 1.0;
+    let expected_alpha = (raw_alpha - 0.0009) / k + 0.0009;
     assert!(
-        tip_component <= 0.004 + 1e-9,
-        "tip must be capped at 100×jito_tip_sol (JX/M4 clamp): \
-         tip_component={tip_component}, alpha={alpha}"
+        (alpha - expected_alpha).abs() < 1e-9,
+        "alpha' = (α−β)/1.5 + β, got {alpha} expected {expected_alpha}"
     );
-    let _ = alpha;
 }
 
 // ═══════════════════════════════════════════════════════
@@ -61,9 +62,14 @@ fn flaw_f3_beta_includes_kamino_flash_fee() {
     let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
         &candidates, &ei, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000);
     let beta = inputs[0].beta;
-    // Must include pool fees (0.003 × 3 = 0.009) + Kamino flash fee (0.0009)
-    assert!(beta > 0.009, "Beta must include flash fee: got {}", beta);
-    assert!((beta - 0.0099).abs() < 0.001, "Beta should be ~0.0099, got {}", beta);
+    // [FEE-AUDIT A7] beta is the Kamino flash fee ONLY. Pool fees are
+    // already netted inside each edge's `log_rate` at build time —
+    // folding them into beta charged the DEX fee twice (the old
+    // 0.0099 assertion encoded that double-charge).
+    assert!(
+        (beta - 0.0009).abs() < 1e-12,
+        "beta = kamino_flash_fee_rate exactly, got {beta}"
+    );
 }
 
 // ═══════════════════════════════════════════════════════

@@ -199,8 +199,9 @@ fn t3_synthetic_edge_double_fee() {
 
 #[test]
 fn t3_pipeline_beta_matches_actual_fees() {
-    // beta in solver input = fee_rate × n_transactions
-    // For a 3-leg cycle with all direct edges: beta = 0.003 × 3 = 0.009
+    // [FEE-AUDIT A7] beta = kamino flash fee ONLY — pool fees are already
+    // netted inside each edge's `log_rate` (charging them in beta was the
+    // pre-A7 double-fee bug this test once asserted).
     let candidates = vec![arb_tropical::CycleCandidate {
         hub: 0, length: 3, log_profit: 0.05, roi_pct: 5.0, path: vec![0, 1, 2, 0],
     }];
@@ -217,11 +218,10 @@ fn t3_pipeline_beta_matches_actual_fees() {
         &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000);
 
     let beta = inputs[0].beta;
-    // F3 FIX: beta now includes pool fees (0.003 × 3) + Kamino flash fee (0.0009)
-    let expected_beta = 0.003 * 3.0 + 0.0009; // 3 swaps + flash fee
+    let expected_beta = 0.0009; // kamino_flash_fee_rate, nothing else
     assert!(
         (beta - expected_beta).abs() < 1e-10,
-        "Beta mismatch: got {}, expected {} (includes flash fee)",
+        "Beta mismatch: got {}, expected {} (flash fee only, pool fees live in log_rate)",
         beta, expected_beta
     );
 }
