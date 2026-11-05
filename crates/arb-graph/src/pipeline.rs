@@ -198,9 +198,28 @@ pub fn candidates_to_solver_inputs(
             // here overcharged 2-4× the real signature cost.
             let base = base_tx_fee_sol;
             let tip_share = 0.5f64; // tip_profit_share_pct = 50.0 default
-            let tip_share_est = tip_share * ((alpha - beta) * depth - base) / (1.0 + tip_share);
-            let estimated_tip = tip_share_est.max(jito_tip_sol).max(0.0);
-            let gamma = base + estimated_tip;
+            // [FEE-AUDIT — T1b FIX] Exact share-tip via rate encoding.
+            // Real settlement: net = (α−β)q − base − tip,
+            // tip = max(share·net, floor). When the share binds:
+            //   net = ((α−β)q − base) / (1+share)
+            // which is EXACTLY a cycle with α'=α/k, β'=β/k, γ'=base/k —
+            // the solver's (α'−β')q − γ' reproduces the true net at ANY
+            // q it chooses (no q estimate needed — fixes the depth-vs-
+            // budget overestimation that was rejecting profitable cycles).
+            // Branch check uses q_ref = depth (upper bound): if share only
+            // binds at depth but the solver picks smaller q where floor
+            // binds, the scaled model slightly understates net —
+            // conservative direction, never phantom profit.
+            // Semantic-preserving encoding: β keeps its meaning (Kamino
+            // flash fee). The share scaling is folded into α':
+            //   α'−β = (α−β)/k  →  solver (α'−β)q − γ' = true shared net.
+            let k = 1.0 + tip_share;
+            let share_binds = tip_share * (((alpha - beta) * depth - base) / k) > jito_tip_sol;
+            let (alpha_o, gamma) = if share_binds {
+                ((alpha - beta) / k + beta, base / k)
+            } else {
+                (alpha, base + jito_tip_sol)
+            };
 
             // [JX/M5 PROD 2026-04-27] Estimated latency: realistic floor.
             // gRPC ingestion ~3-5 ms + MILP ~0.2 ms + tx_compile ~5-10 ms +
@@ -212,7 +231,7 @@ pub fn candidates_to_solver_inputs(
 
             Some(CycleInput {
                 id: idx,
-                alpha,
+                alpha: alpha_o,
                 beta,
                 gamma,
                 depth,
@@ -298,11 +317,15 @@ mod tests {
 
         assert_eq!(inputs.len(), 1);
         let inp = &inputs[0];
-        assert!(inp.alpha > 0.04, "alpha should be ~0.05, got {}", inp.alpha);
+        // [T1b] Share-tip regime: alpha' = (α−β)/1.5 + β = 0.0491/1.5+0.0009.
+        assert!((inp.alpha - 0.03363).abs() < 1e-4,
+            "alpha = share-adjusted rate ~0.0336, got {}", inp.alpha);
         // A7 FIX: pool fees are already inside log_rate — beta is flash fee only.
         assert!((inp.beta - 0.0009).abs() < 1e-9, "beta = kamino flash fee only, got {}", inp.beta);
         assert!((inp.depth - 50.0).abs() < 0.01, "depth = min(100, 50, 200) = 50");
-        assert!(inp.gamma > 0.001, "gamma should include jito tip");
+        // Share regime: gamma = base/1.5 = 5e-6/1.5 (tip encoded in rate).
+        assert!((inp.gamma - 0.000005 / 1.5).abs() < 1e-9,
+            "gamma = base_tx_fee/1.5, got {}", inp.gamma);
     }
 
     #[test]
@@ -361,7 +384,8 @@ mod tests {
             &[mk(0.15_f64.ln_1p())], &edge_info, &et, args.0, args.1,
             args.2, args.3, args.4, args.5, &[]);
         assert_eq!(sane.len(), 1, "alpha≈15% cycle must survive");
-        assert!((sane[0].alpha - 0.15).abs() < 1e-9);
+        // [T1b] Share-adjusted: (0.15−0.0009)/1.5 + 0.0009 ≈ 0.1003.
+        assert!((sane[0].alpha - 0.1003).abs() < 1e-4);
 
         // Just under the cap stays eligible (alpha≈0.19 is legitimate;
         // strictly-above-0.20 is the artifact).
@@ -532,17 +556,17 @@ mod tests {
             });
         }
 
-        // Post-A7: beta is flash-fee only; n_txs still feeds gamma via
-        // base_tx_fee_sol × n_txs. Pass a large base fee so the ×4 is
-        // visible against the tip floor.
+        // Post-A7/T2: beta is flash-fee only; gamma carries ONE signature
+        // (atomic TX) regardless of leg count — n_txs no longer charges
+        // base fee per leg. Share-tip regime divides base by 1.5.
         let inputs = candidates_to_solver_inputs(
             &candidates, &edge_info, &et, 3, 0.003, 0.01, 0.001, 30, 0.0009, &[]);
 
-        // 1(direct) + 2(hub) + 1(direct) = 4 transactions
         assert!((inputs[0].beta - 0.0009).abs() < 1e-9,
             "beta should be flash fee only: beta={}", inputs[0].beta);
-        assert!(inputs[0].gamma >= 0.04,
-            "gamma should include base_tx_fee × 4 tx: gamma={}", inputs[0].gamma);
+        // share binds at depth=100 → gamma = base/1.5 = 0.01/1.5
+        assert!((inputs[0].gamma - 0.01 / 1.5).abs() < 1e-9,
+            "gamma = one signature / 1.5 (share regime), got {}", inputs[0].gamma);
     }
 
     // ═══════════════════════════════════════════════════════
