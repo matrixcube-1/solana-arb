@@ -431,6 +431,16 @@ fn main() -> Result<()> {
                     oracle_budget_scoped,
                 )?;
                 ds.apply_block(b, &mut pending);
+                // [PERF] Nothing past eval_end affects the summary — the
+                // block just evaluated was the last one that can fire an
+                // eval (guards inside eval_block skip b > eval_end, and
+                // evals only trigger on block transitions). Reading the
+                // rest of the tape was ~33% wasted parse on train windows
+                // and ~75% on smoke windows. eval_end = u64::MAX keeps the
+                // old read-to-EOF behaviour for full-tape runs.
+                if b >= eval_end {
+                    break;
+                }
             }
             cur_block = Some(tl.block);
             pending.clear();
