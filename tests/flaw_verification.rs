@@ -290,9 +290,12 @@ fn no_degradation_solver_selects_profitable() {
 }
 
 #[test]
-fn no_degradation_flash_fee_9bps() {
+fn no_degradation_flash_fee_01bps() {
+    // [FEE-AUDIT] Real Kamino fee measured on-chain: flashLoanFeeSf = 1e-5
+    // = 0.1 bp (not the 9 bps the old constant asserted — it overcharged
+    // 90×). 0.1 bp of 1 SOL = 10,000 lamports.
     let pairs = vec![("A".into(), "B".into())];
     let plan = arb_executor::build_tx_plan(&pairs, 1_000_000_000, 10_000, "T", 800_000, 0).unwrap();
-    assert_eq!(plan.flash_repay_amount - plan.flash_borrow_amount, 900_000,
-        "Flash fee must be exactly 9bps of 1 SOL = 900,000 lamports");
+    assert_eq!(plan.flash_repay_amount - plan.flash_borrow_amount, 10_000,
+        "Flash fee must be exactly 0.1bp of 1 SOL = 10,000 lamports");
 }

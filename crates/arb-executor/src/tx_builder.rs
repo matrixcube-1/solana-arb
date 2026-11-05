@@ -11,7 +11,7 @@
 //!   ix[1] ComputeBudget::set_price(0)        ← NO priority fee for bundles
 //!   ix[2] Kamino::flash_borrow(amount)        ← borrowIxIndex = 2
 //!   ix[3..N] DEXRouter::swap (CPI to 6m2C)   ← on-chain routing, 0ms
-//!   ix[N+1] Kamino::flash_repay(amount+9bps)
+//!   ix[N+1] Kamino::flash_repay(amount+0.1bp)
 //!   ix[N+2] SystemProgram::transfer(tip)      ← NOT in ALT
 //!
 //! On Solana: if ANY instruction fails → entire TX reverts. Zero dust.
@@ -93,7 +93,7 @@ pub struct TxPlan {
 ///
 /// This is the legacy entry point kept for backwards compatibility with
 /// all existing callers (main.rs pre-J2-M, 22 test call-sites). It
-/// delegates to [`build_tx_plan_for_provider`] with `"kamino"` / 9 bps.
+/// delegates to [`build_tx_plan_for_provider`] with `"kamino"` / 0.1 bp.
 ///
 /// New callers aware of the [`FlashloanRouter`](crate::flashloan::FlashloanRouter)
 /// should use [`build_tx_plan_for_provider`] directly.
@@ -122,7 +122,7 @@ pub fn build_tx_plan(
 /// * `provider_name` — short tag (`"kamino"`, `"solend"`) recorded on the
 ///   `FlashBorrow`/`FlashRepay` instructions so `tx_compiler::real` knows
 ///   which program to invoke.
-/// * `fee_bps` — provider's flash-loan fee in basis points. Kamino = 9,
+/// * `fee_bps` — provider's flash-loan fee in basis points. Kamino = 0.1,
 ///   Solend ≈ 30. The caller typically reads this from
 ///   `FlashloanProvider::fee_bps()` after the router has picked a backend.
 ///
