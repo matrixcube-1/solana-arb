@@ -93,6 +93,7 @@ pub fn candidates_to_solver_inputs(
     kamino_flash_fee_rate: f64, // W1 FIX: from config, not hardcoded
     sol_log_prices: &[f64],     // log price token→SOL per node index; len == n
     compute_unit_limit: u32,    // C9: declared ComputeUnitLimit for the compiled TX
+    tip_share: f64,             // [TIP-SHARE] fraction of net pnl paid as tip (0.5 = 50%)
 ) -> Vec<CycleInput> {
     candidates
         .iter()
@@ -220,7 +221,11 @@ pub fn candidates_to_solver_inputs(
             // n_txs counts path legs/synthetic decompositions; multiplying
             // here overcharged 2-4× the real signature cost.
             let base = base_tx_fee_sol;
-            let tip_share = 0.5f64; // tip_profit_share_pct = 50.0 default
+            // [TIP-SHARE FIX] Was hardcoded 0.5 while execution read
+            // config.fees.tip_profit_share_pct — the solver model now
+            // receives the same value the TX builder will charge, so
+            // changing the config no longer desynchronises selection.
+            let tip_share = tip_share.clamp(0.0, 0.95);
             // [FEE-AUDIT — T1b FIX] Exact share-tip via rate encoding.
             // Real settlement: net = (α−β)q − base − tip,
             // tip = max(share·net, floor). When the share binds:
@@ -236,6 +241,8 @@ pub fn candidates_to_solver_inputs(
             // Semantic-preserving encoding: β keeps its meaning (Kamino
             // flash fee). The share scaling is folded into α':
             //   α'−β = (α−β)/k  →  solver (α'−β)q − γ' = true shared net.
+            // The clamp above keeps k ∈ [1, 1.95]; a share of 100%+
+            // would flip the closed form's sign and fabricate profit.
             let k = 1.0 + tip_share;
             let share_binds = tip_share * (((alpha - beta) * depth - base) / k) > jito_tip_sol;
             let (alpha_o, gamma) = if share_binds {
@@ -263,6 +270,17 @@ pub fn candidates_to_solver_inputs(
             })
         })
         .collect()
+}
+
+/// [LMAX-CU FIX] Maximum number of swaps that fit inside the declared
+/// ComputeUnitLimit, using the same model as the C9 gate
+/// (100k flash + 120k/swap + 30k overhead). Cycles longer than this
+/// are guaranteed-dead on-chain: letting the oracle enumerate them
+/// wastes DFS budget AND lets them evict executable cycles from the
+/// top-k (sorted by profit, before the CU gate runs).
+/// Callers: `min(config.brain.l_max, cu_max_swaps(compute_unit_limit))`.
+pub fn cu_max_swaps(compute_unit_limit: u32) -> usize {
+    ((compute_unit_limit as u64).saturating_sub(130_000) / 120_000) as usize
 }
 
 /// Count total transactions for a path using edge_types.
@@ -336,7 +354,7 @@ mod tests {
         et[2 * 3 + 0] = 1;
 
         let inputs = candidates_to_solver_inputs(
-            &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000);
+            &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000, 0.5);
 
         assert_eq!(inputs.len(), 1);
         let inp = &inputs[0];
@@ -361,7 +379,7 @@ mod tests {
         }];
 
         let inputs = candidates_to_solver_inputs(
-            &candidates, &HashMap::new(), &vec![0u8; 9], 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000);
+            &candidates, &HashMap::new(), &vec![0u8; 9], 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000, 0.5);
 
         assert!(inputs.is_empty(), "Negative alpha should be filtered out");
     }
@@ -397,7 +415,7 @@ mod tests {
         let args = (3usize, 0.003f64, 0.000005f64, 0.001f64, 30usize, 0.0009f64);
         let phantom = candidates_to_solver_inputs(
             &[mk(1.5_f64.ln())], &edge_info, &et, args.0, args.1, args.2,
-            args.3, args.4, args.5, &[], 800_000);
+            args.3, args.4, args.5, &[], 800_000, 0.5);
         assert!(
             phantom.is_empty(),
             "alpha=0.5 (>20% cap) cycle must be dropped, got {phantom:?}"
@@ -405,7 +423,7 @@ mod tests {
 
         let sane = candidates_to_solver_inputs(
             &[mk(0.15_f64.ln_1p())], &edge_info, &et, args.0, args.1,
-            args.2, args.3, args.4, args.5, &[], 800_000);
+            args.2, args.3, args.4, args.5, &[], 800_000, 0.5);
         assert_eq!(sane.len(), 1, "alpha≈15% cycle must survive");
         // [T1b] Share-adjusted: (0.15−0.0009)/1.5 + 0.0009 ≈ 0.1003.
         assert!((sane[0].alpha - 0.1003).abs() < 1e-4);
@@ -414,7 +432,7 @@ mod tests {
         // strictly-above-0.20 is the artifact).
         let at_cap = candidates_to_solver_inputs(
             &[mk(0.1999_f64.ln_1p())], &edge_info, &et, args.0, args.1,
-            args.2, args.3, args.4, args.5, &[], 800_000);
+            args.2, args.3, args.4, args.5, &[], 800_000, 0.5);
         assert_eq!(at_cap.len(), 1, "alpha≈0.19 must survive");
     }
 
@@ -446,7 +464,7 @@ mod tests {
         let sol_log_prices = [0.0, 2.0f64.ln(), 0.5f64.ln()];
         let inputs = candidates_to_solver_inputs(
             &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001,
-            30, 0.0009, &sol_log_prices, 800_000);
+            30, 0.0009, &sol_log_prices, 800_000, 0.5);
         assert!((inputs[0].depth - 100.0).abs() < 1e-9,
             "depth should be 100 SOL-equivalent, got {}", inputs[0].depth);
     }
@@ -476,7 +494,7 @@ mod tests {
         let sol_log_prices = [0.0, f64::NEG_INFINITY, 0.0];
         let inputs = candidates_to_solver_inputs(
             &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001,
-            30, 0.0009, &sol_log_prices, 800_000);
+            30, 0.0009, &sol_log_prices, 800_000, 0.5);
         assert!((inputs[0].depth - 7.0).abs() < 1e-9);
     }
 
@@ -518,7 +536,7 @@ mod tests {
         let sol_log_prices = [0.0, 2.0f64.ln(), 0.5f64.ln()];
         let inputs = candidates_to_solver_inputs(
             &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001,
-            30, 0.0009, &sol_log_prices, 800_000);
+            30, 0.0009, &sol_log_prices, 800_000, 0.5);
         assert!((inputs[0].depth - 40.0).abs() < 1e-9,
             "synth legs priced per input token: min(300×1, 20×2, 1000×0.5)=40, got {}",
             inputs[0].depth);
@@ -551,7 +569,7 @@ mod tests {
         });
 
         let inputs = candidates_to_solver_inputs(
-            &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001, 5, 0.0009, &[], 800_000);
+            &candidates, &edge_info, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001, 5, 0.0009, &[], 800_000, 0.5);
 
         assert_eq!(inputs.len(), 5, "Should respect top_k=5");
     }
@@ -583,7 +601,7 @@ mod tests {
         // (atomic TX) regardless of leg count — n_txs no longer charges
         // base fee per leg. Share-tip regime divides base by 1.5.
         let inputs = candidates_to_solver_inputs(
-            &candidates, &edge_info, &et, 3, 0.003, 0.01, 0.001, 30, 0.0009, &[], 800_000);
+            &candidates, &edge_info, &et, 3, 0.003, 0.01, 0.001, 30, 0.0009, &[], 800_000, 0.5);
 
         assert!((inputs[0].beta - 0.0009).abs() < 1e-9,
             "beta should be flash fee only: beta={}", inputs[0].beta);
@@ -788,7 +806,7 @@ mod tests {
         // is dropped → 0 inputs. With filter-before-take, legit enters.
         let inputs = candidates_to_solver_inputs(
             &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001,
-            1, 0.0009, &[], 800_000);
+            1, 0.0009, &[], 800_000, 0.5);
         assert_eq!(inputs.len(), 1,
             "K1: legit cycle must enter top_k after phantom is filtered, got {}", inputs.len());
     }
@@ -823,7 +841,7 @@ mod tests {
         // 6-swap cycle: cu_est = 100k + 720k + 30k = 850k > 800k → drop
         let over = candidates_to_solver_inputs(
             &[mk(6)], &edge_info, &et, 7, 0.003, 0.000005, 0.001,
-            30, 0.0009, &[], 800_000);
+            30, 0.0009, &[], 800_000, 0.5);
         assert!(over.is_empty(), "C9: 850k-CU cycle must be excluded at 800k limit");
         // 5-swap cycle: cu_est = 100k + 600k + 30k = 730k ≤ 800k → keep
         let mut ei5 = HashMap::new();
@@ -839,7 +857,49 @@ mod tests {
         }
         let under = candidates_to_solver_inputs(
             &[mk(5)], &ei5, &et5, 6, 0.003, 0.000005, 0.001,
-            30, 0.0009, &[], 800_000);
+            30, 0.0009, &[], 800_000, 0.5);
         assert_eq!(under.len(), 1, "C9: 730k-CU cycle must survive");
+    }
+
+    /// [LMAX-CU FIX] The oracle-depth cap must follow the same CU model
+    /// as the C9 gate: 100k flash + 120k/swap + 30k overhead.
+    #[test]
+    fn test_cu_max_swaps_math() {
+        assert_eq!(cu_max_swaps(800_000), 5, "800k fits 5 swaps");
+        assert_eq!(cu_max_swaps(1_400_000), 10);
+        assert_eq!(cu_max_swaps(400_000), 2, "tokyo config: only 2 swaps fit");
+        assert_eq!(cu_max_swaps(130_000), 0);
+        assert_eq!(cu_max_swaps(0), 0);
+    }
+
+    /// [TIP-SHARE FIX] The share parameter must actually reach the
+    /// encoding — a 90% share divides net by k=1.9, not 1.5.
+    #[test]
+    fn test_tip_share_param_flows_to_encoding() {
+        let candidates = vec![CycleCandidate {
+            hub: 0,
+            length: 3,
+            log_profit: 0.05_f64.ln_1p(),
+            roi_pct: 5.0,
+            path: vec![0, 1, 2, 0],
+        }];
+        let mut edge_info = HashMap::new();
+        for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
+            edge_info.insert((i, j), EdgeInfo {
+                log_rate: 0.01, dex: "ray".into(), pool_ref: "p".into(),
+                edge_type: 1, fee_rate: 0.003, reserve_in: 100.0,
+                synth_hub_idx: None,
+            });
+        }
+        let et = vec![1u8; 9];
+        let base = 0.000005f64;
+        let at = |share: f64| candidates_to_solver_inputs(
+            &candidates, &edge_info, &et, 3, 0.003, base, 0.001,
+            30, 0.0009, &[], 800_000, share)[0]
+            .gamma;
+        let g50 = at(0.5);
+        let g90 = at(0.9);
+        assert!((g50 - base / 1.5).abs() < 1e-9, "share .5 → gamma=base/1.5, got {g50}");
+        assert!((g90 - base / 1.9).abs() < 1e-9, "share .9 → gamma=base/1.9, got {g90}");
     }
 }

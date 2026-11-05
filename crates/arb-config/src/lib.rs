@@ -202,6 +202,31 @@ pub struct ExecutionConfig {
     /// Default 60 s; set to 0 to disable freshness filtering.
     #[serde(default = "default_stale_pool_ttl_ms")]
     pub stale_pool_ttl_ms: u64,
+    /// [F6 FIX] Pre-send simulateTransaction gate. Was present in every
+    /// deployment TOML (tokyo/canary/frankfurt/devnet) but absent from
+    /// this struct — serde silently dropped it, so no simulation ever
+    /// ran despite ops believing it did. When true, the signed TX is
+    /// simulated via RPC before the primary submit; any revert or RPC
+    /// error skips the cycle fail-closed (a guaranteed revert only
+    /// costs 5k lamports — skipping is strictly cheaper).
+    #[serde(default)]
+    pub simulate_before_send: bool,
+    /// [F6 FIX] Budget of explicitly-addressed (non-ALT) accounts per
+    /// TX. Present in TOMLs (=25), previously dropped by serde. When
+    /// > 0 and the accounts that cannot be covered by ALTs exceed this
+    /// cap, the cycle is skipped before compile.
+    #[serde(default)]
+    pub max_accounts_per_tx: usize,
+    /// [F6 FIX — declared, intentionally unwired] Jito `jitodontfront`
+    /// sandwich protection only matters for multi-transaction bundles:
+    /// it forces the flagged TX to index 0. Our submission is a SINGLE
+    /// atomic transaction — reordering inside a bundle cannot split it,
+    /// so the flag has nothing to protect. Declared so the TOML key
+    /// parses explicitly instead of being dropped; adding the account
+    /// to the compiled TX is deferred until a real multi-TX bundle path
+    /// exists.
+    #[serde(default)]
+    pub jitodontfront_enabled: bool,
 }
 
 fn default_bundle_rate_limit_ms() -> u64 {
@@ -399,6 +424,18 @@ pub struct RiskConfig {
     /// string disables persistence.
     #[serde(default = "default_risk_state_path")]
     pub state_path: String,
+    /// [F6 FIX] Rolling revert-rate ceiling (%). Present in TOMLs
+    /// (canary=10, tokyo/frankfurt=30, devnet=50) but never declared —
+    /// dropped by serde, so submissions never halted on revert bleed.
+    /// When < 100 and at least 10 landed TXs are on record, a rolling
+    /// revert rate above this stops new submissions for the tick.
+    /// Default 100.0 = disabled (behaviour-neutral for foreign TOMLs).
+    #[serde(default = "default_max_revert_rate_pct")]
+    pub max_revert_rate_pct: f64,
+}
+
+fn default_max_revert_rate_pct() -> f64 {
+    100.0
 }
 
 fn default_risk_state_path() -> String {

@@ -150,6 +150,9 @@ fn overlay(cfg: &mut AppConfig, p: &serde_json::Value) {
     if let Some(v) = f(p, "sol_usd_price") {
         cfg.scanner.sol_usd_price = v;
     }
+    if let Some(v) = f(p, "tip_profit_share_pct") {
+        cfg.fees.tip_profit_share_pct = v;
+    }
 }
 
 fn pool_update_from_parsed(
@@ -682,13 +685,27 @@ fn eval_block(
     } else {
         oracle_budget_scoped
     };
+    // [LMAX-CU FIX] Same cap as hot_loop: cycles longer than what fits in
+    // compute_unit_limit are guaranteed-dead and pollute the top-k.
+    let l_max_eff = cfg
+        .brain
+        .l_max
+        .min(pipeline::cu_max_swaps(cfg.execution.compute_unit_limit));
+    if l_max_eff < cfg.brain.l_min {
+        tracing::warn!(
+            "[REPLAY] l_max capped to {} by compute_unit_limit={} < l_min={} — config dead",
+            l_max_eff,
+            cfg.execution.compute_unit_limit,
+            cfg.brain.l_min
+        );
+    }
     let res = arb_tropical::oracle::find_simple_cycles(
         &graph.w,
         &edge_pool,
         graph.n,
         hub_idx,
         cfg.brain.l_min,
-        cfg.brain.l_max,
+        l_max_eff,
         cfg.brain.top_k_for_solver.max(16),
         cfg.profit_threshold_log(),
         oracle_budget,
@@ -726,6 +743,7 @@ fn eval_block(
         cfg.fees.kamino_flash_fee_bps / 10_000.0,
         &sol_log_prices,
         cfg.execution.compute_unit_limit,
+        cfg.fees.tip_profit_share_pct / 100.0, // [TIP-SHARE] same value as execution
     );
     ds.stats.solver_inputs += solver_inputs.len() as u64;
     if solver_inputs.is_empty() {

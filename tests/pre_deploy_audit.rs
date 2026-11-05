@@ -79,7 +79,7 @@ fn audit_b3_pipeline_converts_candidates_to_solver() {
     let edge_info = std::collections::HashMap::new();
     let et = vec![1u8; 9];
     let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
-        &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000);
+        &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000, 0.5);
     // Should compile and run — types match
     let _ = inputs;
 }

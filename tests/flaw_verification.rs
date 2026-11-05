@@ -19,7 +19,7 @@ fn flaw_f1_gamma_includes_tip_estimate() {
         });
     }
     let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
-        &candidates, &ei, &vec![1u8; 9], 3, 0.003, 0.000005, 0.00004, 30, 0.0009, &[], 800_000);
+        &candidates, &ei, &vec![1u8; 9], 3, 0.003, 0.000005, 0.00004, 30, 0.0009, &[], 800_000, 0.5);
     let gamma = inputs[0].gamma;
     let alpha = inputs[0].alpha;
     // [FEE-AUDIT T1b] Share-tip regime: the tip is encoded in alpha'
@@ -60,7 +60,7 @@ fn flaw_f3_beta_includes_kamino_flash_fee() {
         });
     }
     let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
-        &candidates, &ei, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000);
+        &candidates, &ei, &vec![1u8; 9], 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000, 0.5);
     let beta = inputs[0].beta;
     // [FEE-AUDIT A7] beta is the Kamino flash fee ONLY. Pool fees are
     // already netted inside each edge's `log_rate` at build time —
@@ -228,7 +228,7 @@ fn flaw_f18_no_depth_excludes_cycle() {
     // Empty edge_info = no depth data for any edge
     let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
         &candidates, &std::collections::HashMap::new(), &vec![1u8; 9], 3,
-        0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000);
+        0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000, 0.5);
     assert!(inputs.is_empty(), "F18: Cycles with no depth info must be excluded");
 }
 

@@ -150,6 +150,24 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     #[cfg(feature = "solana")]
     let mut pending_txs: Vec<arb_executor::confirmation::real::PendingTx> = Vec::new();
 
+    // [F6 REVERT-GATE] Rolling window of the last 20 LANDED outcomes
+    // (true = reverted). `config.risk.max_revert_rate_pct` halts new
+    // submissions once ≥10 samples exist and the rate is exceeded —
+    // a bleed costs real lamports on every landed revert.
+    #[allow(unused_mut)]
+    let mut revert_window: std::collections::VecDeque<bool> =
+        std::collections::VecDeque::with_capacity(21);
+
+    // [H8 FIX] Cross-tick pool-overlap dedup — the machinery existed
+    // (cycle_dedup.rs, filter_non_overlapping_cycles) but was never
+    // called outside tests: with max_simultaneous_cycles > 1, two
+    // selected cycles could share a pool, submit together, and the
+    // second reverts on reserves the first already consumed — paying
+    // base fee + tip for a guaranteed failure.
+    //   pool_tracker  : pools used by recently-submitted cycles (30 s)
+    //   claimed_pools : pools reserved this tick (per-iteration reset)
+    let mut pool_tracker = arb_graph::RecentPoolTracker::new(30, 512);
+
     // [JX/M4 KILL_SWITCH 2026-04-26] Operator-controlled graceful shutdown.
     // Touch `/opt/solana-arb/stop.txt` (or whatever path is configured) to
     // stop the main loop at the next tick boundary. The bot exits cleanly:
@@ -275,6 +293,13 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     }
                     v @ (SigVerdict::ConfirmedOk | SigVerdict::ConfirmedErr(_)) => {
                         let failed = matches!(v, SigVerdict::ConfirmedErr(_));
+                        // [F6] Feed the rolling revert-rate window on every
+                        // landed outcome (meta readability is irrelevant —
+                        // the revert was paid for on-chain either way).
+                        revert_window.push_back(failed);
+                        if revert_window.len() > 20 {
+                            revert_window.pop_front();
+                        }
                         let realized = match payer_pk {
                             Some(pk) => fetch_realized_delta_sol(
                                 &rpc_client_arc, &tx.sig, &pk,
@@ -634,6 +659,22 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         };
         let mut candidates: Vec<arb_tropical::CycleCandidate> = Vec::new();
         let oracle_budget: u64 = if full_scan { 20_000_000 } else { 4_000_000 };
+        // [LMAX-CU FIX] Never enumerate cycles that cannot fit in the TX:
+        // every leg costs ~120k CU, so l_max beyond cu_max_swaps produces
+        // only guaranteed-dead candidates that can evict live ones from
+        // the top-k. If the cap drops below l_min the config is dead.
+        let l_max_eff = config
+            .brain
+            .l_max
+            .min(pipeline::cu_max_swaps(config.execution.compute_unit_limit));
+        if l_max_eff < config.brain.l_min && tick_count % 100 == 0 {
+            tracing::warn!(
+                "[BRAIN] l_max capped to {} by compute_unit_limit={} < l_min={} — no cycle can execute",
+                l_max_eff,
+                config.execution.compute_unit_limit,
+                config.brain.l_min
+            );
+        }
         for hub in [hub_idx as u32] {
             let res = arb_tropical::oracle::find_simple_cycles(
                 &graph.w,
@@ -641,7 +682,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 graph.n,
                 hub as usize,
                 config.brain.l_min,
-                config.brain.l_max,
+                l_max_eff,
                 config.brain.top_k_for_solver.max(16),
                 config.profit_threshold_log(),
                 oracle_budget,
@@ -764,6 +805,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             config.fees.kamino_flash_fee_bps / 10_000.0, // W1 FIX: from config
             &sol_log_prices,
             config.execution.compute_unit_limit,
+            config.fees.tip_profit_share_pct / 100.0, // [TIP-SHARE] same value as execution
         );
 
         // [JX/M4-DBG] Trace cycle drops between tropical scan and MILP solver.
@@ -857,6 +899,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         let route_mapper = arb_executor::RouteMapper::new(snapshot_svc.mints_ref().to_vec());
 
         // 5h. For each selected cycle: gate → execute
+        // [H8] Intra-tick claim set — reset each scan tick.
+        let mut claimed_pools: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for selected in &result.cycles {
             info!(
                 "[JX/M2c] HOT_LOOP_ENTER cycle_id={} qty_sol={:.6} pnl_sol={:.6} path_len={}",
@@ -870,6 +915,26 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             if !can_trade {
                 warn!("[RISK] Blocked: {}", reason);
                 break;
+            }
+
+            // [F6 REVERT-GATE] Rolling revert-rate ceiling. Previously the
+            // TOML key was silently dropped — no protection existed at all.
+            // Once ≥10 landed TXs are on record, a rate above the ceiling
+            // stops every submission this tick: keep paying 5k lamports per
+            // guaranteed revert is pure bleed.
+            if config.risk.max_revert_rate_pct < 100.0 && revert_window.len() >= 10 {
+                let reverts = revert_window.iter().filter(|&&b| b).count();
+                let rate = reverts as f64 / revert_window.len() as f64 * 100.0;
+                if rate > config.risk.max_revert_rate_pct {
+                    warn!(
+                        "[REVERT-GATE] {}/{} landed TXs reverted ({:.0}% > {:.0}% ceiling) — halting submissions",
+                        reverts,
+                        revert_window.len(),
+                        rate,
+                        config.risk.max_revert_rate_pct
+                    );
+                    break;
+                }
             }
 
             // F16 FIX: Pre-trade gate — subset of checks (no book data in this pipeline)
@@ -886,7 +951,38 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // risk capital to the gate. Observed live 2026-04-26 21:42 on
             // Frankfurt localnet: 276 cycles HOT_LOOP_ENTER → 276 NOGO before
             // this fix, expected ≈ 100% pass after.
-            let flash_risk_sol = config.fees.jito_tip_sol
+            //
+            // [F5 FIX] Hoist the real tip computation BEFORE the risk gate:
+            // the live floor (Jito p75, refreshed every 60 s) or the AllenHark
+            // minimum can far exceed the static jito_tip_sol (~40 µSOL) the
+            // old estimate used — undercounting worst-case outlay by 10×+ in
+            // congestion. flash_risk_sol is now the true revert cost.
+            let min_tip_lamports = if config.allenhark.enabled {
+                arb_config::ALLENHARK_TIP_MIN_LAMPORTS
+                    .max((config.allenhark.tip_min_sol * 1_000_000_000.0) as u64)
+            } else {
+                (config.fees.jito_tip_sol * 1_000_000_000.0) as u64
+            };
+            let dynamic_tip = arb_network::calculate_dynamic_tip(
+                selected.pnl_net_sol,
+                config.fees.tip_profit_share_pct,
+                &tip_floor,
+                min_tip_lamports,
+            );
+            // [F5 FIX] Fail-closed tip gate: if the tip we would pay (live
+            // floor spiking, or AH minimum on a small-margin cycle) plus the
+            // base fee meets or exceeds the expected net, the attempt can
+            // only lose — a landed "success" would pay tip ≥ margin. Skip
+            // rather than submit a guaranteed-dead TX.
+            let tip_sol = dynamic_tip as f64 / 1_000_000_000.0;
+            if tip_sol + config.fees.base_tx_fee_sol >= selected.pnl_net_sol {
+                warn!(
+                    "[TIP] cycle skipped: tip {:.6} + base {:.6} ≥ expected pnl {:.6} SOL",
+                    tip_sol, config.fees.base_tx_fee_sol, selected.pnl_net_sol
+                );
+                continue;
+            }
+            let flash_risk_sol = tip_sol
                 + config.fees.base_tx_fee_sol * 10.0;
             // [AUDIT #6] Real measured depth for the AMM slippage gate:
             // the binding leg's input-side reserve, in the same units as
@@ -996,6 +1092,37 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     .map(|ei| ei.edge_type == 2)
                     .unwrap_or(false)
             });
+            // [H8 FIX] Extract the REAL pools of the expanded path (a synth
+            // leg carries "poolA|poolB" — both underlying pools must count),
+            // then reject the cycle if any pool was already claimed this
+            // tick or is still in the cross-tick recent window.
+            let mut cycle_pools: Vec<String> =
+                Vec::with_capacity(expanded_path.len());
+            for i in 0..expanded_path.len().saturating_sub(1) {
+                let key = (expanded_path[i] as usize, expanded_path[i + 1] as usize);
+                if let Some(ei) = graph.edge_info.get(&key) {
+                    if ei.edge_type == 2 {
+                        for part in ei.pool_ref.split('|') {
+                            cycle_pools.push(part.to_string());
+                        }
+                    } else {
+                        cycle_pools.push(ei.pool_ref.clone());
+                    }
+                }
+            }
+            cycle_pools.sort();
+            cycle_pools.dedup();
+            if let Some(conflict) = cycle_pools
+                .iter()
+                .find(|p| claimed_pools.contains(*p) || pool_tracker.is_recent(p))
+            {
+                warn!(
+                    "[H8] skip cycle {}: pool {} overlaps an already-claimed cycle",
+                    selected.id, conflict
+                );
+                continue;
+            }
+
             if still_synth {
                 // [JX/M5 PROD 2026-04-27 PHASE H — H-3] Once the H-3 builder
                 // fix lands, this branch should fire ~never. Promote to warn
@@ -1129,25 +1256,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     }
                 },
             };
-            // AH4: When AllenHark is enabled, enforce the spec-mandated
-            // minimum of 0.001 SOL (1_000_000 lamports) as the floor.
-            let min_tip_lamports = if config.allenhark.enabled {
-                arb_config::ALLENHARK_TIP_MIN_LAMPORTS
-                    .max((config.allenhark.tip_min_sol * 1_000_000_000.0) as u64)
-            } else {
-                (config.fees.jito_tip_sol * 1_000_000_000.0) as u64
-            };
-            // [JX/M5 PROD 2026-04-27] M1 fix: configurable tip share.
-            // Was hardcoded to 50.0; now flows from `config.fees.tip_profit_share_pct`
-            // (default 50%). Operator can dial up to 60-70% during periods
-            // of fierce MEV competition or down to 30-40% when slots are
-            // cheap.
-            let dynamic_tip = arb_network::calculate_dynamic_tip(
-                selected.pnl_net_sol,
-                config.fees.tip_profit_share_pct,
-                &tip_floor,
-                min_tip_lamports,
-            );
+            // [F5] min_tip_lamports + dynamic_tip are now computed before the
+            // risk gate (see ~line 906): AH4 AllenHark minimum and the M1
+            // configurable share are applied there; reuse below.
 
             // J2-M: let the FlashloanRouter pick the provider for this loan.
             // Today only Kamino is registered, so `pick` can only return Kamino
@@ -1181,6 +1292,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 &flash_provider_name,
                 flash_fee_bps,
                 arb_executor::solana_tx::WSOL_MINT,
+                // [PRIORITY-FEE FIX] config.fees.priority_fee_lamports finally
+                // reaches the builder (was declared, forwarded, dropped).
+                config.fees.priority_fee_lamports,
             ) {
                 Ok(plan) => plan,
                 Err(e) => {
@@ -1238,8 +1352,24 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // logged and the submit path re-invoked the deprecated
             // `compile_and_sign` facade — which returns Err under the
             // solana feature (and a fake stub tx without it).
+            // [H8] All pre-compile gates passed — reserve this cycle's
+            // pools for the rest of the tick and for ~30 s cross-tick.
+            for p in &cycle_pools {
+                claimed_pools.insert(p.clone());
+            }
+            pool_tracker.mark_many_used(cycle_pools.clone());
+
             #[allow(unused_mut)]
             let mut real_signed: Option<arb_executor::SignedTxResult> = None;
+            // [F1 FALLBACK-TIP FIX] A TX signed with the primary relay's
+            // tip account scores tip≈0 for Jito on fallback — its 8 tip
+            // accounts don't match — so the bundle is deprioritised in
+            // exactly the degraded case the fallback exists for. When the
+            // primary relay isn't Jito we pre-sign a Jito-tipped variant
+            // while all resolver context is still in scope; the fallback
+            // submit below uses these bytes instead.
+            #[allow(unused_mut)]
+            let mut real_signed_fallback: Option<arb_executor::SignedTxResult> = None;
 
             #[cfg(feature = "solana")]
             if let Some(ref kamino_arc) = kamino_static {
@@ -1577,6 +1707,25 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 continue;
                             }
 
+                            // [F6] max_accounts_per_tx gate — the TOML cap on
+                            // explicitly-addressed (non-ALT) accounts, silently
+                            // dropped before. Accounts covered by the ALT are
+                            // exempt: they cost 1 lookup-index byte each.
+                            if config.execution.max_accounts_per_tx > 0 {
+                                let explicit =
+                                    ix_accounts.saturating_sub(alt_addr_count);
+                                if explicit > config.execution.max_accounts_per_tx {
+                                    warn!(
+                                        "[ACCOUNTS] skip cycle {}: {} explicit accounts > max_accounts_per_tx={} (alt covers {})",
+                                        selected.id,
+                                        explicit,
+                                        config.execution.max_accounts_per_tx,
+                                        alt_addr_count,
+                                    );
+                                    continue;
+                                }
+                            }
+
                             let ctx = arb_executor::tx_compiler::real::SignContext {
                                 kamino_accounts: &resolved.kamino,
                                 solend_accounts: None,
@@ -1611,6 +1760,42 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     // [AUDIT-FIX A] Keep the real signed tx —
                                     // the live branch submits THESE bytes.
                                     real_signed = Some(r);
+                                    // [F1] Pre-sign the Jito-tipped variant
+                                    // when the primary relay is BlockRazor
+                                    // or AllenHark (tip_account_owned set).
+                                    if tip_account_owned.is_some()
+                                        && !config.network.jito_tip_accounts.is_empty()
+                                    {
+                                        let fb_tip = &config.network.jito_tip_accounts
+                                            [tick_count as usize
+                                                % config.network.jito_tip_accounts.len()];
+                                        let ctx_fb = arb_executor::tx_compiler::real::SignContext {
+                                            kamino_accounts: &resolved.kamino,
+                                            solend_accounts: None,
+                                            swap_legs: &swap_legs,
+                                            swap_accts: &swap_accts,
+                                            jito_tip_account: fb_tip,
+                                            alts: &alts_vec,
+                                        };
+                                        let fb_res = match keypair_arc.as_ref() {
+                                            Some(kp_arc) => {
+                                                arb_executor::tx_compiler::real::compile_and_sign_real_with_keypair(
+                                                    &tx_plan, kp_arc.as_ref(), &rpc_url, &ctx_fb,
+                                                )
+                                            }
+                                            None => arb_executor::tx_compiler::real::compile_and_sign_real(
+                                                &tx_plan, kp_path, &rpc_url, &ctx_fb,
+                                            ),
+                                        };
+                                        match fb_res {
+                                            Ok(rfb) => real_signed_fallback = Some(rfb),
+                                            Err(e) => warn!(
+                                                "[F1] fallback-tip compile failed ({}): \
+                                                 Jito fallback will use primary-tipped TX",
+                                                e
+                                            ),
+                                        }
+                                    }
                                 }
                                 Err(e) => warn!(
                                     "[JX/M2c-DRY] compile_and_sign_real failed: {}", e
@@ -1682,6 +1867,41 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 match real_signed {
                     Some(result) => {
                         info!("[TX] Compiled: {} bytes, {} ixs, sig={}", result.tx_size_bytes, result.num_instructions, &result.signature[..16]);
+                        // [F6 SIMULATE GATE] `simulate_before_send` was in
+                        // every deployment TOML but serde dropped it — no
+                        // pre-check ever ran. Now: simulate the signed TX
+                        // once before the primary submit. A guaranteed
+                        // revert costs ~5k lamports landed; a failed
+                        // simulation costs nothing — skipping is strictly
+                        // cheaper. RPC errors also skip fail-closed.
+                        #[cfg(feature = "solana")]
+                        if config.execution.simulate_before_send {
+                            use base64::Engine as _;
+                            let sim: Result<(), String> = async {
+                                let raw = base64::engine::general_purpose::STANDARD
+                                    .decode(&result.base64_tx)
+                                    .map_err(|e| format!("b64 decode: {e}"))?;
+                                let vtx: solana_sdk::transaction::VersionedTransaction =
+                                    bincode::deserialize(&raw)
+                                        .map_err(|e| format!("bincode: {e}"))?;
+                                match rpc_client_arc.simulate_transaction(&vtx).await {
+                                    Ok(res) => match res.value.err {
+                                        Some(err) => {
+                                            Err(format!("simulated revert: {err:?}"))
+                                        }
+                                        None => Ok(()),
+                                    },
+                                    Err(e) => Err(format!("simulate rpc: {e}")),
+                                }
+                            }
+                            .await;
+                            if let Err(e) = sim {
+                                warn!(
+                                    "[SIM] pre-send check failed ({e}) — cycle skipped, zero cost"
+                                );
+                                continue;
+                            }
+                        }
                         // J0-M (2026-04-24): Submit via Slipstream cascade when
                         // configured; fall back to the legacy direct `send_transaction`
                         // otherwise. The behaviour is identical to pre-J0-M when
@@ -1703,11 +1923,18 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                         "[BLOCKRAZOR] submit failed ({}) — falling back to Jito/Slipstream",
                                         e
                                     );
+                                    // [F1] Submit the Jito-tipped variant
+                                    // when available: the primary TX's tip
+                                    // is invisible to Jito.
+                                    let fb_bytes = real_signed_fallback
+                                        .as_ref()
+                                        .map(|r| r.base64_tx.as_str())
+                                        .unwrap_or(result.base64_tx.as_str());
                                     submit_via_legacy(
                                         slipstream.as_ref(),
                                         http_client,
                                         &config.network.jito_block_engine_url,
-                                        &result.base64_tx,
+                                        fb_bytes,
                                     )
                                     .await
                                 }

@@ -141,7 +141,7 @@ pub fn build_tx_plan_for_provider(
     jito_tip_lamports: u64,
     tip_account: &str,
     compute_unit_limit: u32,
-    _priority_fee_micro_lamports: u64,
+    priority_fee_micro_lamports: u64,
     provider_name: &str,
     fee_bps: f64,
 ) -> Result<TxPlan, TxBuildError> {
@@ -155,6 +155,7 @@ pub fn build_tx_plan_for_provider(
         provider_name,
         fee_bps,
         "",
+        priority_fee_micro_lamports,
     )
 }
 
@@ -179,6 +180,7 @@ pub fn build_tx_plan_for_provider_with_dex(
     provider_name: &str,
     fee_bps: f64,
     hub_mint: &str,
+    priority_fee_micro_lamports: u64,
 ) -> Result<TxPlan, TxBuildError> {
     if swap_pairs.is_empty() {
         return Err(TxBuildError::EmptyRoute);
@@ -207,9 +209,15 @@ pub fn build_tx_plan_for_provider_with_dex(
 
     let mut instructions = Vec::with_capacity(swap_pairs.len() + 5);
 
-    // 1. Compute budget (C5: priority_fee = 0 for sendBundle, only tip matters)
+    // 1. Compute budget (C5: priority_fee = 0 for sendBundle, only tip matters).
+    // [PRIORITY-FEE FIX] The parameter was declared, forwarded, then dropped
+    // (`_priority_fee_micro_lamports`) and the ix hardcoded to 0 — every TOML
+    // carried the field but serde→builder never reached it. Now wired:
+    // configs keep 0 for Jito/BlockRazor bundle paths; a nonzero value pays
+    // real CU price on every LANDED tx (success or revert) on direct-submit
+    // paths where priority auctions matter.
     instructions.push(TxInstruction::ComputeUnitLimit(compute_unit_limit));
-    instructions.push(TxInstruction::ComputeUnitPrice(0)); // C5: always 0 for bundles
+    instructions.push(TxInstruction::ComputeUnitPrice(priority_fee_micro_lamports));
 
     // 2. Flash borrow (J2-M: provider tag carried downstream)
     instructions.push(TxInstruction::FlashBorrow {
@@ -321,7 +329,7 @@ mod tests {
             "RaydiumClmmSwap".to_string(),
         ];
         let plan = build_tx_plan_for_provider_with_dex(
-            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "",
+            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0,
         )
         .unwrap();
         let got: Vec<String> = plan
@@ -340,7 +348,7 @@ mod tests {
     fn test_dex_types_empty_defaults_raydium() {
         let pairs = vec![("SOL".into(), "A".into()), ("A".into(), "SOL".into())];
         let plan = build_tx_plan_for_provider_with_dex(
-            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "",
+            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0,
         )
         .unwrap();
         for ix in &plan.instructions {
@@ -355,7 +363,7 @@ mod tests {
         let pairs = vec![("SOL".into(), "A".into()), ("A".into(), "SOL".into())];
         let dex = vec!["Whirlpool".to_string()];
         let err = build_tx_plan_for_provider_with_dex(
-            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "",
+            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0,
         )
         .expect_err("1 dex for 2 legs must error");
         assert!(matches!(err, TxBuildError::DexTypeMismatch(1, 2)));
@@ -372,7 +380,7 @@ mod tests {
         let borrow = 1_000_000_000u64;
         let plan = build_tx_plan_for_provider_with_dex(
             &pairs, &[], borrow, 10_000, "TIP", 800_000, "kamino", 9.0,
-            "SOL",
+            "SOL", 0,
         )
         .unwrap();
         let repay = plan.flash_repay_amount;
@@ -402,7 +410,7 @@ mod tests {
         ];
         let plan = build_tx_plan_for_provider_with_dex(
             &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0,
-            "SOL",
+            "SOL", 0,
         )
         .unwrap();
         let last = plan
@@ -425,7 +433,7 @@ mod tests {
             ("A".into(), "SOL".into()),
         ];
         let plan = build_tx_plan_for_provider_with_dex(
-            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "",
+            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0,
         )
         .unwrap();
         for ix in &plan.instructions {

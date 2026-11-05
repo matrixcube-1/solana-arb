@@ -215,7 +215,7 @@ fn t3_pipeline_beta_matches_actual_fees() {
     }
     let et = vec![1u8; 9]; // all direct = 1 tx each → 3 total
     let inputs = arb_graph::pipeline::candidates_to_solver_inputs(
-        &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000);
+        &candidates, &edge_info, &et, 3, 0.003, 0.000005, 0.001, 30, 0.0009, &[], 800_000, 0.5);
 
     let beta = inputs[0].beta;
     let expected_beta = 0.0009; // kamino_flash_fee_rate, nothing else

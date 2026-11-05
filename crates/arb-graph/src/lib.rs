@@ -469,7 +469,15 @@ pub fn build_log_matrix_from_pools(
                 // attack open. TR3 closes that gap by re-applying
                 // `clamp_log_rate` after summation.
                 let synth = clamp_log_rate(w[i * n + h] + w[h * n + j] + sp);
-                if synth > w[i * n + j] {
+                // [SYNTH-GUARD FIX] Never overwrite a real direct edge.
+                // The production oracle only enumerates direct edges
+                // (edge_type==1): when a winning synth replaced et=1 with
+                // et=2, the direct leg disappeared from edge_pool and
+                // from DFS coverage — for hub SOL structurally forever
+                // (SOL is banned mid-path in simple cycles). Synth edges
+                // may still replace OTHER synths (et==2, better rate) or
+                // fill gaps (et==0) — only direct edges are protected.
+                if et[i * n + j] != 1 && synth > w[i * n + j] {
                     w[i * n + j] = synth;
                     et[i * n + j] = 2;
                     if let (Some(e1), Some(e2)) =
@@ -1600,6 +1608,62 @@ mod tests {
                 pipes,
             );
         }
+    }
+
+    /// [SYNTH-GUARD FIX] A synthetic edge that beats a direct edge must
+    /// NOT overwrite it: the production oracle only enumerates direct
+    /// edges (edge_type==1), so an overwrite silently removes a real leg
+    /// from DFS coverage — via SOL structurally unrecoverable. Setup:
+    /// A→B direct exists but prices badly (imbalanced reserves), while
+    /// A→SOL→B is cheap — the synth wins on rate and used to steal the
+    /// cell. Now direct edges are protected; synths may only fill gaps
+    /// (et==0) or replace other synths (et==2).
+    #[test]
+    fn test_synth_guard_preserves_direct_edge() {
+        let mints = vec!["SOL".to_string(), "A".to_string(), "B".to_string()];
+        let mk = |addr: &str, ta: &str, tb: &str, ra: f64, rb: f64| PoolReserves {
+            pool_address: addr.into(),
+            dex: "test".into(),
+            token_a_mint: ta.into(),
+            token_b_mint: tb.into(),
+            reserve_a: ra,
+            reserve_b: rb,
+            reserves_normalized: true,
+            fee_rate: 0.003,
+            liquidity_usd: 0.0,
+            pool_math: PoolMathType::ConstantProduct,
+            sqrt_price_x64: None,
+            liquidity: None,
+            pool_program: String::new(),
+            vault_a: None,
+            vault_b: None,
+            clmm_tick_data: None,
+            decimals_a: None,
+            decimals_b: None,
+            active_id: None,
+            bin_step: None,
+        };
+        let mut pools = HashMap::new();
+        // Direct A↔B with a BAD implied A→B rate (reserve_b < reserve_a).
+        pools.insert("d_AB".into(), vec![mk("p_AB", "A", "B", 1_000_000.0, 500_000.0)]);
+        // Balanced legs through SOL → synth A→SOL→B beats the direct rate.
+        pools.insert("d_AS".into(), vec![mk("p_AS", "A", "SOL", 1_000_000.0, 1_000_000.0)]);
+        pools.insert("d_SB".into(), vec![mk("p_SB", "SOL", "B", 1_000_000.0, 1_000_000.0)]);
+
+        let result =
+            build_log_matrix_from_pools(&mints, &pools, 0.1, &[0, 1], -0.00025, 0.0, None, 0.0);
+
+        let e_ab = result
+            .edge_info
+            .get(&(1usize, 2usize))
+            .expect("direct A→B edge must remain present");
+        assert_eq!(
+            e_ab.edge_type, 1,
+            "direct edge must NOT be overwritten by a winning synth (would strip oracle coverage)"
+        );
+        assert_eq!(e_ab.pool_ref, "p_AB");
+        // And no synthetic shadow should linger anywhere for (A,B).
+        assert_eq!(result.edge_types[1 * 3 + 2], 1);
     }
 
     #[test]
