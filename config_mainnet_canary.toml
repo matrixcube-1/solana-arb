@@ -10,7 +10,7 @@
 #
 # Funding required:
 #   - Mainnet wallet with 5+ SOL for gas + tips
-#   - AllenHark API key whitelisted
+#   - BlockRazor API key provisioned
 #   - Kamino wSOL reserve must hold > 1 SOL (always true on mainnet)
 #
 # Operator runbook:
@@ -22,15 +22,13 @@
 rpc_url = "https://api.mainnet-beta.solana.com"
 rpc_ws_url = "wss://api.mainnet-beta.solana.com"
 jito_block_engine_url = "https://frankfurt.mainnet.block-engine.jito.wtf"
-jito_shred_receiver = "64.130.50.14:1002"
-jito_ntp_server = "ntp.frankfurt.jito.wtf"
 jito_tip_accounts = [
     "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
-    "HFqU5x63VTqvQss8hp11i4bVqkfRtQ7NmXwkiNPLArUT",
+    "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
     "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
-    "ADaUMid9yfUytqMBgopwjb2DTLSrUUHTLS2A1xLo1JqZ",
+    "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
     "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
-    "ADuUkR4vqLUMWXxW9gh6D6L8pMSWMHLnkyS9VhHm4p1b",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
     "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
     "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
 ]
@@ -68,10 +66,10 @@ synth_penalty_bps = 5.0  # tighter penalty
 
 [fees]
 base_tx_fee_sol = 0.000005
-priority_fee_lamports = 0
+priority_fee_micro_lamports = 0
 jito_tip_sol = 0.0001  # canary: 0.0001 SOL min tip (10x devnet)
 default_pool_fee_rate = 0.003
-kamino_flash_fee_bps = 9.0
+kamino_flash_fee_bps = 0.1
 # Canary: bid 50% profit share — middle of competitive range.
 tip_profit_share_pct = 50.0
 
@@ -116,38 +114,6 @@ http_timeout_ms = 200
 pyth_sol_usd_feed = "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d"
 pyth_max_confidence_bps = 50.0
 pyth_max_age_ms = 2000
-
-[allenhark]
-# AllenHark mainnet relay (live as of 2026-04-20).
-enabled = true
-relay_quic = "relay.allenhark.com:4433"
-relay_ip = "84.32.223.83"
-prefer_ip_direct = true
-api_key = "ak_11312875314092979513"  # CHANGE ME for production deployment
-grpc_endpoint = "http://84.32.223.12:10001"
-rpc_endpoint = ""
-tip_min_sol = 0.001
-tip_wallets = [
-    "hark1zxc5Rz3K8Kquz79WPWFEgNCFeJnsMJ16f22uNP",
-    "harkm2BTWxZuszoNpZnfe84jRbQTg6KGHaQBmWzDGQQ",
-    "hark4CwtTnN2y9FaxjcFBAJdJqQrpouu5pgEixfqdEz",
-    "harkoJfnM6dxrJydx5eVmDVwAgwC94KbhuxF69UbXwP",
-    "hark6hUDUTekc1DGxWdJcuyDZwf6pJdCxd4SXAVtta6",
-    "harkoTvFpKSrEQduYrNHXCurARVT19Ud3BnFhVxabos",
-    "harkEpXoJv5qVzHaN7HSuUAd6PHjyMcFMcDYBMDJCEQ",
-    "harkyXDdZSoJGyCxa24t2QXx1poPyp8YfghbtpzGSzK",
-    "harkR2YJ4Dpt4UDJTcBirjnSPBhNpQFcoFkNpCkVqNk",
-    "harkRBygM8pHYe4K8eBjfxyEX19oJn3LepFjvNbLbyi",
-    "harkYFxB6DuUFNwDLvA5CQ66KpfRvFgUoVypMagNcmd",
-]
-keepalive_interval_ms = 3000
-idle_timeout_ms = 15000
-rate_limit_rps = 100
-send_timeout_ms = 500
-slipstream_enabled = true
-shredstream_enabled = true
-shredstream_bind = "0.0.0.0:8001"
-shredstream_buffer_slots = 8192
 
 [rt]
 # Canary inherits Frankfurt RT setup.

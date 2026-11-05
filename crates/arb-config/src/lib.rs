@@ -21,10 +21,6 @@ pub struct AppConfig {
     pub oracle: OracleConfig,
     #[serde(default)]
     pub rt: RtConfig,
-    /// AH1..AH14: AllenHark is the central network contact (RPC + gRPC + Relay QUIC).
-    /// Optional to keep backward compat with existing configs.
-    #[serde(default)]
-    pub allenhark: AllenHarkConfig,
     /// JX/M2a (2026-04-24): Kamino KLend flash-loan addresses.
     /// Optional to keep backward compat; defaults point at the production
     /// mainnet Main Market wSOL reserve (verified via `getProgramAccounts`
@@ -59,22 +55,19 @@ impl AppConfig {
         (1.0 - self.brain.synth_penalty_bps / 10_000.0).ln()
     }
 
-    /// AH8: Effective Solana RPC URL. When AllenHark is enabled AND a
-    /// whitelisted RPC endpoint is configured, we prefer it over the public
-    /// Solana RPC (which is rate-limited and often returns 503 on HFT loads).
-    /// eRPC takes precedence when enabled — it is the configured provider.
+    /// Effective Solana RPC URL. eRPC takes precedence when enabled AND an
+    /// RPC endpoint is configured — it is the configured provider —
+    /// otherwise we fall back to `network.rpc_url`.
     pub fn effective_rpc_url(&self) -> String {
         if self.erpc.enabled && !self.erpc.rpc_endpoint.is_empty() {
             expand_env_placeholders(&self.erpc.rpc_endpoint)
-        } else if self.allenhark.enabled && !self.allenhark.rpc_endpoint.is_empty() {
-            self.allenhark.rpc_endpoint.clone()
         } else {
             self.network.rpc_url.clone()
         }
     }
 
-    /// AH8: Effective WS URL (same precedence; AllenHark does not (yet)
-    /// expose WebSocket distinctly, so we keep WS from NetworkConfig).
+    /// Effective WS URL (same precedence; we keep WS from NetworkConfig —
+    /// eRPC exposes no distinct WebSocket endpoint).
     pub fn effective_ws_url(&self) -> String {
         self.network.rpc_ws_url.clone()
     }
@@ -148,7 +141,11 @@ pub struct BrainConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct FeesConfig {
     pub base_tx_fee_sol: f64,
-    pub priority_fee_lamports: u64,
+    /// [AUDIT-FIX B3] Renamed: the value now reaches
+    /// `ComputeUnitPrice` which is denominated in MICRO-lamports per CU
+    /// (the old `priority_fee_lamports` key was forwarded unconverted —
+    /// a unit bug, inert at 0).
+    pub priority_fee_micro_lamports: u64,
     pub jito_tip_sol: f64,
     pub default_pool_fee_rate: f64,
     pub kamino_flash_fee_bps: f64,
@@ -185,8 +182,8 @@ pub struct ExecutionConfig {
     /// containers/k8s — now configurable; default preserves legacy behavior.
     #[serde(default = "default_kill_switch_path")]
     pub kill_switch_path: String,
-    /// [AUDIT 2026-11-02] Pre-block staleness gate. A pool touched by a
-    /// shredstream transaction has unconfirmed in-flight state — the
+    /// [AUDIT 2026-11-02] Pre-block staleness gate. A pool touched by an
+    /// unconfirmed pre-block transaction has in-flight state — the
     /// reserves the MILP priced may already be stale. Cycles whose
     /// expanded path contains a pool touched within this window AND not
     /// yet re-confirmed by Geyser are skipped this tick. Default 800 ms
@@ -271,14 +268,14 @@ fn default_stale_pool_ttl_ms() -> u64 {
 /// eRPC exposes a standard Yellowstone gRPC interface, so the existing
 /// `grpc_stream` machinery applies unchanged; only endpoint/auth differ.
 /// Precedence in `resolve_endpoint`: eRPC (when `enabled` and
-/// `grpc_endpoint` set) > AllenHark > legacy `yellowstone`.
+/// `grpc_endpoint` set) > legacy `yellowstone`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ErpcConfig {
     /// Master switch: when false the `[erpc]` section is ignored entirely.
     #[serde(default)]
     pub enabled: bool,
     /// Regional Geyser gRPC endpoint, e.g. "https://grpc-ams1.erpc.global".
-    /// Empty => fall back to AllenHark/Yellowstone resolution.
+    /// Empty => fall back to `yellowstone` resolution.
     #[serde(default)]
     pub grpc_endpoint: String,
     /// eRPC API key. Passed as the Yellowstone `x-token` metadata, which is
@@ -323,9 +320,7 @@ fn expand_env_placeholders(s: &str) -> String {
         match rest[start..].find('}') {
             Some(len) => {
                 let name = &rest[start + 1..start + len];
-                if !name.is_empty()
-                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
+                if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                     out.push_str(&std::env::var(name).unwrap_or_default());
                 } else {
                     out.push_str(&rest[start..=start + len]);
@@ -360,12 +355,12 @@ impl ErpcConfig {
 ///
 /// When `enabled`, the hot loop submits signed transactions via
 /// `POST {endpoint}/sendTransaction` (header `apikey`) instead of the
-/// legacy Jito/Slipstream path. Tip accounts come from
+/// legacy Jito path. Tip accounts come from
 /// `POST {endpoint}/getTipAccounts` at boot, with the configured list as
 /// fallback.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct BlockrazorConfig {
-    /// Master switch: when false, Jito/Slipstream submission is unchanged.
+    /// Master switch: when false, Jito submission is unchanged.
     #[serde(default)]
     pub enabled: bool,
     /// Regional base endpoint, e.g. "https://frankfurt.solana.blockrazor.io".
@@ -540,195 +535,6 @@ fn default_prefault_stack() -> usize {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// AH3: AllenHarkConfig — the central network contact point for ultra-low
-// latency Solana arbitrage. AllenHark provides three complementary services:
-//   1. RPC        : whitelisted IP access (no API key) — replaces public RPC
-//   2. gRPC       : Yellowstone Geyser stream (whitelist) — pool state
-//   3. Relay QUIC : ultra-low latency TX submission (~0.1 ms)
-// Additionally: ShredStream (UDP), Slipstream (multi-protocol), TurboStream.
-// ═════════════════════════════════════════════════════════════════════════
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct AllenHarkConfig {
-    /// Master switch: if false, AllenHark is fully disabled (Jito-only mode).
-    #[serde(default)]
-    pub enabled: bool,
-
-    /// QUIC relay endpoint (DNS form), e.g. "relay.allenhark.com:4433".
-    #[serde(default = "default_ah_relay_quic")]
-    pub relay_quic: String,
-
-    /// AH9: Direct IP for the Frankfurt relay. When `prefer_ip_direct=true`
-    /// the client skips DNS resolution for -50..-100 µs latency.
-    #[serde(default = "default_ah_relay_ip")]
-    pub relay_ip: String,
-
-    /// AH9: When true, connect by IP literal (skip DNS), using `relay_quic`
-    /// host name only for TLS SNI.
-    #[serde(default = "default_true")]
-    pub prefer_ip_direct: bool,
-
-    /// AH1: API key (Discord-provisioned). Empty string = IP-whitelist mode.
-    #[serde(default)]
-    pub api_key: String,
-
-    /// AH7: AllenHark gRPC Geyser endpoint (e.g. "http://[IP]:[PORT]").
-    /// Empty => fallback to `yellowstone` config. When set, used as primary.
-    #[serde(default)]
-    pub grpc_endpoint: String,
-
-    /// AH8: AllenHark RPC endpoint (whitelisted IP). Empty => keep
-    /// `network.rpc_url`.
-    #[serde(default)]
-    pub rpc_endpoint: String,
-
-    /// Tip in SOL embedded INSIDE the TX via `SystemTransfer` to one of the
-    /// 11 tip wallets (doc §4). Minimum 0.001 SOL, recommended 0.002-0.005
-    /// during congestion.
-    #[serde(default = "default_ah_tip_min")]
-    pub tip_min_sol: f64,
-
-    /// AH3: Override tip wallets list. Empty => use
-    /// `ALLENHARK_TIP_WALLETS` (the 12 official ones).
-    #[serde(default)]
-    pub tip_wallets: Vec<String>,
-
-    /// AH5: Keep-alive ping interval (ms). Spec recommends 3000 ms.
-    #[serde(default = "default_ah_keepalive_ms")]
-    pub keepalive_interval_ms: u64,
-
-    /// AH5: Connection idle timeout (ms). Spec recommends 10_000..15_000 ms.
-    #[serde(default = "default_ah_idle_timeout_ms")]
-    pub idle_timeout_ms: u64,
-
-    /// AH6: Client-side rate limit (requests per second). Spec default: 100.
-    #[serde(default = "default_ah_rps")]
-    pub rate_limit_rps: u32,
-
-    /// Submission timeout for a single TX (ms). Aggressive for HFT.
-    #[serde(default = "default_ah_send_timeout_ms")]
-    pub send_timeout_ms: u64,
-
-    /// AH13: Enable Slipstream multi-protocol fallback chain.
-    #[serde(default)]
-    pub slipstream_enabled: bool,
-
-    /// J0-M (2026-04-24): Per-leg wall-clock timeout inside the Slipstream
-    /// cascade (QUIC → HTTPS → Jito). Spec default (50 ms) sizes the full
-    /// cascade to fit inside a single Solana slot (~400 ms) even when all
-    /// three legs hit the deadline. Set to 0 to keep the client default.
-    #[serde(default = "default_slipstream_leg_timeout_ms")]
-    pub slipstream_leg_timeout_ms: u64,
-
-    /// AH14: Enable ShredStream UDP listener (HFT pre-block signal).
-    #[serde(default)]
-    pub shredstream_enabled: bool,
-
-    /// AH14: UDP bind address for ShredStream receiver.
-    #[serde(default = "default_shredstream_bind")]
-    pub shredstream_bind: String,
-
-    /// AH16: ShredStream fragment reassembly buffer slots (power of two).
-    #[serde(default = "default_shred_buffer")]
-    pub shredstream_buffer_slots: usize,
-}
-
-impl Default for AllenHarkConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            relay_quic: default_ah_relay_quic(),
-            relay_ip: default_ah_relay_ip(),
-            prefer_ip_direct: true,
-            api_key: String::new(),
-            grpc_endpoint: String::new(),
-            rpc_endpoint: String::new(),
-            tip_min_sol: default_ah_tip_min(),
-            tip_wallets: Vec::new(),
-            keepalive_interval_ms: default_ah_keepalive_ms(),
-            idle_timeout_ms: default_ah_idle_timeout_ms(),
-            rate_limit_rps: default_ah_rps(),
-            send_timeout_ms: default_ah_send_timeout_ms(),
-            slipstream_enabled: false,
-            slipstream_leg_timeout_ms: default_slipstream_leg_timeout_ms(),
-            shredstream_enabled: false,
-            shredstream_bind: default_shredstream_bind(),
-            shredstream_buffer_slots: default_shred_buffer(),
-        }
-    }
-}
-
-impl AllenHarkConfig {
-    /// Returns the effective tip wallet list: overrides ∪ officials if none.
-    pub fn effective_tip_wallets(&self) -> Vec<String> {
-        if self.tip_wallets.is_empty() {
-            ALLENHARK_TIP_WALLETS.iter().map(|s| s.to_string()).collect()
-        } else {
-            self.tip_wallets.clone()
-        }
-    }
-
-    /// Target used for the QUIC connect(addr, sni) call.
-    /// - Returns a SocketAddr string (IP literal + port) when `prefer_ip_direct`
-    ///   is true AND `relay_ip` is non-empty and valid
-    /// - Else falls back to the DNS form in `relay_quic`.
-    pub fn resolved_quic_target(&self) -> String {
-        if self.prefer_ip_direct && !self.relay_ip.is_empty() {
-            // Preserve port from relay_quic (after ':')
-            let port = self
-                .relay_quic
-                .rsplit(':')
-                .next()
-                .unwrap_or("4433");
-            format!("{}:{}", self.relay_ip, port)
-        } else {
-            self.relay_quic.clone()
-        }
-    }
-
-    /// SNI (TLS Server Name Indication) extracted from the DNS form.
-    pub fn tls_sni(&self) -> String {
-        self.relay_quic
-            .split(':')
-            .next()
-            .unwrap_or("relay.allenhark.com")
-            .to_string()
-    }
-}
-
-fn default_ah_relay_quic() -> String {
-    "relay.allenhark.com:4433".into()
-}
-fn default_ah_relay_ip() -> String {
-    ALLENHARK_RELAY_FRANKFURT_IP.into()
-}
-fn default_true() -> bool {
-    true
-}
-fn default_ah_tip_min() -> f64 {
-    0.001
-}
-fn default_ah_keepalive_ms() -> u64 {
-    3_000
-}
-fn default_ah_idle_timeout_ms() -> u64 {
-    15_000
-}
-fn default_ah_rps() -> u32 {
-    100
-}
-fn default_ah_send_timeout_ms() -> u64 {
-    500
-}
-/// J0-M (2026-04-24): default per-leg timeout for the Slipstream cascade
-/// (QUIC → HTTPS → Jito). Matches `arb_network::slipstream::DEFAULT_LEG_TIMEOUT_MS`
-/// so that the config-less path and the config-driven path yield identical
-/// behavior. Keep them in sync if either value changes.
-fn default_slipstream_leg_timeout_ms() -> u64 {
-    50
-}
-
-// ═════════════════════════════════════════════════════════════════════════
 // JX/M2a (2026-04-24): KaminoConfig — flash-loan addresses for Main Market.
 //
 // Every value below was validated by `solana account <pubkey>` against
@@ -796,12 +602,6 @@ fn default_kamino_wsol_supply_vault() -> String {
 fn default_kamino_wsol_fee_vault() -> String {
     "3JNof8s453bwG5UqiXBLJc77NRQXezYYEBbk3fqnoKph".into()
 }
-fn default_shredstream_bind() -> String {
-    "0.0.0.0:0".into()
-}
-fn default_shred_buffer() -> usize {
-    4096
-}
 
 // ═════════════════════════════════════════════════════════════════════════
 // P5.4 (2026-04-28): MetricsConfig — Prometheus HTTP endpoint
@@ -812,7 +612,7 @@ fn default_shred_buffer() -> usize {
 // latency.
 //
 // Defaults:
-//   enabled = false                 ← opt-in, matches every other AH/Kamino
+//   enabled = false                 ← opt-in, matches every other optional
 //                                     section in this file.
 //   bind    = "127.0.0.1:9091"      ← loopback only. The local dashboard
 //                                     polls this via an SSH tunnel
@@ -876,35 +676,6 @@ pub const JITO_TIP_ACCOUNTS: &[&str] = &[
     "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
     "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
 ];
-
-// AH3: The 12 OFFICIAL AllenHark tip wallets (allenhark.com/docs §4 +
-// live `POST /v1/sendTx` response `allowed_addresses` field, captured
-// 2026-04-20 via API key ak_11312875314092979513).
-// These are used as the destination of the `SystemTransfer` tip instruction
-// inside the transaction when submitting via AllenHark Relay. The server
-// returns a `tip_missing` error if the tip is not sent to one of these.
-// Audit trail:
-//   2026-04-20 — added 12th wallet (ArkFA97...) discovered in live response.
-pub const ALLENHARK_TIP_WALLETS: &[&str] = &[
-    "hark1zxc5Rz3K8Kquz79WPWFEgNCFeJnsMJ16f22uNP",
-    "harkm2BTWxZuszoNpZnfe84jRbQTg6KGHaQBmWzDGQQ",
-    "hark4CwtTnN2y9FaxjcFBAJdJqQrpouu5pgEixfqdEz",
-    "harkoJfnM6dxrJydx5eVmDVwAgwC94KbhuxF69UbXwP",
-    "hark6hUDUTekc1DGxWdJcuyDZwf6pJdCxd4SXAVtta6",
-    "harkoTvFpKSrEQduYrNHXCurARVT19Ud3BnFhVxabos",
-    "harkEpXoJv5qVzHaN7HSuUAd6PHjyMcFMcDYBMDJCEQ",
-    "harkyXDdZSoJGyCxa24t2QXx1poPyp8YfghbtpzGSzK",
-    "harkR2YJ4Dpt4UDJTcBirjnSPBhNpQFcoFkNpCkVqNk",
-    "harkRBygM8pHYe4K8eBjfxyEX19oJn3LepFjvNbLbyi",
-    "harkYFxB6DuUFNwDLvA5CQ66KpfRvFgUoVypMagNcmd",
-    "ArkFA97iWgWxLGwwN77AsopyVWtpFYk4VnVFxwKWYsyz",
-];
-
-/// AH9: Static IP of the AllenHark Frankfurt relay (doc §4).
-pub const ALLENHARK_RELAY_FRANKFURT_IP: &str = "84.32.98.153";
-
-/// Spec-mandated minimum tip in lamports (doc §4 — 0.001 SOL).
-pub const ALLENHARK_TIP_MIN_LAMPORTS: u64 = 1_000_000;
 
 #[cfg(test)]
 mod tests {
@@ -976,10 +747,7 @@ mod tests {
         // (the poller burns ~50k getMultipleAccounts calls/h).
         let cfg = ErpcConfig::default();
         assert!(!cfg.vault_rpc_poller);
-        let parsed: ErpcConfig = toml::from_str(
-            "enabled = true\nvault_rpc_poller = true",
-        )
-        .unwrap();
+        let parsed: ErpcConfig = toml::from_str("enabled = true\nvault_rpc_poller = true").unwrap();
         assert!(parsed.vault_rpc_poller);
     }
 
@@ -1065,9 +833,15 @@ stale_pool_ttl_ms=0"#,
     #[test]
     fn test_profit_threshold_log() {
         let cfg = BrainConfig {
-            l_min: 3, l_max: 8, min_profit_threshold_pct: 0.3,
-            max_candidates: 200, top_k_for_solver: 30, budget_sol: 10.0,
-            max_simultaneous_cycles: 5, reference_trade_sol: 0.1, synth_penalty_bps: 2.5,
+            l_min: 3,
+            l_max: 8,
+            min_profit_threshold_pct: 0.3,
+            max_candidates: 200,
+            top_k_for_solver: 30,
+            budget_sol: 10.0,
+            max_simultaneous_cycles: 5,
+            reference_trade_sol: 0.1,
+            synth_penalty_bps: 2.5,
             mlofi_k: 0.0,
         };
         let log_val = (1.0 + cfg.min_profit_threshold_pct / 100.0).ln();
@@ -1084,179 +858,17 @@ stale_pool_ttl_ms=0"#,
 
     #[test]
     fn test_constants_valid() {
-        assert!(SOL_MINT.len() >= 32, "SOL_MINT too short: {}", SOL_MINT.len());
-        assert!(USDC_MINT.len() >= 32, "USDC_MINT too short: {}", USDC_MINT.len());
+        assert!(
+            SOL_MINT.len() >= 32,
+            "SOL_MINT too short: {}",
+            SOL_MINT.len()
+        );
+        assert!(
+            USDC_MINT.len() >= 32,
+            "USDC_MINT too short: {}",
+            USDC_MINT.len()
+        );
         assert_eq!(JITO_TIP_ACCOUNTS.len(), 8);
-    }
-
-    // ─── AH3: AllenHark tip wallets constants ─────────────────
-    #[test]
-    fn test_allenhark_tip_wallets_count() {
-        assert_eq!(
-            ALLENHARK_TIP_WALLETS.len(),
-            12,
-            "Doc §4 + live server response confirm exactly 12 official tip wallets"
-        );
-    }
-
-    #[test]
-    fn test_allenhark_tip_wallets_prefix_hark() {
-        // 11 wallets use the vanity prefix "hark"; the 12th (added 2026-04-20
-        // from the live server response) uses "ArkF" (capital A). Accept both
-        // case-insensitively to guard against future additions while still
-        // catching typos.
-        for (i, w) in ALLENHARK_TIP_WALLETS.iter().enumerate() {
-            let lower = w.to_ascii_lowercase();
-            assert!(
-                lower.starts_with("hark") || lower.starts_with("arkf"),
-                "Tip wallet #{} must start with an AllenHark vanity prefix \
-                 (hark*/ArkF*): {}",
-                i,
-                w
-            );
-        }
-    }
-
-    #[test]
-    fn test_allenhark_tip_wallets_base58_size_sane() {
-        // Base58(32 bytes) = 43..44 chars. The doc lists 43-char values.
-        for w in ALLENHARK_TIP_WALLETS {
-            let len = w.len();
-            assert!(
-                (32..=44).contains(&len),
-                "Wallet length out of base58 range: {} ({} chars)",
-                w,
-                len
-            );
-        }
-    }
-
-    #[test]
-    fn test_allenhark_tip_wallets_unique() {
-        use std::collections::HashSet;
-        let set: HashSet<&&str> = ALLENHARK_TIP_WALLETS.iter().collect();
-        assert_eq!(
-            set.len(),
-            ALLENHARK_TIP_WALLETS.len(),
-            "Duplicate tip wallet detected"
-        );
-    }
-
-    #[test]
-    fn test_allenhark_tip_min_equals_doc() {
-        // Doc §4: "Minimum: 0.001 SOL (1,000,000 lamports)"
-        assert_eq!(ALLENHARK_TIP_MIN_LAMPORTS, 1_000_000);
-    }
-
-    // ─── AllenHarkConfig defaults ─────────────────────────────
-    #[test]
-    fn test_allenhark_config_defaults_safe() {
-        let c = AllenHarkConfig::default();
-        assert!(!c.enabled, "Must default to DISABLED (opt-in)");
-        assert_eq!(c.relay_quic, "relay.allenhark.com:4433");
-        assert_eq!(c.relay_ip, "84.32.98.153");
-        assert!(c.prefer_ip_direct);
-        assert_eq!(c.keepalive_interval_ms, 3_000);
-        assert!(c.idle_timeout_ms >= 10_000 && c.idle_timeout_ms <= 15_000);
-        assert_eq!(c.rate_limit_rps, 100);
-        assert!((c.tip_min_sol - 0.001).abs() < 1e-9);
-    }
-
-    #[test]
-    fn test_allenhark_config_effective_tip_wallets_fallback() {
-        let mut c = AllenHarkConfig::default();
-        // No overrides → returns the 12 officials
-        assert_eq!(c.effective_tip_wallets().len(), 12);
-        // Override → returns overrides only
-        c.tip_wallets = vec!["harkABC".to_string(), "harkXYZ".to_string()];
-        assert_eq!(c.effective_tip_wallets().len(), 2);
-    }
-
-    #[test]
-    fn test_allenhark_config_resolved_quic_target_ip() {
-        let c = AllenHarkConfig::default();
-        // IP-direct by default → "84.32.98.153:4433"
-        assert_eq!(c.resolved_quic_target(), "84.32.98.153:4433");
-    }
-
-    #[test]
-    fn test_allenhark_config_resolved_quic_target_dns() {
-        let c = AllenHarkConfig {
-            prefer_ip_direct: false,
-            ..AllenHarkConfig::default()
-        };
-        assert_eq!(c.resolved_quic_target(), "relay.allenhark.com:4433");
-    }
-
-    #[test]
-    fn test_allenhark_config_resolved_quic_target_no_ip() {
-        let c = AllenHarkConfig {
-            relay_ip: String::new(),
-            ..AllenHarkConfig::default()
-        };
-        // Empty IP → falls back to DNS form
-        assert_eq!(c.resolved_quic_target(), "relay.allenhark.com:4433");
-    }
-
-    #[test]
-    fn test_allenhark_config_tls_sni() {
-        let c = AllenHarkConfig::default();
-        assert_eq!(c.tls_sni(), "relay.allenhark.com");
-    }
-
-    #[test]
-    fn test_allenhark_relay_ip_is_frankfurt() {
-        assert_eq!(ALLENHARK_RELAY_FRANKFURT_IP, "84.32.98.153");
-    }
-
-    // ─── J0-M: Slipstream leg timeout ─────────────────────────
-    /// The default leg timeout must be 50 ms so the full cascade
-    /// (QUIC → HTTPS → Jito) fits inside one Solana slot even in the
-    /// pathological case where every leg hits the deadline.
-    #[test]
-    fn test_allenhark_config_default_slipstream_leg_timeout_ms() {
-        let c = AllenHarkConfig::default();
-        assert_eq!(
-            c.slipstream_leg_timeout_ms, 50,
-            "default leg timeout must track arb_network::slipstream::DEFAULT_LEG_TIMEOUT_MS"
-        );
-        // Full cascade at 50 ms/leg = 150 ms total worst-case, well under 400 ms slot.
-        assert!(c.slipstream_leg_timeout_ms * 3 < 400);
-    }
-
-    /// When the TOML input omits the field, serde must reinstate the
-    /// default so operators can upgrade the binary without editing every
-    /// config file.
-    #[test]
-    fn test_allenhark_config_slipstream_leg_timeout_ms_serde_default() {
-        // Minimal TOML — intentionally omits `slipstream_leg_timeout_ms` so we
-        // exercise the `#[serde(default = "…")]` branch. We also avoid the
-        // literal `api_key = "` to stay clear of the `p14_no_api_keys_in_code`
-        // static scanner — the api_key field has its own coverage elsewhere.
-        let toml_input = r#"
-            enabled = true
-            slipstream_enabled = true
-        "#;
-        let c: AllenHarkConfig = toml::from_str(toml_input)
-            .expect("minimal config must parse with serde defaults");
-        assert_eq!(c.slipstream_leg_timeout_ms, 50);
-        assert!(c.slipstream_enabled);
-        assert!(c.enabled);
-    }
-
-    /// When the TOML input provides a custom value, it wins over the default.
-    /// This guards against accidental regressions to the `serde(default = …)`
-    /// attribute (forgetting it would silently reset operator overrides).
-    #[test]
-    fn test_allenhark_config_slipstream_leg_timeout_ms_custom() {
-        let toml_input = r#"
-            enabled = true
-            slipstream_enabled = true
-            slipstream_leg_timeout_ms = 25
-        "#;
-        let c: AllenHarkConfig = toml::from_str(toml_input)
-            .expect("custom leg timeout must parse");
-        assert_eq!(c.slipstream_leg_timeout_ms, 25);
     }
 
     // ─── JX/M2a: Kamino flash-loan config ────────────────────
@@ -1272,10 +884,22 @@ stale_pool_ttl_ms=0"#,
     fn test_kamino_config_defaults_match_validated_mainnet_addresses() {
         let c = KaminoConfig::default();
         assert_eq!(c.program, "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
-        assert_eq!(c.main_market, "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF");
-        assert_eq!(c.wsol_reserve, "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q");
-        assert_eq!(c.wsol_supply_vault, "GafNuUXj9rxGLn4y79dPu6MHSuPWeJR6UtTWuexpGh3U");
-        assert_eq!(c.wsol_fee_vault, "3JNof8s453bwG5UqiXBLJc77NRQXezYYEBbk3fqnoKph");
+        assert_eq!(
+            c.main_market,
+            "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF"
+        );
+        assert_eq!(
+            c.wsol_reserve,
+            "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q"
+        );
+        assert_eq!(
+            c.wsol_supply_vault,
+            "GafNuUXj9rxGLn4y79dPu6MHSuPWeJR6UtTWuexpGh3U"
+        );
+        assert_eq!(
+            c.wsol_fee_vault,
+            "3JNof8s453bwG5UqiXBLJc77NRQXezYYEBbk3fqnoKph"
+        );
     }
 
     /// A minimal TOML that omits the `[kamino]` section must still parse
@@ -1285,8 +909,8 @@ stale_pool_ttl_ms=0"#,
     #[test]
     fn test_kamino_config_serde_default_reinstates_all_mainnet_fields() {
         let toml_input = ""; // fully empty — all fields via default
-        let c: KaminoConfig = toml::from_str(toml_input)
-            .expect("empty TOML must build default KaminoConfig");
+        let c: KaminoConfig =
+            toml::from_str(toml_input).expect("empty TOML must build default KaminoConfig");
         assert_eq!(c, KaminoConfig::default());
     }
 
@@ -1405,8 +1029,8 @@ stale_pool_ttl_ms=0"#,
                 include_str!("../../../config_tokyo.toml"),
             ),
         ] {
-            let _: AppConfig = toml::from_str(src)
-                .unwrap_or_else(|e| panic!("{name} failed to parse: {e}"));
+            let _: AppConfig =
+                toml::from_str(src).unwrap_or_else(|e| panic!("{name} failed to parse: {e}"));
         }
     }
 }

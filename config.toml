@@ -7,11 +7,11 @@ rpc_ws_url = "wss://api.mainnet-beta.solana.com"
 jito_block_engine_url = "https://mainnet.block-engine.jito.wtf"
 jito_tip_accounts = [
     "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
-    "HFqU5x63VTqvQss8hp11i4bVqkfRtQ7NmXwkiNPLArUT",
+    "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
     "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
-    "ADaUMid9yfUytqMBgopwjb2DTLSrUUHTLS2A1xLo1JqZ",
+    "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
     "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
-    "ADuUkR4vqLUMWXxW9gh6D6L8pMSWMHLnkyS9VhHm4p1b",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
     "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
     "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
 ]
@@ -46,11 +46,14 @@ synth_penalty_bps = 2.5
 [fees]
 # C5: priority_fee = 0 for sendBundle (only Jito tip matters)
 base_tx_fee_sol = 0.000005
-priority_fee_lamports = 0
+priority_fee_micro_lamports = 0
 # C4: tip_floor 75th percentile ≈ 40µSOL (was 0.001 = 100× too high)
 jito_tip_sol = 0.00004
 default_pool_fee_rate = 0.003
-kamino_flash_fee_bps = 9.0
+kamino_flash_fee_bps = 0.1
+# tip = max(share% x pnl, p75 floor, min) - fraction paid to the
+# landing relay; solver encodes the same share (F2/TIP-SHARE).
+tip_profit_share_pct = 50.0
 
 [execution]
 max_slippage_bps = 50
@@ -58,18 +61,28 @@ timeout_ms = 2000
 compute_unit_limit = 800000
 dry_run = true
 kill_switch_path = "kill.txt"
-# Skip cycles containing a pool touched by a shredstream tx whose state
+# Skip cycles containing a pool touched by a pre-block tx whose state
 # Geyser hasn't re-confirmed yet (pre-block staleness). ~2 slots; 0 = off.
 preblock_skip_window_ms = 800
 # A pool whose price-relevant data is older than this is excluded from
 # edge-build — stale prices produce phantom top_k candidates (observed
 # live: +98 trillion% "best", depth=3e4 SOL). 0 = disable.
 stale_pool_ttl_ms = 60000
+# [F6] Simulate the signed TX via RPC before the primary submit -
+# a guaranteed revert costs 5k lamports landed; skipping is free.
+simulate_before_send = true
+# Cap on explicitly-addressed (non-ALT) accounts per TX.
+max_accounts_per_tx = 25
+# Min interval between bundle submissions (BlockRazor floor = 334).
+bundle_rate_limit_ms = 200
 
 [risk]
 min_hub_balance_sol = 0.5
 max_consecutive_failures = 5
 failure_cooldown_ms = 10000
+# [F6] Halt new submissions when >X% of the last 10-20 landed
+# TXs reverted (100 = disabled).
+max_revert_rate_pct = 30.0
 # Persisted risk state (PnL, balance, failure counters, armed cooldown)
 # survives restarts. Empty string disables persistence.
 state_path = "risk_state.json"
@@ -105,7 +118,7 @@ prefault_stack_bytes = 8388608
 
 # ── Providers ──
 # eRPC (erpc.global) — Yellowstone-compatible Geyser gRPC. When enabled it
-# is the preferred stream endpoint (over AllenHark / [yellowstone]).
+# is the preferred stream endpoint (over the legacy [yellowstone]).
 # Key goes in the ERPC_API_KEY env var (or IP-whitelist — never commit keys).
 [erpc]
 enabled = true

@@ -9,7 +9,7 @@ use arb_graph::snapshot::SnapshotService;
 use arb_network::PoolUpdate;
 use std::path::Path;
 use tokio::sync::mpsc;
-use tracing::{info, warn, error};
+use tracing::{error, info, warn};
 
 mod hot_loop;
 
@@ -267,7 +267,10 @@ async fn main() -> Result<()> {
     // are excluded by a positive floor (fail-closed).
     snapshot_svc.set_sol_price(config.scanner.sol_usd_price);
     if config.scanner.sol_usd_price > 0.0 {
-        info!("sol_usd_price = ${:.2} (operator-set)", config.scanner.sol_usd_price);
+        info!(
+            "sol_usd_price = ${:.2} (operator-set)",
+            config.scanner.sol_usd_price
+        );
     } else {
         warn!(
             "sol_usd_price unset — SOL-sided pools are unmeasurable; \
@@ -342,7 +345,10 @@ async fn main() -> Result<()> {
                     Err(e) => warn!("[RISK] bad SOL_MINT constant: {}", e),
                 }
             }
-            None => warn!("[RISK] no keypair — balance stays at configured {:.4} SOL", risk.balance()),
+            None => warn!(
+                "[RISK] no keypair — balance stays at configured {:.4} SOL",
+                risk.balance()
+            ),
         }
         risk
     };
@@ -367,56 +373,13 @@ async fn main() -> Result<()> {
         ..arb_gate::PreTradeChecker::default()
     };
 
-    // ── 2c. Slipstream cascade (J0-M, 2026-04-24: QUIC → HTTPS → Jito) ──
-    //
-    // Built **once** at boot so the QUIC handshake and HTTPS client init are
-    // paid outside the hot loop. When AllenHark is disabled (or slipstream
-    // is opted out), `slipstream` stays `None` and the hot loop falls back
-    // to the legacy direct `jito_submitter::send_transaction` call — exact
-    // same behaviour as before J0-M.
-    //
-    // When AllenHark is enabled but its `api_key` is still pending (current
-    // state while AH8 RPC whitelist is being provisioned), the Slipstream
-    // builder reports zero AH legs and we simply append Jito as the last
-    // leg. That yields a `slipstream → Jito` path which is functionally
-    // equivalent to the legacy direct-Jito call plus a hard `leg_timeout_ms`
-    // wall-clock bound — a small robustness upgrade we get for free.
-    let slipstream = if config.allenhark.enabled && config.allenhark.slipstream_enabled {
-        let base_client =
-            arb_network::SlipstreamClient::build(config.allenhark.clone()).await;
-        let leg_timeout = if config.allenhark.slipstream_leg_timeout_ms > 0 {
-            config.allenhark.slipstream_leg_timeout_ms
-        } else {
-            arb_network::slipstream::DEFAULT_LEG_TIMEOUT_MS
-        };
-        let client = base_client
-            .with_leg_timeout_ms(leg_timeout)
-            .with_jito(arb_network::slipstream::JitoLegConfig {
-                url: config.network.jito_block_engine_url.clone(),
-                bundle_only: true,
-                client: http_client.clone(),
-            });
-        info!(
-            "[SLIPSTREAM] Cascade ready: {} legs {:?}, leg_timeout={} ms",
-            client.active_legs(),
-            client.order(),
-            client.leg_timeout_ms(),
-        );
-        Some(std::sync::Arc::new(client))
-    } else {
-        info!(
-            "[SLIPSTREAM] Disabled (allenhark.enabled={}, slipstream_enabled={}) — \
-             using direct Jito submission",
-            config.allenhark.enabled,
-            config.allenhark.slipstream_enabled,
-        );
-        None
-    };
-
     // W8 FIX: Fetch initial tip floor (use defaults on failure)
     let tip_floor = match arb_network::fetch_tip_floor(&http_client).await {
         Ok(floor) => {
-            info!("[TIP] Floor loaded: p50={:.6} p75={:.6} p95={:.6}", floor.p50_sol, floor.p75_sol, floor.p95_sol);
+            info!(
+                "[TIP] Floor loaded: p50={:.6} p75={:.6} p95={:.6}",
+                floor.p50_sol, floor.p75_sol, floor.p95_sol
+            );
             floor
         }
         Err(e) => {
@@ -431,24 +394,25 @@ async fn main() -> Result<()> {
     // `POST {endpoint}/getTipAccounts` (with the configured Jito list as
     // fallback). A failed tip fetch never aborts boot — the fallback list
     // keeps behaviour identical to pre-BlockRazor builds.
-    let blockrazor: Option<arb_network::BlockrazorClient> = if config.blockrazor.enabled {
-        match arb_network::BlockrazorClient::new(&http_client, &config.blockrazor) {
-            Ok(c) => {
-                info!(
+    let blockrazor: Option<arb_network::BlockrazorClient> =
+        if config.blockrazor.enabled {
+            match arb_network::BlockrazorClient::new(&http_client, &config.blockrazor) {
+                Ok(c) => {
+                    info!(
                     "[BLOCKRAZOR] enabled: endpoint={} mode={} safe_window={} revert_protection={}",
                     config.blockrazor.endpoint, config.blockrazor.mode,
                     config.blockrazor.safe_window, config.blockrazor.revert_protection
                 );
-                Some(c)
+                    Some(c)
+                }
+                Err(e) => {
+                    error!("[BLOCKRAZOR] invalid config, submission disabled: {}", e);
+                    None
+                }
             }
-            Err(e) => {
-                error!("[BLOCKRAZOR] invalid config, submission disabled: {}", e);
-                None
-            }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let blockrazor_tip_accounts: Vec<String> = match &blockrazor {
         Some(c) => match c.get_tip_accounts().await {
             Ok(accts) => {
@@ -456,16 +420,17 @@ async fn main() -> Result<()> {
                 accts
             }
             Err(e) => {
-                warn!("[BLOCKRAZOR] getTipAccounts failed ({}), using Jito tip list", e);
+                warn!(
+                    "[BLOCKRAZOR] getTipAccounts failed ({}), using Jito tip list",
+                    e
+                );
                 Vec::new()
             }
         },
         None => Vec::new(),
     };
     if let Some(br) = &blockrazor {
-        let effective = config
-            .execution
-            .effective_bundle_rate_limit_ms(true);
+        let effective = config.execution.effective_bundle_rate_limit_ms(true);
         if effective != config.execution.bundle_rate_limit_ms {
             warn!(
                 "[BLOCKRAZOR] bundle_rate_limit_ms={}ms exceeds the 3 TPS plan — clamped to {}ms",
@@ -489,23 +454,21 @@ async fn main() -> Result<()> {
     }
 
     // ── 4. Spawn Yellowstone gRPC stream ──
-    // AH7: honour the AllenHark gRPC endpoint if configured. We pre-resolve
+    // Honour the eRPC gRPC endpoint if configured. We pre-resolve
     // at the brain to log the choice once, then clone a YellowstoneConfig
     // with the effective endpoint/token to pass to the stream.
-    let (ep_active, ah_token) =
-        arb_network::grpc_stream::resolve_endpoint(&config.yellowstone, &config.allenhark, &config.erpc);
+    let (ep_active, provider_token) =
+        arb_network::grpc_stream::resolve_endpoint(&config.yellowstone, &config.erpc);
     let mut ys_config = config.yellowstone.clone();
     ys_config.endpoint = ep_active;
-    match ah_token {
+    match provider_token {
         // Provider token (eRPC api_key) — must be carried into the stream
         // config, it was previously dropped on the floor.
         Some(t) => ys_config.x_token = t,
         None => {
-            // IP-whitelisted providers (AllenHark, eRPC without key) must
+            // IP-whitelisted providers (eRPC without key) must
             // not inherit a stale Yellowstone x-token.
-            if (config.allenhark.enabled && !config.allenhark.grpc_endpoint.is_empty())
-                || (config.erpc.enabled && !config.erpc.grpc_endpoint.is_empty())
-            {
+            if config.erpc.enabled && !config.erpc.grpc_endpoint.is_empty() {
                 ys_config.x_token = String::new();
             }
         }
@@ -515,7 +478,7 @@ async fn main() -> Result<()> {
     // leaving the bot to operate on stale snapshot data forever (we
     // observed exactly this 2026-04-26 19:24 with `cycles_selected=0`
     // for 30 minutes). Now we wrap in `loop { run; sleep_with_backoff; }`
-    // so transient gRPC failures (network blip, AH endpoint restart,
+    // so transient gRPC failures (network blip, provider endpoint restart,
     // etc.) are recovered automatically.
     let last_grpc_event_ms: std::sync::Arc<std::sync::atomic::AtomicI64> =
         std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
@@ -529,19 +492,13 @@ async fn main() -> Result<()> {
     // vault poller (~50k getMultipleAccounts/h → 0). `vault_rx` carries
     // raw SPL balances to `apply_vault_account`; `new_vaults_tx` carries
     // newly-seen vault addresses to the resubscribe path.
-    let (vault_data_tx, vault_data_rx) =
-        tokio::sync::mpsc::channel::<(String, Vec<u8>)>(4096);
-    let (new_vaults_tx, new_vaults_rx) =
-        tokio::sync::mpsc::channel::<Vec<String>>(64);
-    let vault_feed = std::sync::Arc::new(tokio::sync::Mutex::new(
-        arb_network::VaultFeed {
-            watch: std::sync::Arc::new(std::sync::RwLock::new(
-                std::collections::HashSet::new(),
-            )),
-            data_tx: vault_data_tx,
-            new_vaults_rx,
-        },
-    ));
+    let (vault_data_tx, vault_data_rx) = tokio::sync::mpsc::channel::<(String, Vec<u8>)>(4096);
+    let (new_vaults_tx, new_vaults_rx) = tokio::sync::mpsc::channel::<Vec<String>>(64);
+    let vault_feed = std::sync::Arc::new(tokio::sync::Mutex::new(arb_network::VaultFeed {
+        watch: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
+        data_tx: vault_data_tx,
+        new_vaults_rx,
+    }));
     tokio::spawn(async move {
         let mut backoff_ms: u64 = 500;
         const BACKOFF_MAX_MS: u64 = 30_000;
@@ -558,12 +515,7 @@ async fn main() -> Result<()> {
                 .unwrap_or(0);
             last_grpc_event_ms_for_stream.store(now_ms, std::sync::atomic::Ordering::Relaxed);
 
-            match arb_network::run_yellowstone_stream(
-                &cfg_clone,
-                tx_clone,
-                Some(feed_clone),
-            )
-            .await
+            match arb_network::run_yellowstone_stream(&cfg_clone, tx_clone, Some(feed_clone)).await
             {
                 Ok(()) => {
                     error!(
@@ -584,304 +536,6 @@ async fn main() -> Result<()> {
         }
     });
 
-    // AH14: Optional ShredStream UDP listener. Forwards raw packets on a
-    // dedicated channel for HFT pre-block analytics. Disabled by default;
-    // enable via `allenhark.shredstream_enabled = true`.
-    //
-    // AH14b: Each raw datagram is passed through `arb_network::decode_datagram`
-    // to split concatenated shreds and extract `(slot, index, variant)`. We
-    // log a 1-second rollup so operators can verify the stream is producing
-    // sane Solana slots without flooding stdout.
-    if config.allenhark.shredstream_enabled {
-        let bind = config.allenhark.shredstream_bind.clone();
-        let slots = config.allenhark.shredstream_buffer_slots;
-        tokio::spawn(async move {
-            match arb_network::ShredStreamListener::bind(&bind, slots).await {
-                Ok(listener) => {
-                    let (tx, mut rx) = tokio::sync::mpsc::channel(4096);
-                    tokio::spawn(async move {
-                        // AH14b: aggregate stats over 1 s windows.
-                        use std::time::{Duration, Instant};
-                        let mut window_start = Instant::now();
-                        let mut win_datagrams: u64 = 0;
-                        let mut win_shreds: u64 = 0;
-                        let mut win_data: u64 = 0;
-                        let mut win_code: u64 = 0;
-                        let mut win_merkle: u64 = 0;
-                        let mut win_legacy: u64 = 0;
-                        let mut win_undec: u64 = 0;
-                        let mut win_slot_min: u64 = u64::MAX;
-                        let mut win_slot_max: u64 = 0;
-                        let mut win_first_seen: bool = false;
-
-                        // AH14b: parse AllenHark framing header on each
-                        // datagram and aggregate its `count` + `seq_or_slot`
-                        // fields to surface stream health to operators.
-                        let mut win_ah_valid: u64 = 0;
-                        let mut win_ah_count_sum: u64 = 0;
-                        let mut win_ah_seq_min: u64 = u64::MAX;
-                        let mut win_ah_seq_max: u64 = 0;
-                        // AH14c: attempt to bincode-deserialize the payload
-                        // after the 64-byte AH header as a Solana Transaction
-                        // (hypothesis confirmed once `tx_ok` > 0).
-                        let mut win_tx_ok: u64 = 0;
-                        let mut win_tx_err: u64 = 0;
-                        let mut tx_probe_logged: u32 = 0;
-                        while let Some(ev) = rx.recv().await {
-                            if let arb_network::ShredEvent::Raw { bytes, .. } = ev {
-                                win_datagrams += 1;
-                                // Try AH framing first (the confirmed wire
-                                // format from 2026-04-20 live capture).
-                                if let Some(fr) =
-                                    arb_network::AhFramingHeader::parse(&bytes)
-                                {
-                                    win_ah_valid += 1;
-                                    win_ah_count_sum =
-                                        win_ah_count_sum.saturating_add(fr.count);
-                                    win_ah_seq_min = win_ah_seq_min.min(fr.seq_or_slot);
-                                    win_ah_seq_max = win_ah_seq_max.max(fr.seq_or_slot);
-                                    // AH14c: try to deserialize the payload.
-                                    if bytes.len() > 64 {
-                                        let payload = &bytes[64..];
-                                        match bincode::deserialize::<
-                                            solana_sdk::transaction::Transaction,
-                                        >(payload)
-                                        {
-                                            Ok(tx) => {
-                                                win_tx_ok += 1;
-                                                if tx_probe_logged < 3 {
-                                                    tx_probe_logged += 1;
-                                                    info!(
-                                                        "[TX-PROBE] OK sigs={} accounts={} \
-                                                         ixs={} blockhash={}",
-                                                        tx.signatures.len(),
-                                                        tx.message.account_keys.len(),
-                                                        tx.message.instructions.len(),
-                                                        tx.message.recent_blockhash
-                                                    );
-                                                }
-                                            }
-                                            Err(e) => {
-                                                win_tx_err += 1;
-                                                if tx_probe_logged < 3 {
-                                                    tx_probe_logged += 1;
-                                                    info!(
-                                                        "[TX-PROBE] ERR payload_len={} \
-                                                         first8={:02x?} err={}",
-                                                        payload.len(),
-                                                        &payload[..payload.len().min(8)],
-                                                        e
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                // Legacy raw-shred decode (kept for Jito
-                                // ShredStream compatibility if we ever plug
-                                // it in).
-                                let decoded = arb_network::decode_datagram(&bytes, |_h| {});
-                                if decoded.shreds_parsed == 0 {
-                                    win_undec += 1;
-                                } else {
-                                    win_shreds += decoded.shreds_parsed as u64;
-                                    win_data += decoded.data_shreds as u64;
-                                    win_code += decoded.coding_shreds as u64;
-                                    win_merkle += decoded.merkle_shreds as u64;
-                                    win_legacy += decoded.legacy_shreds as u64;
-                                    if let (Some(f), Some(l)) =
-                                        (decoded.first_slot, decoded.last_slot)
-                                    {
-                                        if !win_first_seen {
-                                            win_slot_min = f;
-                                            win_first_seen = true;
-                                        } else {
-                                            win_slot_min = win_slot_min.min(f);
-                                        }
-                                        win_slot_max = win_slot_max.max(l);
-                                    }
-                                }
-                            }
-                            // Flush stats once per second.
-                            if window_start.elapsed() >= Duration::from_secs(1) {
-                                let slot_range = if win_first_seen {
-                                    format!("{}..{}", win_slot_min, win_slot_max)
-                                } else {
-                                    "none".to_string()
-                                };
-                                let ah_seq_range = if win_ah_valid > 0 {
-                                    format!("{}..{}", win_ah_seq_min, win_ah_seq_max)
-                                } else {
-                                    "none".to_string()
-                                };
-                                info!(
-                                    "[SHRED-DEC] dgrams={} ah_valid={} ah_entries={} \
-                                     ah_seq={} tx_ok={} tx_err={} raw_shreds={} \
-                                     (data={} code={}) undec_raw={}",
-                                    win_datagrams,
-                                    win_ah_valid,
-                                    win_ah_count_sum,
-                                    ah_seq_range,
-                                    win_tx_ok,
-                                    win_tx_err,
-                                    win_shreds,
-                                    win_data,
-                                    win_code,
-                                    win_undec
-                                );
-                                // Silence unused-var warnings for fields we
-                                // still compute but don't log in the short
-                                // summary line above.
-                                let _ = (win_merkle, win_legacy, slot_range);
-                                window_start = Instant::now();
-                                win_datagrams = 0;
-                                win_shreds = 0;
-                                win_data = 0;
-                                win_code = 0;
-                                win_merkle = 0;
-                                win_legacy = 0;
-                                win_undec = 0;
-                                win_slot_min = u64::MAX;
-                                win_slot_max = 0;
-                                win_first_seen = false;
-                                win_ah_valid = 0;
-                                win_ah_count_sum = 0;
-                                win_ah_seq_min = u64::MAX;
-                                win_ah_seq_max = 0;
-                                win_tx_ok = 0;
-                                win_tx_err = 0;
-                            }
-                        }
-                    });
-                    if let Err(e) = listener.run(tx).await {
-                        error!("[SHRED] listener stopped: {}", e);
-                    }
-                }
-                Err(e) => error!("[SHRED] bind failed: {}", e),
-            }
-        });
-    }
-
-    // eRPC Direct Shreds — Jito `ShredstreamProxy/SubscribeEntries`
-    // gRPC feed. Pre-block observations (~500 ms before the same state
-    // is confirmed over Geyser): each streamed `Entry` carries a bincode
-    // `Vec<solana_entry::Entry>`; the consumer walks it for static
-    // account keys and matches them against our DEX program IDs plus
-    // the hot-loop-maintained set of tracked pool/vault accounts.
-    // Purely additive — nothing runs unless the endpoint is configured.
-    let mut shred_watch: Option<
-        std::sync::Arc<std::sync::RwLock<arb_network::AccountFilter>>,
-    > = None;
-    let mut shred_touch_rx: Option<tokio::sync::mpsc::Receiver<Vec<String>>> =
-        None;
-    let mut slot_tip = None;
-    if config.erpc.enabled && !config.erpc.shredstream_endpoint.is_empty() {
-        let endpoint = config.erpc.shredstream_endpoint.clone();
-        let key = config.erpc.resolve_api_key();
-        let token = if key.is_empty() { None } else { Some(key) };
-        let (batch_tx, mut batch_rx) =
-            tokio::sync::mpsc::channel::<arb_network::ShredBatch>(8192);
-        let watch: std::sync::Arc<
-            std::sync::RwLock<arb_network::AccountFilter>,
-        > = std::sync::Arc::new(std::sync::RwLock::new(
-            arb_network::AccountFilter::new(),
-        ));
-        shred_watch = Some(watch.clone());
-        // Pre-block touched accounts → snapshot staleness marking. Lossy
-        // under pressure (try_send): touches expire in ms anyway, so a
-        // dropped batch only narrows the staleness window momentarily.
-        let (touch_tx, touch_rx) =
-            tokio::sync::mpsc::channel::<Vec<String>>(64);
-        shred_touch_rx = Some(touch_rx);
-        // Shared chain tip: the newest slot seen on the Shredstream,
-        // consumed by the hot loop's [SLOT-LAG] diagnostics.
-        let tip = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        slot_tip = Some(tip.clone());
-        info!("[MAIN] eRPC Shredstream enabled → {}", endpoint);
-        tokio::spawn(async move {
-            arb_network::run_shredstream(endpoint, token, batch_tx).await;
-        });
-        tokio::spawn(async move {
-            use std::time::{Duration, Instant};
-            let dex = arb_network::dex_program_filter();
-            let mut win_start = Instant::now();
-            let (mut n_entries, mut n_txs, mut n_bad) = (0u64, 0u64, 0u64);
-            let (mut n_dex, mut n_pool) = (0u64, 0u64);
-            let mut max_slot = 0u64;
-            let mut bad_dumped = 0u32;
-            while let Some(batch) = batch_rx.recv().await {
-                n_entries += 1;
-                max_slot = max_slot.max(batch.slot);
-                tip.store(max_slot, std::sync::atomic::Ordering::Relaxed);
-                match arb_network::decode_tx_account_keys(&batch.entries) {
-                    Some(tx_keys) => {
-                        let mut touched: std::collections::HashSet<[u8; 32]> =
-                            std::collections::HashSet::new();
-                        if let Ok(pools) = watch.read() {
-                            for keys in &tx_keys {
-                                n_txs += 1;
-                                if arb_network::tx_touches(keys, &dex) {
-                                    n_dex += 1;
-                                }
-                                if arb_network::tx_touches(keys, &pools) {
-                                    n_pool += 1;
-                                    touched.extend(
-                                        arb_network::tx_touched_accounts(
-                                            keys, &pools,
-                                        )
-                                        .copied(),
-                                    );
-                                }
-                            }
-                        }
-                        if !touched.is_empty() {
-                            let addrs: Vec<String> = touched
-                                .iter()
-                                .map(|k| bs58::encode(k).into_string())
-                                .collect();
-                            let _ = touch_tx.try_send(addrs);
-                        }
-                    }
-                    None => {
-                        n_bad += 1;
-                        if bad_dumped < 3 {
-                            bad_dumped += 1;
-                            let (off, stage) =
-                                arb_network::decode_probe_offset(&batch.entries);
-                            warn!(
-                                "[SHRED-DBG] decode fail stage={} off={}/{} head={:02x?}",
-                                stage,
-                                off,
-                                batch.entries.len(),
-                                &batch.entries[..batch.entries.len().min(64)]
-                            );
-                        }
-                    }
-                }
-                if win_start.elapsed() >= Duration::from_secs(5) {
-                    info!(
-                        "[SHRED-GRPC] slot={} entries={} txs={} dex_hits={} \
-                         pool_hits={} bad={} watch={}",
-                        max_slot,
-                        n_entries,
-                        n_txs,
-                        n_dex,
-                        n_pool,
-                        n_bad,
-                        watch.read().map(|g| g.len()).unwrap_or(0),
-                    );
-                    win_start = Instant::now();
-                    n_entries = 0;
-                    n_txs = 0;
-                    n_bad = 0;
-                    n_dex = 0;
-                    n_pool = 0;
-                }
-            }
-            warn!("[SHRED-GRPC] consumer exited (producer channel closed)");
-        });
-    }
-
     info!("[MAIN] Pipeline ready. Entering main loop...");
 
     // ── 5. Hot loop (#22: extracted to src/hot_loop.rs) ──
@@ -893,13 +547,10 @@ async fn main() -> Result<()> {
         risk,
         amm_gate,
         http_client,
-        slipstream,
         tip_floor,
         blockrazor,
         blockrazor_tip_accounts,
         last_grpc_event_ms,
-        shred_watch,
-        shred_touch_rx,
         new_vaults_tx: Some(new_vaults_tx),
         vault_data_rx: Some(vault_data_rx),
         flash_router,
@@ -910,7 +561,6 @@ async fn main() -> Result<()> {
         rpc_client_arc,
         #[cfg(feature = "solana")]
         keypair_arc,
-        slot_tip,
     };
     hot_loop::run(&mut ctx).await
 }

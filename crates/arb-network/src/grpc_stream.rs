@@ -7,30 +7,25 @@
 //! I3: Subscribes to all DEX program accounts via Geyser subscribe,
 //!     parses pool data via arb-dex-parsers, emits PoolUpdate via mpsc.
 //!
-//! AH7: **AllenHark is the preferred endpoint** — when
-//! `AllenHarkConfig::grpc_endpoint` is non-empty, `resolve_endpoint()`
-//! picks it over the legacy `YellowstoneConfig::endpoint`. AllenHark uses
-//! IP-whitelisting, so no `x-token` is required in that path.
+//! **eRPC is the preferred endpoint** — when `ErpcConfig::grpc_endpoint`
+//! is non-empty (and `erpc.enabled`), `resolve_endpoint()` picks it over
+//! the legacy `YellowstoneConfig::endpoint`. The eRPC API key is carried
+//! as the Yellowstone `x-token`.
 
 use crate::pool_update::PoolUpdate;
-use arb_config::{AllenHarkConfig, ErpcConfig, YellowstoneConfig};
+use arb_config::{ErpcConfig, YellowstoneConfig};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
-use tracing::{info, warn, error};
+use tracing::{error, info, warn};
 
-/// AH7/eRPC: Pick the active gRPC endpoint & x-token according to precedence:
+/// eRPC: Pick the active gRPC endpoint & x-token according to precedence:
 ///   1. `ErpcConfig::grpc_endpoint` (if set AND `erpc.enabled`) — eRPC is the
 ///      configured provider; `api_key` is sent as the Yellowstone `x-token`.
-///   2. `AllenHarkConfig::grpc_endpoint` (if set AND `allenhark.enabled`) — no token.
-///   3. `YellowstoneConfig::endpoint` + `x_token` — legacy/external provider.
+///   2. `YellowstoneConfig::endpoint` + `x_token` — legacy/external provider.
 /// Returns `(endpoint, x_token_opt)`.
-pub fn resolve_endpoint(
-    ys: &YellowstoneConfig,
-    ah: &AllenHarkConfig,
-    erpc: &ErpcConfig,
-) -> (String, Option<String>) {
+pub fn resolve_endpoint(ys: &YellowstoneConfig, erpc: &ErpcConfig) -> (String, Option<String>) {
     if erpc.enabled && !erpc.grpc_endpoint.is_empty() {
         let key = erpc.resolve_api_key();
         let token = if key.is_empty() { None } else { Some(key) };
@@ -40,9 +35,6 @@ pub fn resolve_endpoint(
             if token.is_some() { "api-key" } else { "none" }
         );
         (erpc.grpc_endpoint.clone(), token)
-    } else if ah.enabled && !ah.grpc_endpoint.is_empty() {
-        info!("[GRPC] Using AllenHark gRPC endpoint (IP-whitelist mode)");
-        (ah.grpc_endpoint.clone(), None)
     } else {
         let token = if ys.x_token.is_empty() {
             None
@@ -103,8 +95,7 @@ pub struct VaultFeed {
     /// Vault pubkeys (base58) currently subscribed on this connection.
     /// Shared with the stream consumer for routing — any account update
     /// whose pubkey is in this set is vault data, forwarded on `data_tx`.
-    pub watch:
-        std::sync::Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
+    pub watch: std::sync::Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
     /// `(pubkey, raw account data)` → `SnapshotService::apply_vault_account`.
     pub data_tx: mpsc::Sender<(String, Vec<u8>)>,
     /// Vault addresses discovered by the snapshot since last resubscribe.
@@ -214,18 +205,18 @@ async fn connect_and_stream(
     mut vault_feed: Option<&mut VaultFeed>,
 ) -> Result<(), GrpcStreamError> {
     // AH11 — Yellowstone 6.0.0 API (`GeyserGrpcClient::build_from_uri`)
+    use tokio_stream::StreamExt;
     use yellowstone_grpc_client::GeyserGrpcClient;
     use yellowstone_grpc_proto::prelude::{
-        CommitmentLevel, SubscribeRequest, subscribe_update::UpdateOneof,
-    };
-    use tokio_stream::StreamExt; // already in deps, avoids pulling `futures`
-    // SinkExt::send on the subscribe request sink — Yellowstone applies
-    // each full request as the new live filter mid-stream.
+        subscribe_update::UpdateOneof, CommitmentLevel, SubscribeRequest,
+    }; // already in deps, avoids pulling `futures`
+       // SinkExt::send on the subscribe request sink — Yellowstone applies
+       // each full request as the new live filter mid-stream.
     use futures_util::SinkExt;
 
     // 1. Build & connect client.
-    //    With AllenHark the caller passes an IP-whitelisted endpoint with no
-    //    x-token; with external Yellowstone it includes the token.
+    //    With an IP-whitelisted provider the caller passes an endpoint
+    //    with no x-token; with external Yellowstone it includes the token.
     let mut builder = GeyserGrpcClient::build_from_shared(config.endpoint.clone())
         .map_err(|e| GrpcStreamError::Connection(format!("invalid endpoint: {e}"), None))?
         .connect_timeout(Duration::from_millis(config.grpc_timeout_ms))
@@ -242,7 +233,7 @@ async fn connect_and_stream(
     // HTTPS endpoints (eRPC, public Yellowstone providers) need an explicit
     // TLS config — tonic does NOT auto-TLS on https:// URIs and fails the
     // connect with a bare "transport error" otherwise. cleartext http://
-    // endpoints (AllenHark IP mode, localhost) skip this entirely.
+    // endpoints (IP-whitelist mode, localhost) skip this entirely.
     if config.endpoint.starts_with("https://") {
         use yellowstone_grpc_client::ClientTlsConfig;
         builder = builder
@@ -266,8 +257,10 @@ async fn connect_and_stream(
     // 2. Build subscription: all DEX program accounts, plus every SPL
     //    vault account discovered so far (survives reconnect — the watch
     //    set persists in `vault_feed` outside this function's lifetime).
-    let program_ids: Vec<String> =
-        arb_dex_parsers::all_program_ids().iter().map(|s| s.to_string()).collect();
+    let program_ids: Vec<String> = arb_dex_parsers::all_program_ids()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     let initial_vaults: std::collections::HashSet<String> = vault_feed
         .as_ref()
         .and_then(|f| f.watch.read().ok().map(|g| g.clone()))
@@ -293,9 +286,7 @@ async fn connect_and_stream(
     let (mut request_tx, mut stream) = client
         .subscribe_with_request(Some(request))
         .await
-        .map_err(|e| {
-            GrpcStreamError::Connection(e.to_string(), client_retry_secs(&e))
-        })?;
+        .map_err(|e| GrpcStreamError::Connection(e.to_string(), client_retry_secs(&e)))?;
 
     info!(
         "[GRPC] Subscribed to {} DEX programs (commitment={:?})",
@@ -331,11 +322,8 @@ async fn connect_and_stream(
                     }
                 }
                 if changed {
-                    let vaults: std::collections::HashSet<String> = feed
-                        .watch
-                        .read()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
+                    let vaults: std::collections::HashSet<String> =
+                        feed.watch.read().map(|g| g.clone()).unwrap_or_default();
                     let req = SubscribeRequest {
                         accounts: build_accounts_filter(&program_ids, &vaults),
                         commitment: Some(commitment as i32),
@@ -384,9 +372,7 @@ async fn connect_and_stream(
                             .unwrap_or(false);
                         if is_vault {
                             let data = account_info.data.clone();
-                            if let Err(e) =
-                                feed.data_tx.try_send((pubkey.clone(), data))
-                            {
+                            if let Err(e) = feed.data_tx.try_send((pubkey.clone(), data)) {
                                 use tokio::sync::mpsc::error::TrySendError;
                                 match e {
                                     TrySendError::Full(_) => {
@@ -444,7 +430,8 @@ async fn connect_and_stream(
                                 ticks,
                                 array_start: Some(start),
                             }),
-                            active_id: None, bin_step: None,
+                            active_id: None,
+                            bin_step: None,
                         };
                         match sender.try_send(update) {
                             Ok(()) => {}
@@ -464,12 +451,9 @@ async fn connect_and_stream(
                         continue;
                     }
 
-                    if let Some(parsed) = arb_dex_parsers::parse_account(
-                        &owner,
-                        &pubkey,
-                        &account_info.data,
-                        slot,
-                    ) {
+                    if let Some(parsed) =
+                        arb_dex_parsers::parse_account(&owner, &pubkey, &account_info.data, slot)
+                    {
                         let pool_type_u8 = match parsed.pool_type {
                             arb_dex_parsers::PoolType::ConstantProduct => 0u8,
                             arb_dex_parsers::PoolType::ConcentratedLiq => 1u8,
@@ -618,7 +602,10 @@ mod tests {
         let v = &f["vault_accounts"];
         assert!(v.owner.is_empty());
         assert_eq!(
-            v.account.iter().cloned().collect::<std::collections::HashSet<_>>(),
+            v.account
+                .iter()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>(),
             vaults
         );
     }
@@ -644,9 +631,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn erpc_probe_plain_vs_bidi_subscribe() {
+        use tokio_stream::StreamExt;
         use yellowstone_grpc_client::GeyserGrpcClient;
         use yellowstone_grpc_proto::prelude::*;
-        use tokio_stream::StreamExt;
 
         let endpoint = std::env::var("PROBE_ENDPOINT")
             .unwrap_or_else(|_| "https://grpc-far-point.erpc.global".into());
@@ -658,11 +645,9 @@ mod tests {
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .timeout(std::time::Duration::from_secs(10));
             if endpoint.starts_with("https://") {
-                b = b.tls_config(
-                    yellowstone_grpc_client::ClientTlsConfig::new()
-                        .with_webpki_roots(),
-                )
-                .unwrap();
+                b = b
+                    .tls_config(yellowstone_grpc_client::ClientTlsConfig::new().with_webpki_roots())
+                    .unwrap();
             }
             if !token.is_empty() {
                 b = b.x_token(Some(token.clone())).unwrap();
@@ -683,12 +668,7 @@ mod tests {
             Ok(mut c) => match c.subscribe_with_request(Some(req)).await {
                 Err(e) => println!("[PROBE] subscribe(slots) failed: {e}"),
                 Ok((_tx, mut s)) => {
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(15),
-                        s.next(),
-                    )
-                    .await
-                    {
+                    match tokio::time::timeout(std::time::Duration::from_secs(15), s.next()).await {
                         Ok(Some(Ok(_))) => println!("[PROBE] slots OK — data flowing"),
                         Ok(Some(Err(e))) => println!("[PROBE] slots stream err: {e}"),
                         Ok(None) => println!("[PROBE] slots stream closed"),
@@ -722,12 +702,7 @@ mod tests {
             Ok(mut c) => match c.subscribe_with_request(Some(req2)).await {
                 Err(e) => println!("[PROBE] subscribe(accounts) failed: {e}"),
                 Ok((_tx, mut s)) => {
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(15),
-                        s.next(),
-                    )
-                    .await
-                    {
+                    match tokio::time::timeout(std::time::Duration::from_secs(15), s.next()).await {
                         Ok(Some(Ok(_))) => println!("[PROBE] accounts OK — data flowing"),
                         Ok(Some(Err(e))) => println!("[PROBE] accounts stream err: {e}"),
                         Ok(None) => println!("[PROBE] accounts stream closed"),
@@ -738,42 +713,14 @@ mod tests {
         }
     }
 
-    // ─── AH7 — endpoint resolution precedence ─────────────
+    // ─── endpoint resolution precedence ─────────────
     #[test]
-    fn test_resolve_endpoint_fallback_to_yellowstone_when_ah_disabled() {
+    fn test_resolve_endpoint_fallback_to_yellowstone_when_erpc_disabled() {
         let ys = ys_default();
-        let ah = AllenHarkConfig::default(); // disabled
         let erpc = ErpcConfig::default(); // disabled
-        let (ep, tok) = resolve_endpoint(&ys, &ah, &erpc);
+        let (ep, tok) = resolve_endpoint(&ys, &erpc);
         assert_eq!(ep, "http://ys.example:10000");
         assert!(tok.is_none()); // empty x_token
-    }
-
-    #[test]
-    fn test_resolve_endpoint_uses_allenhark_when_set() {
-        let ys = ys_default();
-        let erpc = ErpcConfig::default();
-        let ah = AllenHarkConfig {
-            enabled: true,
-            grpc_endpoint: "http://84.32.98.153:10000".into(),
-            ..AllenHarkConfig::default()
-        };
-        let (ep, tok) = resolve_endpoint(&ys, &ah, &erpc);
-        assert_eq!(ep, "http://84.32.98.153:10000");
-        assert!(tok.is_none(), "AllenHark mode must NOT send x-token");
-    }
-
-    #[test]
-    fn test_resolve_endpoint_allenhark_enabled_but_empty_falls_back() {
-        let ys = ys_default();
-        let erpc = ErpcConfig::default();
-        let ah = AllenHarkConfig {
-            enabled: true,
-            grpc_endpoint: String::new(), // no override
-            ..AllenHarkConfig::default()
-        };
-        let (ep, _) = resolve_endpoint(&ys, &ah, &erpc);
-        assert_eq!(ep, "http://ys.example:10000");
     }
 
     #[test]
@@ -781,8 +728,7 @@ mod tests {
         let mut ys = ys_default();
         let erpc = ErpcConfig::default(); // disabled
         ys.x_token = "secret".into();
-        let ah = AllenHarkConfig::default(); // disabled
-        let (_, tok) = resolve_endpoint(&ys, &ah, &erpc);
+        let (_, tok) = resolve_endpoint(&ys, &erpc);
         assert_eq!(tok, Some("secret".into()));
     }
 
@@ -796,51 +742,39 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_endpoint_erpc_beats_allenhark_and_yellowstone() {
+    fn test_resolve_endpoint_erpc_beats_yellowstone() {
         let ys = ys_default();
-        let ah = AllenHarkConfig {
-            enabled: true,
-            grpc_endpoint: "http://84.32.98.153:10000".into(),
-            ..AllenHarkConfig::default()
-        };
         let erpc = erpc_on("https://grpc-ams1.erpc.global");
-        let (ep, _) = resolve_endpoint(&ys, &ah, &erpc);
+        let (ep, _) = resolve_endpoint(&ys, &erpc);
         assert_eq!(ep, "https://grpc-ams1.erpc.global");
     }
 
     #[test]
     fn test_resolve_endpoint_erpc_passes_api_key_as_xtoken() {
         let ys = ys_default();
-        let ah = AllenHarkConfig::default();
         let mut erpc = erpc_on("https://grpc-ny.erpc.global");
         erpc.api_key.push_str("erpc-key");
-        let (_, tok) = resolve_endpoint(&ys, &ah, &erpc);
+        let (_, tok) = resolve_endpoint(&ys, &erpc);
         assert_eq!(tok, Some("erpc-key".into()));
     }
 
     #[test]
     fn test_resolve_endpoint_erpc_without_key_sends_no_token() {
         let ys = ys_default();
-        let ah = AllenHarkConfig::default();
         let erpc = erpc_on("https://grpc-ams1.erpc.global");
-        let (_, tok) = resolve_endpoint(&ys, &ah, &erpc);
+        let (_, tok) = resolve_endpoint(&ys, &erpc);
         assert!(tok.is_none());
     }
 
     #[test]
-    fn test_resolve_endpoint_erpc_disabled_falls_back_to_allenhark() {
+    fn test_resolve_endpoint_erpc_disabled_falls_back_to_yellowstone() {
         let ys = ys_default();
-        let ah = AllenHarkConfig {
-            enabled: true,
-            grpc_endpoint: "http://84.32.98.153:10000".into(),
-            ..AllenHarkConfig::default()
-        };
         let erpc = ErpcConfig {
             enabled: false,
             grpc_endpoint: "https://grpc-ams1.erpc.global".into(),
             ..ErpcConfig::default()
         };
-        let (ep, _) = resolve_endpoint(&ys, &ah, &erpc);
-        assert_eq!(ep, "http://84.32.98.153:10000");
+        let (ep, _) = resolve_endpoint(&ys, &erpc);
+        assert_eq!(ep, "http://ys.example:10000");
     }
 }

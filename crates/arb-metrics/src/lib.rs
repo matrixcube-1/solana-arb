@@ -26,7 +26,6 @@ pub struct Metrics {
 
     /// Total transactions submitted (by relay)
     pub tx_submitted_jito: AtomicU64,
-    pub tx_submitted_allenhark: AtomicU64,
 
     /// Total transactions confirmed
     pub tx_confirmed: AtomicU64,
@@ -53,7 +52,6 @@ impl Metrics {
             cycles_detected_l7: AtomicU64::new(0),
             cycles_detected_l8: AtomicU64::new(0),
             tx_submitted_jito: AtomicU64::new(0),
-            tx_submitted_allenhark: AtomicU64::new(0),
             tx_confirmed: AtomicU64::new(0),
             tx_reverted: AtomicU64::new(0),
             pnl_total_lamports: AtomicU64::new(0),
@@ -93,7 +91,6 @@ impl Metrics {
     pub fn record_tx_submitted(&self, relay: RelayType) {
         match relay {
             RelayType::Jito => self.tx_submitted_jito.fetch_add(1, Ordering::Relaxed),
-            RelayType::AllenHark => self.tx_submitted_allenhark.fetch_add(1, Ordering::Relaxed),
         };
     }
 
@@ -108,10 +105,12 @@ impl Metrics {
     /// Record profit/loss (in lamports).
     pub fn record_pnl(&self, pnl_lamports: i64) {
         if pnl_lamports > 0 {
-            self.pnl_total_lamports.fetch_add(pnl_lamports as u64, Ordering::Relaxed);
+            self.pnl_total_lamports
+                .fetch_add(pnl_lamports as u64, Ordering::Relaxed);
             self.pnl_win_count.fetch_add(1, Ordering::Relaxed);
         } else if pnl_lamports < 0 {
-            self.pnl_total_lamports.fetch_sub((-pnl_lamports) as u64, Ordering::Relaxed);
+            self.pnl_total_lamports
+                .fetch_sub((-pnl_lamports) as u64, Ordering::Relaxed);
             self.pnl_loss_count.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -129,27 +128,62 @@ impl Metrics {
 
         // Counters
         output.push_str("# TYPE arb_cycles_detected_total counter\n");
-        output.push_str(&format!("arb_cycles_detected_total{{length=\"3\"}} {}\n", self.cycles_detected_l3.load(Ordering::Relaxed)));
-        output.push_str(&format!("arb_cycles_detected_total{{length=\"4\"}} {}\n", self.cycles_detected_l4.load(Ordering::Relaxed)));
-        output.push_str(&format!("arb_cycles_detected_total{{length=\"5\"}} {}\n", self.cycles_detected_l5.load(Ordering::Relaxed)));
-        output.push_str(&format!("arb_cycles_detected_total{{length=\"6\"}} {}\n", self.cycles_detected_l6.load(Ordering::Relaxed)));
-        output.push_str(&format!("arb_cycles_detected_total{{length=\"7\"}} {}\n", self.cycles_detected_l7.load(Ordering::Relaxed)));
-        output.push_str(&format!("arb_cycles_detected_total{{length=\"8\"}} {}\n", self.cycles_detected_l8.load(Ordering::Relaxed)));
+        output.push_str(&format!(
+            "arb_cycles_detected_total{{length=\"3\"}} {}\n",
+            self.cycles_detected_l3.load(Ordering::Relaxed)
+        ));
+        output.push_str(&format!(
+            "arb_cycles_detected_total{{length=\"4\"}} {}\n",
+            self.cycles_detected_l4.load(Ordering::Relaxed)
+        ));
+        output.push_str(&format!(
+            "arb_cycles_detected_total{{length=\"5\"}} {}\n",
+            self.cycles_detected_l5.load(Ordering::Relaxed)
+        ));
+        output.push_str(&format!(
+            "arb_cycles_detected_total{{length=\"6\"}} {}\n",
+            self.cycles_detected_l6.load(Ordering::Relaxed)
+        ));
+        output.push_str(&format!(
+            "arb_cycles_detected_total{{length=\"7\"}} {}\n",
+            self.cycles_detected_l7.load(Ordering::Relaxed)
+        ));
+        output.push_str(&format!(
+            "arb_cycles_detected_total{{length=\"8\"}} {}\n",
+            self.cycles_detected_l8.load(Ordering::Relaxed)
+        ));
 
         output.push_str("\n# TYPE arb_tx_submitted_total counter\n");
-        output.push_str(&format!("arb_tx_submitted_total{{relay=\"jito\"}} {}\n", self.tx_submitted_jito.load(Ordering::Relaxed)));
-        output.push_str(&format!("arb_tx_submitted_total{{relay=\"allenhark\"}} {}\n", self.tx_submitted_allenhark.load(Ordering::Relaxed)));
+        output.push_str(&format!(
+            "arb_tx_submitted_total{{relay=\"jito\"}} {}\n",
+            self.tx_submitted_jito.load(Ordering::Relaxed)
+        ));
 
         output.push_str("\n# TYPE arb_tx_confirmed_total counter\n");
-        output.push_str(&format!("arb_tx_confirmed_total {}\n", self.tx_confirmed.load(Ordering::Relaxed)));
-        output.push_str(&format!("arb_tx_reverted_total {}\n", self.tx_reverted.load(Ordering::Relaxed)));
+        output.push_str(&format!(
+            "arb_tx_confirmed_total {}\n",
+            self.tx_confirmed.load(Ordering::Relaxed)
+        ));
+        output.push_str(&format!(
+            "arb_tx_reverted_total {}\n",
+            self.tx_reverted.load(Ordering::Relaxed)
+        ));
 
         // Gauges
         output.push_str("\n# TYPE arb_pnl_lamports gauge\n");
-        output.push_str(&format!("arb_pnl_lamports {}\n", self.pnl_total_lamports.load(Ordering::Relaxed)));
+        output.push_str(&format!(
+            "arb_pnl_lamports {}\n",
+            self.pnl_total_lamports.load(Ordering::Relaxed)
+        ));
 
-        output.push_str(&format!("arb_pnl_wins_total {}\n", self.pnl_win_count.load(Ordering::Relaxed)));
-        output.push_str(&format!("arb_pnl_losses_total {}\n", self.pnl_loss_count.load(Ordering::Relaxed)));
+        output.push_str(&format!(
+            "arb_pnl_wins_total {}\n",
+            self.pnl_win_count.load(Ordering::Relaxed)
+        ));
+        output.push_str(&format!(
+            "arb_pnl_losses_total {}\n",
+            self.pnl_loss_count.load(Ordering::Relaxed)
+        ));
 
         // Latency summary
         let tick_count = self.tick_latency_us_count.load(Ordering::Relaxed);
@@ -158,7 +192,10 @@ impl Metrics {
             output.push_str("\n# TYPE arb_tick_latency_us summary\n");
             output.push_str(&format!("arb_tick_latency_us_sum {}\n", tick_sum));
             output.push_str(&format!("arb_tick_latency_us_count {}\n", tick_count));
-            output.push_str(&format!("arb_tick_latency_ms_avg {:.3}\n", tick_sum as f64 / tick_count as f64 / 1000.0));
+            output.push_str(&format!(
+                "arb_tick_latency_ms_avg {:.3}\n",
+                tick_sum as f64 / tick_count as f64 / 1000.0
+            ));
         }
 
         output
@@ -175,7 +212,6 @@ impl Default for Metrics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayType {
     Jito,
-    AllenHark,
 }
 
 /// Global singleton instance (lazy-initialized).
@@ -324,11 +360,7 @@ async fn handle_request(mut stream: TcpStream) -> std::io::Result<()> {
     }
 
     let body = METRICS.export_prometheus();
-    let head = format!(
-        "{}Content-Length: {}\r\n\r\n",
-        HTTP_OK_HEADERS,
-        body.len()
-    );
+    let head = format!("{}Content-Length: {}\r\n\r\n", HTTP_OK_HEADERS, body.len());
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body.as_bytes()).await?;
     let _ = stream.shutdown().await;
@@ -394,7 +426,7 @@ mod tests {
     fn test_record_cycles_out_of_range_is_silent() {
         let m = Metrics::new();
         m.record_cycles_detected(99, 5); // out of [3..=8]
-        // No counter should have moved.
+                                         // No counter should have moved.
         assert_eq!(m.cycles_detected_l3.load(Ordering::Relaxed), 0);
         assert_eq!(m.cycles_detected_l8.load(Ordering::Relaxed), 0);
     }
@@ -404,9 +436,8 @@ mod tests {
         let m = Metrics::new();
         m.record_tx_submitted(RelayType::Jito);
         m.record_tx_submitted(RelayType::Jito);
-        m.record_tx_submitted(RelayType::AllenHark);
-        assert_eq!(m.tx_submitted_jito.load(Ordering::Relaxed), 2);
-        assert_eq!(m.tx_submitted_allenhark.load(Ordering::Relaxed), 1);
+        m.record_tx_submitted(RelayType::Jito);
+        assert_eq!(m.tx_submitted_jito.load(Ordering::Relaxed), 3);
     }
 
     #[test]
@@ -422,7 +453,7 @@ mod tests {
     fn test_record_pnl_negative() {
         let m = Metrics::new();
         m.record_pnl(-500_000); // 0.0005 SOL loss
-        // Total should decrease (underflow protection not tested here)
+                                // Total should decrease (underflow protection not tested here)
         assert_eq!(m.pnl_loss_count.load(Ordering::Relaxed), 1);
     }
 
@@ -534,7 +565,7 @@ mod tests {
         // and stable enough to assert specific lines on.
         record_cycle(3);
         record_cycle(8);
-        record_tx(RelayType::AllenHark, true, false);
+        record_tx(RelayType::Jito, true, false);
         record_profit(2_500_000);
         record_latency(1.234);
 
@@ -554,7 +585,7 @@ mod tests {
         );
         // Body must contain canonical Prometheus type+sample lines.
         assert!(body.contains("# TYPE arb_cycles_detected_total counter"));
-        assert!(body.contains("arb_tx_submitted_total{relay=\"allenhark\"}"));
+        assert!(body.contains("arb_tx_submitted_total{relay=\"jito\"}"));
         assert!(body.contains("arb_pnl_lamports"));
     }
 

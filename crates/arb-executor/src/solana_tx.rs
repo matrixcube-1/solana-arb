@@ -6,7 +6,7 @@
 //! This module compiles ONLY with feature "solana" (Linux/RHEL).
 //! On Windows it provides type stubs for the rest of the codebase.
 
-use crate::tx_builder::{TxPlan, TxInstruction};
+use crate::tx_builder::{TxInstruction, TxPlan};
 
 // ═══════════════════════════════════════════════════════
 // Program IDs & Constants (verified from official docs)
@@ -68,30 +68,23 @@ pub fn estimate_compute_units(swap_count: usize, has_flash_loan: bool) -> u32 {
     total.min(1_400_000) // Solana max
 }
 
-/// I15: Relay selection based on PnL and region
+/// I15: Relay selection based on PnL
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RelayChoice {
     JitoBundle,          // Atomic bundle, 50ms auction
     JitoSendTransaction, // Single TX, MEV protection, faster than bundle
-    AllenHarkQuic,       // 0.1ms, only beneficial if co-located Frankfurt
     Skip,                // Not profitable enough
 }
 
 pub fn select_relay(
     estimated_pnl_sol: f64,
-    allenhark_enabled: bool,
     tip_profit_share_pct: f64,
     jito_min_tip_lamports: u64,
-    allenhark_min_tip_sol: f64,
 ) -> (RelayChoice, u64) {
     let jito_tip = ((estimated_pnl_sol * tip_profit_share_pct / 100.0) * 1_000_000_000.0) as u64;
     let jito_tip = jito_tip.max(jito_min_tip_lamports);
-    let allenhark_tip = (allenhark_min_tip_sol * 1_000_000_000.0) as u64;
 
-    if allenhark_enabled && estimated_pnl_sol > allenhark_min_tip_sol * 3.0 {
-        // AllenHark only if PnL covers tip 3× (profitable after 0.001 SOL tip)
-        (RelayChoice::AllenHarkQuic, allenhark_tip)
-    } else if estimated_pnl_sol > 0.0005 {
+    if estimated_pnl_sol > 0.0005 {
         // Jito sendTransaction for medium PnL
         (RelayChoice::JitoSendTransaction, jito_tip)
     } else if estimated_pnl_sol > 0.0001 {
@@ -110,15 +103,23 @@ pub fn build_production_instructions(
     vaults: &[VaultAccounts],
     sandwich: &SandwichProtection,
 ) -> ProductionTxPlan {
-    let swap_count = plan.instructions.iter().filter(|ix| matches!(ix, TxInstruction::DexRouterSwap { .. })).count();
+    let swap_count = plan
+        .instructions
+        .iter()
+        .filter(|ix| matches!(ix, TxInstruction::DexRouterSwap { .. }))
+        .count();
     let cu = estimate_compute_units(swap_count, true);
 
     // M1: Collect all mints that need ATAs
     let mut ata_mints: Vec<String> = Vec::new();
     ata_mints.push(WSOL_MINT.to_string()); // Always need wSOL ATA for flash loan
     for v in vaults {
-        if !ata_mints.contains(&v.token_a_mint) { ata_mints.push(v.token_a_mint.clone()); }
-        if !ata_mints.contains(&v.token_b_mint) { ata_mints.push(v.token_b_mint.clone()); }
+        if !ata_mints.contains(&v.token_a_mint) {
+            ata_mints.push(v.token_a_mint.clone());
+        }
+        if !ata_mints.contains(&v.token_b_mint) {
+            ata_mints.push(v.token_b_mint.clone());
+        }
     }
 
     // M2: Vault accounts for execution
@@ -136,9 +137,13 @@ pub fn build_production_instructions(
 
     ProductionTxPlan {
         compute_unit_limit: cu,
-        ata_creates: ata_mints.iter().map(|m| AtaCreatePlan {
-            mint: m.clone(), owner: wallet_pubkey.to_string(),
-        }).collect(),
+        ata_creates: ata_mints
+            .iter()
+            .map(|m| AtaCreatePlan {
+                mint: m.clone(),
+                owner: wallet_pubkey.to_string(),
+            })
+            .collect(),
         wsol_wrap: Some(WsolWrapPlan {
             amount_lamports: plan.flash_borrow_amount,
             user_wsol_ata: format!("ATA({},{})", wallet_pubkey, WSOL_MINT),
@@ -166,13 +171,36 @@ pub fn build_production_instructions(
 pub enum InstructionDesc {
     ComputeLimit(u32),
     ComputePrice(u64),
-    CreateAta { mint: String, owner: String },
-    WsolTransfer { amount_lamports: u64, user_wsol_ata: String },
-    SyncNative { user_wsol_ata: String },
-    FlashBorrow { amount_lamports: u64, provider: String },
-    Swap { program_id: String, input_mint: String, output_mint: String, amount_in: u64, min_return: u64, dex_type: String },
-    FlashRepay { amount_lamports: u64, provider: String },
-    JitoTip { lamports: u64 },
+    CreateAta {
+        mint: String,
+        owner: String,
+    },
+    WsolTransfer {
+        amount_lamports: u64,
+        user_wsol_ata: String,
+    },
+    SyncNative {
+        user_wsol_ata: String,
+    },
+    FlashBorrow {
+        amount_lamports: u64,
+        provider: String,
+    },
+    Swap {
+        program_id: String,
+        input_mint: String,
+        output_mint: String,
+        amount_in: u64,
+        min_return: u64,
+        dex_type: String,
+    },
+    FlashRepay {
+        amount_lamports: u64,
+        provider: String,
+    },
+    JitoTip {
+        lamports: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -255,7 +283,15 @@ impl ProductionTxPlan {
 
         // 5. Swaps
         for ix in &self.original_plan {
-            if let TxInstruction::DexRouterSwap { program_id, input_mint, output_mint, amount_in, min_return, dex_type } = ix {
+            if let TxInstruction::DexRouterSwap {
+                program_id,
+                input_mint,
+                output_mint,
+                amount_in,
+                min_return,
+                dex_type,
+            } = ix
+            {
                 ixs.push(InstructionDesc::Swap {
                     program_id: program_id.clone(),
                     input_mint: input_mint.clone(),
@@ -293,10 +329,16 @@ impl ProductionTxPlan {
             return Err("Flash repay must exceed borrow".into());
         }
         if self.estimated_accounts > 64 {
-            return Err(format!("Too many accounts: {} (max 64)", self.estimated_accounts));
+            return Err(format!(
+                "Too many accounts: {} (max 64)",
+                self.estimated_accounts
+            ));
         }
         if self.compute_unit_limit > 1_400_000 {
-            return Err(format!("CU limit {} exceeds max 1.4M", self.compute_unit_limit));
+            return Err(format!(
+                "CU limit {} exceeds max 1.4M",
+                self.compute_unit_limit
+            ));
         }
         Ok(())
     }
@@ -394,7 +436,11 @@ mod tests {
     #[test]
     fn test_cu_estimation_3_swaps() {
         let cu = estimate_compute_units(3, true);
-        assert!(cu >= 400_000 && cu <= 600_000, "3 swaps + flash should be 400-600K CU, got {}", cu);
+        assert!(
+            cu >= 400_000 && cu <= 600_000,
+            "3 swaps + flash should be 400-600K CU, got {}",
+            cu
+        );
     }
 
     #[test]
@@ -404,29 +450,32 @@ mod tests {
     }
 
     #[test]
-    fn test_relay_selection_high_pnl_allenhark() {
-        let (relay, tip) = select_relay(0.05, true, 50.0, 1000, 0.001);
-        assert_eq!(relay, RelayChoice::AllenHarkQuic);
-        assert_eq!(tip, 1_000_000); // 0.001 SOL
+    fn test_relay_selection_high_pnl_jito() {
+        // BlockRazor is the hot-loop primary; the relay picker only
+        // distinguishes Jito paths — high PnL takes sendTransaction.
+        let (relay, tip) = select_relay(0.05, 50.0, 1000);
+        assert_eq!(relay, RelayChoice::JitoSendTransaction);
+        assert!(tip >= 1000);
     }
 
     #[test]
     fn test_relay_selection_medium_pnl_jito() {
-        let (relay, tip) = select_relay(0.005, false, 50.0, 1000, 0.001);
+        let (relay, tip) = select_relay(0.005, 50.0, 1000);
         assert_eq!(relay, RelayChoice::JitoSendTransaction);
         assert!(tip >= 1000);
     }
 
     #[test]
     fn test_relay_selection_low_pnl_skip() {
-        let (relay, _) = select_relay(0.00005, false, 50.0, 1000, 0.001);
+        let (relay, _) = select_relay(0.00005, 50.0, 1000);
         assert_eq!(relay, RelayChoice::Skip);
     }
 
     #[test]
-    fn test_relay_allenhark_disabled_falls_to_jito() {
-        let (relay, _) = select_relay(0.05, false, 50.0, 1000, 0.001);
-        assert_eq!(relay, RelayChoice::JitoSendTransaction); // Not AllenHark
+    fn test_relay_small_pnl_jito_bundle() {
+        let (relay, tip) = select_relay(0.0002, 50.0, 1000);
+        assert_eq!(relay, RelayChoice::JitoBundle);
+        assert_eq!(tip, 1000);
     }
 
     #[test]
@@ -439,12 +488,17 @@ mod tests {
     #[test]
     fn test_production_plan_validation() {
         let pairs = vec![("SOL".into(), "WIF".into()), ("WIF".into(), "SOL".into())];
-        let plan = tx_builder::build_tx_plan(&pairs, 1_000_000_000, 10_000, "TIP", 800_000, 0).unwrap();
+        let plan =
+            tx_builder::build_tx_plan(&pairs, 1_000_000_000, 10_000, "TIP", 800_000, 0).unwrap();
         let vaults = vec![VaultAccounts {
-            pool_address: "pool1".into(), vault_a: "va".into(), vault_b: "vb".into(),
-            token_a_mint: WSOL_MINT.into(), token_b_mint: "WIF_MINT".into(),
+            pool_address: "pool1".into(),
+            vault_a: "va".into(),
+            vault_b: "vb".into(),
+            token_a_mint: WSOL_MINT.into(),
+            token_b_mint: "WIF_MINT".into(),
         }];
-        let prod = build_production_instructions(&plan, "WALLET", &vaults, &SandwichProtection::default());
+        let prod =
+            build_production_instructions(&plan, "WALLET", &vaults, &SandwichProtection::default());
 
         assert!(prod.validate().is_ok());
         assert!(prod.compute_unit_limit < 1_400_000);
@@ -457,11 +511,17 @@ mod tests {
         let pairs = vec![("A".into(), "B".into())];
         let plan = tx_builder::build_tx_plan(&pairs, 1_000_000, 10_000, "TIP", 800_000, 0).unwrap();
         // Create 20 vaults to push account count over 64
-        let vaults: Vec<VaultAccounts> = (0..20).map(|i| VaultAccounts {
-            pool_address: format!("pool{}", i), vault_a: format!("va{}", i), vault_b: format!("vb{}", i),
-            token_a_mint: format!("mint_a{}", i), token_b_mint: format!("mint_b{}", i),
-        }).collect();
-        let prod = build_production_instructions(&plan, "W", &vaults, &SandwichProtection::default());
+        let vaults: Vec<VaultAccounts> = (0..20)
+            .map(|i| VaultAccounts {
+                pool_address: format!("pool{}", i),
+                vault_a: format!("va{}", i),
+                vault_b: format!("vb{}", i),
+                token_a_mint: format!("mint_a{}", i),
+                token_b_mint: format!("mint_b{}", i),
+            })
+            .collect();
+        let prod =
+            build_production_instructions(&plan, "W", &vaults, &SandwichProtection::default());
         // Should flag needs_alt or fail validation
         assert!(prod.needs_alt || prod.estimated_accounts > 25);
     }
@@ -471,7 +531,10 @@ mod tests {
         let pairs = vec![("A".into(), "B".into())];
         let plan = tx_builder::build_tx_plan(&pairs, 1_000_000, 10_000, "TIP", 800_000, 0).unwrap();
         let prod = build_production_instructions(&plan, "W", &[], &SandwichProtection::default());
-        assert!(prod.ata_creates.iter().any(|a| a.mint == WSOL_MINT), "wSOL ATA must always be created");
+        assert!(
+            prod.ata_creates.iter().any(|a| a.mint == WSOL_MINT),
+            "wSOL ATA must always be created"
+        );
     }
 
     /// J2-M: the descriptor list produced by `to_instruction_sequence()`
@@ -484,12 +547,10 @@ mod tests {
         let pairs = vec![("A".into(), "B".into())];
 
         // Default (Kamino) path
-        let plan_k = tx_builder::build_tx_plan(
-            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0,
-        ).unwrap();
-        let prod_k = build_production_instructions(
-            &plan_k, "W", &[], &SandwichProtection::default(),
-        );
+        let plan_k =
+            tx_builder::build_tx_plan(&pairs, 1_000_000, 10_000, "TIP", 800_000, 0).unwrap();
+        let prod_k =
+            build_production_instructions(&plan_k, "W", &[], &SandwichProtection::default());
         let seq_k = prod_k.to_instruction_sequence();
         let borrow_k = seq_k.iter().find_map(|d| match d {
             InstructionDesc::FlashBorrow { provider, .. } => Some(provider.clone()),
@@ -505,10 +566,10 @@ mod tests {
         // Explicit provider path (using build_tx_plan_for_provider with Solend fee)
         let plan_s = tx_builder::build_tx_plan_for_provider(
             &pairs, 1_000_000, 10_000, "TIP", 800_000, 0, "solend", 30.0,
-        ).unwrap();
-        let prod_s = build_production_instructions(
-            &plan_s, "W", &[], &SandwichProtection::default(),
-        );
+        )
+        .unwrap();
+        let prod_s =
+            build_production_instructions(&plan_s, "W", &[], &SandwichProtection::default());
         let seq_s = prod_s.to_instruction_sequence();
         let borrow_s = seq_s.iter().find_map(|d| match d {
             InstructionDesc::FlashBorrow { provider, .. } => Some(provider.clone()),
@@ -528,19 +589,21 @@ mod tests {
     #[test]
     fn test_estimate_unique_accounts_two_leg_below_alt_threshold() {
         let pairs = vec![("A".into(), "B".into()), ("B".into(), "A".into())];
-        let plan = tx_builder::build_tx_plan(
-            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0,
-        ).unwrap();
+        let plan = tx_builder::build_tx_plan(&pairs, 1_000_000, 10_000, "TIP", 800_000, 0).unwrap();
 
         let accounts = estimate_unique_accounts(&plan);
         let ix_data = estimate_ix_data(&plan);
 
         // 2 leg cycle: 2 (base) + 8 (borrow) + 6*2 (swaps) + 2 (repay) + 2 (tip) = 26
-        assert_eq!(accounts, 26, "2-leg cycle should estimate 26 unique accounts");
+        assert_eq!(
+            accounts, 26,
+            "2-leg cycle should estimate 26 unique accounts"
+        );
         assert!(
             !crate::alt_manager::should_use_alt(accounts, ix_data),
             "2-leg cycle must not trigger ALT warning (accounts={}, ix_data={})",
-            accounts, ix_data,
+            accounts,
+            ix_data,
         );
     }
 
@@ -555,19 +618,21 @@ mod tests {
             ("C".into(), "D".into()),
             ("D".into(), "A".into()),
         ];
-        let plan = tx_builder::build_tx_plan(
-            &pairs, 1_000_000, 10_000, "TIP", 800_000, 0,
-        ).unwrap();
+        let plan = tx_builder::build_tx_plan(&pairs, 1_000_000, 10_000, "TIP", 800_000, 0).unwrap();
 
         let accounts = estimate_unique_accounts(&plan);
         let ix_data = estimate_ix_data(&plan);
 
         // 4-leg: 2 (base) + 8 (borrow) + 6*4 (swaps) + 2 (repay) + 2 (tip) = 38
-        assert_eq!(accounts, 38, "4-leg cycle should estimate 38 unique accounts");
+        assert_eq!(
+            accounts, 38,
+            "4-leg cycle should estimate 38 unique accounts"
+        );
         assert!(
             crate::alt_manager::should_use_alt(accounts, ix_data),
             "4-leg cycle must trigger ALT warning (accounts={}, ix_data={})",
-            accounts, ix_data,
+            accounts,
+            ix_data,
         );
     }
 }

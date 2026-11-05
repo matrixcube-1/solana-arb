@@ -547,7 +547,7 @@ pub mod real {
     ///    on `provider.as_str()`.
     /// 4. [`compile_sign_encode_with_alts`] : build the V0 message with
     ///    any ALTs provided by `ctx.alts`, sign with the loaded keypair,
-    ///    return a base64-encoded TX ready for Jito / Slipstream submit.
+    ///    return a base64-encoded TX ready for Jito / BlockRazor submit.
     ///
     /// # Why a separate function instead of extending `compile_and_sign`?
     ///

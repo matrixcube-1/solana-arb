@@ -63,7 +63,7 @@ pub struct SnapshotService {
     new_vault_addrs: Vec<String>,
     /// [AUDIT 2026-11-03] Addresses that became tracked since the last
     /// drain — newly indexed pools and newly registered vaults. Feeds
-    /// the shredstream account filter incrementally: pools/vaults are
+    /// the pre-block account filter incrementally: pools/vaults are
     /// append-only, so this queue is the exact watch-set delta and
     /// removes the O(n) clear+rebuild (which also left an empty-watch
     /// window where in-flight touches were missed).
@@ -81,7 +81,7 @@ pub struct SnapshotService {
     /// re-confirmed" (fresh) from "swap still in flight" (stale).
     confirmed_at: HashMap<String, Instant>,
     /// [AUDIT 2026-11-02] pool_address → Instant of the latest pre-block
-    /// touch observed on the shredstream (directly, or through one of
+    /// touch observed on the pre-block feed (directly, or through one of
     /// its vault accounts). Bounded by `PREBLOCK_TOUCH_CAP`.
     preblock_touched: HashMap<String, Instant>,
     /// [AUDIT 2026-11-03] pool_address → Instant of the last write to
@@ -279,7 +279,7 @@ impl SnapshotService {
             self.pool_index
                 .insert(reserves.pool_address.clone(), (key, pos));
             // First time this pool is indexed → announce to the
-            // incremental watch feed (shredstream pre-block filter).
+            // incremental watch feed (pre-block filter).
             self.watch_dirty.push(reserves.pool_address.clone());
             pool_list.push(reserves);
         }
@@ -482,7 +482,7 @@ impl SnapshotService {
     }
 
     /// Addresses that became tracked since last drain — the exact
-    /// incremental delta for the shredstream watch filter (pools and
+    /// incremental delta for the pre-block watch filter (pools and
     /// vaults are append-only).
     pub fn drain_watch_dirty_addrs(&mut self) -> Vec<String> {
         std::mem::take(&mut self.watch_dirty)
@@ -490,7 +490,7 @@ impl SnapshotService {
 
     /// Every account whose mutation can move a tracked pool's price:
     /// live pool addresses plus all known vault accounts (pending or
-    /// materialised). The shredstream layer decodes these to base58 →
+    /// materialised). The pre-block feed decodes these to base58 →
     /// raw 32-byte keys for its pre-block transaction filter.
     pub fn tracked_addresses(&self) -> Vec<String> {
         self.pool_index
@@ -500,7 +500,7 @@ impl SnapshotService {
             .collect()
     }
 
-    // ── Pre-block staleness (Shredstream) ──────────────────────────
+    // ── Pre-block staleness ────────────────────────────────────────
 
     /// Upper bound on tracked pre-block touches. Beyond it the oldest
     /// entries are pruned — touches older than any sane skip window are
@@ -510,7 +510,7 @@ impl SnapshotService {
     /// skip window (≤ a few seconds), touches past it can never fire.
     const PREBLOCK_TOUCH_RETENTION: Duration = Duration::from_secs(30);
 
-    /// Record pre-block touches observed on the shredstream. `addrs`
+    /// Record pre-block touches observed on the pre-block feed. `addrs`
     /// are base58 accounts from `tracked_addresses()` — a *vault*
     /// address marks every pool drawing reserves from it (a vault tx
     /// is what actually mutates a DLMM pool's reserves).
@@ -950,7 +950,7 @@ mod tests {
         let mut ss = SnapshotService::new(100);
         ss.apply_update(&make_update("p1", "ray", "A", "B", 1000, 5000));
         // Vault-backed pool is stashed pending — its vault addrs must
-        // still show up in the watch set for the shredstream filter.
+        // still show up in the watch set for the pre-block filter.
         let mut u = make_update_full("dlmm1", "meteora", "A", "B", "prog", "va1", "vb1");
         u.reserve_a = 0;
         u.reserve_b = 0;
@@ -1345,7 +1345,7 @@ mod tests {
         assert!(!ss.apply_vault_account("vA", &[]));
     }
 
-    // ── Pre-block touch (Shredstream → staleness marking) ──────────
+    // ── Pre-block touch (feed → staleness marking) ─────────────────
     const WIN: std::time::Duration = std::time::Duration::from_millis(800);
 
     #[test]
@@ -1417,8 +1417,8 @@ mod tests {
         assert!(ss.preblock_touched_len() <= SnapshotService::PREBLOCK_TOUCH_CAP);
     }
 
-    // ── Incremental watch-set feed (shredstream filter) ──────────
-    // The shred consumer's account filter must grow with tracked
+    // ── Incremental watch-set feed (pre-block filter) ──────────
+    // The watch consumer's account filter must grow with tracked
     // addresses WITHOUT a full clear+rebuild every pool-count change —
     // at ~8k entries each rebuild also leaves an empty-watch window
     // where in-flight touches are missed. The dirty queue announces

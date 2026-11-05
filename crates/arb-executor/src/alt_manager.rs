@@ -26,7 +26,7 @@
 //! # Invariants (non-negotiable)
 //!
 //! * No implicit network call. All RPC work is done by the caller (the
-//!   main bot has direct access to AllenHark / localnet validators).
+//!   main bot has direct access to its RPC provider / localnet validators).
 //! * Stub mode: pure-logic decisions must compile on Windows without
 //!   `solana-sdk` so the CI stays fast and the tests can run there.
 //! * Deterministic. The only randomness comes from `recent_slot` which
