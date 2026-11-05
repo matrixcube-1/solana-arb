@@ -114,6 +114,8 @@ Sémantique chirurgicale : une pool déjà rafraîchie par Geyser post-swap n'es
 
 **Découverte bonus** : `~/.config/solana/id.json` est **corrompu** (moitié publique ne correspond pas au secret — `Keypair::from_bytes` le rejette). live4 tournait sans `--features solana`, d'où le boot réussi. Le fail-fast boot a fait son travail. Run courant : keypair jetable `id_boot_tmp.json` (dry_run, rien n'est signé). **Action requise** : restaurer/régénérer le vrai wallet avant toute exécution réelle.
 
+**[RÉSOLU 2026-11-05]** — vérifié on-chain : `id.json` = 64 octets valides, pubkey `Exxw4d1vMsWAd7wqBPVZkfP3PnWv68m23cqXysaWhcEB`, solde réel **0,12 SOL**. Le fichier a été remplacé/restauré depuis la note ci-dessus. `/etc/solana-arb/keypair.json` (path du profil `config_frankfurt_rt.toml`) créé — ubuntu:600, même keypair. Reste à provisionner `ERPC_API_KEY` / `ERPC_EDGE_KEY` / `BLOCKRAZOR_API_KEY` (absents du serveur — upload-secrets ou systemd env file).
+
 ### 🕐 3 novembre 2026 — 08:20 UTC+1 — **Filtre anti-fantôme déployé : pools non-normalisés hors graphe + alpha >20% drop**
 
 Analyse des profits du run : 87/93 cycles sélectionnés affichaient `alpha=0.200000` exact — le cap `pipeline.rs` absorbait des `raw_alpha` massifs (>+100 000% "best" au scan) produits par des réserves en unités brutes. Deux filtres fail-closed ajoutés (TDD) :

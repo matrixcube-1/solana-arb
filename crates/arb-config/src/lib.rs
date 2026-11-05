@@ -144,7 +144,10 @@ pub struct FeesConfig {
     /// [AUDIT-FIX B3] Renamed: the value now reaches
     /// `ComputeUnitPrice` which is denominated in MICRO-lamports per CU
     /// (the old `priority_fee_lamports` key was forwarded unconverted —
-    /// a unit bug, inert at 0).
+    /// a unit bug, inert at 0). The alias keeps stale configs loadable —
+    /// an older replay binary requires the *old* key present, so
+    /// deployment TOMLs carry both during transition.
+    #[serde(alias = "priority_fee_lamports")]
     pub priority_fee_micro_lamports: u64,
     pub jito_tip_sol: f64,
     pub default_pool_fee_rate: f64,
