@@ -28,6 +28,7 @@
 | [VIABILITY.md](VIABILITY.md) | **Viability decision gates** — the numbered gates that decide whether paid compute (EPYC 5M campaign, canary SOL, edge credits) is justified | BEFORE spending any compute on resume; before provisioning hardware |
 | [BLOCKERS.md](BLOCKERS.md) | **The real blockers, by fatality** — physics (adverse selection, spot≠executable, non-atomic observation, competition) vs model (bang-bang sizing, no runner-up retry, no adversary in replay) vs economics (metered observability) vs engineering debt — plus what is NOT a blocker | The sharpest read on where the project actually stands; before any resume decision |
 | [2026-11-06_INCIDENT_REPORT.md](2026-11-06_INCIDENT_REPORT.md) | **Credit incident post-mortem** — ~29M edge credits burned; synthetic blockhash→skipPreflight quirk; fork datasource death on quota; orphan-process risk; GP/torch; timeout-env ordering | Before any campaign touching the eRPC edge or forking |
+| [EXTERNAL_REPOS_AUDIT.md](EXTERNAL_REPOS_AUDIT.md) | **External repos audit (9-agent source-level)** — which repos give protocol-exact executable quotes for the B1 sizing fix: solroute (vendor), solana-clmm-raydium v0.3 (cargo dep), orca_whirlpools_core =1.0.4 (license trap ≥1.0.5), Meteora commons port + litesvm diff-test pattern, CPMM program source, adversary fingerprints catalog, license map | Before writing any exact-quote code; the concrete B1 implementation recipe |
 
 ## Active (read me first)
 

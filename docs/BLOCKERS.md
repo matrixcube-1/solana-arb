@@ -243,6 +243,14 @@ fixed solver → fork-landed arb TX → 50-TX canary → hardware.
 
 ## Appendix — External tooling for phantom-vs-real liquidity
 
+> **Fully audited 2026-11-06 — see [`EXTERNAL_REPOS_AUDIT.md`](EXTERNAL_REPOS_AUDIT.md)**
+> for the complete source-level audit (9-agent parallel review, repos read at
+> commit level). Key findings: solroute's exact-quote layer is vendorable (MIT)
+> but its PumpSwap path is dead code and its Orca dep is non-commercial-licensed;
+> `solana-clmm-raydium = "0.3"` is deployable today with litesvm-verified math;
+> `wp-solana-amm-math` has trader-favorable fee bugs — skip. The table below is
+> the summary; the audit doc is authoritative.
+
 Owner-curated GitHub leads (unvetted — evaluate before trusting). Read in
 conjunction with §A (physics): **the phantom taxonomy splits by venue
 type**, and most of these tools target the *order-book* branch:
@@ -265,7 +273,7 @@ type**, and most of these tools target the *order-book* branch:
 | AtlasGhostAI/ghost | Wallet *trade-history* analytics site (Helius + Jupiter prices) | **Not** the liquidity/wash checker assumed — low fit |
 | Bulls-Dev/Solana-MM-Ghost-Engine | **Market-manipulation toolkit** — fake organic volume, stealth accumulation, tracker evasion | Adversary reference for understanding how fake liquidity is manufactured — **never run or integrate** |
 | openbook-dex/openbook-v2 | Canonical CLOB program | Only for a future CLOB leg |
-| wp-solana-amm-math | Link unverified | — |
+| wp-solana-amm-math | crates.io only (GitHub repo 404) — primitives OK but **trader-favorable fee deviations** (understates ~0.33%) | **Skip** — would manufacture phantom edges |
 
 Usage note: combine on-chain book reading (OpenBook / Phoenix / Drift)
 with Surfpool simulation to test what is *actually* executable — the same
