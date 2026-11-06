@@ -143,6 +143,24 @@ pub fn orca_tick_array_start(data: &[u8]) -> Option<i32> {
     read_i32_le(data, 8)
 }
 
+/// [issue #4 follow-up] Tick-array accounts do NOT carry the pool's
+/// `tick_spacing` — the Whirlpool pool account does (`u16` at offset
+/// 41). Callers keep a `pool_address → tick_spacing` map populated
+/// from pool updates and pass `Some(ts)` to `parse_orca_tick_array`
+/// so emitted tick indices are the real `start + i * spacing`.
+const WHIRLPOOL_DISC: [u8; 8] = [0x3f, 0x95, 0xd1, 0x0c, 0xe1, 0x80, 0x63, 0x09];
+const WHIRLPOOL_MIN_LEN: usize = 245;
+const WHIRLPOOL_TICK_SPACING_OFF: usize = 41;
+
+/// `tick_spacing` from a raw Whirlpool pool account, `None` when the
+/// data isn't a Whirlpool (wrong discriminator or truncated).
+pub fn whirlpool_tick_spacing(data: &[u8]) -> Option<i32> {
+    if data.len() < WHIRLPOOL_MIN_LEN || data[..8] != WHIRLPOOL_DISC {
+        return None;
+    }
+    Some(i32::from(read_u16_le(data, WHIRLPOOL_TICK_SPACING_OFF)?))
+}
+
 /// One-shot dispatcher used by the Geyser stream: given an account's
 /// owner program and raw data, return `(owning_pool, start_tick_index,
 /// initialized_ticks)` when the account is a CLMM tick array we can
@@ -354,5 +372,27 @@ mod tests {
         let mut ray = raydium_account(RAYDIUM_TICK_STRIDE_V1, &[]);
         ray[40..44].copy_from_slice(&(-30720i32).to_le_bytes());
         assert_eq!(raydium_tick_array_start(&ray), Some(-30720));
+    }
+
+    /// [issue #4 follow-up] `whirlpool_tick_spacing` reads the u16 at
+    /// offset 41 from a real-layout Whirlpool pool account — the value
+    /// tick-array accounts lack and callers must look up by pool.
+    #[test]
+    fn whirlpool_tick_spacing_roundtrip() {
+        let mut pool = vec![0u8; 653];
+        pool[..8].copy_from_slice(&WHIRLPOOL_DISC);
+        pool[41..43].copy_from_slice(&64u16.to_le_bytes());
+        assert_eq!(whirlpool_tick_spacing(&pool), Some(64));
+
+        // spacing = 1 is a real value on some pools — must not be
+        // confused with the "no spacing" fallback.
+        pool[41..43].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(whirlpool_tick_spacing(&pool), Some(1));
+
+        // Wrong discriminator / truncated / tick array → None.
+        pool[0] ^= 0xff;
+        assert_eq!(whirlpool_tick_spacing(&pool), None);
+        assert_eq!(whirlpool_tick_spacing(&pool[..100]), None);
+        assert_eq!(whirlpool_tick_spacing(&orca_account(&[])), None);
     }
 }

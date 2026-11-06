@@ -309,6 +309,10 @@ async fn connect_and_stream(
     // stream-guard slow-reader penalty triggered). Count silently,
     // report once per 4096 drops.
     let mut dropped_updates: u64 = 0;
+    // [issue #4] parent Whirlpool → tick_spacing, so streamed Orca
+    // tick arrays resolve real tick indices (`start + i*spacing`)
+    // instead of slot positions. Filled from pool account updates.
+    let mut orca_tick_spacing = std::collections::HashMap::<String, i32>::new();
     // One-shot: if the provider rejects mid-stream request updates the
     // first resubscribe fails — warn once, then stop trying (the legacy
     // RPC poller remains the documented fallback via
@@ -423,15 +427,30 @@ async fn connect_and_stream(
                     // routes it into `set_clmm_ticks`.
                     // [issue #4] Orca tick indices require the parent
                     // pool's tick_spacing, which the tick-array account
-                    // itself does not carry. `None` is passed here —
-                    // the detection snapshot only uses tick indices for
-                    // ordering within an array, so slot indices suffice.
-                    // The exact quote path has its own correct parser.
+                    // itself does not carry — the Whirlpool pool account
+                    // does (u16 @ 41), so we cache it on pool updates
+                    // and resolve `start + i*spacing` here. Arrays seen
+                    // before their pool fall back to slot indices
+                    // (ordering still correct); the exact quote path
+                    // has its own correct parser either way.
+                    if owner == arb_dex_parsers::ORCA_WHIRLPOOL_PROGRAM {
+                        if let Some(ts) = arb_dex_parsers::tick_array::whirlpool_tick_spacing(
+                            &account_info.data,
+                        ) {
+                            orca_tick_spacing.insert(pubkey.clone(), ts);
+                        }
+                    }
+                    let tick_spacing = if owner == arb_dex_parsers::ORCA_WHIRLPOOL_PROGRAM {
+                        arb_dex_parsers::tick_array::orca_tick_array_pool(&account_info.data)
+                            .and_then(|p| orca_tick_spacing.get(&p).copied())
+                    } else {
+                        None
+                    };
                     if let Some((pool, start, ticks)) =
                         arb_dex_parsers::tick_array::try_parse_tick_array(
                             &owner,
                             &account_info.data,
-                            None,
+                            tick_spacing,
                         )
                     {
                         let update = PoolUpdate {

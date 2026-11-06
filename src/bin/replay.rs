@@ -266,6 +266,10 @@ struct DriveState {
     confirmed_ms: HashMap<String, u64>,
     last_price_ms: HashMap<String, u64>,
     vault_pools: HashMap<String, Vec<String>>,
+    /// [issue #4] parent Whirlpool → tick_spacing, resolved from pool
+    /// accounts on the tape so Orca tick indices are real
+    /// (`start + i*spacing`), not slot positions.
+    orca_tick_spacing: HashMap<String, i32>,
     stats: Stats,
     /// [issue #1] Optional bit-exact account store, fed from the same
     /// tape bytes as the detection snapshot. When `Some`, `eval_block`
@@ -326,13 +330,26 @@ impl DriveState {
             //
             // [issue #4] Orca tick indices require the parent pool's
             // tick_spacing, which the tick-array account itself does not
-            // carry. We pass `None` here — the detection snapshot only
-            // uses tick indices for ordering within an array (not for
-            // price math), so slot indices are sufficient. The exact
-            // quote path (`arb_quote_exact::whirlpool`) has its own
-            // correct parser and is unaffected.
+            // carry — the Whirlpool pool account does (u16 @ 41), so we
+            // cache it per pool and resolve `start + i*spacing` here.
+            // Arrays replayed before their pool block fall back to slot
+            // indices (ordering still correct). The exact quote path
+            // (`arb_quote_exact::whirlpool`) has its own correct parser.
+            if a.owner == arb_dex_parsers::ORCA_WHIRLPOOL_PROGRAM {
+                if let Some(ts) =
+                    arb_dex_parsers::tick_array::whirlpool_tick_spacing(&raw)
+                {
+                    self.orca_tick_spacing.insert(a.address.clone(), ts);
+                }
+            }
+            let tick_spacing = if a.owner == arb_dex_parsers::ORCA_WHIRLPOOL_PROGRAM {
+                arb_dex_parsers::tick_array::orca_tick_array_pool(&raw)
+                    .and_then(|p| self.orca_tick_spacing.get(&p).copied())
+            } else {
+                None
+            };
             if let Some((pool, start, ticks)) =
-                arb_dex_parsers::tick_array::try_parse_tick_array(&a.owner, &raw, None)
+                arb_dex_parsers::tick_array::try_parse_tick_array(&a.owner, &raw, tick_spacing)
             {
                 let u = tick_envelope(pool, start, ticks, &a.owner, block, confirm_t);
                 self.svc.apply_update(&u);
@@ -467,6 +484,7 @@ fn main() -> Result<()> {
         confirmed_ms: HashMap::new(),
         last_price_ms: HashMap::new(),
         vault_pools: HashMap::new(),
+        orca_tick_spacing: HashMap::new(),
         stats: Stats::default(),
         exact_store,
     };
