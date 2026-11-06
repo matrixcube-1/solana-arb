@@ -238,3 +238,35 @@ from hypothesis B (edges real — sizing naive):
 
 Then, and only then, the gates in `VIABILITY.md` sequence spending:
 fixed solver → fork-landed arb TX → 50-TX canary → hardware.
+
+---
+
+## Appendix — External tooling for phantom-vs-real liquidity
+
+Owner-curated GitHub leads (unvetted — evaluate before trusting). Read in
+conjunction with §A (physics): **the phantom taxonomy splits by venue
+type**, and most of these tools target the *order-book* branch:
+
+| Phantom class | Venue | Examples | Relevance to us |
+|---|---|---|---|
+| Spoofing / layering / order flicker | **CLOBs** — OpenBook, Phoenix, Drift | Orders placed to fake depth, cancelled pre-fill | Low for our covered DEXs (all AMMs); relevant only if a CLOB leg is ever added |
+| Wash volume / coordinated wallets | Any | dec-clust, AtlasGhostAI/ghost | Medium — flags *tokens* whose depth is synthetic (pump.fun rugs feeding phantom pools) |
+| **Depth non-exécutable** | **AMMs** — Raydium, Orca, Meteora, PumpSwap | Spot margin that no finite size can capture | **Our dominant phantom** — addressed by B1 fix, not by these tools |
+| Stale / mixed-vintage state | Cross-DEX | — | Our second phantom — addressed by staleness gates (A3) |
+
+| Repo | What it does | Link |
+|---|---|---|
+| Solana-drift-orderbook-watcher | Drift DLOB watcher — detects layering walls, order flicker, repeated sizes | github.com/ceilteach6/Solana-drift-orderbook-watcher |
+| Solana-MM-Ghost-Engine | MM engine generating "organic" volume / stealth accumulation — shows how phantoms are *manufactured* | github.com/Bulls-Dev/Solana-MM-Ghost-Engine |
+| AtlasGhostAI/ghost | Wallet + coin checks — liquidity, wash-volume, holder concentration, mint/freeze | github.com/AtlasGhostAI/ghost |
+| dec-clust | Real-time coordinated-wallet cluster detection (funding + synced buys) — artificial volume fingerprint | github.com/RachitSrivastava12/dec-clust |
+| openbook-v2 | Reference CLOB implementation | github.com/openbook-dex/openbook-v2 |
+| openbook-v2-simulation | Local market-maker simulation on OpenBook | github.com/godmodegalactus/openbook-v2-simulation |
+| openbook-cli | CLI to inspect OpenBook books on-chain | github.com/belivenn/openbook-cli |
+
+Usage note: combine on-chain book reading (OpenBook / Phoenix / Drift)
+with Surfpool simulation to test what is *actually* executable — the same
+pattern as our own disambiguation plan (§"What changes the answer"), but
+at the order-book layer. For the AMM universe we cover, the decisive
+tools remain the integral-price computation (B1) and the persistence test
+— no external repo replaces those.
