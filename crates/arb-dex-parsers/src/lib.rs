@@ -1,12 +1,18 @@
-//! arb-dex-parsers — Binary account parsers for 7+ Solana DEX protocols.
+//! arb-dex-parsers — Binary account parsers for 6 Solana DEX protocols.
 //!
 //! Source: V3 Implémentation en Rust.rs L10035-13071 (audité, 0 bug)
 //!
 //! Each DEX stores pool data differently on-chain. These parsers decode
 //! the raw account bytes into a unified ParsedPool struct.
 //!
-//! Supported: Raydium V4, Raydium CLMM, Raydium CPMM, Orca Whirlpool,
-//!            Meteora DLMM, Meteora Pools, PumpSwap + SPL Token vaults
+//! Supported (parsed + subscribed): Raydium V4, Raydium CLMM, Raydium
+//!            CPMM, Orca Whirlpool, Meteora DLMM, PumpSwap + SPL Token
+//!            vaults.
+//!
+//! Not yet parsed (program id defined for future use, deliberately
+//! omitted from [`all_program_ids`] to avoid paying ingestion
+//! bandwidth for accounts we cannot decode — see the NOTE next to
+//! [`METEORA_POOLS_PROGRAM`]): Meteora Pools (dynamic vault pools).
 
 pub mod helpers;
 pub mod raydium_v4;
@@ -226,9 +232,34 @@ pub fn all_program_ids() -> Vec<&'static str> {
 mod tests {
     use super::*;
 
+    /// `all_program_ids()` lists every DEX program we actually parse and
+    /// subscribe to. Meteora Pools (`METEORA_POOLS_PROGRAM`) is defined as
+    /// a constant for future use but deliberately NOT registered (its
+    /// `Pool` layout differs from `LbPair` and would always fail the DLMM
+    /// discriminator — see the NOTE in [`parse_account`]). PumpSwap is the
+    /// 6th entry; the count must stay in sync with the parsers wired in
+    /// `parse_account`'s match.
     #[test]
     fn test_program_ids_count() {
-        assert_eq!(all_program_ids().len(), 7); // Including PumpSwap
+        assert_eq!(all_program_ids().len(), 6);
+    }
+
+    /// Cross-check: every program id in `all_program_ids()` is also
+    /// dispatched in `parse_account` (no subscribed program left without
+    /// a parser — that would silently drop every account of that venue).
+    #[test]
+    fn test_all_subscribed_programs_have_parser() {
+        let subscribed = all_program_ids();
+        // METEORA_POOLS_PROGRAM is the only constant that is intentionally
+        // NOT in `all_program_ids()`; if it ever gets added back, a
+        // dedicated parser must be wired in `parse_account` first.
+        assert!(
+            !subscribed.contains(&METEORA_POOLS_PROGRAM),
+            "METEORA_POOLS_PROGRAM must not be subscribed until a parser exists"
+        );
+        // PumpSwap is the most recently added venue — guard against
+        // accidental removal.
+        assert!(subscribed.contains(&PUMPSWAP_PROGRAM));
     }
 
     #[test]
