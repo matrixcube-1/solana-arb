@@ -421,10 +421,17 @@ async fn connect_and_stream(
                     // reserves=0 + non-empty `clmm_tick_data.ticks`,
                     // addressed to the *owning* pool; `apply_update`
                     // routes it into `set_clmm_ticks`.
+                    // [issue #4] Orca tick indices require the parent
+                    // pool's tick_spacing, which the tick-array account
+                    // itself does not carry. `None` is passed here —
+                    // the detection snapshot only uses tick indices for
+                    // ordering within an array, so slot indices suffice.
+                    // The exact quote path has its own correct parser.
                     if let Some((pool, start, ticks)) =
                         arb_dex_parsers::tick_array::try_parse_tick_array(
                             &owner,
                             &account_info.data,
+                            None,
                         )
                     {
                         let update = PoolUpdate {

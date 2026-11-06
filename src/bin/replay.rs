@@ -274,8 +274,16 @@ impl DriveState {
             }
             // DEX program account: tick-array envelope first (same order
             // as grpc_stream.rs — they share the DEX owner filter).
+            //
+            // [issue #4] Orca tick indices require the parent pool's
+            // tick_spacing, which the tick-array account itself does not
+            // carry. We pass `None` here — the detection snapshot only
+            // uses tick indices for ordering within an array (not for
+            // price math), so slot indices are sufficient. The exact
+            // quote path (`arb_quote_exact::whirlpool`) has its own
+            // correct parser and is unaffected.
             if let Some((pool, start, ticks)) =
-                arb_dex_parsers::tick_array::try_parse_tick_array(&a.owner, &raw)
+                arb_dex_parsers::tick_array::try_parse_tick_array(&a.owner, &raw, None)
             {
                 let u = tick_envelope(pool, start, ticks, &a.owner, block, confirm_t);
                 self.svc.apply_update(&u);

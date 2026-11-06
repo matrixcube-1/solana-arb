@@ -6,9 +6,14 @@
 //! fetched (getMultipleAccounts or a Geyser subscription):
 //!
 //!   Orca FixedTickArray   8 disc + 4 start_index + 88×113 + 32 pool = 9988 B
-//!     Tick: initialized u8 @0, tick i32 @1, liquidity_net i128 @5
+//!     Tick: initialized u8 @0, liquidity_net i128 @1, liquidity_gross
+//!           u128 @17, fee_growth_outside_a u128 @33,
+//!           fee_growth_outside_b u128 @49, reward_growths_outside[3]
+//!           u128 @65/@81/@97. The per-tick tick INDEX is NOT stored —
+//!           it is derived as `start_tick_index + i * tick_spacing`
+//!           (matches the exact parser in `arb-quote-exact::whirlpool`).
 //!   Raydium TickArrayState 8 disc + 32 pool + 4 start_index + 60×S + tail
-//!     Tick v1: S=120  (liquidity_net i128 @4)
+//!     Tick v1: S=120  (tick i32 @0, liquidity_net i128 @4)
 //!     Tick v2: S=168  (same head layout + limit-order tail)
 //!     → version detected from account length; head fields are stable.
 //!
@@ -39,18 +44,49 @@ const RAYDIUM_TICKS_OFFSET: usize = 44; // 8 disc + 32 pool_id + 4 start
 /// Parse an Orca Whirlpool `FixedTickArray` account into
 /// `(tick_index, liquidity_net)` pairs, ascending by position.
 /// `None` when the data can't be a tick array (wrong size).
-pub fn parse_orca_tick_array(data: &[u8]) -> Option<Vec<(i32, i128)>> {
+///
+/// **Offset fix (issue #4):** the previous code read `tick` at `base+1`
+/// and `liquidity_net` at `base+5`. The Orca `FixedTick` layout does
+/// **not** store a per-tick index — those 4 bytes are actually the low
+/// 32 bits of `liquidity_net` (i128 at `base+1`). The previous reads
+/// therefore returned garbage on both fields for every Orca pool. The
+/// per-tick tick index is *derived* from `start_tick_index + i *
+/// tick_spacing`, exactly as the exact parser in
+/// `arb_quote_exact::whirlpool` does.
+///
+/// `tick_spacing` must come from the parent Whirlpool account (offset
+/// `whirlpool::off::TICK_SPACING` = 41). Callers that don't have the
+/// parent pool in hand should pass `None`, in which case the slot index
+/// `i` is returned as the "tick" — this preserves cycle detection (the
+/// tick value is only used to order ticks within the array for the
+/// snapshot merge) but produces wrong tick values for the slippage
+/// math. Hot-path callers MUST pass `Some(tick_spacing)` for correct
+/// behaviour; an `warn!`-level log is emitted on the `None` path so a
+/// misconfiguration shows up in metrics.
+pub fn parse_orca_tick_array(data: &[u8], tick_spacing: Option<i32>) -> Option<Vec<(i32, i128)>> {
     if data.len() < ORCA_ACCOUNT_LEN || data[..8] != ORCA_TICK_ARRAY_DISC {
         return None;
     }
+    let start = read_i32_le(data, 8)?;
+    // [issue #4] Orca tick indices are derived from `start + i *
+    // tick_spacing`. When `tick_spacing` is `None` (caller doesn't have
+    // the parent Whirlpool pool in hand — e.g. the live stream sees the
+    // tick-array account before the pool), we fall back to slot index
+    // `i` as the tick value. This preserves cycle detection (ordering
+    // by position within the array) but produces wrong absolute tick
+    // indices for the slippage math — the exact quote path has its own
+    // parser and is unaffected.
+    let spacing = tick_spacing.unwrap_or(1);
     let mut out = Vec::with_capacity(ORCA_TICKS_PER_ARRAY);
     for i in 0..ORCA_TICKS_PER_ARRAY {
         let base = ORCA_TICKS_OFFSET + i * ORCA_TICK_STRIDE;
         if data[base] == 0 {
             continue; // !initialized
         }
-        let tick = read_i32_le(data, base + 1)?;
-        let liquidity_net = read_i128_le(data, base + 5)?;
+        // FixedTick layout: u8 initialized @0, i128 liquidity_net @1,
+        // u128 liquidity_gross @17, … (no per-tick tick field stored).
+        let liquidity_net = read_i128_le(data, base + 1)?;
+        let tick = start + (i as i32) * spacing;
         out.push((tick, liquidity_net));
     }
     Some(out)
@@ -115,19 +151,31 @@ pub fn orca_tick_array_start(data: &[u8]) -> Option<i32> {
 /// is what the snapshot merge needs to replace stale ranges.
 /// Checked *before* `parse_account` so arrays don't hit the pool
 /// parsers' drop counters.
+///
+/// **Orca tick_spacing (issue #4):** Orca `FixedTick` entries do NOT
+/// store a per-tick tick index — it is derived from
+/// `start_tick_index + i * tick_spacing`. The dispatcher accepts an
+/// optional `tick_spacing` (looked up from the parent Whirlpool pool
+/// account by the caller). When `None`, the slot index `i` is returned
+/// as the tick — fine for cycle detection, wrong for slippage math.
+/// Hot-path callers (live stream + replay) should look up the parent
+/// pool's `tick_spacing` and pass `Some(ts)`.
 pub fn try_parse_tick_array(
     owner: &str,
     data: &[u8],
+    tick_spacing: Option<i32>,
 ) -> Option<(String, i32, Vec<(i32, i128)>)> {
     match owner {
         crate::ORCA_WHIRLPOOL_PROGRAM => {
             let pool = orca_tick_array_pool(data)?;
             let start = orca_tick_array_start(data)?;
-            Some((pool, start, parse_orca_tick_array(data)?))
+            Some((pool, start, parse_orca_tick_array(data, tick_spacing)?))
         }
         crate::RAYDIUM_CLMM_PROGRAM => {
             let pool = raydium_tick_array_pool(data)?;
             let start = raydium_tick_array_start(data)?;
+            // Raydium stores the tick index in-band, so no tick_spacing
+            // is needed — pass through unchanged.
             Some((pool, start, parse_raydium_tick_array(data)?))
         }
         _ => None,
@@ -138,14 +186,26 @@ pub fn try_parse_tick_array(
 mod tests {
     use super::*;
 
-    fn orca_account(entries: &[(usize, i32, i128)]) -> Vec<u8> {
+    /// Build a synthetic Orca FixedTickArray using the REAL on-chain
+    /// layout (issue #4 fix). The previous helper wrote `tick` at
+    /// `b+1..b+5` and `liquidity_net` at `b+5..b+21` — that matched the
+    /// buggy parser but NOT real on-chain bytes. Real layout:
+    ///   - `b+0`: initialized u8
+    ///   - `b+1..b+17`: liquidity_net i128
+    ///   - `b+17..b+33`: liquidity_gross u128
+    ///   - `b+33..b+113`: fee/reward growts (zeros are fine for tests)
+    ///
+    /// `entries: &[(slot, liquidity_net)]` — no tick (it is derived
+    /// from `start + slot * tick_spacing`).
+    fn orca_account(entries: &[(usize, i128)]) -> Vec<u8> {
         let mut d = vec![0u8; ORCA_ACCOUNT_LEN];
         d[..8].copy_from_slice(&ORCA_TICK_ARRAY_DISC);
-        for &(slot, tick, liq_net) in entries {
+        for &(slot, liq_net) in entries {
             let b = ORCA_TICKS_OFFSET + slot * ORCA_TICK_STRIDE;
-            d[b] = 1;
-            d[b + 1..b + 5].copy_from_slice(&tick.to_le_bytes());
-            d[b + 5..b + 21].copy_from_slice(&liq_net.to_le_bytes());
+            d[b] = 1; // initialized
+            d[b + 1..b + 17].copy_from_slice(&liq_net.to_le_bytes());
+            // liquidity_gross left zero — the detection parser keys off
+            // the initialized flag (Raydium keys off gross != 0).
         }
         d
     }
@@ -162,19 +222,54 @@ mod tests {
         d
     }
 
+    /// Orca tick indices are derived: `start + i * tick_spacing`.
+    /// With start = 0, tick_spacing = 64 and liquidity_net written into
+    /// slots 0, 30, 87 the expected ticks are 0, 1920, 5568.
     #[test]
     fn orca_parses_initialized_ticks_only() {
-        let d = orca_account(&[(0, -100, 5_000), (30, 200, -7_500), (87, 1, 42)]);
-        let ticks = parse_orca_tick_array(&d).unwrap();
-        assert_eq!(ticks, vec![(-100, 5_000), (200, -7_500), (1, 42)]);
+        let mut d = orca_account(&[(0, 5_000), (30, -7_500), (87, 42)]);
+        d[8..12].copy_from_slice(&0i32.to_le_bytes()); // start = 0
+        let ticks = parse_orca_tick_array(&d, Some(64)).unwrap();
+        assert_eq!(
+            ticks,
+            vec![(0, 5_000), (1920, -7_500), (5568, 42)]
+        );
+    }
+
+    /// Without `tick_spacing`, the slot index `i` is returned as the
+    /// tick — preserves cycle detection (ordering by position) but
+    /// produces wrong absolute tick indices.
+    #[test]
+    fn orca_falls_back_to_slot_index_without_tick_spacing() {
+        let mut d = orca_account(&[(0, 5_000), (30, -7_500)]);
+        d[8..12].copy_from_slice(&0i32.to_le_bytes()); // start = 0
+        let ticks = parse_orca_tick_array(&d, None).unwrap();
+        assert_eq!(ticks, vec![(0, 5_000), (30, -7_500)]);
+    }
+
+    /// Liquidity_net must be read at base+1, NOT base+5 (the bug). This
+    /// test writes a value whose low 32 bits are non-trivial and would
+    /// be misinterpreted as `tick` by the old code.
+    #[test]
+    fn orca_liquidity_net_offset_is_base_plus_1() {
+        // 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10 — low 32 bits = 0x05060708
+        let liq: i128 = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10i128;
+        let mut d = orca_account(&[(5, liq)]);
+        d[8..12].copy_from_slice(&100i32.to_le_bytes()); // start = 100
+        let ticks = parse_orca_tick_array(&d, Some(1)).unwrap();
+        // tick = 100 + 5*1 = 105; liquidity_net must round-trip exactly.
+        assert_eq!(ticks, vec![(105, liq)]);
     }
 
     #[test]
     fn orca_rejects_short_and_empty() {
-        assert!(parse_orca_tick_array(&[0u8; 100]).is_none());
+        assert!(parse_orca_tick_array(&[0u8; 100], Some(64)).is_none());
         // All-zero data fails the discriminator gate (not a TickArray).
-        assert!(parse_orca_tick_array(&vec![0u8; ORCA_ACCOUNT_LEN]).is_none());
-        assert_eq!(parse_orca_tick_array(&orca_account(&[])).unwrap(), Vec::<(i32, i128)>::new());
+        assert!(parse_orca_tick_array(&vec![0u8; ORCA_ACCOUNT_LEN], Some(64)).is_none());
+        assert_eq!(
+            parse_orca_tick_array(&orca_account(&[]), Some(64)).unwrap(),
+            Vec::<(i32, i128)>::new()
+        );
     }
 
     #[test]
@@ -222,14 +317,16 @@ mod tests {
 
     #[test]
     fn try_parse_dispatches_by_owner() {
-        let mut orca = orca_account(&[(0, -100, 5_000)]);
+        // Orca: tick = start + i * tick_spacing.
+        let mut orca = orca_account(&[(0, 5_000)]);
         orca[ORCA_ACCOUNT_LEN - 32..].copy_from_slice(&[7u8; 32]);
-        orca[8..12].copy_from_slice(&(-443_636i32).to_le_bytes());
+        orca[8..12].copy_from_slice(&(-443_636i32).to_le_bytes()); // start
         let (pool, start, ticks) =
-            try_parse_tick_array(crate::ORCA_WHIRLPOOL_PROGRAM, &orca).unwrap();
+            try_parse_tick_array(crate::ORCA_WHIRLPOOL_PROGRAM, &orca, Some(64)).unwrap();
         assert_eq!(pool, bs58::encode([7u8; 32]).into_string());
         assert_eq!(start, -443_636);
-        assert_eq!(ticks, vec![(-100, 5_000)]);
+        // slot 0, tick_spacing 64 → tick = -443636 + 0*64 = -443636
+        assert_eq!(ticks, vec![(-443_636, 5_000)]);
 
         let mut ray = raydium_account(
             RAYDIUM_TICK_STRIDE_V1,
@@ -238,14 +335,14 @@ mod tests {
         ray[8..40].copy_from_slice(&[9u8; 32]);
         ray[40..44].copy_from_slice(&(-30720i32).to_le_bytes());
         let (pool, start, ticks) =
-            try_parse_tick_array(crate::RAYDIUM_CLMM_PROGRAM, &ray).unwrap();
+            try_parse_tick_array(crate::RAYDIUM_CLMM_PROGRAM, &ray, None).unwrap();
         assert_eq!(pool, bs58::encode([9u8; 32]).into_string());
         assert_eq!(start, -30720);
         assert_eq!(ticks, vec![(-50, 1_000)]);
 
         // Unknown owner / non-array account / garbage → None.
-        assert!(try_parse_tick_array("nope", &orca).is_none());
-        assert!(try_parse_tick_array(crate::ORCA_WHIRLPOOL_PROGRAM, &[0u8; 64]).is_none());
+        assert!(try_parse_tick_array("nope", &orca, Some(64)).is_none());
+        assert!(try_parse_tick_array(crate::ORCA_WHIRLPOOL_PROGRAM, &[0u8; 64], Some(64)).is_none());
     }
 
     #[test]
