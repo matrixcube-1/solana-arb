@@ -85,6 +85,29 @@ source /home/ubuntu/restic.env      # never echo this file
 10 GB quota: ~3.6 GiB used → room for ~20+ incremental snapshots.
 Prune policy when approaching quota: `restic forget --keep-last 5 --prune`.
 
+### Cold-host bootstrap (old server destroyed 2026-11-06)
+
+Provision: Ubuntu 24.04 x86_64, `rustup` + `build-essential cmake
+pkg-config libssl-dev`, Python 3.12+, git. Then:
+
+```bash
+# 1. restic binary + credentials (from restic.env.gpg or operator copy)
+mkdir -p ~/bin && curl -sL -o /tmp/r.bz2 \
+  https://github.com/restic/restic/releases/download/v0.18.0/restic_0.18.0_linux_amd64.bz2 \
+  && bunzip2 -c /tmp/r.bz2 > ~/bin/restic && chmod +x ~/bin/restic
+gpg -d restic.env.gpg > ~/restic.env && chmod 600 ~/restic.env && source ~/restic.env
+
+# 2. restore data → recreates /home/ubuntu/{substreams,optuna,logs,
+#    secrets.env,restic.env,solana-arb} + /etc/solana-arb/keypair.json
+~/bin/restic restore c5d460ee --target /
+~/bin/restic restore 892401f8 --target /
+chmod 600 ~/secrets.env ~/restic.env
+
+# 3. code + build (snapshot already carries a working binary)
+git clone <this repo> ~/solana-arb && cd ~/solana-arb
+cargo build --release --features solana   # flag REQUIRED (§5.3)
+```
+
 **Restoring credentials**: the restic access key is the single point of
 failure for this backup. Three recovery paths exist:
 1. `/home/ubuntu/restic.env` (mode 600) — host copy
