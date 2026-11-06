@@ -560,6 +560,12 @@ pub struct YellowstoneConfig {
     pub grpc_timeout_ms: u64,
     #[serde(default = "default_http_timeout")]
     pub http_timeout_ms: u64,
+    /// Exact pool-account allowlist. When non-empty the 
+    /// subscription uses an exact  filter instead of the
+    ///  program filter — caps billed events on paid Geyser
+    /// providers (owner subs delivered ~7k updates/slot on eRPC).
+    #[serde(default)]
+    pub pool_accounts: Vec<String>,
 }
 
 fn default_commitment() -> String {

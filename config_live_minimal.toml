@@ -1,0 +1,177 @@
+# Solana DEX Arbitrage — Runtime Configuration
+# Copy to config.toml and adjust values before running.
+
+[network]
+rpc_url = "https://api.mainnet-beta.solana.com"
+rpc_ws_url = "wss://api.mainnet-beta.solana.com"
+jito_block_engine_url = "https://mainnet.block-engine.jito.wtf"
+jito_tip_accounts = [
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+    "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+    "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+]
+okx_router_url = "http://127.0.0.1:8080"
+
+[wallet]
+keypair_path = "~/.config/solana/id.json"
+
+[hub]
+sol_mint = "So11111111111111111111111111111111111111112"
+usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+[scanner]
+# [CALIBRATION 2026-11-05] Optuna winner arb_pareto t#23 (holdout-verified).
+min_pool_liquidity_usd = 324.1604317454053
+# Operator-set SOL→USD for the liquidity gate (AUDIT-FIX LIQ). Until the
+# on-chain Pyth reader lands, update this manually — 0.0 = unknown and
+# SOL-sided pools become unmeasurable (excluded under the floor above).
+sol_usd_price = 95.0
+max_tokens = 200
+poll_interval_ms = 200
+dexes = ["raydium_v4", "raydium_clmm", "raydium_cpmm", "orca_whirlpool", "meteora_dlmm", "meteora_pools"]
+mode = "yellowstone"
+
+[brain]
+# [CALIBRATION 2026-11-05] Optuna winner arb_pareto t#23 — holdout
+# [463040000,463060000) eval_every=1: pnl_sum=2176.18, ~7770 cyc/h,
+# ~0% train→holdout degradation. Profile: high-frequency small-margin.
+l_min = 2
+l_max = 4
+min_profit_threshold_pct = 0.06717818566187829
+max_candidates = 200
+top_k_for_solver = 64
+budget_sol = 28.47723353812837
+max_simultaneous_cycles = 4
+reference_trade_sol = 0.12110635267595177
+mlofi_k = 0.003719520463677073
+synth_penalty_bps = 2.5
+
+[fees]
+# C5: priority_fee = 0 for sendBundle (only Jito tip matters)
+base_tx_fee_sol = 0.000005
+priority_fee_micro_lamports = 0
+# C4: tip_floor 75th percentile ≈ 40µSOL (was 0.001 = 100× too high)
+jito_tip_sol = 0.00004
+default_pool_fee_rate = 0.003
+kamino_flash_fee_bps = 0.1
+# [CALIBRATION 2026-11-05] t#23: 58% tip share — aggressive landing bid
+# for the HFT profile (higher share = better slot competition).
+tip_profit_share_pct = 58.03080456145469
+
+[execution]
+# [replay-tape] The tape carries per-block DELTAS: an account exists at
+# its change slot only. Live-fresh lag=2 rejects everything. 200k slots =
+# "latest known state <= eval slot" — future-state reads still refused.
+exact_max_slot_lag = 200000
+max_slippage_bps = 50
+timeout_ms = 2000
+compute_unit_limit = 800000
+dry_run = true
+kill_switch_path = "kill.txt"
+# F6: fail-closed RPC simulation before every real submit — a guaranteed
+# revert costs 5k lamports landed, skipping costs nothing.
+simulate_before_send = true
+# F6: cap on explicitly-addressed (non-ALT) accounts — over-cap cycles
+# are skipped before compile instead of failing on-chain.
+max_accounts_per_tx = 25
+# Skip cycles containing a pool touched by a pre-block tx whose state
+# Geyser hasn't re-confirmed yet (pre-block staleness). ~2 slots; 0 = off.
+preblock_skip_window_ms = 800
+# [AUDIT] Hot-scan sanity gate: with the star-neighbourhood scan, a pool
+# updated 30-60 s ago can hold a materially stale price → phantom spread.
+# 5 s keeps only genuinely fresh quotes in the decision graph.
+# [CALIBRATION 2026-11-05] t#23: 169 s — wider freshness window than the
+# old 15 s; the tape says stale-but-recent pools still carry alpha.
+stale_pool_ttl_ms = 169421
+# [CALIBRATION 2026-11-05] t#23 hot-scan knobs (were compile-time
+# constants 2000 ms / 200 / 150 — now ExecutionConfig fields).
+hot_window_ms = 1524
+hot_pool_cap = 398
+full_scan_every = 133
+
+[risk]
+min_hub_balance_sol = 0.5
+max_consecutive_failures = 5
+failure_cooldown_ms = 10000
+# Persisted risk state (PnL, balance, failure counters, armed cooldown)
+# survives restarts. Empty string disables persistence.
+state_path = "risk_state.json"
+# F6: rolling 20-landed-TX window — new submissions halt once ≥10 samples
+# show a revert percentage above this ceiling.
+max_revert_rate_pct = 30.0
+
+[solver]
+# [CALIBRATION 2026-11-05] Optuna winner arb_pareto t#23.
+mip_time_limit = 0.054861137699624384
+mip_rel_gap = 0.01
+min_profit_threshold_solver = 0.005289734920191815
+latency_budget_ms = 151.76944795417512  # t#23: tight HFT budget — late answers are worthless
+
+[yellowstone]
+endpoint = "http://your-yellowstone-grpc:10000"
+x_token = ""
+pool_accounts = [
+  "HJPjoWUrhoZzkNfRpHuieeFk9WcZWjwy6PBjZ81ngndJ",
+  "8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj",
+  "3ucNos4NbumPLZNWztqGHNFFgkHeRMBQAVemeeomsUxv",
+  "31KrYUDzgEQhEgr1JSNVfHAknWACcF97CtUaU8enKQsy",
+]
+commitment = "processed"
+reconnect_delay_ms = 1000
+buffer_capacity = 32768  # C1: 8192 → 32768 to absorb shutdown backpressure
+grpc_timeout_ms = 5000
+http_timeout_ms = 200
+
+[oracle]
+pyth_sol_usd_feed = "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d"
+pyth_max_confidence_bps = 50.0
+pyth_max_age_ms = 2000
+
+[rt]
+enabled = false
+brain_cpu = 2
+network_cpu = 3
+execution_cpu = 4
+brain_priority = 90
+mlockall = false
+prefault_stack_bytes = 8388608
+
+# ── Providers ──
+# eRPC (erpc.global) — Yellowstone-compatible Geyser gRPC. When enabled it
+# is the preferred stream endpoint (over the legacy [yellowstone]).
+# Key goes in the ERPC_API_KEY env var (or IP-whitelist — never commit keys).
+[erpc]
+enabled = true
+grpc_endpoint = "https://grpc-fra1-1.erpc.global"
+api_key_env = "ERPC_API_KEY"
+# HTTPS JSON-RPC edge (decimals oracle + optional vault poller). {ERPC_API_KEY}
+# expands from env — if eRPC issued a dedicated edge key (UUID format),
+# point the placeholder at a second env var instead.
+# 2026-11-03 live: edge key now AUTHORISED (verified getMultipleAccounts)
+# → back on the paid edge tier for HTTP reads (decimals oracle); public
+# mainnet RPC was 429-throttling valid mints into "unresolved".
+rpc_endpoint = ""  # edge key = health-only tier; reads fall back to network.rpc_url (public)
+# Legacy getMultipleAccounts vault poller. Default false: vault balances
+# stream over Yellowstone (zero RPC credit). Keep true only as a fallback
+# when the Geyser vault feed is unavailable — a full poll of ~700 vaults
+# every 1.5s exhausted a free edge quota in ~1h.
+vault_rpc_poller = false
+# Direct Shreds (Jito ShredstreamProxy protocol) — pre-block entry feed.
+shredstream_endpoint = "https://shreds-far-point-2.erpc.global"
+
+# BlockRazor (blockrazor.io) — low-latency TX submission backend. When
+# enabled, signed TX go through POST {endpoint}/sendTransaction and tip
+# accounts come from /getTipAccounts. Default rate limit: 3 TPS.
+# Key goes in the BLOCKRAZOR_API_KEY env var — never commit keys.
+[blockrazor]
+enabled = true
+endpoint = "https://frankfurt.solana.blockrazor.io"
+api_key_env = "BLOCKRAZOR_API_KEY"
+mode = "fast"               # "fast" | "sandwichMitigation"
+safe_window = 3             # sandwichMitigation only, range 3-13
+revert_protection = false

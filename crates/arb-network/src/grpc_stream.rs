@@ -116,17 +116,28 @@ pub struct VaultFeed {
 fn build_accounts_filter(
     program_ids: &[String],
     vaults: &std::collections::HashSet<String>,
+    pool_accounts: &[String],
 ) -> std::collections::HashMap<
     String,
     yellowstone_grpc_proto::prelude::SubscribeRequestFilterAccounts,
 > {
     use yellowstone_grpc_proto::prelude::SubscribeRequestFilterAccounts;
     let mut m = std::collections::HashMap::new();
+    // An explicit pool allowlist switches dex_pools from the owner
+    // filter to exact account matching — the owner filter delivers
+    // every update of every pool on the venue (~7k events/slot on
+    // eRPC), which burns paid-provider credits; exact-match delivers
+    // only the listed pools.
+    let (account, owner) = if pool_accounts.is_empty() {
+        (vec![], program_ids.to_vec())
+    } else {
+        (pool_accounts.to_vec(), vec![])
+    };
     m.insert(
         "dex_pools".to_string(),
         SubscribeRequestFilterAccounts {
-            account: vec![],
-            owner: program_ids.to_vec(),
+            account,
+            owner,
             filters: vec![],
             nonempty_txn_signature: None,
         },
@@ -273,7 +284,8 @@ async fn connect_and_stream(
         .as_ref()
         .and_then(|f| f.watch.read().ok().map(|g| g.clone()))
         .unwrap_or_default();
-    let accounts_filter = build_accounts_filter(&program_ids, &initial_vaults);
+    let accounts_filter =
+        build_accounts_filter(&program_ids, &initial_vaults, &config.pool_accounts);
 
     let commitment = match config.commitment.as_str() {
         "confirmed" => CommitmentLevel::Confirmed,
@@ -337,7 +349,7 @@ async fn connect_and_stream(
                     let vaults: std::collections::HashSet<String> =
                         feed.watch.read().map(|g| g.clone()).unwrap_or_default();
                     let req = SubscribeRequest {
-                        accounts: build_accounts_filter(&program_ids, &vaults),
+                        accounts: build_accounts_filter(&program_ids, &vaults, &config.pool_accounts),
                         commitment: Some(commitment as i32),
                         ..Default::default()
                     };
@@ -606,6 +618,7 @@ mod tests {
             buffer_capacity: 8192,
             grpc_timeout_ms: 5000,
             http_timeout_ms: 200,
+            pool_accounts: vec![],
         }
     }
 
@@ -643,7 +656,7 @@ mod tests {
         let programs = vec!["progA".to_string(), "progB".to_string()];
         let vaults: std::collections::HashSet<String> =
             ["v1".to_string(), "v2".to_string()].into_iter().collect();
-        let f = build_accounts_filter(&programs, &vaults);
+        let f = build_accounts_filter(&programs, &vaults, &[]);
         assert_eq!(f.len(), 2);
         let dex = &f["dex_pools"];
         assert_eq!(dex.owner, programs);
@@ -667,9 +680,21 @@ mod tests {
         // when `vault_accounts` was sent with an empty `account` list.
         // With zero known vaults the entry must be ABSENT; it joins on
         // the first mid-stream resubscribe once vaults are discovered.
-        let f = build_accounts_filter(&["p".to_string()], &Default::default());
+        let f = build_accounts_filter(&["p".to_string()], &Default::default(), &[]);
         assert!(!f.contains_key("vault_accounts"));
         assert_eq!(f["dex_pools"].owner.len(), 1);
+    }
+
+    #[cfg(feature = "grpc")]
+    #[test]
+    fn build_accounts_filter_allowlist_replaces_owner() {
+        // Cost cap: an explicit pool list must move the dex_pools
+        // entry off the owner filter (every venue update) onto exact
+        // account matching (only the listed pools).
+        let pools = vec!["pool1".to_string(), "pool2".to_string()];
+        let f = build_accounts_filter(&["prog".to_string()], &Default::default(), &pools);
+        assert!(f["dex_pools"].owner.is_empty());
+        assert_eq!(f["dex_pools"].account, pools);
     }
 
     // ─── live diagnostic probe (run manually) ─────────────
@@ -729,14 +754,16 @@ mod tests {
 
         // Probe 2: our real accounts request via the bidi sink.
         let mut accounts = std::collections::HashMap::new();
+        // Probe 2b: exact-account filter on two busy pools — isolates
+        // whether eRPC delivers account-keyed pool updates at all.
         accounts.insert(
-            "dex_pools".to_string(),
+            "one_pool".to_string(),
             SubscribeRequestFilterAccounts {
-                account: vec![],
-                owner: arb_dex_parsers::all_program_ids()
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
+                account: vec![
+                    "8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj".to_string(),
+                    "31KrYUDzgEQhEgr1JSNVfHAknWACcF97CtUaU8enKQsy".to_string(),
+                ],
+                owner: vec![],
                 filters: vec![],
                 nonempty_txn_signature: None,
             },
