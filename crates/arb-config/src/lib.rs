@@ -185,6 +185,12 @@ pub struct ExecutionConfig {
     /// containers/k8s — now configurable; default preserves legacy behavior.
     #[serde(default = "default_kill_switch_path")]
     pub kill_switch_path: String,
+    /// [AUDIT-FIX DEC-PERSIST 2026-11-06] Persistent mint→decimals store.
+    /// Decimals are immutable — persisting RPC-resolved values kills the
+    /// per-restart `getMultipleAccounts` re-fetch storm on the priced
+    /// edge endpoint. Line format: `R <mint> <decimals>`.
+    #[serde(default = "default_decimals_store_path")]
+    pub decimals_store_path: String,
     /// [AUDIT 2026-11-02] Pre-block staleness gate. A pool touched by an
     /// unconfirmed pre-block transaction has in-flight state — the
     /// reserves the MILP priced may already be stale. Cycles whose
@@ -279,6 +285,10 @@ impl ExecutionConfig {
 
 fn default_kill_switch_path() -> String {
     "/opt/solana-arb/stop.txt".to_string()
+}
+
+fn default_decimals_store_path() -> String {
+    "decimals_store.tsv".to_string()
 }
 
 fn default_preblock_skip_window_ms() -> u64 {
@@ -758,6 +768,7 @@ mod tests {
             dry_run: true,
             bundle_rate_limit_ms: rate_ms,
             kill_switch_path: "/tmp/x".into(),
+            decimals_store_path: "dec.tsv".into(),
             preblock_skip_window_ms: 800,
             stale_pool_ttl_ms: 60_000,
             simulate_before_send: false,

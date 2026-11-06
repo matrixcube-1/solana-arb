@@ -261,6 +261,16 @@ async fn main() -> Result<()> {
     // ── 3. Initialize components ──
     let (ys_tx, ys_rx) = mpsc::channel::<PoolUpdate>(config.yellowstone.buffer_capacity);
     let mut snapshot_svc = SnapshotService::new(config.scanner.max_tokens);
+    // [AUDIT-FIX DEC-PERSIST] Reload persisted mint decimals before the
+    // first update — resolved values never hit the priced RPC again.
+    snapshot_svc.attach_decimals_store(std::path::Path::new(
+        &config.execution.decimals_store_path,
+    ));
+    info!(
+        "[DECIMALS] persistent store {} → {} mint(s) preloaded",
+        config.execution.decimals_store_path,
+        snapshot_svc.decimals_cache_len()
+    );
     // [AUDIT-FIX LIQ] Operator-set SOL→USD price expresses pool depth
     // in USD for the min_pool_liquidity_usd gate until the on-chain
     // Pyth reader lands. 0.0 → SOL-sided pools stay unmeasurable and

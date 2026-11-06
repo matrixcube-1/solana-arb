@@ -222,6 +222,10 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         });
     }
 
+    // [AUDIT-FIX DEC-PERSIST] First tick flushes any store merge, then
+    // every 30 s while dirty.
+    let mut last_dec_store_flush = Instant::now() - Duration::from_secs(31);
+
     loop {
         let t0 = Instant::now();
         tick_count += 1;
@@ -235,6 +239,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 kill_switch_path.display(),
                 tick_count
             );
+            snapshot_svc.flush_decimals_store();
             break;
         }
 
@@ -358,6 +363,13 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     }
                 }
             }
+        }
+        // [AUDIT-FIX DEC-PERSIST] Flush resolved decimals to disk at most
+        // every 30 s — keeps the store warm without write-churn during
+        // discovery bursts.
+        if last_dec_store_flush.elapsed() >= Duration::from_secs(30) {
+            snapshot_svc.flush_decimals_store();
+            last_dec_store_flush = Instant::now();
         }
 
         // Vault reserves: newly-discovered addresses go to the Geyser

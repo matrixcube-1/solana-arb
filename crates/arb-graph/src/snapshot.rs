@@ -91,6 +91,13 @@ pub struct SnapshotService {
     /// `sqrt_price`/`liquidity`/ticks on `ConcentratedLiq`). Drives the
     /// stale-pool TTL filter at graph-build time.
     price_updated_at: HashMap<String, Instant>,
+    /// [AUDIT-FIX DEC-PERSIST 2026-11-06] On-disk decimals store path.
+    /// Mint decimals are immutable, so RPC-resolved values are persisted
+    /// and reloaded on boot — eliminates the per-restart re-fetch storm
+    /// (~420 credits/mint on the priced edge endpoint).
+    decimals_store_path: Option<std::path::PathBuf>,
+    /// Set when `set_decimals` records a new value; cleared on flush.
+    decimals_store_dirty: bool,
 }
 
 impl SnapshotService {
@@ -116,6 +123,8 @@ impl SnapshotService {
             confirmed_at: HashMap::with_capacity(1024),
             preblock_touched: HashMap::with_capacity(1024),
             price_updated_at: HashMap::with_capacity(1024),
+            decimals_store_path: None,
+            decimals_store_dirty: false,
         };
         // Hub SOL always index 0
         s.get_or_create_index(arb_config::SOL_MINT, "SOL");
@@ -623,10 +632,63 @@ impl SnapshotService {
     /// Record a fetched decimals value: caches it and re-normalises any
     /// pools that were ingested raw because this mint was unknown.
     /// `resolve_decimals` now sees it on the next `apply_update` too.
+    /// [AUDIT-FIX DEC-PERSIST] Attach a persistent decimals store
+    /// (line format `R <mint> <decimals>`). Missing or partially corrupt
+    /// files are tolerated — worst case an unfetched mint re-fetches once.
+    /// Failures are deliberately NOT persisted: a transport outage must
+    /// never become a permanent blacklist.
+    pub fn attach_decimals_store(&mut self, path: &std::path::Path) {
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            for line in contents.lines() {
+                let mut it = line.split_whitespace();
+                if let (Some("R"), Some(mint), Some(dec)) =
+                    (it.next(), it.next(), it.next())
+                {
+                    if let Ok(d) = dec.parse::<u8>() {
+                        self.decimals_cache.insert(mint.to_string(), d);
+                    }
+                }
+            }
+        }
+        self.decimals_store_path = Some(path.to_path_buf());
+    }
+
+    /// Number of decimals values held in the resolved cache (registry
+    /// mints not included) — surfaced in the boot log.
+    pub fn decimals_cache_len(&self) -> usize {
+        self.decimals_cache.len()
+    }
+
+    /// Persist resolved decimals when anything changed since last flush.
+    /// Atomic write (tmp + rename): a crash mid-write can't corrupt the
+    /// previous store.
+    pub fn flush_decimals_store(&mut self) {
+        if !self.decimals_store_dirty {
+            return;
+        }
+        self.decimals_store_dirty = false;
+        let Some(path) = self.decimals_store_path.clone() else {
+            return;
+        };
+        let mut body = String::with_capacity(self.decimals_cache.len() * 52);
+        for (mint, dec) in &self.decimals_cache {
+            body.push_str("R ");
+            body.push_str(mint);
+            body.push(' ');
+            body.push_str(&dec.to_string());
+            body.push('\n');
+        }
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, &body).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
     pub fn set_decimals(&mut self, mint: &str, decimals: u8) {
         self.decimals_cache.insert(mint.to_string(), decimals);
         self.decimals_pending.remove(mint);
         self.decimals_retries.remove(mint);
+        self.decimals_store_dirty = true;
         let sol_usd = self.sol_price_usd;
         for pool_list in self.pools.values_mut() {
             for p in pool_list.iter_mut() {
@@ -1463,5 +1525,63 @@ mod tests {
         ss.apply_vault_account("vB", &spl_vault_account(10_000_000));
         assert!(ss.drain_watch_dirty_addrs().contains(&"p_dlmm".to_string()));
         assert!(ss.drain_watch_dirty_addrs().is_empty());
+    }
+
+    fn tmp_store(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("decstore-{}-{}", std::process::id(), tag));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("decimals_store.tsv")
+    }
+
+    #[test]
+    fn decimals_store_roundtrip_survives_restart() {
+        let path = tmp_store("rt");
+        let mut ss = SnapshotService::new(100);
+        ss.attach_decimals_store(&path);
+        ss.set_decimals("MINT_A", 6);
+        ss.set_decimals("MINT_B", 9);
+        ss.flush_decimals_store();
+        // Fresh instance = process restart: resolved mints must not re-enter
+        // the RPC pending queue.
+        let mut ss2 = SnapshotService::new(100);
+        ss2.attach_decimals_store(&path);
+        ss2.apply_update(&make_update("p1", "ray", "MINT_A", "MINT_C", 1000, 5000));
+        let pending = ss2.take_pending_decimals();
+        assert!(!pending.contains(&"MINT_A".to_string()));
+        assert!(pending.contains(&"MINT_C".to_string()));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn decimals_store_missing_or_corrupt_is_tolerated() {
+        let path = tmp_store("corrupt");
+        let mut ss = SnapshotService::new(100);
+        ss.attach_decimals_store(&path); // absent → fine
+        ss.apply_update(&make_update("p0", "ray", "X1", "X2", 1, 1));
+        assert_eq!(ss.take_pending_decimals().len(), 2);
+        // Corrupt lines skipped, valid lines kept.
+        std::fs::write(&path, "R GOOD 6\ngarbage line\nR BAD x\n").unwrap();
+        let mut ss2 = SnapshotService::new(100);
+        ss2.attach_decimals_store(&path);
+        ss2.apply_update(&make_update("p2", "ray", "GOOD", "OTHER", 1, 1));
+        let pending = ss2.take_pending_decimals();
+        assert!(!pending.contains(&"GOOD".to_string()));
+        assert!(pending.contains(&"OTHER".to_string()));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn decimals_store_flush_is_dirty_gated_and_atomic() {
+        let path = tmp_store("dirty");
+        let mut ss = SnapshotService::new(100);
+        ss.attach_decimals_store(&path);
+        ss.flush_decimals_store();
+        assert!(!path.exists()); // nothing resolved → nothing written
+        ss.set_decimals("M", 7);
+        ss.flush_decimals_store();
+        assert!(path.exists());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("R M 7"));
+        assert!(!path.with_extension("tmp").exists()); // tmp renamed away
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
