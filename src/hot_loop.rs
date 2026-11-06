@@ -965,7 +965,18 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 let key = arb_quote_exact::pda::from_b58(&p.pool_address)?;
                 let mut st = store.write().ok()?;
                 let slot = st.max_slot();
-                st.build(venue, &key, exact_radius, now_ts, slot).ok().map(std::sync::Arc::new)
+                // [issue #5] Slot pinning: build_at_slot rejects the quote
+                // when any dependency (pool, vaults, AmmConfig, tick/bin
+                // arrays) has a stored slot outside [slot - max_lag, slot].
+                // The cold-start path (#3) then sees exact_pnl = None and
+                // rejects with COLD_START_NO_EXACT_QUOTE — a coherent
+                // fail-closed chain rather than a mixed-vintage quote.
+                // max_lag = 0 disables the check (back-compat); the
+                // recommended production value is 2 (≈ 800 ms window).
+                let max_lag = config.execution.exact_max_slot_lag;
+                st.build_at_slot(venue, &key, exact_radius, now_ts, slot, max_lag)
+                    .ok()
+                    .map(std::sync::Arc::new)
             })();
             exact_cache.borrow_mut().insert(p.pool_address.clone(), built.clone());
             built

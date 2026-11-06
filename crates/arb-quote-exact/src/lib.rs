@@ -50,6 +50,14 @@ pub enum QuoteError {
     ZeroAmount,
     /// Checked arithmetic failed where the program would abort.
     Math,
+    /// [issue #5] Slot pinning: a dependency's stored slot is outside
+    /// the `[requested - max_lag, requested]` window. The quote is
+    /// computed against mixed-vintage state that may never have
+    /// coexisted in any single slot — fail-closed rather than guess.
+    /// `stored` is the slot of the offending account; `requested` is
+    /// the slot the caller wanted to pin (typically `max_slot()` or
+    /// the estimated landing slot).
+    SlotMismatch { stored: u64, requested: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

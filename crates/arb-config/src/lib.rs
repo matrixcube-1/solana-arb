@@ -275,6 +275,25 @@ pub struct ExecutionConfig {
     /// keep the default `true`.
     #[serde(default = "default_true")]
     pub skip_cold_start_cycles: bool,
+    /// [issue #5] Maximum slot lag for `AccountStore::build_at_slot`.
+    /// A dependency (pool, vault, AmmConfig, tick/bin array) is
+    /// admissible at slot `s` when its stored slot is in
+    /// `[s - max_lag, s]`. Outside that window the quote fails closed
+    /// with `QuoteError::SlotMismatch`.
+    ///
+    /// `0` disables the slot check (back-compat — every dep admissible
+    /// at any slot, the original mixed-vintage behaviour). Recommended
+    /// production value: `2` (≈ 800 ms on Solana's 400 ms slots — a
+    /// coherent half-slot window that tolerates Geyser's ~400 ms lag
+    /// while rejecting clearly stale state).
+    ///
+    /// Pre-canary deployments SHOULD set this to `2`. Setting it to
+    /// `0` keeps the old behaviour but means a quote may be computed
+    /// against a mix of Geyser pushes and on-demand RPC pulls that
+    /// never coexisted in any single slot — the realized PnL on landing
+    /// can be very different from the quoted PnL.
+    #[serde(default = "default_exact_max_slot_lag")]
+    pub exact_max_slot_lag: u64,
 }
 
 fn default_true() -> bool {
@@ -282,6 +301,13 @@ fn default_true() -> bool {
 }
 fn default_exact_array_radius() -> i32 {
     3
+}
+/// [issue #5] Default max slot lag for AccountStore::build_at_slot.
+/// `2` = ±800 ms on Solana's 400 ms slots — a coherent half-slot
+/// window that tolerates Geyser's ~400 ms lag while rejecting clearly
+/// stale state. `0` would disable the slot check (back-compat).
+fn default_exact_max_slot_lag() -> u64 {
+    2
 }
 
 fn default_bundle_rate_limit_ms() -> u64 {
@@ -819,6 +845,7 @@ mod tests {
             exact_array_radius: 3,
             legacy_sqrt_slippage_gate: false,
             skip_cold_start_cycles: true,
+            exact_max_slot_lag: 2,
         }
     }
 
