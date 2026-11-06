@@ -73,6 +73,8 @@ fn main() {
         "cpmm" => (168usize, 200usize, 72usize, 104usize),
         "v4" => (400, 432, 336, 368),
         "whirlpool" => (101, 181, 133, 213),
+        "clmm" => (73, 105, 137, 169),
+        "dlmm" => (88, 120, 152, 184),
         other => { eprintln!("venue desconhecida: {other}"); exit(2); }
     };
     let rpc = RpcClient::new(rpc_url);
@@ -166,6 +168,23 @@ fn main() {
                 &ata_a, &ata_b, amount_in, 1,
             )
             .expect("build whirlpool swap ix")
+        }
+        "clmm" => arb_executor::dex_cpi::raydium_clmm::real::swap_ix(
+            &pool, &pool_data, &wallet, &input_mint, &output_mint,
+            &wsol_ata, &output_ata, amount_in, 1,
+        )
+        .expect("build clmm swap ix"),
+        "dlmm" => {
+            use arb_executor::dex_cpi::meteora_dlmm::real as dlmm;
+            // bitmap extension só é passada se a conta existir on-chain;
+            // senão o program id DLMM vira placeholder (convenção IDL).
+            let ext = dlmm::bitmap_extension_pda(&pool);
+            let ext = rpc.get_account(&ext).ok().map(|_| ext);
+            dlmm::swap2_ix(
+                &pool, &pool_data, &wallet, &input_mint, &output_mint,
+                &wsol_ata, &output_ata, amount_in, 1, ext, &token_prog, &token_prog,
+            )
+            .expect("build dlmm swap2 ix")
         }
         _ => unreachable!(),
     };

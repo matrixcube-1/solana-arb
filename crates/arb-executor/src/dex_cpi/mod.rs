@@ -7,6 +7,8 @@
 pub mod raydium_cpmm;
 pub mod raydium_v4;
 pub mod orca_whirlpool;
+pub mod raydium_clmm;
+pub mod meteora_dlmm;
 
 /// Erros de construção de instruções CPI por venue.
 #[derive(Debug, thiserror::Error)]
