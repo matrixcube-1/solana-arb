@@ -29,6 +29,7 @@ use flate2::read::GzDecoder;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const SLOT_MS: u64 = 400;
@@ -86,15 +87,40 @@ struct Stats {
     resize_pnl_sum: f64,
     scan_ms_sum: f64,
     scan_ms_max: f64,
+    // [issue #1] Bit-exact path: same resize + gate walk, but the gate
+    // judges `pnl_net_sol` from bit-exact on-chain quotes instead of
+    // the f64 √ proxy. Populated only when `--exact` is passed (the
+    // AccountStore is fed raw account bytes from the tape alongside the
+    // detection snapshot). 0 across the board when `--exact` is absent
+    // — the legacy `resize_*` counters above are the only signal then.
+    exact_attempts: u64,
+    exact_unsizable: u64,
+    exact_unprofitable: u64,
+    exact_gate_rejects: u64,
+    exact_accepted: u64,
+    exact_pnl_sum: f64,
+    exact_slot_mismatches: u64,
 }
 
 fn parse_args() -> Result<HashMap<String, String>> {
     let mut m = HashMap::new();
-    let mut it = std::env::args().skip(1);
-    while let Some(a) = it.next() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
         if let Some(k) = a.strip_prefix("--") {
-            let v = it.next().context(format!("missing value for {}", a))?;
-            m.insert(k.to_string(), v);
+            // [issue #1] Support boolean flags: `--exact` (no value) is
+            // equivalent to `--exact true`. The next token is treated as
+            // the value ONLY when it does not itself start with `--`.
+            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                m.insert(k.to_string(), args[i + 1].clone());
+                i += 2;
+            } else {
+                m.insert(k.to_string(), "true".to_string());
+                i += 1;
+            }
+        } else {
+            i += 1;
         }
     }
     Ok(m)
@@ -241,6 +267,13 @@ struct DriveState {
     last_price_ms: HashMap<String, u64>,
     vault_pools: HashMap<String, Vec<String>>,
     stats: Stats,
+    /// [issue #1] Optional bit-exact account store, fed from the same
+    /// tape bytes as the detection snapshot. When `Some`, `eval_block`
+    /// runs the `plan_attempts_exact` + `gate.check_exact` path ALONGSIDE
+    /// the legacy f64 path and reports both in the JSONL output. This is
+    /// the only way to answer question #7 ("are the edges real?") at
+    /// ~0 cost — the tape already carries the raw account bytes.
+    exact_store: Option<Arc<RwLock<arb_quote_exact::store::AccountStore>>>,
 }
 
 impl DriveState {
@@ -249,6 +282,9 @@ impl DriveState {
     /// `mark_touches` at +200.
     fn apply_block(&mut self, block: u64, accts: &mut Vec<TapeAcct>) {
         let confirm_t = block * SLOT_MS + CONFIRM_MS;
+        // [issue #1] Pre-extract the exact_store handle so we don't
+        // borrow `self` mutably while upserting into it inside the loop.
+        let exact_store = self.exact_store.clone();
         for a in accts.drain(..) {
             if a.deleted {
                 continue;
@@ -260,6 +296,19 @@ impl DriveState {
                     continue;
                 }
             };
+            // [issue #1] Feed every parsed account (DEX program account,
+            // tick array, vault) into the bit-exact store. The store's
+            // `upsert` is keyed by Pubkey and newest-slot-wins, so the
+            // tape's per-block snapshot builds the same state the live
+            // Geyser feed would have produced at that slot.
+            if let Some(store) = exact_store.as_ref() {
+                if let Ok(mut st) = store.write() {
+                    // upsert_b58 returns bool but we don't need it here —
+                    // a parse failure on the b58 decode is logged by the
+                    // store itself via the parse_drops counter below.
+                    let _ = st.upsert_b58(&a.address, block, &raw);
+                }
+            }
             if a.owner == SPL_TOKEN_PROGRAM || a.owner == SPL_TOKEN_2022 {
                 if raw.len() >= 165 && self.svc.apply_vault_account(&a.address, &raw) {
                     self.stats.vault_updates += 1;
@@ -393,6 +442,25 @@ fn main() -> Result<()> {
         first_slot + warmup_slots
     };
     let eval_end = eval_end_arg;
+    // [issue #1] --exact enables the bit-exact account store: the tape's
+    // raw account bytes are upserted into an AccountStore (alongside the
+    // detection snapshot) and eval_block runs the plan_attempts_exact +
+    // gate.check_exact path. Without --exact the replay behaves exactly
+    // as before (legacy f64 path only).
+    let exact_enabled = args.contains_key("exact");
+    let exact_store: Option<Arc<RwLock<arb_quote_exact::store::AccountStore>>> = if exact_enabled {
+        Some(Arc::new(RwLock::new(
+            arb_quote_exact::store::AccountStore::with_max_slot_lag(cfg.execution.exact_max_slot_lag),
+        )))
+    } else {
+        None
+    };
+    if exact_enabled {
+        eprintln!(
+            "[replay] --exact enabled: bit-exact store active (max_slot_lag = {})",
+            cfg.execution.exact_max_slot_lag
+        );
+    }
     let mut ds = DriveState {
         svc: SnapshotService::new(cfg.scanner.max_tokens),
         touched_ms: HashMap::new(),
@@ -400,6 +468,7 @@ fn main() -> Result<()> {
         last_price_ms: HashMap::new(),
         vault_pools: HashMap::new(),
         stats: Stats::default(),
+        exact_store,
     };
     ds.svc.set_sol_price(cfg.scanner.sol_usd_price);
 
@@ -931,6 +1000,136 @@ fn eval_block(
     let scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
     ds.stats.scan_ms_sum += scan_ms;
     ds.stats.scan_ms_max = ds.stats.scan_ms_max.max(scan_ms);
+
+    // ── [issue #1] Bit-exact path (optional). When `--exact` was passed
+    // at boot, the AccountStore has been fed the same tape bytes as the
+    // detection snapshot. Run plan_attempts_exact + gate.check_exact
+    // ALONGSIDE the legacy f64 path and emit the results under
+    // `exact_*` keys in the JSONL row. The legacy `resized_*` fields
+    // stay populated for direct A/B comparison on the same tape.
+    let mut exact_rows: Vec<serde_json::Value> = Vec::new();
+    if let Some(store) = ds.exact_store.clone() {
+        let exact_radius = cfg.execution.exact_array_radius.max(1);
+        let max_lag = cfg.execution.exact_max_slot_lag;
+        let now_ts = (block as i64) * SLOT_MS as i64 + CONFIRM_MS as i64;
+        // The tape's `block` IS the slot Solana assigned to that block —
+        // pin the quote to it. With max_lag = 0 the slot check is disabled
+        // (back-compat); with max_lag = 2 the store accepts deps within
+        // ±800 ms of the pin (the previous block's slot is admissible).
+        let pin_slot = block;
+        // exact_of: same closure shape as hot_loop.rs:947. Builds the
+        // bit-exact quoter for a pool from the store, pinned to pin_slot.
+        let exact_cache: std::cell::RefCell<
+            HashMap<String, Option<std::sync::Arc<arb_quote_exact::ExactPool>>>,
+        > = Default::default();
+        let exact_of = |p: &arb_graph::PoolReserves| -> Option<std::sync::Arc<arb_quote_exact::ExactPool>> {
+            if let Some(hit) = exact_cache.borrow().get(&p.pool_address) {
+                return hit.clone();
+            }
+            let built = (|| {
+                let venue = arb_quote_exact::store::Venue::from_dex(&p.dex)?;
+                let key = arb_quote_exact::pda::from_b58(&p.pool_address)?;
+                let mut st = store.write().ok()?;
+                st.build_at_slot(venue, &key, exact_radius, now_ts, pin_slot, max_lag)
+                    .ok()
+                    .map(std::sync::Arc::new)
+            })();
+            exact_cache.borrow_mut().insert(p.pool_address.clone(), built.clone());
+            built
+        };
+        let svc_ref = &ds.svc;
+        let exact_plan = arb_graph::sizing::plan_attempts_exact(
+            &result.cycles,
+            &latency_ok,
+            mints_view,
+            &graph.edge_info,
+            |a| svc_ref.get_pool_reserves(a),
+            exact_of,
+            &cost,
+            arb_solver::sizing::DEFAULT_MAX_ATTEMPTS_PER_TICK,
+        );
+        ds.stats.exact_attempts += exact_plan.attempts.len() as u64;
+        ds.stats.exact_unsizable += exact_plan.unsizable.len() as u64;
+        ds.stats.exact_unprofitable += exact_plan.unprofitable as u64;
+        // Reuse the same gate (50 bps) but enable check_exact with the
+        // exact PnL when the cycle is in exact_plan.exact_ids.
+        let mut exact_claimed: HashSet<String> = HashSet::new();
+        let mut exact_passed = 0usize;
+        for (rank, cand) in exact_plan.attempts.iter().enumerate() {
+            if exact_passed >= cfg.brain.max_simultaneous_cycles {
+                break;
+            }
+            let expanded = arb_graph::expand_synthetic_path(&cand.path, &graph.edge_info);
+            let legs_pools: Vec<String> = (0..expanded.len().saturating_sub(1))
+                .filter_map(|i| {
+                    graph
+                        .edge_info
+                        .get(&(expanded[i] as usize, expanded[i + 1] as usize))
+                        .map(|ei| ei.pool_ref.clone())
+                })
+                .collect();
+            let verdict: &str = if legs_pools.iter().any(|p| exact_claimed.contains(p)) {
+                "POOL_CLAIMED"
+            } else if legs_pools.iter().any(|p| {
+                stale(p, t_eval, preblock_win, &ds.touched_ms, &ds.confirmed_ms)
+            }) {
+                "PREBLOCK_STALE"
+            } else {
+                let depth = solver_inputs
+                    .iter()
+                    .find(|c| c.id == cand.id)
+                    .map(|c| c.depth)
+                    .unwrap_or(0.0);
+                let exact_pnl = exact_plan
+                    .exact_ids
+                    .contains(&cand.id)
+                    .then(|| arb_gate::ExactPnl {
+                        pnl_net_sol: cand.pnl_net_sol,
+                        min_profit_sol: cost.min_profit,
+                    });
+                // [issue #3 + #5] When the exact quote is unavailable
+                // (cold-start or slot mismatch), exact_pnl = None and
+                // the gate rejects with COLD_START_NO_EXACT_QUOTE (the
+                // production default). This is the same fail-closed
+                // chain as the live hot loop.
+                let g = gate.check_exact(
+                    cand.quantity_sol,
+                    1.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    Some(&[]),
+                    0,
+                    depth,
+                    exact_pnl,
+                );
+                if g.passed {
+                    "PASSED"
+                } else {
+                    g.reject_code
+                }
+            };
+            exact_rows.push(serde_json::json!({
+                "rank": rank, "id": cand.id, "q": cand.quantity_sol,
+                "pnl": cand.pnl_net_sol,
+                "exact": exact_plan.exact_ids.contains(&cand.id),
+                "verdict": verdict,
+            }));
+            if verdict != "PASSED" {
+                ds.stats.exact_gate_rejects += 1;
+                if verdict == "COLD_START_NO_EXACT_QUOTE" {
+                    ds.stats.exact_slot_mismatches += 1;
+                }
+                continue;
+            }
+            exact_passed += 1;
+            exact_claimed.extend(legs_pools);
+            ds.stats.exact_accepted += 1;
+            ds.stats.exact_pnl_sum += cand.pnl_net_sol;
+        }
+    }
+
     let row = serde_json::json!({
         "type": "eval", "slot": block, "pools": ds.svc.pools_ref().len(),
         "mints": ds.svc.mints_ref().len(), "candidates": candidates.len(),
@@ -941,6 +1140,8 @@ fn eval_block(
         "resized": resized_rows,
         "unsizable": plan.unsizable.iter().map(|(id, r)| serde_json::json!({"id": id, "why": r})).collect::<Vec<_>>(),
         "full_scan": full_scan, "scan_ms": scan_ms,
+        // [issue #1] Bit-exact path (populated only with --exact).
+        "exact_resized": exact_rows,
     });
     writeln!(w, "{}", row)?;
     Ok(())
