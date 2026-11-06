@@ -1,5 +1,15 @@
 # Surfpool Mainnet-Fork PoC — Report
 
+> **⚠️ SUPERSEDED 2026-11-06 (evening).** The "no arb TX ever landed" verdict
+> below was true for the OKX-router build. The router turned out to be **dead
+> on mainnet** (programdata closed, ~4 months inactive) — replaced by
+> `dex_cpi/` direct venue CPI. Since then, on this fork: 5 venue swaps landed
+> (CPMM `3YPQoSDW…`, V4 `53SZHFrH…`, Whirlpool `2tj9wb5cg…`, CLMM `45vJRE6t…`,
+> DLMM `2w7t8Qmj…`) and a **full flash cycle landed** — borrow→2 real swaps→
+> repay→tip, sig `5ZMiTZtFJ…` (+32.67M lamports, SYNTHETIC edge via vault
+> skew). Honest-market runs revert at repay atomically. See STATUS.md.
+> The text below remains accurate as the discovery record.
+
 > **Status (PoC, honest verdict).** This document records a proof-of-concept
 > run of `solana-arb` against a **local Surfpool mainnet fork** on host
 > `82.24.88.202`: real eRPC Geyser ingestion → real detection → real

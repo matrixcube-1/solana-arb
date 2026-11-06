@@ -1,7 +1,13 @@
-//! I2: DEX Router CPI — Real on-chain swap via program 6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma.
+//! I2: DEX Router CPI — **LEGACY, DEAD PATH.** The OKX router program
+//! `6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma` is dead on mainnet:
+//! programdata closed, zero activity for ~4 months (verified 2026-11-06,
+//! see STATUS.md). `real::swap_ix` must not be called — live execution
+//! dispatches through `dex_cpi::real::swap_ix` (direct per-venue CPI).
+//! Kept only for the shared types `DexRouterSwapAccounts`, `SwapLeg`,
+//! `DexType` used as carriers across resolver → compiler.
 //!
-//! The DEX Router is an Anchor program that aggregates 30+ DEXes.
-//! We invoke it via CPI (Cross-Program Invocation) with SwapArgs serialized in Borsh.
+//! The DEX Router was an Anchor program aggregating 30+ DEXes.
+//! We invoked it via CPI (Cross-Program Invocation) with SwapArgs serialized in Borsh.
 //!
 //! Key info from docs/archive/2026-04-20/STRATEGIC_INTEL.md:
 //!   - Program ID: 6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma
