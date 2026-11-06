@@ -67,6 +67,8 @@ backup_2026-04-27/
 # Local Windows build helpers (machine-specific paths, protobuf-src stub)
 build_env*.bat
 vendor/
+# arb-quote-exact vendors raydium-clmm math (Apache-2.0) — tracked source, not a dep dump
+!crates/arb-quote-exact/src/raydium_clmm/vendor/
 
 # Local cargo config holds the Windows-only protobuf-src [patch]; keeping it
 # out of Cargo.toml means the tracked manifest never carries vendor/ paths.
