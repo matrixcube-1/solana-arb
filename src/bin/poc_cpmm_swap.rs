@@ -68,6 +68,7 @@ fn main() {
     let amount_in: u64 = arg(&args, "--amount-in")
         .and_then(|v| v.parse().ok())
         .unwrap_or(1_000_000_000);
+    let min_out: u64 = arg(&args, "--min-out").map(|s| s.parse().unwrap()).unwrap_or(1);
     // offsets por venue: (mint_in_pos, mint_out_pos, vault_in_pos, vault_out_pos)
     let (mint0_off, mint1_off, vault0_off, vault1_off) = match venue.as_str() {
         "cpmm" => (168usize, 200usize, 72usize, 104usize),
@@ -148,12 +149,12 @@ fn main() {
     let swap = match venue.as_str() {
         "cpmm" => cpmm::swap_base_input_ix(
             &pool, &pool_data, &wallet, &input_mint, &output_mint,
-            &wsol_ata, &output_ata, amount_in, 1,
+            &wsol_ata, &output_ata, amount_in, min_out,
         )
         .expect("build cpmm swap ix"),
         "v4" => arb_executor::dex_cpi::raydium_v4::real::swap_base_in_v2_ix(
             &pool, &pool_data, &wallet, &input_mint, &output_mint,
-            &wsol_ata, &output_ata, amount_in, 1,
+            &wsol_ata, &output_ata, amount_in, min_out,
         )
         .expect("build v4 swap ix"),
         "whirlpool" => {
@@ -165,13 +166,13 @@ fn main() {
             };
             arb_executor::dex_cpi::orca_whirlpool::real::swap_ix(
                 &pool, &pool_data, &wallet, &input_mint, &output_mint,
-                &ata_a, &ata_b, amount_in, 1,
+                &ata_a, &ata_b, amount_in, min_out,
             )
             .expect("build whirlpool swap ix")
         }
         "clmm" => arb_executor::dex_cpi::raydium_clmm::real::swap_ix(
             &pool, &pool_data, &wallet, &input_mint, &output_mint,
-            &wsol_ata, &output_ata, amount_in, 1,
+            &wsol_ata, &output_ata, amount_in, min_out,
         )
         .expect("build clmm swap ix"),
         "dlmm" => {
@@ -182,7 +183,7 @@ fn main() {
             let ext = rpc.get_account(&ext).ok().map(|_| ext);
             dlmm::swap2_ix(
                 &pool, &pool_data, &wallet, &input_mint, &output_mint,
-                &wsol_ata, &output_ata, amount_in, 1, ext, &token_prog, &token_prog,
+                &wsol_ata, &output_ata, amount_in, min_out, ext, &token_prog, &token_prog,
             )
             .expect("build dlmm swap2 ix")
         }
