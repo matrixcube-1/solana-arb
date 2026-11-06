@@ -254,15 +254,18 @@ type**, and most of these tools target the *order-book* branch:
 | **Depth non-exécutable** | **AMMs** — Raydium, Orca, Meteora, PumpSwap | Spot margin that no finite size can capture | **Our dominant phantom** — addressed by B1 fix, not by these tools |
 | Stale / mixed-vintage state | Cross-DEX | — | Our second phantom — addressed by staleness gates (A3) |
 
-| Repo | What it does | Link |
+| Repo | Verified on repo | Fit |
 |---|---|---|
-| Solana-drift-orderbook-watcher | Drift DLOB watcher — detects layering walls, order flicker, repeated sizes | github.com/ceilteach6/Solana-drift-orderbook-watcher |
-| Solana-MM-Ghost-Engine | MM engine generating "organic" volume / stealth accumulation — shows how phantoms are *manufactured* | github.com/Bulls-Dev/Solana-MM-Ghost-Engine |
-| AtlasGhostAI/ghost | Wallet + coin checks — liquidity, wash-volume, holder concentration, mint/freeze | github.com/AtlasGhostAI/ghost |
-| dec-clust | Real-time coordinated-wallet cluster detection (funding + synced buys) — artificial volume fingerprint | github.com/RachitSrivastava12/dec-clust |
-| openbook-v2 | Reference CLOB implementation | github.com/openbook-dex/openbook-v2 |
-| openbook-v2-simulation | Local market-maker simulation on OpenBook | github.com/godmodegalactus/openbook-v2-simulation |
-| openbook-cli | CLI to inspect OpenBook books on-chain | github.com/belivenn/openbook-cli |
+| **anshuman008/solana-dex-aggregator (solroute)** | **Rust, MIT — exact executable-quote engine across 7 DEXs + 3 bonding curves, computed from raw account bytes, benchmarked vs Jupiter to the unit (median +0.0 bps)** | **The B1 building block** — lift its quote layer for `PnL_exact(q)` in post-solve resize + gate |
+| **ACNoonan/solana-clmm-raydium** | crates.io crate, MIT/Apache — Raydium CLMM swap math extracted byte-for-byte from the program; 17 mainnet swaps replayed byte-exact, proptest invariants | Deployable today (`cargo add`); ground-truth for the CLMM leg |
+| RachitSrivastava12/dec-clust | Real-time coordinated-wallet clusters (fan-out funding, synced buys), Node+Helius | Concept useful as token prefilter; needs Helius infra — heavy |
+| ceilteach6/Solana-drift-orderbook-watcher | Python/driftpy, GPLv3 — Drift perps DLOB watcher (layering, flicker) | CLOB-perp only; only if a Drift leg is ever added |
+| belivenn/openbook-cli | TS CLI fetching OpenBook/Serum books | Manual inspection tool |
+| godmodegalactus/openbook-v2-simulation | Local-cluster MM simulation harness | Test scaffolding only |
+| AtlasGhostAI/ghost | Wallet *trade-history* analytics site (Helius + Jupiter prices) | **Not** the liquidity/wash checker assumed — low fit |
+| Bulls-Dev/Solana-MM-Ghost-Engine | **Market-manipulation toolkit** — fake organic volume, stealth accumulation, tracker evasion | Adversary reference for understanding how fake liquidity is manufactured — **never run or integrate** |
+| openbook-dex/openbook-v2 | Canonical CLOB program | Only for a future CLOB leg |
+| wp-solana-amm-math | Link unverified | — |
 
 Usage note: combine on-chain book reading (OpenBook / Phoenix / Drift)
 with Surfpool simulation to test what is *actually* executable — the same
