@@ -307,9 +307,13 @@ pub mod real {
                             format!("Swap index {} out of range", swap_idx),
                         ));
                     }
-                    let ix = dex_router_cpi::real::swap_ix(
+                    // [DEX-CPI] CPI direta na venue real (CPMM/V4/Whirlpool/
+                    // CLMM/DLMM) — substitui o router OKX morto. Venue vem de
+                    // `accts.pool_program`; pool_data ausente → fail-closed.
+                    let ix = crate::dex_cpi::real::swap_ix(
                         &swap_legs[swap_idx],
                         &swap_accts[swap_idx],
+                        payer,
                     ).map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
                     ixs.push(ix);
                     swap_idx += 1;

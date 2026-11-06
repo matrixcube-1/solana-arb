@@ -134,7 +134,7 @@ pub mod real {
         pool_data: &[u8],
         payer: &Pubkey,
         input_mint: &Pubkey,
-        output_mint: &Pubkey,
+        _output_mint: &Pubkey,
         input_ata: &Pubkey,
         output_ata: &Pubkey,
         amount_in: u64,

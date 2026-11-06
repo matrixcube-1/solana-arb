@@ -132,6 +132,7 @@ pub fn resolve_swap_accounts(
         pool_destination_vault: destination_vault.to_string(),
         pool_authority: pool_authority.to_string(),
         pool_fee_account: fee_account.map(|s| s.to_string()),
+        ..Default::default()
     })
 }
 
@@ -174,12 +175,16 @@ pub fn resolve_cycle_accounts(
                 i, input_mint, pi.token_a_mint, pi.token_b_mint, pi.pool_address,
             )));
         };
-        let accts = resolve_swap_accounts(
+        let mut accts = resolve_swap_accounts(
             wallet, input_mint, output_mint,
             &pi.pool_address, &pi.pool_program,
             src_vault, dst_vault, &pi.pool_authority,
             pi.fee_account.as_deref(),
         )?;
+        // [DEX-CPI] Raw pool bytes + DLMM bitmap-ext PDA propagated to the
+        // direct-swap builders. Empty pool_data fails closed at compile.
+        accts.pool_data = pi.pool_data.clone();
+        accts.dlmm_bitmap_ext = pi.dlmm_bitmap_ext.clone();
         swap_legs.push(accts);
     }
 
@@ -191,7 +196,7 @@ pub fn resolve_cycle_accounts(
 }
 
 /// Pool info extracted from ParsedPool + cached data.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PoolInfo {
     pub pool_address: String,
     pub pool_program: String,
@@ -207,6 +212,13 @@ pub struct PoolInfo {
     pub token_a_mint: String,
     pub token_b_mint: String,
     pub fee_account: Option<String>,
+    /// Raw pool account bytes from the snapshot/AccountStore — required
+    /// by `dex_cpi` direct-swap builders. Empty → the leg fails closed
+    /// at compile time (`InvalidPoolData`).
+    pub pool_data: Vec<u8>,
+    /// DLMM `bin_array_bitmap_extension` PDA if the account exists
+    /// on-chain (None → placeholder convention).
+    pub dlmm_bitmap_ext: Option<String>,
 }
 
 // ════════════════════════════════════════════════════════════
@@ -495,6 +507,8 @@ pub fn pool_info_from_pool_data(
         token_a_mint: token_a_mint.to_string(),
         token_b_mint: token_b_mint.to_string(),
         fee_account: None,
+        pool_data: Vec::new(),
+        dlmm_bitmap_ext: None,
     }
 }
 
@@ -562,6 +576,7 @@ mod tests {
                 pool_authority: "auth1".into(),
                 token_a_mint: "SOL".into(), token_b_mint: "WIF".into(),
                 fee_account: None,
+                ..Default::default()
             },
             PoolInfo {
                 pool_address: "p2".into(), pool_program: "orca".into(),
@@ -569,6 +584,7 @@ mod tests {
                 pool_authority: "auth2".into(),
                 token_a_mint: "SOL".into(), token_b_mint: "WIF".into(),
                 fee_account: Some("fee2".into()),
+                ..Default::default()
             },
         ];
         let mints = vec![
@@ -602,6 +618,7 @@ mod tests {
             pool_authority: "auth1".into(),
             token_a_mint: "SOL".into(), token_b_mint: "WIF".into(),
             fee_account: None,
+            ..Default::default()
         }];
         let mints = vec![("BONK".into(), "SOL".into())]; // BONK ∉ pool
         let err = resolve_cycle_accounts(
@@ -712,6 +729,7 @@ mod tests {
                 token_a_mint: "SOL".into(),
                 token_b_mint: "WIF".into(),
                 fee_account: None,
+                ..Default::default()
             },
             PoolInfo {
                 pool_address: "pool_WIF_SOL".into(),
@@ -722,6 +740,7 @@ mod tests {
                 token_a_mint: "SOL".into(),
                 token_b_mint: "WIF".into(),
                 fee_account: Some("fee2".into()),
+                ..Default::default()
             },
         ];
         let resolved = resolve_cycle_accounts(
@@ -776,6 +795,7 @@ mod tests {
                 pool_destination_vault: "vb".into(),
                 pool_authority: "auth".into(),
                 pool_fee_account: None,
+                ..Default::default()
             }], // only 1 account group, plan has 2 swap ixs
             jito_tip_account: "TIP".into(),
         };

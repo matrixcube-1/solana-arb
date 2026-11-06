@@ -1418,6 +1418,10 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 config.fees.priority_fee_micro_lamports,
                 // [issue #2] Expected profit floor on the last leg.
                 expected_profit_lamports,
+                // [DEX-CPI] Per-leg raw input amounts from the exact
+                // sizing chain (None → cascade-0 → direct CPI compiles
+                // leg 0 only; legs >0 revert on-chain — fail-closed).
+                selected.leg_amounts_raw.as_deref(),
             ) {
                 Ok(plan) => plan,
                 Err(e) => {
@@ -1552,7 +1556,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 all_resolved = false;
                                 break;
                             }
-                            pool_infos.push(arb_executor::pool_info_from_pool_data(
+                            let mut pi = arb_executor::pool_info_from_pool_data(
                                 &pr.pool_address,
                                 &pr.pool_program,
                                 pr.vault_a.as_deref(),
@@ -1560,7 +1564,45 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 &pr.dex,
                                 &pr.token_a_mint,
                                 &pr.token_b_mint,
-                            ));
+                            );
+                            // [DEX-CPI] Raw pool bytes — required by every
+                            // direct-CPI swap builder (vaults, tick/bin
+                            // arrays, mints derived from these bytes).
+                            // Missing data → leg stays on the stub path.
+                            let pool_key = arb_quote_exact::pda::from_b58(&pr.pool_address);
+                            let raw = pool_key.and_then(|k| {
+                                exact_store.as_ref()?.read().ok()?.get(&k).map(|d| d.to_vec())
+                            });
+                            match raw {
+                                Some(d) => pi.pool_data = d,
+                                None => {
+                                    warn!(
+                                        "[DEX-CPI] no raw pool data: cycle_id={} leg_idx={} pool_ref='{}' — leg unresolved",
+                                        selected.id, i, pool_ref,
+                                    );
+                                    all_resolved = false;
+                                    break;
+                                }
+                            }
+                            // [DEX-CPI] DLMM bitmap extension: pass the PDA
+                            // only when the account exists in the store —
+                            // otherwise the IDL placeholder is used.
+                            if pi.pool_program == arb_executor::dex_cpi::meteora_dlmm::DLMM_PROGRAM {
+                                if let Ok(sdk_pk) = pr.pool_address.parse() {
+                                    let ext = arb_executor::dex_cpi::meteora_dlmm::real::bitmap_extension_pda(&sdk_pk);
+                                    let ext_key = arb_quote_exact::pda::from_b58(&ext.to_string());
+                                    let exists = ext_key.map(|k| {
+                                        exact_store
+                                            .as_ref()
+                                            .and_then(|st| st.read().ok().map(|st| st.get(&k).is_some()))
+                                            .unwrap_or(false)
+                                    }).unwrap_or(false);
+                                    if exists {
+                                        pi.dlmm_bitmap_ext = Some(ext.to_string());
+                                    }
+                                }
+                            }
+                            pool_infos.push(pi);
                         }
                         None => {
                             warn!(

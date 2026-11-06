@@ -1,0 +1,1362 @@
+  Solana v2 -- Monte-Carlo strict du chemin chaud
+
+             Budget de slot, latence sous charge, chemin ouvert, 4 contre 6 DEX
+                                                   Wise Wools
+
+                                                     4 novembre 2026
+
+Statut des données
+   · Les temps de calcul sont mesurés sur une VM de développement de 8 vCPU.
+   · Le marché, les flux, le réseau, la concurrence et les IDL sont (exemple fictif).
+   · Aucun chiffre n'est calibré sur le mainnet, et rien n'a été envoyé ni publié.
+   · Paramètres : prêt flash Kamino à 0,1bp ( = 1,00001), slot de 200 ms, transaction v1 de
+       4096 octets sans ALT, 64 comptes,   à la place de open_eta.
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)           1
+
+Table des matières
+
+Résumé exécutif                                                  2
+
+1 Objet, périmètre et règles de lecture                          2
+
+2 Paramètres corrigés (errata E14, E15, E21)                     3
+
+3 Méthode                                                        3
+
+3.1 Marché synthétique multi-DEX (exemple fictif) . . . . . . . . . . . . . . . . . . . . . . 3
+
+3.2 Chemin chaud : huit étages chronométrés . . . . . . . . . . . . . . . . . . . . . . . . . 4
+
+3.3 Formulation du chemin ouvert et dimensionnement . . . . . . . . . . . . . . . . . . . . 4
+
+3.4 Exécution simulée, atomicité et comptabilité . . . . . . . . . . . . . . . . . . . . . . . . 5
+
+3.5 Modèle réseau et concurrence (modélisé, fictif) . . . . . . . . . . . . . . . . . . . . . . 5
+
+3.6 File d'attente, rafales, gigue, mode dégradé et fail-closed . . . . . . . . . . . . . . . . . 6
+
+3.7 Statistique : graines, intervalles de confiance, nombre de tirages . . . . . . . . . . . . . 6
+
+4 Résultat 1 -- budget de slot                                   7
+
+4.1 Calcul mesuré du chemin chaud . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 7
+
+4.2 Bout en bout : calcul mesuré + réseau modélisé . . . . . . . . . . . . . . . . . . . . . . 9
+
+5 Résultat 2 -- latence maîtrisée sous charge                    10
+
+5.1 Simulation de file (traces de service mesurées) . . . . . . . . . . . . . . . . . . . . . . . 10
+
+5.2 Banc temps réel (fils réels) et chemin lent HiGHS . . . . . . . . . . . . . . . . . . . . . 12
+
+6 Résultat 3 -- 4 DEX contre 6 DEX, chemin ouvert contre fermé   12
+
+7 Résultat 4 -- conservation, invariance et vérifications C1-C8  14
+
+7.1 Conservation (toutes campagnes) . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 14
+
+7.2 Vérifications indépendantes (10 graines) . . . . . . . . . . . . . . . . . . . . . . . . . . 15
+
+8 Défauts trouvés et corrigés par le Monte-Carlo                 15
+
+9 Tests                                                          17
+
+10 Verdicts                                                      17
+
+11 Limites honnêtes                                              18
+
+12 Recommandations                                               19
+
+A Formules en texte brut (copiables)                             19
+
+B Reproduction                                                   20
+
+C Arborescence des livrables                                     20
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)  2
+
+Résumé exécutif
+
+  En une page
+
+      · Le calcul tient dans le slot avec une large marge.
+
+             - p99 de 0,24 à 2,9 ms pour  = 200 à 5000 en  = 8 ; 0,08 à 0,62 ms en  = 4.
+             - Un calcul nul ne ferait gagner que 0,3 point de tenue de slot.
+
+      · La tenue de slot (environ 87,5 % sous 200 ms, environ 61 % dans le même slot)
+         dépend de la région du leader, pas du code : UE 100 %, Am. N. 100 %, Asie 39 %. (exemple
+         fictif)
+
+      · La latence est maîtrisée grâce à la coalescence, au mode dégradé  = 4 et au fail-closed :
+         fraîcheur bornée à environ 20 ms jusqu'à saturation. Sans eux, la file s'emballe entre 5  103
+         et 104 événements/s.
+
+      · Chemin ouvert.
+
+             - Il est correctement formulé et exécutable sous les contraintes Solana (v1, 64 comptes).
+             - Il est non rentable dans ce marché fictif face aux cycles fermés seuls, et n'a pas été testé
+
+                on-chain.
+
+      · 4 DEX plutôt que 6 DEX. Les 6 DEX n'apportent pas de gain significatif, coûtent 3,9
+         fois plus en calcul p99, et la limite de 64 comptes lie.
+
+      · Conservation. Erreur globale  6,2  10-15 et par pool  6,4  10-12 ; 0 échec d'exécution.
+         Huit bugs ont été trouvés et corrigés (B1-B8), dont B2, à reporter dans les errata v2.1.
+
+1 Objet, périmètre et règles de lecture
+
+    Ce rapport exécute le Monte-Carlo strict demandé après la version 2.1 du document Chemins
+ouverts sur Solana à numéraire SOL. Il répond à trois questions :
+
+   1. Le pipeline complet tient-il dans le slot de 200 ms ? On regarde le calcul seul et le bout
+       en bout. Les sous-budgets sont 50 ms et 20 ms.
+
+   2. La latence est-elle maîtrisée sous rafales, gigue et concurrence, sans retirer de com-
+       plexité ? Le graphe reste complet (6 DEX) jusqu'à  = 5000 jetons, avec une recherche exacte
+       jusqu'à  = 8.
+
+   3. Le chemin ouvert est-il bien formulé et exécutable sur Solana ? On vérifie la conserva-
+       tion, arr, DDD, , l'inventaire SOL, la limite de 64 comptes et 4096 octets, et l'atomicité. Le
+       cycle fermé doit être le cas particulier  = SOL.
+
+  Règles de lecture (obligatoires)
+
+      · Marchés, flux et concurrence : exemple fictif. Ils sont générés par un générateur à
+         graine fixe (§3.1). Aucune donnée de marché réelle n'est utilisée. Les PnL sont en SOL fictifs
+         et ne prédisent aucun revenu.
+
+      · Temps de calcul : mesurés sur VM de développement. La VM a 8 vCPU partagés et
+         aucun isolement de coeur. Les mesures ont été prises en parallèle avec 3 processus. Ce ne sont
+         pas des mesures de production. Les queues (p99,9, max) sont gonflées par l'ordonnanceur de
+         la VM.
+
+      · Réseau : modélisé. BlockRazor Francfort, Jito et BAM sont représentés par des lois para-
+         métriques fictives (§3.5). Aucune latence réseau n'a été mesurée.
+
+      · Graines fixes. Chaque nombre est reproductible (annexe B).
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                                                3
+
+· Formules copiables. Chaque formule est aussi donnée en texte brut dans l'annexe A.
+
+2 Paramètres corrigés (errata E14, E15, E21)
+
+    Le prototype de paramètres optuna_proto/params.py a été copié vers mc/params_mc.py, puis corrigé.
+Le diff brut est dans params_diff.txt et le journal dans CHANGES_params.md. L'inventaire final compte
+28 TUNE, 16 FIXED et 11 EXACT.
+
+Paramètre           v2.0          MC v2.1                Effet
+frais flash Kamino  9 bp          0,1 bp (10-5)
+slot                400 ms        200 ms                  = 1 +  = 1,00001 dans  (E14, E21)
+                                                         budget E2E de 200 ms ; sous-budgets de 50
+taille de tx        1232 o        4096 o (v1, sans ALT)  et 20 ms (E14)
+                                                         contrainte d'octets ; repli v0 1232 o testé
+verrous de comptes  64 / « 128 »  64                     (mask4_v0)
+                    TUNE [0, 3]   supprimé               contrainte de sélection (Q13)
+open_eta
+                    --            EXACT                                       
+                                                         remplacé par   dans  ; l'impact est
+                    [2, 5]        [2, 8]                 déjà exact dans ()
+max                 --            FIXED 4 DEX            forme close CPMM, sinon recherche dorée
+masque routable                                          (vérifiée en C1)
+                                                         campagne avec  = 8 (E15)
+                                                         v4, CLMM, Whirlpool, DLMM ; la cible
+                                                         6 DEX ajoute CPMM et PumpSwap
+
+Tab. 1 : Paramètres modifiés. Toutes les autres valeurs sont inchangées.
+
+3 Méthode
+
+3.1 Marché synthétique multi-DEX (exemple fictif)
+
+    Chaque jeton   SOL reçoit les pools suivants :
+   · un pool SOL- ;
+   · des pools SOL supplémentaires, en nombre Poisson(0,8) ;
+   · un pool USDC avec probabilité 0,4 ;
+   · des pools jeton-jeton, en nombre Poisson(0,6).
+Les DEX sont tirés avec les poids (0,18; 0,14; 0,12; 0,16; 0,12; 0,28), dans l'ordre v4, CPMM, CLMM,
+Whirlpool, DLMM, PumpSwap. Ces poids sont fictifs.
+    Les TVL suivent LN(ln 300 SOL, 1,3). Le désalignement initial a un écart-type log de 0,3 %.
+    Le flux d'événements combine deux sources :
+   · des swaps de bruit, de taille LN(0,2 % de la profondeur, 1) ;
+   · des événements informés (probabilité 0,3), où le prix vrai saute de LN-écart 1 % et un swap
+
+       informé est exécuté sur un seul pool du jeton.
+Cela crée des écarts entre pools que le moteur doit capturer.
+
+    Les courbes sont exactes :
+   · CPMM pour v4, CPMM et PumpSwap ;
+   · CLMM à ticks pour Raydium CLMM et Orca, avec la traversée exacte de latency_proto ;
+   · DLMM à bins.
+    Un grand livre suit les flux de chaque agent (bruit, informés, concurrents, nous, prêteur flash).
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                          4
+
+Il permet de vérifier la conservation globale par jeton :
+
+pools  + agents  = (0) .
+
+Nombre de pools :  2,8 , soit 2821 pools pour  = 1000 et  14 000 pour  = 5000.
+
+3.2 Chemin chaud : huit étages chronométrés
+
+    Chaque événement (24 octets : pool, sens, montant) traverse huit étages, chronométrés séparément
+avec Instant :
+
+S0 décodage, puis application exacte au pool local ;
+S1 poids des deux arêtes, puis propagation max-plus incrémentale des vecteurs //. Une arête
+
+         non routable reçoit le poids NEG, ce qui applique le masque pendant la propagation ;
+S2 valorisation   SOL :
+
+            · il faut au moins 2 sources concordantes à  = 1 % près ;
+            · une porte de débouclage exige un pool SOL- routable ;
+            · puis propagation de  ;
+
+S3 bornes d'arêtes et filtre  ;
+S4 recherche exacte des chemins simples, à noeuds et pools distincts, avec   8, en mode Both
+
+         (fermés et ouverts) et top- = 4 ;
+S5 dimensionnement (§3.3) ;
+S6 sélection gloutonne sous quatre contraintes :
+
+            · aucun pool partagé entre transactions ;
+            · inventaire SOL suffisant ;
+            · au plus 64 comptes et 4096 octets ;
+            · au plus 2 tx par événement ;
+
+         le net est recalculé avec les frais de priorité CU ;
+S7 patch d'un gabarit v1 pré-sérialisé (un gabarit par nombre de comptes), puis signature ed25519
+
+         réelle (ed25519-dalek) des bytes1 - 65 octets.
+Le temps de calcul d'un événement est calc = =0 7 . HiGHS ne fait pas partie du chemin chaud :
+il tourne dans un thread de fond et publie un plan via ArcSwap, que le chemin chaud lit sans verrou
+(§5.2).
+
+3.3 Formulation du chemin ouvert et dimensionnement
+
+Soit un chemin SOL  ...   de jambes , de sortie () concave en l'entrée . La clôture se
+
+fait par un pool de retour   SOL de sortie (). La valeur prudente de  est
+
+                                   
+ = arr (1 - min -  ),             = 0,002 (exemple fictif),
+
+où arr est le prix marginal d'arrivée, issu d'au moins deux sources concordantes. Le profit en SOL
+d'une fermeture partielle  est
+
+(, ) = () +  (() - ) -  ,  = 1 + ,  = 10-5.                                     (1)
+
+· Cas fermé. Si  = SOL, alors  = 1 et  = 0, et  = () -  . C'est l'invariance vérifiée en
+   C4.
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                                     5
+
+· Fermeture partielle. On pose  = arg max () -  . Un CPMM (ou une composition de
+   CPMM) s'écrit sous la forme de Möbius de la v2.1, () = /( + ), de pente à l'origine
+   /. La condition () = /( + )2 =  donne
+
+  = / -                               si / >  , sinon 0      (puis tronqué à ()).
+                
+
+Sinon,  est obtenu par recherche dorée sur [0, profondeur].
+
+· Couplage. Si   (), on maximise  (()) -   par recherche dorée sur [, max], avec
+    () = max () +  ( - ).
+
+Les contraintes sont les suivantes :
+
+(, ) =   +  + +  - ()  , () -    = max/ - détention.
+
+·  est l'inventaire SOL disponible, soit 50 SOL fictifs plus le grand livre.
+·  = 0,5 est la part de tip.
+·  regroupe les frais de base et de priorité.
+·  décroît en , d'où une bissection sur .
+
+Un chemin tout-CPMM se compose en un seul CPMM équivalent, ce qui donne une forme close. Sinon
+on utilise une recherche dorée avec une pénalité graduée -103(1 + violation). Une vérification finale
+de faisabilité rejette tout point non faisable.
+
+    DDD. Le rendement marginal de découverte, vérifié en C3, est
+
+DDD = arr   - 1 = arr exp( ) - 1,
+
+                                                        
+
+où  = ln  sont les log-poids nets de frais.
+
+3.4 Exécution simulée, atomicité et comptabilité
+
+    Une transaction sélectionnée est appliquée jambe par jambe à l'état réel du marché, après le passage
+des concurrents qui l'ont devancée. L'exécution suit ces règles :
+
+   · Garde de rendement. Si une jambe ne peut pas être remplie, ou si le remboursement flash
+       n'est pas couvert (min_return  remboursement), tout l'état est restauré : atomicité.
+
+   · Prêt flash. Il est remboursé à  , et le prêteur encaisse , ce qui est vérifié.
+
+   · Débouclage. Le reliquat - en jeton  est inscrit en inventaire, puis débouclé périodiquement
+       vers SOL (tous les 1000 événements). Le PnL « liquidé » inclut ce débouclage.
+
+   · Concurrence. Si un concurrent gagne la course (§3.5), son swap identique est exécuté avant le
+       nôtre. Notre tx est alors réévaluée et, le plus souvent, annulée par la garde.
+
+3.5 Modèle réseau et concurrence (modélisé, fictif)
+
+    Une opportunité naît au temps 0 dans le bloc du leader. Son temps de bout en bout est
+
+2 = 1w + turbine +local + 1w + canal (+ attente d'enchère).
+
+réception des shreds                    soumission
+
+· Région du leader, vue de Francfort : UE 45 % (médiane 4 ms), Amérique du Nord 35 %
+   (45 ms), Asie 20 % (100 ms), chacune en LN(, 0,15).
+
+· Turbine : turbine  LN(ln 3 ms, 0,5).
+· Canaux :
+
+       - BlockRazor : FIFO,   LN(ln 1 ms, 0,5) ;
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)  6
+
+          - Jito : +50 ms de Block Engine, puis tick d'enchère de 50 ms ;
+          - BAM : relais, puis enchère toutes les 20 ms, de phase commune    (0, 20).
+
+    Concurrence (fictive). Le nombre de concurrents est   Poisson( = 3), et leurs arrivées sont
+i.i.d.   LN(ln 60 ms, 0,6). En FIFO, nous gagnons si  < min , d'où la forme close
+
+                                (gagné  ) =   (1 - ()) -  = exp(-()).
+                                                     !
+
+Elle est vérifiée par MC (test unitaire netmodel). Aux enchères, l'enchère la plus ancienne gagne ; en
+cas d'égalité dans la même enchère, chacun gagne avec probabilité 1/( + 1).
+
+    Tenue dans le slot. On en donne deux définitions :
+
+   1.  (2  200 ms), c'est-à-dire arriver avant la fin d'une fenêtre de 200 ms ;
+   2. une version conservatrice dite même slot :  (slot + 2  200), avec une phase de naissance
+
+       slot   (0, 200) dans le slot.
+
+3.6 File d'attente, rafales, gigue, mode dégradé et fail-closed
+
+    La file est simulée par une récursion de Lindley guidée par trace. Les temps de service sont tirés
+des traces mesurées du chemin chaud :
+
+   · trace  = 8 en régime normal ;
+   · trace  = 4 en mode dégradé ;
+   · trace S0 seule pour l'application en fail-closed.
+
+    Règles :
+
+   · Coalescence par pool. Un nouvel événement sur un pool déjà en file remplace l'ancien : seul
+       l'état le plus frais compte.
+
+   · Mode dégradé. Il s'active quand l'âge de la tête dépasse 2 ms : on passe à  = 4. On en sort
+       quand la file est vide.
+
+   · Fail-closed. Si la donnée la plus fraîche a plus de 20 ms, l'événement est seulement appliqué et
+       aucune décision n'est émise.
+
+    Les arrivées suivent l'un de trois processus :
+
+   · Poisson ;
+   · MMPP ×10 pendant 10 % du temps, par rafales de 20 ms ;
+   · SlotBurst : 500 événements en 5 ms à chaque slot.
+On peut y ajouter une gigue multiplicative LN(1, 0,3) et des « stalls » OS ( = 10-3, LN(ln 500 , 1)).
+Les débits vont de 1 000 à 50 000 événements/s. Le modèle M/D/1 est validé contre Pollaczek-
+Khinchine (test unitaire).
+
+3.7 Statistique : graines, intervalles de confiance, nombre de tirages
+
+   · Quantiles (p50, p99, p99,9). IC à 95 % par statistiques d'ordre, sans hypothèse de loi. Les rangs
+       sont    1,96 (1 - ). La couverture est vérifiée par test : 600 réplications, couverture
+       comprise entre 92 et 98,5 %.
+
+   · Proportions (tenue dans le slot, gain). IC exact de Clopper-Pearson.
+   · Moyennes inter-graines (PnL, nombre de tx). IC  de Student, avec  - 1 degrés de liberté.
+   · Comparaisons de configurations. Différences appariées, sur les mêmes graines et donc le
+
+       même marché et le même flux.
+   · Justification de  .
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                                         7
+
+- Pour p99,9, il faut au moins  10/(1 - 0,999) = 104 points pour que l'IC ait des bornes
+   finies. La campagne de latence pose 5 × 60 000 = 300 000 événements par couple (, ), soit
+   environ 300 dépassements de p99,9.
+
+- Pour une proportion   0,88 sur   4104 opportunités, la demi-largeur Clopper-Pearson
+   vaut environ 1,96(1 - )/  0,3 point.
+
+- Pour la comparaison 4/6 DEX,  = 30 graines donnent 0,975;29 = 2,045. L'appariement
+   retire la variance commune du marché.
+
+Campagne.
+   1. Latence.   {200, 500, 1000, 2000, 5000} et   {8, 4}, avec 5 graines × 60 000 événements
+       (plus 2 000 de chauffe), trace brute conservée.
+   2. File. 7 scénarios × 6 débits × 5 tailles, 300 000 arrivées chacun.
+   3. Temps réel. Débits de 1k à 20k/s, avec et sans HiGHS, 5 s chacun.
+   4. Multi-DEX. 6 configurations × 30 graines × 20 000 événements, à  = 1000 et  = 8.
+   5. Vérifications. C1-C8 sur 10 graines.
+
+4 Résultat 1 -- budget de slot
+
+4.1 Calcul mesuré du chemin chaud
+
+    Le tableau 2 donne calc sur l'ensemble des événements : 5 graines × 60 000 événements par ligne
+(mesuré sur VM de développement). Le tableau 3 le restreint aux événements qui produisent au moins
+un candidat ; ce sont eux qui comptent pour la course.
+
+  évts p50 (µs) [IC95]            p99 (µs) [IC95]              p99,9 (µs) [IC95] max (µs)
+
+ 200  4 300 k 9,0 [9,0 ; 9,0]     83,2 [82,7 ; 83,8]           113 [112 ; 114]          5 958
+ 200                                                                                      561
+ 500  8 300 k 19,5 [19,5 ; 19,6]  244,8 [242,5 ; 246,8]        354 [348 ; 360]
+ 500                                                                                   11 587
+1000  4 300 k 20,1 [19,8 ; 20,4]  146,8 [145,6 ; 148,0]        225 [222 ; 230]         13 015
+1000                                                                                    1 343
+2000  8 300 k 46,3 [45,7 ; 46,8]  461,8 [451,8 ; 471,1]        898 [891 ; 908]         19 046
+2000                                                                                    1 546
+5000  4 300 k 34,9 [34,5 ; 35,3]  227,6 [224,8 ; 230,8]        373 [368 ; 379]          5 970
+5000                                                                                    3 195
+      8 300 k 87,2 [86,1 ; 88,0]  697,4 [688,9 ; 707,5]        1 779 [1 755 ; 1 824]   44 748
+
+      4 300 k 51,1 [50,0 ; 52,0]  396,9 [392,9 ; 400,8]        720 [712 ; 729]
+
+      8 300 k 160,9 [159,2 ; 162,4] 1 235,1 [1 217,6 ; 1 253,2] 2 778 [2 728 ; 2 837]
+
+      4 300 k 82,0 [80,5 ; 83,6]  622,9 [611,1 ; 638,0]        1 593 [1 547 ; 1 657]
+
+      8 300 k 376,0 [374,3 ; 378,2] 2 932,4 [2 896,6 ; 2 965,2] 6 109 [5 990 ; 6 273]
+
+Tab. 2 : calc (µs) par événement. IC à 95 % par statistiques d'ordre sur les données poolées. (mesuré
+sur VM de développement)
+
+        p50 évts à opportunité (µs) p99 évts à opportunité (µs)  (  1 ms) (%)
+
+ 200  4 35,0 [34,1 ; 35,9]        94,7 [90,0 ; 99,3]           100,00 [100,00 ; 100,00]
+ 200  8 52,7 [49,3 ; 56,2]        282,3 [235,6 ; 328,9]        100,00 [100,00 ; 100,00]
+ 500  4 49,1 [47,1 ; 51,1]        175,7 [162,3 ; 189,0]        100,00 [100,00 ; 100,00]
+ 500  8 108,4 [89,7 ; 127,2]      660,4 [456,8 ; 864,0]        99,96 [99,95 ; 99,97]
+1000  4 70,6 [68,0 ; 73,3]        285,1 [257,0 ; 313,2]        100,00 [100,00 ; 100,00]
+1000  8 202,5 [180,0 ; 225,1]     1 153,9 [756,9 ; 1 550,9]    99,47 [99,44 ; 99,50]
+2000  4 110,7 [109,1 ; 112,3]     515,2 [498,6 ; 531,8]        99,99 [99,99 ; 100,00]
+2000  8 370,9 [349,6 ; 392,2]     1 706,4 [1 418,2 ; 1 994,6]  98,37 [98,32 ; 98,41]
+5000  4 237,2 [232,3 ; 242,1]     1 010,4 [935,1 ; 1 085,7]    99,54 [99,51 ; 99,56]
+5000  8 903,6 [892,7 ; 914,4]     3 878,0 [3 708,8 ; 4 047,2]  81,87 [81,74 ; 82,01]
+
+Tab. 3 : Événements à opportunité : moyennes inter-graines, IC  ( = 5). Dernière colonne : propor-
+tion de tous les événements sous 1 ms (Clopper-Pearson).
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                                                                        8
+
+      étage (p50 / p99, µs)       = 200          = 500                         = 1000           = 2000          = 5000
+
+      decode_apply              0,06 / 0,3     0,06 / 0,3                      0,07 / 0,3      0,09 / 0,4       0,14 / 0,5
+      maxplus_fgb             2,06 / 83,4   4,61 / 195,1                    9,74 / 261,1   17,78 / 288,9   42,57 / 599,6
+      valuation               0,15 / 32,7
+      bounds                    0,14 / 1,3   0,16 / 40,0                     0,20 / 11,6      0,28 / 14,7     0,52 / 34,5
+      exact_search           0,30 / 162,5      0,15 / 1,0                      0,16 / 0,7      0,17 / 0,7       0,22 / 0,8
+      sizing                  0,04 / 32,2   0,32 / 336,3                    0,33 / 491,9    0,34 / 905,7
+      select_txshape            0,03 / 5,7   0,04 / 42,7                     0,04 / 47,6      0,04 / 47,9  0,46 / 2 422,7
+      patch_sign              0,03 / 20,5      0,04 / 8,9                    0,04 / 10,0      0,04 / 11,2     0,04 / 57,7
+                                             0,03 / 21,9                     0,03 / 22,3      0,03 / 22,4     0,06 / 13,5
+                                                                                                              0,03 / 24,2
+
+Tab. 4 : p50 / p99 par étage,  = 8 (µs, moyenne sur 5 graines). La recherche exacte (S4) et la
+propagation max-plus (S1) dominent. La signature ed25519 (S7, environ 20 µs) est constante.
+
+Lecture.
+
+   · Configuration la plus lourde ( = 5000,  = 8, environ 14 000 pools). calc vaut 376,0 µs
+       au p50 et 2 932,4 µs au p99. Sur 3  105 événements, 2 dépassent 20 ms ; le maximum est de
+       44,75 ms. Ce maximum isolé est attribué à l'ordonnancement de la VM et non à un chemin
+       algorithmique : des maxima de 6 à 19 ms apparaissent aussi sur des configurations légères, par
+       exemple 11,6 ms à  = 500,  = 4, dont le p99,9 est de 0,23 ms. Sans profilage noyau, cette
+       attribution reste une hypothèse.
+
+   ·   2000. Le p99,9 reste sous 3 ms.
+
+   · Part du calcul dans le slot. Il consomme moins de 1,5 % des 200 ms au p99, et moins de 15 %
+       du sous-budget de 20 ms.
+
+   · Complexité conservée. On garde les 6 DEX dans le graphe, la recherche exacte jusqu'à  = 8,
+       les deux modes (ouvert et fermé), la signature réelle et la valorisation à deux sources. Passer de
+        = 4 à  = 8 coûte un facteur 2 à 5 sur le p99 ; de  = 200 à  = 5000, un facteur 12.
+
+     Calcul mesuré, L=8 -- CCDF (EXEMPLE FICTIF)                                 Calcul mesuré, L=4 -- CCDF (EXEMPLE FICTIF)
+
+100                                                                         100
+
+10-1                                                                        10-1
+
+10-2                                                                        10-2
+
+10-3                                                                        10-3
+P(T > t)
+                                                                  P(T > t)  10-4
+10-4
+
+10-5  n=200                                                                 10-5  n=200
+      n=500                                                                       n=500
+10-6  n=1000                                                                10-6  n=1000
+      n=2000                                                                      n=2000
+10-7  n=5000                                                                10-7  n=5000
+
+      10-1 100 101 102 103 104                                                    10-1 100 101 102 103 104
+                             µs                                                                          µs
+
+      Fig. 1 : CCDF de calc (log-log). Les traits pointillés sont à 20 ms et 50 ms.
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                                                       9
+
+4.2 Bout en bout : calcul mesuré + réseau modélisé
+
+               canal  E2E p50 (ms)           E2E p99 (ms)            ( 200) %           même slot (phase) %
+ 200
+ 500  BlockRazor      85,4 [84,8 ; 85,9]     244,5 [241,6 ; 247,3]  87,6 [87,3 ; 87,9]  60,9 [60,4 ; 61,4]
+1000    Jito 50 ms    150,1 [149,6 ; 150,5]  325,0 [322,5 ; 327,5]  78,6 [78,2 ; 79,0]  30,6 [30,2 ; 31,1]
+2000  BAM 20 ms       93,6 [93,2 ; 94,1]     256,1 [254,5 ; 257,7]  84,6 [84,3 ; 85,0]  56,4 [55,9 ; 56,9]
+5000
+      BlockRazor      85,4 [84,9 ; 85,9]     244,5 [241,6 ; 247,3]  87,6 [87,3 ; 87,9]  60,9 [60,4 ; 61,4]
+        Jito 50 ms    150,1 [149,8 ; 150,3]  324,7 [322,4 ; 327,0]  78,6 [78,2 ; 79,0]  30,6 [30,1 ; 31,0]
+      BAM 20 ms       93,6 [93,2 ; 94,1]     255,8 [254,2 ; 257,3]  84,6 [84,3 ; 85,0]  56,4 [55,9 ; 56,9]
+
+      BlockRazor      85,5 [85,0 ; 86,0]     244,5 [241,7 ; 247,2]  87,6 [87,3 ; 87,9]  60,8 [60,3 ; 61,3]
+        Jito 50 ms    150,2 [149,6 ; 150,9]  325,0 [322,4 ; 327,6]  78,6 [78,1 ; 79,0]  30,5 [30,0 ; 31,0]
+      BAM 20 ms       93,8 [93,1 ; 94,4]     256,0 [254,5 ; 257,5]  84,6 [84,2 ; 85,0]  56,2 [55,7 ; 56,7]
+
+      BlockRazor      85,5 [85,0 ; 85,9]     244,1 [241,0 ; 247,3]  87,5 [87,1 ; 87,8]  60,8 [60,3 ; 61,3]
+        Jito 50 ms    150,2 [149,4 ; 150,9]  325,0 [321,1 ; 328,9]  78,5 [78,0 ; 78,9]  30,5 [30,1 ; 31,0]
+      BAM 20 ms       93,6 [93,2 ; 94,1]     256,0 [254,3 ; 257,7]  84,6 [84,2 ; 84,9]  56,3 [55,7 ; 56,8]
+
+      BlockRazor      86,0 [85,2 ; 86,8]     244,8 [241,7 ; 247,9]  87,4 [87,1 ; 87,8]  60,5 [60,0 ; 61,0]
+        Jito 50 ms    150,7 [149,2 ; 152,2]  325,2 [322,6 ; 327,8]  78,5 [78,0 ; 78,9]  30,3 [29,8 ; 30,8]
+      BAM 20 ms       94,2 [93,1 ; 95,2]     255,9 [254,4 ; 257,4]  84,5 [84,1 ; 84,8]  55,9 [55,4 ; 56,5]
+
+Tab. 5 : E2E par canal,  = 8. Quantiles : moyenne inter-graines (IC ). Proportions : Clopper-
+Pearson sur toutes les opportunités exécutées. (exemple fictif) pour la partie réseau.
+
+    Pour BlockRazor,  (2  200 ms) vaut 87,6 % à  = 200 et 87,4 % à  = 5000. L'écart entre
+ces deux tailles, environ 0,2 point, est à peine plus large que l'IC. Le p50 E2E est d'environ 85 ms
+et le p99 d'environ 244 ms. Ce n'est pas le calcul qui fixe la tenue dans le slot : c'est la
+géographie du leader. Le tableau 6 le montre par une ré-implémentation numpy indépendante du
+modèle réseau (graine 20261104), qui consomme les traces de calcul mesurées. La colonne « calcul  0 »
+est le contrefactuel d'un calcul instantané : elle donne la même probabilité à l'IC près.
+
+             , canal     UE (45 %)            Am. N. (35 %)         Asie (20 %)         calcul  0
+
+       200,  BlockRazor  100,0 / 93,6 / 99,4  100,0 / 52,3 / 0,0    39,4 / 2,8 / 0,0    87,9
+       500,   200, BAM   100,0 / 88,7 / 36,9  100,0 / 47,3 / 0,0    23,1 / 1,3 / 0,0    84,7
+      1000,              100,0 / 93,7 / 99,4  100,0 / 52,2 / 0,0    39,5 / 2,7 / 0,0    87,9
+      2000,  BlockRazor  100,0 / 88,6 / 36,5  100,0 / 47,3 / 0,0    23,0 / 1,3 / 0,0    84,7
+      5000,   500, BAM   100,0 / 93,7 / 99,3  100,0 / 52,2 / 0,0    39,3 / 2,7 / 0,0    87,9
+                         100,0 / 88,6 / 36,4  100,0 / 47,3 / 0,0    23,0 / 1,3 / 0,0    84,6
+             BlockRazor  100,0 / 93,6 / 99,3  100,0 / 52,0 / 0,0    39,1 / 2,7 / 0,0    87,8
+             1000, BAM   100,0 / 88,6 / 35,9  100,0 / 47,1 / 0,0    23,0 / 1,3 / 0,0    84,6
+             BlockRazor  100,0 / 93,5 / 99,0  100,0 / 52,0 / 0,0    38,6 / 2,6 / 0,0    88,0
+             2000, BAM   100,0 / 88,4 / 34,4  100,0 / 47,0 / 0,0    22,5 / 1,3 / 0,0    84,5
+             BlockRazor
+             5000, BAM
+
+Tab. 6 : Par région du leader :  ( 200) / même slot /  ( 20 ms), en %,  = 8. (exemple fictif)
+
+· Leader UE. Le budget de 200 ms est tenu à 100 %, le sous-budget de 20 ms à environ 99 %
+   (BlockRazor), et l'arrivée dans le même slot à environ 94 %.
+
+· Leader nord-américain. 200 ms sont tenus à 100 %, mais jamais 20 ms ; même slot : environ
+   52 %.
+
+· Leader asiatique. Seulement environ 39 % sous 200 ms : l'aller-retour depuis Francfort fait déjà
+   environ 200 ms.
+
+· BAM. L'attente d'enchère de 20 ms coûte environ 3 points sur le total et fait passer  ( 20)
+   de 99 % à 36 % en UE.
+
+· Jito. Le saut Block Engine de 50 ms coûte environ 9 points.
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                                                                                                                                       10
+
+1.0         E2E n=1000, L=8 -- EXEMPLE FICTIF                                                             0.9          Tenue dans le slot (IC 95 % CP) -- EXEMPLE FICTIF
+0.8                                                                                                       0.8
+FdR0.6                                                                                                    0.7                          BlockRazor même slot (phase U)
+                                                                                             probabilité0.40.6                         Jito 50 ms même slot (phase U)
+0.2                                                                                                       0.5                          BAM 20 ms même slot (phase U)
+0.0                                   BlockRazor FIFO (Francfort)                                         0.4
+                                                                                                          0.3                          BlockRazor P(E2E200)
+     0                                                                                                                                 Jito 50 ms P(E2E200)
+                                                                                                              2 × 102                  BAM 20 ms P(E2E200)
+
+        50  100  150                  200               250  300                                                       3 × 1024 × 102  6 × 102    103     2 × 103            3 × 1034 × 103
+            E2E (ms) = calcul mesuré + réseau modélisé                                                                                          n jetons
+
+Fig. 2 : À gauche : FdR de l'E2E à  = 1000. Elle est trimodale (UE, Am. N., Asie). À droite : tenue
+dans le slot en fonction de . Elle est plate, car le calcul est négligeable devant le réseau.
+
+5 Résultat 2 -- latence maîtrisée sous charge
+
+5.1 Simulation de file (traces de service mesurées)
+
+     La file rejoue les temps de service mesurés : profil complet  = 8 et profil dégradé  = 4, graine
+1, 3  105 événements par point. On applique la récurrence de Lindley avec coalescence par pool, le
+mode dégradé (front > 2 ms   = 4) et le fail-closed (donnée > 20 ms  abandon). La colonne
+« dégr./f.-c. » compte les événements dégradés et les événements abandonnés.
+
+        scénario                      débit/s                     p50        p99                           p99,9       max (µs)             dégr./f.-c.   ( 200) %
+
+        mmpp_jitter_stall                1000  0,109            118,2    1 493,0                           2 488            6 141               2150/0   87,8 [87,6 ; 87,9]
+        mmpp_jitter_stall                2000  0,189            232,8    2 321,1                           3 304          12 107              36685/0    87,8 [87,6 ; 87,9]
+        mmpp_jitter_stall                5000  0,364          1 150,8    7 382,3                          11 009          17 626             151380/0    87,3 [87,2 ; 87,5]
+        mmpp_jitter_stall              10000   0,620            773,4   20 022,7                          20 134          22 736       117017/12954      86,3 [86,2 ; 86,4]
+        mmpp_jitter_stall              20000   0,936          1 421,5   19 968,4                          20 088          21 773       111445/36917      86,5 [86,4 ; 86,7]
+        mmpp_jitter_stall              50000   1,000          8 544,7   19 333,2                          19 964          24 642       128517/29721      85,1 [84,9 ; 85,3]
+        mmpp_jitter_stall_nodegrade      1000  0,109            118,8    1 612,6                           2 987                                         87,8 [87,7 ; 88,0]
+        mmpp_jitter_stall_nodegrade      2000  0,203            323,0   11 138,6                          18 517            6 141                   0/0  87,3 [87,2 ; 87,5]
+        mmpp_jitter_stall_nodegrade      5000  0,433            731,9   20 173,9                          20 563          20 764                   0/15  86,1 [85,9 ; 86,2]
+        mmpp_jitter_stall_nodegrade    10000   0,660            456,9   19 990,1                          20 298          24 980              0/42130    86,6 [86,5 ; 86,8]
+        mmpp_jitter_stall_nodegrade    20000   1,000         15 422,6   20 025,6                          20 383          23 303              0/61386    83,4 [83,2 ; 83,6]
+        mmpp_jitter_stall_nodegrade    50000   1,000         14 364,2   20 372,8                          21 013          26 148              0/67084    84,2 [83,9 ; 84,6]
+        mmpp_x10                         1000  0,103            110,0    1 225,1                           1 879          22 765              0/78631    87,9 [87,8 ; 88,0]
+        mmpp_x10                         2000  0,184            220,6    2 139,3                           2 644                                 518/0   87,6 [87,5 ; 87,8]
+        mmpp_x10                         5000  0,349            867,9    4 992,2                           6 807            2 698             27328/0    87,5 [87,3 ; 87,6]
+        mmpp_x10                       10000   0,596            651,7   20 016,3                          20 116            3 331            149678/0    86,4 [86,2 ; 86,5]
+        mmpp_x10                       20000   0,930          1 367,0   19 989,8                          20 091            7 637      117554/10320      86,5 [86,3 ; 86,6]
+        mmpp_x10                       50000   1,000          4 184,0   19 223,4                          19 948          20 578       106870/33994      85,9 [85,7 ; 86,1]
+        poisson                          1000  0,100                                                       1 233          20 488       137005/28266      87,9 [87,8 ; 88,0]
+        poisson                          2000  0,200              91,6     791,9                           1 465          20 277                         87,9 [87,7 ; 88,0]
+        poisson                          5000  0,494              99,4     927,7                           1 975            2 382                   4/0  87,8 [87,7 ; 87,9]
+        poisson                        10000   0,897            150,3    1 350,0                           2 758            2 173                   4/0  87,5 [87,4 ; 87,6]
+        poisson                        20000   0,990            672,7    2 246,7                           3 325            2 989                807/0   87,4 [87,3 ; 87,5]
+        poisson                        50000   1,000          1 218,1    2 691,7                          20 284            3 300             48790/0    83,1 [83,0 ; 83,3]
+        poisson_jitter_stall             1000  0,105         19 684,5   20 099,0                           1 682            4 190            239839/0    87,9 [87,8 ; 88,1]
+        poisson_jitter_stall             2000  0,209              78,9     893,1                           1 890          20 627       156860/50407      87,9 [87,8 ; 88,0]
+        poisson_jitter_stall             5000  0,520              93,5   1 035,6                           2 778            7 173                123/0   87,9 [87,7 ; 88,0]
+        poisson_jitter_stall           10000   0,904            167,5    1 681,0                           4 774            6 687                264/0   87,5 [87,4 ; 87,7]
+        poisson_jitter_stall           20000   0,992            739,2    2 496,6                           7 499          12 697                3626/0   87,4 [87,3 ; 87,5]
+        poisson_jitter_stall           50000   1,000          1 333,4    3 848,0                          20 347          10 989              67089/0    83,4 [83,2 ; 83,6]
+        poisson_nocoalesce_nodegrade     1000  0,100         19 612,0   20 119,8                           1 240            9 628            252948/0    87,9 [87,7 ; 88,0]
+        poisson_nocoalesce_nodegrade     2000  0,201              91,5     792,9                           1 423          23 057       145712/61205      87,8 [87,7 ; 87,9]
+        poisson_nocoalesce_nodegrade     5000  0,497              99,4     932,6                           2 227            2 382                   0/0  87,8 [87,7 ; 87,9]
+        poisson_nocoalesce_nodegrade   10000   0,992            150,7    1 385,6                          20 190            2 566                   0/0  84,8 [84,7 ; 84,9]
+        poisson_nocoalesce_nodegrade   20000   1,000          9 404,7   19 855,8                          21 064            3 721                   0/0  82,0 [81,8 ; 82,2]
+        poisson_nocoalesce_nodegrade   50000   1,000         19 964,0   20 548,1                          21 087          21 145                0/1888   82,1 [81,8 ; 82,4]
+        slotburst                        1000  0,103         20 016,1   20 599,9                          15 978          21 905             0/149220    85,4 [85,3 ; 85,5]
+        slotburst                        2000  0,112          7 346,1   14 710,0                          15 760          21 931             0/239459    85,5 [85,4 ; 85,6]
+        slotburst                        5000  0,325          7 049,8   14 550,6                          15 947          17 619             247730/0    86,6 [86,5 ; 86,7]
+        slotburst                      10000   0,765          1 304,2   14 570,8                          16 753          17 940             238897/0    87,0 [86,9 ; 87,2]
+        slotburst                      20000   0,986            594,5   15 048,9                          17 739          17 574             141767/0    86,7 [86,6 ; 86,8]
+        slotburst                      50000   1,000          1 551,3   16 091,9                          20 262          18 457              95600/0    83,6 [83,4 ; 83,7]
+                                                             19 606,4   20 094,4                                          19 164             226261/0
+                                                                                                                          20 573       156739/49964
+
+Tab. 7 : File,  = 1000. Latence d'attente + service en µs.  ( 200) : E2E réseau inclus. (exemple
+fictif) (flux).
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                                                                        11
+
+scénario                      débit/s              p50       p99   p99,9  max (µs)          dégr./f.-c.    ( 200) %
+
+mmpp_jitter_stall                1000  0,345   1 318,9   6 651,6  10 388     15 056          148781/0     87,4 [87,2 ; 87,5]
+mmpp_jitter_stall                2000  0,563   2 919,1  20 110,9  20 497     22 847    168501/10010       86,0 [85,9 ; 86,1]
+mmpp_jitter_stall                5000  0,876   2 870,5  20 328,6  20 874     24 489    156591/83010       85,8 [85,6 ; 85,9]
+mmpp_jitter_stall              10000   0,983   3 403,1  20 223,9  20 590     23 884   173330/104289       85,9 [85,8 ; 86,1]
+mmpp_jitter_stall              20000   1,000  19 762,0  20 531,4  21 623     24 082   103344/164773       82,4 [82,2 ; 82,7]
+mmpp_jitter_stall              50000   1,000  19 876,4  20 579,8  21 576     30 824    35875/166265       83,2 [82,8 ; 83,6]
+mmpp_jitter_stall_nodegrade      1000  0,428   2 163,4  21 375,3  23 597     31 313                       85,8 [85,6 ; 85,9]
+mmpp_jitter_stall_nodegrade      2000  0,663   2 293,4  21 355,6  23 601     31 062            0/62658    86,1 [86,0 ; 86,3]
+mmpp_jitter_stall_nodegrade      5000  1,000  19 004,9  22 278,2  25 343     30 103          0/102443     82,3 [82,1 ; 82,6]
+mmpp_jitter_stall_nodegrade    10000   1,000  19 881,5  22 836,4  25 912     32 059          0/180975     82,3 [82,0 ; 82,6]
+mmpp_jitter_stall_nodegrade    20000   1,000  19 910,4  22 775,9  26 156     32 249          0/222862     82,8 [82,4 ; 83,3]
+mmpp_jitter_stall_nodegrade    50000   1,000  10 814,4  21 226,6  23 312     25 796          0/232650     85,1 [84,4 ; 85,8]
+mmpp_x10                         1000  0,338   1 210,4   5 388,0   7 705     10 649          0/148681     87,3 [87,2 ; 87,4]
+mmpp_x10                         2000  0,553   2 769,6  20 067,1  20 379     21 826          143247/0     86,1 [85,9 ; 86,2]
+mmpp_x10                         5000  0,871   2 739,7  20 292,5  20 834     22 516      166692/7157      85,7 [85,6 ; 85,9]
+mmpp_x10                       10000   0,979   2 944,4  20 225,0  20 488     22 544    156346/79315       86,0 [85,8 ; 86,1]
+mmpp_x10                       20000   1,000  19 739,1  20 423,1  21 338     22 369   173324/101144       82,4 [82,2 ; 82,6]
+mmpp_x10                       50000   1,000  19 896,3  20 459,3  21 323     22 365   110244/158733       83,1 [82,8 ; 83,5]
+poisson                          1000  0,457             4 181,7   6 757               38616/165096       87,6 [87,4 ; 87,7]
+poisson                          2000  0,741     642,5   4 871,3   7 061       8 943                      87,5 [87,3 ; 87,6]
+poisson                          5000  0,963   1 123,1   5 626,4   8 106       9 439           33607/0    87,2 [87,1 ; 87,3]
+poisson                        10000   1,000   1 837,4  20 435,2  21 307     10 317          106682/0     82,0 [81,8 ; 82,1]
+poisson                        20000   1,000  19 745,7  20 547,5  21 572     22 401          253263/0     82,3 [82,1 ; 82,6]
+poisson                        50000   1,000  19 975,2  20 438,7  21 277     22 546    218290/75270       83,5 [83,1 ; 83,8]
+poisson_jitter_stall             1000  0,470  16 211,6   4 861,2   8 640     22 077   109463/177853       87,5 [87,4 ; 87,7]
+poisson_jitter_stall             2000  0,748             5 722,9   9 721     17 690    43885/226590       87,4 [87,3 ; 87,5]
+poisson_jitter_stall             5000  0,968     696,7   6 784,4   9 402     18 993                       87,1 [87,0 ; 87,2]
+poisson_jitter_stall           10000   1,000   1 184,1  20 537,3  21 568     13 481            42827/0    82,2 [82,1 ; 82,4]
+poisson_jitter_stall           20000   1,000   2 037,9  20 676,6  21 778     26 580          117535/0     82,5 [82,2 ; 82,7]
+poisson_jitter_stall           50000   1,000  19 772,7  20 487,7  21 373     35 317          260527/0     83,6 [83,2 ; 83,9]
+poisson_nocoalesce_nodegrade     1000  0,498  19 972,1   6 719,0  10 441     24 088    206436/87044       87,4 [87,3 ; 87,5]
+poisson_nocoalesce_nodegrade     2000  0,963  14 569,5  20 557,0  22 247     15 110   102792/184449       84,6 [84,5 ; 84,7]
+poisson_nocoalesce_nodegrade     5000  1,000            22 528,6  25 197     27 316    40093/229459       82,0 [81,8 ; 82,2]
+poisson_nocoalesce_nodegrade   10000   1,000     767,3  22 692,4  25 266     27 861                       82,0 [81,7 ; 82,3]
+poisson_nocoalesce_nodegrade   20000   1,000   9 742,1  22 940,0  25 877     27 937                  0/0  82,2 [81,8 ; 82,6]
+poisson_nocoalesce_nodegrade   50000   1,000  19 934,6  23 010,2  25 353     27 892             0/9453    82,0 [81,3 ; 82,7]
+slotburst                        1000  0,172  20 094,7  20 317,8  20 918     27 956          0/180009     84,5 [84,3 ; 84,7]
+slotburst                        2000  0,216  20 269,5  20 306,2  20 737     22 544          0/239685     84,7 [84,4 ; 84,9]
+slotburst                        5000  0,849  20 329,2  20 192,4  20 445     22 416          0/270475     86,1 [85,9 ; 86,3]
+slotburst                      10000   1,000  11 447,1  20 210,7  20 653     22 089          0/288131     83,0 [82,8 ; 83,1]
+slotburst                      20000   1,000  10 406,1  20 512,7  21 537     21 976    95633/183469       82,2 [82,0 ; 82,5]
+slotburst                      50000   1,000   2 182,0  20 441,7  21 388     22 484    93077/177137       83,9 [83,5 ; 84,2]
+                                              17 078,3                       22 353    129768/99219
+                                              19 962,7                                 218954/74038
+                                              16 140,1                                109609/176888
+                                                                                       43186/226699
+
+Tab. 8 : File,  = 5000 (environ 14 000 pools).
+
+Lecture.
+
+   · Poisson,  = 1000, avec coalescence et dégradation. Le système encaisse 2  104 événe-
+       ments/s (  0,99) avec un p99 de 2,7 ms et aucun abandon. La tenue de slot reste à 87,4 %,
+       contre 87,9 % à 1 000/s.
+
+   · Même charge sans coalescence ni dégradation. La file s'emballe dès 104/s : p50 de 9,4 ms,
+       1 888 abandons. La coalescence et le mode dégradé sont donc indispensables.
+
+   · Rafales (MMPP, rafales de début de slot). Le p99 bute sur 20 ms, mais n'aller jamais
+       au-delà est précisément le rôle du fail-closed. Le p99,9 reste à 20-21 ms et le max à 22-25 ms
+       (une pointe à 35 ms à  = 5000). La perte de tenue est au plus de 5 points, de 87,9 à 83 %.
+
+   · Sans dégradation, avec rafales et gigue,  = 5000. Le p99 passe à 21-23 ms et la proportion
+       abandonnée augmente. Le mode dégradé gagne de 1 à 4 points de tenue selon le débit.
+
+   · Capacité utile avec coalescence.
+
+          - Environ 2  104/s en Poisson et environ 5  103/s en MMPP à  = 1000.
+          - Environ 5  103/s en Poisson et environ 103/s en MMPP à  = 5000.
+          - Au-delà, la latence est bornée par le fail-closed et non plus maîtrisée par le calcul.
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                                                                                                                                            12
+
+        File n=1000, L=8 -- EXEMPLE FICTIF  0.88                                                                            File n=5000, L=8 -- EXEMPLE FICTIF                         0.87                                    mmpp_jitter_stall
+                                            0.87                                                                                                                                       0.86                                    mmpp_jitter_stall_nodegrade
+104                                         0.86                                                                  2 × 104                                                              0.85                                    mmpp_x10
+                                            0.85                                                                                                                                       0.84                                    poisson
+latence locale p99 (µs)                     0.84                                                                     104                                                               0.83                                    poisson_jitter_stall
+                                            0.83                                                                  6 × 103                                                              0.82                                    poisson_nocoalesce_nodegrade
+                                                    P(E2E  200 ms)0.82                                            4 × 103                                                                                                      slotburst
+                                                                                                                                                                                             103
+                                                                                                                                           latence locale p99 (µs)103                                      104
+                                                                                                                                                                                                  événements/s
+                                                                                                                                                                       P(E2E  200 ms)
+                                                       mmpp_jitter_stall
+103                      104                           mmpp_jitter_stall_nodegrade            104                                       104
+     103        événements/s                           mmpp_x10                      événements/s                              événements/s
+                                                       poisson
+                                                       poisson_jitter_stall
+                                                       poisson_nocoalesce_nodegrade
+                                                       slotburst
+
+                                                  103
+
+Fig. 3 : p99 de la latence de file en fonction du débit, par scénario. Le plafond à 20 ms est le fail-closed.
+
+5.2 Banc temps réel (fils réels) et chemin lent HiGHS
+
+    Ce banc fait tourner un producteur cadencé et un consommateur mono-fil qui exécute le chemin
+chaud réel ( = 1000,  = 8, profil mask4). Il n'y a ni coalescence ni dégradation ; un fil HiGHS
+facultatif résout en continu un MILP (lp_proto, 64 comptes, 4 swaps) et publie le plan par ArcSwap,
+sans verrou. (mesuré sur VM de développement)
+
+                débit/s       HiGHS            évts  perdus                             lat. p50             p99        p99,9   max (µs)     HiGHS p50/p99/max (ms), résolutions
+
+          1000     1000       non              5000         0                               144,7          899,0        1 974        6 537   --
+          1000     1000       oui              5000         0                               148,3          938,3        8 580       11 962   166,2 / 966,8 / 966,8, 21
+          1000     5000       non            25000          0                               112,4        1 652,3       10 391       12 254   --
+          1000     5000       oui            25000          0                               111,1          942,0        1 687                162,5 / 962,2 / 962,2, 21
+          1000   10000        non            50000          0                           50 786,8        69 940,4       71 556        2 833   --
+          1000   10000        oui            50000          0                           55 579,9        77 104,4       78 417       72 692   162,9 / 966,5 / 966,5, 21
+          1000   20000        non           100000          0                        2 518 804,0    4 756 454,3    4 797 292        79 176   --
+          1000   20000        oui           100000          0                        2 530 942,3    4 772 048,9    4 813 495    4 801 291    169,3 / 957,1 / 957,1, 36
+          5000   10000        oui            50000          0                        9 606 648,8   18 585 970,0   18 735 136    4 817 425    146,4 / 1 921,8 / 1 921,8, 93
+                                                                                                                               18 752 302
+
+Tab. 9 : Banc temps réel. Latence = sortie - horodatage planifié (µs). Aucun événement perdu : le
+canal a une capacité de 216.
+
+   · Sans coalescence. Le consommateur mono-fil tient 5  103/s (p99 de 0,9 à 1,7 ms) mais sature
+       entre 5  103 et 104/s : p50 de 51 ms à 104/s, 2,5 s à 2  104/s. C'est cohérent avec un service
+       moyen d'environ 150 µs. Ce banc confirme la nécessité de la coalescence et du fail-closed de la
+       section précédente.
+
+   · Fil HiGHS. Il ne dégrade pas le chemin chaud à  5  103/s (p99 de 0,94 ms, contre 0,90 à
+       1,65 ms sans HiGHS ; la VM est bruitée). Ses résolutions prennent 146 à 169 ms au p50 et jusqu'à
+       0,97 s (1,9 s à  = 5000) : HiGHS ne tient pas dans un slot et doit rester hors du chemin
+       chaud, comme planificateur asynchrone.
+
+6 Résultat 3 -- 4 DEX contre 6 DEX, chemin ouvert contre fermé
+
+    Il y a six configurations, 30 graines appariées (101 à 130),  = 1000,  = 8, 2  104 événements
+chacune. Les configurations sont les suivantes :
+
+   · mask4 : 4 DEX exécutables (v4, CLMM, Whirlpool, DLMM), chemin ouvert actif ;
+
+   · mask6 : 6 DEX (avec CPMM et PumpSwap) ;
+
+   · detect6_exec4 : détection sur 6 DEX, exécution sur 4 DEX ;
+
+   · closed4 et closed6 : cycles fermés seulement ;
+
+   · mask4_v0 : transaction v0 de 1232 octets sans ALT.
+
+Tout le marché et tous les flux sont (exemple fictif).
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                                                                                                                                                       13
+
+config               évts à opp.                                   tx                        dont ouvertes         PnL espéré (SOL)                    PnL liquidé (SOL)
+
+closed4              3 069 [2 900 ; 3 238]                         3 069 [2 900 ; 3 238]     0 [0 ; 0]             121,32 [101,12 ; 141,52]            115,99 [96,68 ; 135,29]
+mask4                2 872 [2 741 ; 3 004]                         2 875 [2 744 ; 3 007]     358 [339 ; 378]       101,82 [82,46 ; 121,19]             83,39 [61,95 ; 104,84]
+mask4_v0             448 [425 ; 471]                               448 [425 ; 471]           76 [70 ; 82]          8,41 [7,02 ; 9,80]                  6,35 [4,44 ; 8,25]
+detect6_exec4        624 [588 ; 660]                               624 [588 ; 660]           81 [75 ; 87]          69,40 [27,70 ; 111,10]              62,36 [19,36 ; 105,36]
+closed6              2 039 [1 931 ; 2 147]                         2 039 [1 931 ; 2 147]     0 [0 ; 0]             39,81 [30,06 ; 49,57]               44,56 [28,84 ; 60,28]
+mask6                2 068 [1 966 ; 2 170]                         2 076 [1 973 ; 2 179]     186 [172 ; 200]       66,46 [32,70 ; 100,23]              59,18 [25,21 ; 93,16]
+
+Tab. 10 : Moyennes par graine, IC  ( = 30). « Liquidé » : les jambes ouvertes sont valorisées au prix
+de sortie réel en fin de run.
+
+ vs mask4 (apparié)  évts à opp.                                   tx                        PnL espéré (SOL)                           PnL liquidé (SOL)          ( 200)
+
+closed4              196 [45 ; 348]                                193 [42 ; 345]            19,50 [-4,13 ; 43,13]                      32,59 [8,87 ; 56,32]      0,0005 [-0,0005 ; 0,0016]
+mask4_v0             -2 424 [-2 555 ; -2 294]                      -2 427 [-2 557 ; -2 296]  -93,41 [-112,72 ; -74,11]                  -77,05 [-98,23 ; -55,86]  0,0049 [-0,0011 ; 0,0109]
+detect6_exec4        -2 248 [-2 375 ; -2 122]                      -2 251 [-2 377 ; -2 125]  -32,42 [-81,23 ; 16,39]                    -21,03 [-72,88 ; 30,82]   0,0028 [-0,0030 ; 0,0085]
+closed6              -833 [-979 ; -687]                            -836 [-982 ; -690]        -62,01 [-84,73 ; -39,29]                   -38,83 [-66,56 ; -11,10]  0,0004 [-0,0015 ; 0,0023]
+mask6                -804 [-947 ; -661]                            -799 [-942 ; -656]        -35,36 [-73,81 ; 3,08]                     -24,21 [-64,42 ; 16,00]   0,0002 [-0,0014 ; 0,0017]
+
+Tab. 11 : Différences appariées par graine contre mask4, IC  à 95 %.
+
+config               calcul p50 (µs)           calcul p99 (µs)                               E2E p99 (ms)                                ( 200)                    (gagné)
+
+closed4              74,6 [71,8 ; 77,3]        564,9 [545,5 ; 584,2]                         243,8 [243,0 ; 244,6]                      0,8799 [0,8780 ; 0,8818]  0,486 [0,482 ; 0,489]
+mask4                87,1 [84,7 ; 89,6]        813,3 [772,3 ; 854,3]                         243,9 [243,0 ; 244,8]                      0,8794 [0,8776 ; 0,8812]  0,485 [0,482 ; 0,489]
+mask4_v0             81,7 [79,4 ; 83,9]        640,8 [603,2 ; 678,4]                         241,9 [239,5 ; 244,3]                      0,8843 [0,8784 ; 0,8902]  0,490 [0,481 ; 0,498]
+detect6_exec4        405,5 [387,4 ; 423,6]     2 782,8 [2 545,2 ; 3 020,4]                   242,1 [240,2 ; 244,0]                      0,8822 [0,8765 ; 0,8878]  0,486 [0,478 ; 0,494]
+closed6              369,4 [357,1 ; 381,7]     1 256,6 [1 210,8 ; 1 302,4]                   243,6 [242,6 ; 244,6]                      0,8798 [0,8774 ; 0,8822]  0,486 [0,483 ; 0,489]
+mask6                457,2 [436,4 ; 478,0]     3 162,3 [2 881,8 ; 3 442,8]                   243,8 [242,8 ; 244,8]                      0,8796 [0,8774 ; 0,8818]  0,486 [0,483 ; 0,490]
+
+                     Tab. 12 : Latence et tenue de slot par configuration.
+
+config               rej. comptes                                  rej. octets   rej. non-routable         déboucl. bloqués             échecs exec.              min SOL
+
+closed4                      17 448                                           0                      0                     0,00                   0,00              0,00000
+mask4                        19 713                                           0                      0                     7,00                   0,00            -49,99999
+mask4_v0                     11 838                                     20 516                       0                     0,40                   0,00            -49,99999
+detect6_exec4                                                                 0                75 196                      0,43                   0,00            -49,99999
+closed6                         196                                           0                      0                     0,00                   0,00
+mask6                        68 150                                           0                      0                     0,70                   0,00              0,00000
+                             67 359                                                                                                                               -49,99999
+
+Tab. 13 : Rejets, déboucles bloquées et échecs d'exécution (moyennes par graine), toutes ces colonnes
+en moyenne par graine ; SOL minimal du registre sur toutes les graines (inventaire 50).
+
+                     config                                             v4       cpmm        clmm            orca   dlmm                pumpswap
+
+                     closed4                                       140600              0     60060         78549    60771                           0
+                     mask4                                         123801              0     52569         68776    53824                           0
+                     mask4_v0                                                          0                                                            0
+                     detect6_exec4                                  19721              0        389           542    5810                           0
+                     closed6                                        15489        20515        7850          9838     8011                     45188
+                     mask6                                          35895        20504       16103         21726    16744                     44781
+                                                                    36461                    15818         21019    16882
+
+                     Tab. 14 : Legs exécutés par DEX (totaux).
+
+                                            4 vs 6 DEX, n=1000, L=8, 30 graines (IC 95 % t) -- EXEMPLE FICTIF
+
+               PnL espéré (SOL)                                                              transactions                                              calcul p99 (µs)
+
+125                                                                3000                                                                 3000
+100                                                                2500                                                                 2000
+ 75                                                                2000                                                                 1000
+ 50                                                                1500
+ 25                                                                1000                                                                    0
+                                                                    500
+  0                                                                                                                                                closed4 mask ma 4 sk4_ etect v 6 0 _exec c4 losed6 mask6
+                                                                      0                                                                                                  d
+         closed4 mask ma 4 sk4_ etect v 6 0 _exec c4 losed6 mask6
+                                d                                             closed4 mask ma 4 sk4_ etect v 6 0 _exec c4 losed6 mask6
+                                                                                                    d
+
+                     Fig. 4 : PnL liquidé par graine et par configuration.
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                                         14
+
+Lecture.
+
+   1. 6 DEX ne rapporte pas plus que 4 DEX.
+
+          · Pour mask6 contre mask4, l'écart apparié de PnL liquidé est de -24 SOL [-64 ; +16], non
+              significatif ; il y a 800 événements à opportunité de moins.
+
+          · Les rejets « comptes » passent de 2104 à 6,7104 : les legs CPMM et PumpSwap consomment
+              davantage de comptes (tableau 17).
+
+          · Le calcul p99 est multiplié par 3,9, de 0,81 à 3,16 ms. La tenue de slot est identique (écart
+              de 0,02 point).
+
+   2. detect6_exec4 est la pire variante de détection. Elle trouve le meilleur cycle sur 6 DEX,
+       puis le rejette s'il n'est pas routable : 7,5  104 rejets, et pas de repli sur le meilleur cycle à 4 DEX
+       dans cette implémentation. C'est à corriger si on la garde.
+
+   3. v0 à 1232 octets sans ALT. Le nombre d'opportunités est divisé par environ 6,4 et le PnL
+       perd 77 SOL [56 ; 98]. Les transactions v1 de 4096 octets ou une ALT sont obligatoires.
+
+   4. Chemin ouvert.
+
+          · Il est correct : 0 échec d'exécution, conservation vérifiée, et un SOL minimal du registre à
+              -49,99999 qui respecte exactement    = 50.
+
+          · Il n'est pas rentable dans ce marché fictif. closed4 bat mask4 de +32,6 SOL liquidés [8,9 ;
+              56,3], significatif. L'écart entre espéré et liquidé de mask4 (101,8 contre 83,4) montre que
+              les jambes ouvertes perdent à la liquidation.
+
+          · Les rejets « inventaire » sont négligeables : 9 au total sur les 30 graines. Ce n'est donc pas la
+              contrainte    qui explique l'écart. L'hypothèse la plus simple est que les jambes ouvertes,
+              environ 11 % des sélections, consomment les écarts de prix que des cycles fermés auraient
+              capturés, puis se liquident à perte. Ce mécanisme n'a pas été isolé par une expérience dédiée.
+
+7 Résultat 4 -- conservation, invariance et vérifications C1-C8
+
+7.1 Conservation (toutes campagnes)
+
+    Les invariants ci-dessous sont recalculés à chaque run sur les 50 runs de latence et les 180 runs
+DEX. Chaque ligne donne le pire cas observé.
+
+invariant                                                                          pire cas
+
+conservation globale des jetons (relative)                                      6,2  10-15
+conservation par pool, normalisée par la valeur du pool                         6,4  10-12
+frais du prêteur flash,  = 1,00001 (relative)                                   9,6  10-12
+résidu non-SOL chez le prêteur
+écart prédit/réalisé par transaction                                                        0
+mises à jour incrémentales contre recalcul complet                                          0
+échecs d'exécution (transactions sélectionnées)                                     0 écart
+registre SOL minimal (inventaire  = 50)                                                     0
+                                                         -49,99999 :    respecté
+
+Tab. 15 : Conservation. Les erreurs sont au niveau de l'arrondi f64.
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                                                                      15
+
+7.2 Vérifications indépendantes (10 graines)
+
+vérif.  énoncé                                     résultat (10 graines)
+C1
+C2       forme close = recherche dorée             écart rel. max 2,1  10-17 sur 100000 tirages
+         moteur vs force brute indépendante        229597 cas ; manque rel. max 1,9  10-3 sur 224648 cas  10-6 SOL ;
+C3      (grille log + dorée 2D)                    2769 cas > 10-6 rel. ; manque abs. max 7,2  10-9 SOL ; moteur
+C4                                                 meilleur : 36183
+C5      DDD = arr   - 1 vs somme des               239795 cas, err. rel. max 1,5  10-9
+C6      log-poids
+C7      invariance : fermé tout-CPMM = forme       26228 cas, err. rel. max 1,1  10-9 ; formule ouverte 74016 cas, écart 0
+        close latency_proto ( = SOL)
+        pas d'arbitrage gratuit sur marché aligné  10 marchés, 0 chemins > , 0 profits > 0
+        recherche exacte = force brute             2056 arêtes, 0 écarts
+        (énumération)
+        atomicité : échec  état inchangé           10 essais, 6 annulés, 0 écarts d'état
+
+                        Tab. 16 : Vérifications C1-C7.
+
+        DEX             comptes =4         max (64 c.)      octets v1  max v0      CU à =4       CU à max
+
+        raydium_v4                     33                8       1941           3         202 k          354 k
+        raydium_cpmm                   44                6       2200           2         242 k          338 k
+        raydium_clmm                   53                5       2313           1         398 k          485 k
+        orca_whirlpool                 53                5       2313           1         362 k          440 k
+        meteora_dlmm                   48                6       2398           1         286 k          404 k
+        pumpswap                       51                5       2205           1         282 k          340 k
+
+Tab. 17 : C8, forme de transaction par DEX pour un chemin homogène (décomptes de comptes d'après
+
+des IDL (exemple fictif)). « octets v1 » : taille à max. « max v0 » : v0 de 1232 octets sans ALT. La
+limite de 64 comptes lie avant celle de 4096 octets.
+
+Lecture.
+
+   · C1, C3, C4, C5, C6 : exacts. Les écarts relèvent de l'arrondi, ou sont nuls.
+
+          - C4 établit l'invariance : sur des cycles fermés tout-CPMM, le moteur reproduit la forme
+              close de latency_proto.
+
+          - C5 : aucun profit n'apparaît sur un marché aligné.
+
+   · C2 : caractérisé, non résolu.
+
+          - Le moteur fait mieux que la force brute dans 36 183 cas.
+          - Il fait moins bien dans 2 769 cas sur 224 648, soit 1,2 %, au-delà de 10-6 en relatif. L'écart
+
+              va jusqu'à 1,9  10-3 en relatif, mais au plus 7,2  10-9 SOL en absolu.
+          - Ces cas sont des chemins CLMM/DLMM multi-legs dont  n'est pas concave : la recherche
+
+              dorée tombe dans un optimum local.
+
+   · C7 : seulement 10 essais. On a 6 annulations et 0 écart d'état. C'est un contrôle d'intégrité,
+       pas une preuve statistique.
+
+   · C8. Avec 64 comptes, max vaut 8 pour Raydium v4, 6 pour CPMM et DLMM, et 5 pour CLMM,
+       Whirlpool et PumpSwap. En v1, les octets restent sous 2 400. Sans ALT, une transaction v0 de
+       1232 octets ne passe que 1 à 3 legs. Le coût en CU va jusqu'à 485 k, sous le plafond de 1,4 M.
+
+8 Défauts trouvés et corrigés par le Monte-Carlo
+
+    Le MC a servi d'audit. Les défauts ci-dessous ont été trouvés pendant cette campagne et corrigés
+avant la campagne finale. Les chiffres publiés ici ont tous été produits par le binaire corrigé. Chaque
+correction est couverte par un test de non-régression (§9).
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                                           16
+
+# Symptôme                        Cause et correction              Test
+
+B1 Conservation par pool à 1,0    Résidu flottant                  conservation, 4 graines
+       (100 %) après 2 000 swaps   liq_net  4  10-13 hors
+
+sur une CLMM                      plage : le prix s'échappait
+                                  (  1011). La liquidité est
+                                  désormais quantifiée à 2-20,
+
+                                  comme l'entier u128 on-chain,
+
+                                  ce qui rend les sommes
+
+                                  exactes.
+
+B2 Pool CLMM à découvert          Convention de bord               clmm_liquidity_consistent
+
+(solde -1094)                     incohérente dans
+
+                                  latency_proto::clmm : xy
+
+                                  ne franchit que les ticks
+                                     
+
+                                  < , alors que yx prend
+                                     
+
+                                   . Un swap terminé
+
+                                  exactement sur un tick, ou
+
+                                  d'un ulp au-delà d'un tick
+
+                                  non franchi, faussait la
+
+                                  liquidité active. Correction :
+                                                 
+
+                                  recalage de  d'un ulp et
+
+                                  invariant
+
+                                  actif =  liq_net. À
+                                  reporter dans le
+
+                                  prototype v2.1 (errata).
+
+B3 Jito et BAM :  (fit) de BAM Le tirage du canal re-tirait        channel_ordering_same_leader
+
+supérieur à celui de              une autre région de leader
+
+BlockRazor (0,97 contre           pour la soumission. Corrigé
+
+0,88), ce qui est impossible      par draw_in(canal, région).
+
+                                  Le défaut a été détecté par la
+
+                                  ré-implémentation numpy
+
+                                  indépendante (§4.2).
+
+B4 Jusqu'à 1 373 échecs           Fermeture partielle              selected_trades_execute_atomically
+
+d'exécution par run ( = 200, « poussière » (  3  10-11)
+
+ = 4)                             sur un pool de retour DLMM
+
+                                  épuisé : () = 0, mais une
+                                  jambe de retour était émise
+
+                                  et faisait échouer toute la tx.
+
+                                  Correction :   0 si
+
+                                  ()  0, puis revérification
+                                  des contraintes. Résultat : 0
+
+                                  échec.
+
+B5 Découvert SOL cumulé           L'inventaire était statique, et idem (assertion de découvert)
+
+(-648 SOL pour un                 le tirage de SOL n'incluait ni
+
+inventaire de 50)                 tip ni frais. Corrigé par un
+
+                                  inventaire dynamique
+
+                                  (dotation plus grand livre),
+
+                                  un débouclage périodique, et
+
+                                  (, ) complet.
+
+B6 C2 :  jamais couplant          La recherche dorée de  était C2
+
+                                  bornée par (), donc le test
+                                     était toujours faux.
+                                  Elle est désormais faite sur la
+
+                                  profondeur du pool de retour.
+
+B7 C2 : optimum manqué            Le plateau de pénalité à         C2
+       (recherche dorée à 0)
+                                  -1018 empêchait la section
+
+                                  dorée de s'orienter. Remplacé
+
+                                  par une pénalité graduée plus
+
+                                  un rejet final de faisabilité.
+
+B8 Conservation « 28,8 » sur un Artefact de normalisation          conservation
+
+pool presque vide                 (division par un solde quasi
+
+                                  nul). L'écart est désormais
+
+                                  rapporté à la valeur du pool
+
+                                  dans chaque jeton.
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                   17
+
+9 Tests
+
+    Les 110 tests passent tous en cargo test --release après la dernière correction (B4). Chaque bug
+B1-B8 a son test de non-régression (section 8).
+
+crate                    tests  contenu
+
+mc_rs (lib)                  7  unitaires : quantiles, encodage, réseau
+                            13  voir la liste ci-dessous
+mc_rs/tests/mc_tests.rs     19  formes closes, histogrammes, CPMM/CLMM
+vendor/latency_proto        45  formulation du chemin ouvert, , DDD
+vendor/solana_open_path     26  MILP HiGHS, contraintes de comptes
+vendor/lp_proto
+
+Tab. 19 : Tests exécutés, avec 0 échec.
+
+    Liste des tests d'intégration :
+   · encode_decode_roundtrip ;
+   · market_conservation_after_swaps (4 graines × 2  104 événements) ;
+   · hot_path_limits_and_incremental_exactness ;
+   · sizing_profit_is_nonnegative_for_selected ;
+   · quantile_ci_coverage_near_95pct ;
+   · auction_close_on_grid_and_after_t ;
+   · p_win_fifo_monotone_and_limits ;
+   · net_draws_positive ;
+   · queue_light_load_no_degrade_no_failclosed ;
+   · queue_overload_triggers_degrade_and_bounds_staleness ;
+   · clmm_liquidity_consistent_with_price_after_many_swaps ;
+   · channel_ordering_same_leader ;
+   · selected_trades_execute_atomically_without_failure.
+
+10 Verdicts
+
+  V1 -- « Tout compacté, ça rentre dans le slot »
+
+  Calcul : OUI.
+      · Avec  = 8, le p99 de calc vaut 244,8 / 461,8 / 697,4 / 1 235,1 / 2 932,4 µs pour  =
+         200/500/1000/2000/5000, et le p50 vaut 19,5 / 46,3 / 87,2 / 160,9 / 376,0 µs.
+      · Cela fait au plus 1,5 % du slot de 200 ms. Au-delà de 20 ms, on compte 0 événement pour
+           2000 et 2 sur 3  105 à  = 5000. (mesuré sur VM de développement)
+
+  Bout en bout : NON de façon inconditionnelle.
+      · Avec BlockRazor,  (2  200 ms) vaut environ 87,5 % pour tout  (de 87,4 à 87,6 %).
+         L'arrivée dans le même slot est d'environ 61 %.
+      · Le p50 E2E est d'environ 85 ms et le p99 d'environ 244 ms.
+      · La limite vient de la géographie du leader, pas du calcul. En UE, on a 100 % sous 200 ms et
+         94 % dans le même slot. En Asie, seulement 39 % sous 200 ms. (exemple fictif)
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)  18
+
+  V2 -- « Latence maîtrisée sans détruire la complexité »
+
+  OUI, à condition d'activer la coalescence par pool, le mode dégradé  = 4 et le fail-
+  closed à 20 ms.
+
+      · Avec ces trois mécanismes, la fraîcheur reste bornée à environ 20 ms jusqu'à saturation ( 
+         1) : p99,9 de 20 à 21 ms, max d'au plus 35 ms. La tenue de slot perd au plus 5 points.
+
+      · La complexité est conservée : 6 DEX, recherche exacte  = 8, chemin ouvert, signature réelle.
+  NON sans ces mécanismes. Le consommateur mono-fil sature entre 5  103 et 104 événements/s
+  à  = 1000.
+  HiGHS reste hors du chemin chaud : 150 à 170 ms au p50, jusqu'à 1,9 s.
+
+  V3 -- « Le chemin ouvert est bien formulé et fonctionne sur Solana »
+
+  Formulation : OUI.
+      · C1 et C3 sont exacts à 10-9 près. C4 confirme l'invariance avec latency_proto.
+      · C2 est caractérisé :  7,2  10-9 SOL manqués.
+
+      · On compte 0 échec d'exécution sur 230 runs, et    est respecté.
+  Contraintes Solana : OUI sous conditions. Il faut une transaction v1 de 4096 octets et   5
+  à 8 selon le DEX, pour tenir sous 64 comptes et 1,4 M CU.
+  « Fonctionne sur Solana » : NON démontré. Le chemin n'a été qu'en simulation et n'a pas
+  été exécuté sur un validateur.
+  Rentabilité du chemin ouvert dans ce marché fictif : NON. closed4 dépasse mask4 de
+ +32,6 SOL [8,9 ; 56,3].
+
+  V4 -- 4 DEX contre 6 DEX
+
+  4 DEX. Passer à 6 DEX n'apporte pas de PnL significatif : -24 SOL [-64 ; +16]. Le calcul p99
+  est multiplié par 3,9 et les rejets « comptes » par 3,4, pour une tenue de slot inchangée.
+  La variante detect6_exec4 est à proscrire en l'état, faute de repli sur 4 DEX.
+
+11 Limites honnêtes
+
+   1. Mesures sur VM de dev. Toutes les latences de calcul ont été mesurées sur une VM partagée,
+       sans isolation de coeur ni isolcpus, avec un horodatage Instant. Les queues extrêmes (maxima
+       de 6 à 45 ms) contiennent du bruit d'hyperviseur. Un serveur dédié devrait réduire ces queues,
+       mais cela n'a pas été mesuré.
+
+   2. Marché, réseau et concurrence (exemple fictif).
+
+          · Les pools, les flux, les latences par région, Turbine, les modèles Jito/BAM/BlockRazor et
+              la loi des concurrents sont paramétriques. Aucun chiffre n'est calibré sur le mainnet.
+
+          · Les probabilités de gain,  (win)  0,49 par exemple, ne valent que pour ces paramètres.
+          · La concurrence est tirée indépendamment de la géographie. C'est une hypothèse favorable
+
+              dans les slots asiatiques, où des concurrents colocalisés existent en réalité.
+
+   3. Comptes et CU : IDL fictifs. Les comptes par leg (C8) suivent des IDL plausibles mais non
+       vérifiés on-chain. Il faut une revue contre les IDL officiels de Raydium (v4, CPMM, CLMM),
+       d'Orca (Whirlpool), de Meteora (DLMM) et de Phoenix.
+
+   4. C2 résiduel. Sur des chemins multi-legs non concaves CLMM/DLMM, 1,2 % des cas pertinents
+       laissent sur la table jusqu'à 1,910-3 en relatif, soit au plus 7,210-9 SOL. C'est économiquement
+       nul, mais l'optimalité globale n'est pas démontrée.
+
+   5. C7. L'atomicité est vérifiée par simulation : 0 échec d'exécution sur toutes les campagnes. Elle
+       n'a pas été testée sur un validateur local (solana-test-validator).
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                                              19
+
+   6. Hors périmètre. La file à l'arrivée sur le leader n'est pas simulée : la congestion de QUIC/stake-
+      weighted QoS n'est pas modélisée. Le flux réseau entrant (Geyser/shreds) est supposé décodé en
+      amont.
+
+12 Recommandations
+
+   1. La géographie avant l'optimisation du code.
+
+          · Il faut une soumission multi-région, ou un relais vers des points de présence proches du
+              leader (NA, Asie), suivant le planning des leaders.
+
+          · Selon le modèle, c'est le seul levier qui déplace  (slot-fit) au-delà d'environ 88 %. Un calcul
+              nul ne gagne que 0,3 point.
+
+   2. Limiter  effectif. Sous 64 comptes, viser   5 sur CLMM et Whirlpool et   6 sur CPMM ;
+       garder  = 8 seulement pour les chemins AMM v4.
+
+          · La recherche  = 8 peut rester, mais filtrée par le décompte de comptes avant le dimen-
+              sionnement. Le rejet « comptes » atteint 68 % des candidats à  = 5000.
+
+   3. Format de transaction. Garder les transactions v1 (4096 octets) comme chemin principal.
+       Préparer un repli v0+ALT, nécessaire dès 2 à 3 legs avec 1232 octets.
+
+   4. Choix du canal. BlockRazor (FIFO) passe en premier, BAM en second. Jito ne sert que comme
+       repli : il perd environ 9 points de tenue de slot.
+
+   5. Mode dégradé. Conserver le mode dégradé  = 4 (front > 2 ms) et le fail-closed (données
+       > 20 ms). Il borne la fraîcheur sous surcharge (section 5).
+
+   6. Errata v2.1. Corriger la convention de frontière de tick CLMM dans latency_proto (bug B2)
+       et quantifier la liquidité (B1).
+
+   7. Prochaine étape de mesure.
+
+          · Rejouer la campagne sur le serveur cible, coeurs isolés.
+          · Calibrer le réseau sur des traces réelles de leaders.
+          · Tester C7 sur solana-test-validator avec les vrais programmes.
+
+A Formules en texte brut (copiables)
+
+P_hat = P_arr * (1 - u_min - lam_sig_sqrt_h)              # lam_sig_sqrt_h = 0.002 (exemple fictif)
+
+c    = 1 + phi                                            # phi = 1e-5 (Kamino 0,1 bp, E14/E21)
+
+Pi(q,s) = h_r(s) + P_hat * (h_a(q) - s) - c * q           # profit SOL ; cas ferme : v = SOL =>
+
+     P_hat = 1, s = 0
+
+h(x) = K * x / (M + N * x)                                # forme de Moebius d'un CPMM (ou d'une
+
+     chaine CPMM)
+
+q*   = (sqrt(K * M / c) - M) / N                          # si K/M > c, sinon 0 (cycle ferme tout-
+
+     CPMM)
+
+s*   = (sqrt(K_r * M_r / P_hat) - M_r) / N_r              # si K_r/M_r > P_hat, sinon 0 ; tronque a
+
+     h_a(q)
+
+couplage: si s* >= h_a(q_o) : max_q F(h_a(q)) - c*q, F(x) = max_{s<=x} h_r(s) + P_hat*(x - s)
+
+D(q,s) = c*q + tau*max(Pi,0) + fees - h_r(s) <= I         # I = inventaire SOL + grand livre ; tau
+
+     = 0.5
+
+h_a(q) - s <= W = w_max / P_hat - holdings_v              # exposition residuelle en v
+
+DDD  = P_arr * prod_j r_j - 1 = P_arr * exp(sum_j w_j) - 1, w_j = ln r_j (net de frais)
+
+E2E  = (d1w + d_turbine) + T_local + (d1w + d_canal) [+ attente d'enchere]
+
+P(win | t) = exp(-lambda * F_c(t)), F_c = CDF LogNormal(ln 60 ms, 0.6), lambda = 3 # FIFO,
+
+     fictif
+
+cloture d'enchere(t) = phi + ceil((t - phi)/tick) * tick                                # BAM tick
+
+     20 ms
+
+IC quantile p : rangs N*p -/+ 1.96*sqrt(N*p*(1-p)) ; IC proportion : Clopper-Pearson ; IC moyenne
+
+     : t(R-1)
+SOLANA-ARB -- Monte-Carlo strict v2.1 (exemple fictif)                                             20
+
+fit_slot = P(E2E <= 200 ms) ; meme slot = P(U(0,200) + E2E <= 200 ms)
+
+B Reproduction
+
+cd /workspace/solana_v2/mc/mc_rs && source /home/box/sv2_audit/zigenv.sh && cargo build --release
+
+cargo test --release                # tests du banc (unitaires + integration)
+
+bash ../scripts/campaign.sh         # campagne complete (graines fixes), sorties dans ../data
+
+/
+
+python3 ../analysis/analyze.py      # IC, graphiques -> ../analysis/summary.json, ../plots/
+
+python3 ../analysis/tables.py       # tables LaTeX -> ../report/gen/
+
+cd ../report && xelatex rapport_mc.tex && xelatex rapport_mc.tex
+
+# experience unitaire :
+
+mc run n=1000 l=8 events=60000 seed=1 cfg=mask4 raw=true out=r.json
+
+mc queue full=r_l8.json deg=r_l4.json rates=1000,5000,10000,20000,50000 out=q.json
+
+mc realtime n=1000 l=8 rate=10000 secs=5 highs=true out=rt.json
+
+mc checks seeds=10 out=checks.json
+
+# configs : mask4 | detect6_exec4 | mask6 | closed4 | closed6 | mask4_v0
+
+C Arborescence des livrables
+
+/workspace/solana_v2/mc/            (copie integrale : /home/box/sv2_mc/)
+
+params_mc.py params_mc_fixed.json params_diff.txt CHANGES_params.md
+
+mc_rs/ src/{lib,checks,dex,market,netmodel,pipeline,queue,rng,stats,txmodel}.rs src/bin/mc.rs
+
+   tests/mc_tests.rs examples/dbg_*.rs
+
+vendor/{solana_open_path,latency_proto,lp_proto}        (copies figees des prototypes v2.1)
+
+scripts/campaign.sh analysis/{analyze.py,tables.py,summary.json}
+
+data/{lat,dex,queue,rt,checks}/*.json (JSON bruts, traces par evenement dans data/lat)
+
+plots/*.pdf report/rapport_mc.tex report/rapport_mc.pdf
+

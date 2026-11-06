@@ -102,7 +102,7 @@ pub struct SwapLeg {
 }
 
 /// Accounts needed for a DEX Router swap instruction.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DexRouterSwapAccounts {
     pub user_authority: String,          // signer
     pub user_source_token_account: String,  // user ATA for input mint
@@ -113,6 +113,13 @@ pub struct DexRouterSwapAccounts {
     pub pool_destination_vault: String,  // pool vault for output token
     pub pool_authority: String,          // pool PDA authority
     pub pool_fee_account: Option<String>, // some DEXes have explicit fee accounts
+    /// Raw pool account bytes at resolve time — required by the
+    /// `dex_cpi` direct-swap builders (tick/bin arrays, vaults, mints
+    /// are derived from these bytes). Empty = fail-closed at compile.
+    pub pool_data: Vec<u8>,
+    /// DLMM `bin_array_bitmap_extension` PDA when the account exists
+    /// on-chain (None → DLMM program id placeholder, per IDL convention).
+    pub dlmm_bitmap_ext: Option<String>,
 }
 
 // ════════════════════════════════════════════════════════════
@@ -383,6 +390,7 @@ mod tests {
             pool_destination_vault: "vault_b".into(),
             pool_authority: "pool_pda".into(),
             pool_fee_account: None,
+            ..Default::default()
         };
         assert!(stub::validate_swap_accounts(&accts).is_ok());
     }

@@ -159,6 +159,7 @@ pub fn build_tx_plan_for_provider(
         // [issue #2] Legacy callers don't thread expected profit — keeps
         // the old `min_return = repay` floor. Pre-canary only.
         0,
+        None,
     )
 }
 
@@ -184,6 +185,13 @@ pub fn build_tx_plan_for_provider(
 /// layer; a `0` value here means the TX can land at exactly the repay
 /// amount (zero profit, gas + tip wasted) — acceptable for dry-run / fork
 /// PoC, NOT acceptable before signing with real funds.
+/// [DEX-CPI] `leg_amounts`: montants d'input explicites par leg (unités
+/// de base de l'input mint de chaque leg). Requis pour la CPI directe :
+/// les programmes DEX ne lisent pas les soldes — `amount_in = 0`
+/// (la convention cascade du router OKX, mort) produit un revert
+/// `ZeroTradableAmount`. Quand `None`, le comportement legacy est
+/// conservé (leg 0 = borrow, cascade 0) — acceptable pour le stub /
+/// tests, PAS pour l'exécution réelle.
 #[allow(clippy::too_many_arguments)]
 pub fn build_tx_plan_for_provider_with_dex(
     swap_pairs: &[(String, String)],
@@ -197,6 +205,7 @@ pub fn build_tx_plan_for_provider_with_dex(
     hub_mint: &str,
     priority_fee_micro_lamports: u64,
     min_return_last_leg_profit_lamports: u64,
+    leg_amounts: Option<&[u64]>,
 ) -> Result<TxPlan, TxBuildError> {
     if swap_pairs.is_empty() {
         return Err(TxBuildError::EmptyRoute);
@@ -266,9 +275,14 @@ pub fn build_tx_plan_for_provider_with_dex(
     // when a single mempool watcher front-runs us), pass a non-default
     // `min_return_per_leg` via a future overload — out of scope here.
     for (i, (input, output)) in swap_pairs.iter().enumerate() {
-        // M10: amount_in=0 means "use full balance from previous swap".
-        // First leg gets the borrowed amount; rest cascade via balance.
-        let amount_in = if i == 0 { borrow_lamports } else { 0 };
+        // [DEX-CPI] With `leg_amounts`, every leg carries its explicit
+        // raw input amount (typically the quoted out of the previous
+        // leg). Legacy fallback: leg 0 = borrow, others cascade 0 (dead
+        // OKX router convention — reverts on-chain under direct CPI).
+        let amount_in = match leg_amounts {
+            Some(v) => *v.get(i).unwrap_or(&0),
+            None => if i == 0 { borrow_lamports } else { 0 },
+        };
         // [AUDIT-FIX E2] Last-leg floor: when the cycle returns to the
         // borrowed mint, require the swap to produce at least the repay.
         // Atomicity already protects principal — this just turns the
@@ -353,7 +367,7 @@ mod tests {
             "RaydiumClmmSwap".to_string(),
         ];
         let plan = build_tx_plan_for_provider_with_dex(
-            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0, 0,
+            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0, 0, None,
         )
         .unwrap();
         let got: Vec<String> = plan
@@ -372,7 +386,7 @@ mod tests {
     fn test_dex_types_empty_defaults_raydium() {
         let pairs = vec![("SOL".into(), "A".into()), ("A".into(), "SOL".into())];
         let plan = build_tx_plan_for_provider_with_dex(
-            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0, 0,
+            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0, 0, None,
         )
         .unwrap();
         for ix in &plan.instructions {
@@ -387,7 +401,7 @@ mod tests {
         let pairs = vec![("SOL".into(), "A".into()), ("A".into(), "SOL".into())];
         let dex = vec!["Whirlpool".to_string()];
         let err = build_tx_plan_for_provider_with_dex(
-            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0, 0,
+            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0, 0, None,
         )
         .expect_err("1 dex for 2 legs must error");
         assert!(matches!(err, TxBuildError::DexTypeMismatch(1, 2)));
@@ -408,7 +422,7 @@ mod tests {
         let borrow = 1_000_000_000u64;
         let plan = build_tx_plan_for_provider_with_dex(
             &pairs, &[], borrow, 10_000, "TIP", 800_000, "kamino", 9.0,
-            "SOL", 0, 0,
+            "SOL", 0, 0, None,
         )
         .unwrap();
         let repay = plan.flash_repay_amount;
@@ -441,7 +455,7 @@ mod tests {
         let expected_profit_lamports = 50_000u64; // 0.00005 SOL = 50k lamports
         let plan = build_tx_plan_for_provider_with_dex(
             &pairs, &[], borrow, 10_000, "TIP", 800_000, "kamino", 9.0,
-            "SOL", 0, expected_profit_lamports,
+            "SOL", 0, expected_profit_lamports, None,
         )
         .unwrap();
         let repay = plan.flash_repay_amount;
@@ -471,7 +485,7 @@ mod tests {
         ];
         let plan = build_tx_plan_for_provider_with_dex(
             &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0,
-            "SOL", 0, u64::MAX,
+            "SOL", 0, u64::MAX, None,
         )
         .unwrap();
         let last = plan
@@ -497,7 +511,7 @@ mod tests {
         ];
         let plan = build_tx_plan_for_provider_with_dex(
             &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0,
-            "SOL", 0, 0,
+            "SOL", 0, 0, None,
         )
         .unwrap();
         let last = plan
@@ -520,7 +534,7 @@ mod tests {
             ("A".into(), "SOL".into()),
         ];
         let plan = build_tx_plan_for_provider_with_dex(
-            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0, 0,
+            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0, 0, None,
         )
         .unwrap();
         for ix in &plan.instructions {

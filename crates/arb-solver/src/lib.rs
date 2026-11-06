@@ -41,6 +41,12 @@ pub struct SelectedCycle {
     pub quantity_sol: f64,
     pub pnl_net_sol: f64,
     pub path: Vec<u32>,
+    /// [DEX-CPI] Per-leg input amounts in raw base units of each leg's
+    /// input mint — `leg_amounts_raw[i]` is what swap `i` must pass as
+    /// `amount_in`. `Some` only when every leg was quoted bit-exact
+    /// (`SizingMethod::ExactInteger`); `None` for f64-sized cycles
+    /// (their legs can't be pinned to raw units → compile fails closed).
+    pub leg_amounts_raw: Option<Vec<u64>>,
 }
 
 // ═══════════════════════════════════════════════════════
@@ -158,6 +164,7 @@ pub fn solve_mip(
                         quantity_sol: q_optimal,
                         pnl_net_sol: pnl,
                         path: c.path.clone(),
+                        leg_amounts_raw: None, // filled later by plan_attempts_exact
                     });
                 }
             }
@@ -386,6 +393,7 @@ pub fn tropical_top1_fallback(
                     quantity_sol: q,
                     pnl_net_sol: pnl,
                     path: c.path.clone(),
+                    leg_amounts_raw: None,
                 }],
                 status: "timeout_fallback".into(),
                 time_ms: 0.0,

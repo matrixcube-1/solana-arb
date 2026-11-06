@@ -371,11 +371,39 @@ where
         if r.sized.method == SizingMethod::ExactInteger {
             plan.exact_ids.push(c.id);
         }
+        // [DEX-CPI] Per-leg raw input amounts for the direct-CPI path:
+        // `leg_amounts_raw[i]` = amount_in of swap i in base units of its
+        // input mint. Only the ExactInteger chain can produce raw u64s —
+        // re-run the fold at sized.q and collect the intermediate values.
+        let leg_amounts_raw = if r.sized.method == SizingMethod::ExactInteger {
+            (|| {
+                let dec0 = match legs.first() {
+                    Some(LegCurve::Exact { dec_in, .. }) => *dec_in,
+                    _ => return None,
+                };
+                let scale = 10f64.powi(dec0 as i32);
+                let mut cur = (r.sized.q * scale).round() as u64;
+                let mut amts = Vec::with_capacity(legs.len());
+                for l in &legs {
+                    amts.push(cur);
+                    match l {
+                        LegCurve::Exact { pool, a_to_b, .. } => {
+                            cur = pool.quote_exact_in(cur, *a_to_b).ok()?.amount_out;
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(amts)
+            })()
+        } else {
+            None
+        };
         sized.push(arb_solver::SelectedCycle {
             id: c.id,
             quantity_sol: r.sized.q,
             pnl_net_sol: r.pnl_net,
             path: c.path.clone(),
+            leg_amounts_raw,
         });
     }
     plan.attempts = sizing::rank_attempts(sized, |s| s.pnl_net_sol, max_attempts);
@@ -516,7 +544,7 @@ mod tests {
             id, alpha: 0.01, beta: 0.0009, gamma: 0.0, depth: 1_000.0, latency_ms: 80.0, path: vec![0, mid, 0],
         };
         let inputs = vec![ci(0, 1), ci(1, 2), ci(2, 3)];
-        let milp = vec![arb_solver::SelectedCycle { id: 0, quantity_sol: 10.0, pnl_net_sol: 0.1, path: vec![0, 1, 0] }];
+        let milp = vec![arb_solver::SelectedCycle { id: 0, quantity_sol: 10.0, pnl_net_sol: 0.1, path: vec![0, 1, 0], leg_amounts_raw: None }];
         let cost = CostModel { beta: 0.0009, budget: 10.0, base_fee: 5e-6, tip_floor: 1e-5, tip_share: 0.5, min_profit: 0.0 };
         let plan = plan_attempts(&milp, &inputs, &mints, &ei, |a| pools.iter().find(|p| p.pool_address == a), &cost, 16);
         assert_eq!(plan.unsizable, vec![(0, "UNSIZABLE_DLMM")]);

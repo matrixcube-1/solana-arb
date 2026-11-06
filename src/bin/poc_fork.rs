@@ -46,7 +46,7 @@ fn pool_info(rpc: &RpcClient, addr: &str, dex: &str) -> Option<PoolInfo> {
     // Vaults come from the pool account's own layout via arb-dex-parsers
     // (the same byte offsets the detection layer uses — no faking).
     let parsed = arb_dex_parsers::parse_account(&a.owner.to_string(), addr, &a.data, 0)?;
-    Some(pool_info_from_pool_data(
+    let mut pi = pool_info_from_pool_data(
         addr,
         &a.owner.to_string(),
         parsed.vault_a.as_deref(),
@@ -54,7 +54,17 @@ fn pool_info(rpc: &RpcClient, addr: &str, dex: &str) -> Option<PoolInfo> {
         dex,
         &parsed.token_a_mint,
         &parsed.token_b_mint,
-    ))
+    );
+    // [DEX-CPI] raw pool bytes for the direct-swap builders.
+    pi.pool_data = a.data.clone();
+    // DLMM bitmap extension only if the account exists on-chain.
+    if a.owner.to_string() == arb_executor::dex_cpi::meteora_dlmm::DLMM_PROGRAM {
+        let ext = arb_executor::dex_cpi::meteora_dlmm::real::bitmap_extension_pda(&pk);
+        if rpc.get_account(&ext).is_ok() {
+            pi.dlmm_bitmap_ext = Some(ext.to_string());
+        }
+    }
+    Some(pi)
 }
 
 const ATA_PROGRAM: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
@@ -106,6 +116,11 @@ fn main() {
     let borrow_lamports: u64 = arg(&args, "--borrow")
         .and_then(|s| s.parse().ok())
         .unwrap_or(5_000_000_000); // 5 SOL
+    // [DEX-CPI] Montants raw par leg (unités de base de l'input mint).
+    // Ex: --leg-amounts 1000000000,90000000 → leg0=1 SOL, leg1=90 USDC.
+    let leg_amounts: Option<Vec<u64>> = arg(&args, "--leg-amounts").map(|s| {
+        s.split(',').map(|v| v.trim().parse().expect("bad leg amount")).collect()
+    });
 
     let rpc = RpcClient::new_with_commitment(rpc_url.clone(), CommitmentConfig::confirmed());
 
@@ -170,6 +185,7 @@ fn main() {
         WSOL,
         0,
         0, // no profit floor yet — pure mechanics first
+        leg_amounts.as_deref(),
     ) {
         Ok(p) => p,
         Err(e) => {
