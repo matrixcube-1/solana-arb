@@ -64,9 +64,17 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let rpc_url = arg(&args, "--rpc").unwrap_or_else(|| "http://127.0.0.1:8899".into());
     let pool_addr = arg(&args, "--pool").expect("--pool required");
+    let venue = arg(&args, "--venue").unwrap_or_else(|| "cpmm".into());
     let amount_in: u64 = arg(&args, "--amount-in")
         .and_then(|v| v.parse().ok())
         .unwrap_or(1_000_000_000);
+    // offsets por venue: (mint_in_pos, mint_out_pos, vault_in_pos, vault_out_pos)
+    let (mint0_off, mint1_off, vault0_off, vault1_off) = match venue.as_str() {
+        "cpmm" => (168usize, 200usize, 72usize, 104usize),
+        "v4" => (400, 432, 336, 368),
+        "whirlpool" => (101, 181, 133, 213),
+        other => { eprintln!("venue desconhecida: {other}"); exit(2); }
+    };
     let rpc = RpcClient::new(rpc_url);
 
     // ── 0. payer ────────────────────────────────────────────────
@@ -105,8 +113,8 @@ fn main() {
     let pool_acc = rpc.get_account(&pool).expect("fetch pool");
     let pool_data = pool_acc.data;
     use arb_executor::dex_cpi::read_pubkey_bytes;
-    let mint0 = Pubkey::from(read_pubkey_bytes(&pool_data, 168, "pool").unwrap());
-    let mint1 = Pubkey::from(read_pubkey_bytes(&pool_data, 200, "pool").unwrap());
+    let mint0 = Pubkey::from(read_pubkey_bytes(&pool_data, mint0_off, "pool").unwrap());
+    let mint1 = Pubkey::from(read_pubkey_bytes(&pool_data, mint1_off, "pool").unwrap());
     let (input_mint, output_mint) = if mint0 == wsol { (mint0, mint1) } else { (mint1, mint0) };
     println!("[POC-CPMM] pool {pool} in={input_mint} out={output_mint}");
 
@@ -121,11 +129,11 @@ fn main() {
 
     // ── 3. build + send swap_base_input ─────────────────────────
     let in_vault_pre = {
-        let off = if input_mint == mint0 { 72 } else { 104 };
+        let off = if input_mint == mint0 { vault0_off } else { vault1_off };
         Pubkey::from(read_pubkey_bytes(&pool_data, off, "pool").unwrap())
     };
     let out_vault_pre = {
-        let off = if input_mint == mint0 { 104 } else { 72 };
+        let off = if input_mint == mint0 { vault1_off } else { vault0_off };
         Pubkey::from(read_pubkey_bytes(&pool_data, off, "pool").unwrap())
     };
     let (vin0, vout0, uin0, uout0) = (
@@ -135,11 +143,32 @@ fn main() {
         token_balance(&rpc, &output_ata),
     );
 
-    let swap = cpmm::swap_base_input_ix(
-        &pool, &pool_data, &wallet, &input_mint, &output_mint,
-        &wsol_ata, &output_ata, amount_in, 1,
-    )
-    .expect("build swap ix");
+    let swap = match venue.as_str() {
+        "cpmm" => cpmm::swap_base_input_ix(
+            &pool, &pool_data, &wallet, &input_mint, &output_mint,
+            &wsol_ata, &output_ata, amount_in, 1,
+        )
+        .expect("build cpmm swap ix"),
+        "v4" => arb_executor::dex_cpi::raydium_v4::real::swap_base_in_v2_ix(
+            &pool, &pool_data, &wallet, &input_mint, &output_mint,
+            &wsol_ata, &output_ata, amount_in, 1,
+        )
+        .expect("build v4 swap ix"),
+        "whirlpool" => {
+            // owner_ata_a/b seguem mint_a/mint_b do pool, não input/output.
+            let (ata_a, ata_b) = if input_mint == mint0 {
+                (wsol_ata, output_ata)
+            } else {
+                (output_ata, wsol_ata)
+            };
+            arb_executor::dex_cpi::orca_whirlpool::real::swap_ix(
+                &pool, &pool_data, &wallet, &input_mint, &output_mint,
+                &ata_a, &ata_b, amount_in, 1,
+            )
+            .expect("build whirlpool swap ix")
+        }
+        _ => unreachable!(),
+    };
     let tx = Transaction::new_signed_with_payer(&[swap], Some(&wallet), &[&keypair],
         rpc.get_latest_blockhash().unwrap());
     match rpc.send_and_confirm_transaction(&tx) {

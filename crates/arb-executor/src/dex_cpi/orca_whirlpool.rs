@@ -1,0 +1,197 @@
+//! Orca Whirlpool — `swap` (11 contas, Anchor).
+//!
+//! Layouts confirmados contra a fonte Orca (`instructions/swap.rs`) e
+//! espelhados de `arb_dex_parsers::orca_whirlpool` /
+//! `arb_quote_exact::whirlpool`.
+//!
+//! Tick arrays: exatamente 3 PDAs posicionais `["tick_array", pool,
+//! start_index.to_string()]` (string decimal ASCII), escolhidos na
+//! direção do swap a partir do array que contém `tick_current_index`.
+//! Oracle: PDA `["oracle", pool]` — exigido mesmo quando não inicializado.
+
+use super::DexCpiError;
+
+pub const WHIRLPOOL_PROGRAM: &str = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
+
+/// sha256("global:swap")[0..8].
+const SWAP_DISC: [u8; 8] = [0xf8, 0xc6, 0x9e, 0x91, 0xe1, 0x75, 0x87, 0xc8];
+
+/// Limites de sqrt_price (Q64.64) — "sem limite" em cada direção.
+pub const MIN_SQRT_PRICE_X64: u128 = 4_295_048_016;
+pub const MAX_SQRT_PRICE_X64: u128 = 79_226_673_515_401_279_992_447_579_055;
+
+/// Ticks por tick-array (88) — combinado com `tick_spacing` define o stride.
+pub const TICKS_PER_ARRAY: i32 = 88;
+
+/// Offsets Whirlpool (Anchor, 653 bytes) — espelha `arb_dex_parsers::orca_whirlpool`.
+pub mod off {
+    pub const TICK_SPACING: usize = 41;
+    pub const SQRT_PRICE: usize = 65;
+    pub const TICK_CURRENT_INDEX: usize = 81;
+    pub const MINT_A: usize = 101;
+    pub const VAULT_A: usize = 133;
+    pub const MINT_B: usize = 181;
+    pub const VAULT_B: usize = 213;
+    pub const POOL_LEN: usize = 653;
+}
+
+/// Instruction data (Borsh LE):
+/// `[disc][amount u64][other_amount_threshold u64][sqrt_price_limit u128]
+/// [amount_specified_is_input bool][a_to_b bool]`.
+pub fn swap_data(
+    amount: u64,
+    other_amount_threshold: u64,
+    sqrt_price_limit: u128,
+    amount_specified_is_input: bool,
+    a_to_b: bool,
+) -> Vec<u8> {
+    let mut data = Vec::with_capacity(42);
+    data.extend_from_slice(&SWAP_DISC);
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.extend_from_slice(&other_amount_threshold.to_le_bytes());
+    data.extend_from_slice(&sqrt_price_limit.to_le_bytes());
+    data.push(amount_specified_is_input as u8);
+    data.push(a_to_b as u8);
+    data
+}
+
+/// Start_index do tick array que contém `tick` (múltiplos de 88*spacing).
+pub fn array_start_index(tick: i32, tick_spacing: i32) -> i32 {
+    let stride = TICKS_PER_ARRAY * tick_spacing;
+    tick.div_euclid(stride) * stride
+}
+
+/// Os 3 start_indexes na direção do swap: a_to_b desce o preço
+/// (arrays para baixo); b_to_a sobe (arrays para cima).
+pub fn traversed_array_starts(tick_current: i32, tick_spacing: i32, a_to_b: bool) -> [i32; 3] {
+    let stride = TICKS_PER_ARRAY * tick_spacing;
+    let first = array_start_index(tick_current, tick_spacing);
+    let step = if a_to_b { -stride } else { stride };
+    [first, first + step, first + 2 * step]
+}
+
+#[cfg(feature = "solana")]
+pub mod real {
+    use super::*;
+    use crate::dex_cpi::read_pubkey_bytes;
+    use solana_sdk::instruction::{AccountMeta, Instruction};
+    use solana_sdk::pubkey::Pubkey;
+    use std::str::FromStr;
+
+    fn pk_at(data: &[u8], offset: usize) -> Result<Pubkey, DexCpiError> {
+        Ok(Pubkey::from(read_pubkey_bytes(data, offset, "whirlpool")?))
+    }
+
+    fn parse_pk(s: &str) -> Result<Pubkey, DexCpiError> {
+        Pubkey::from_str(s).map_err(|_| DexCpiError::InvalidPubkey(s.into()))
+    }
+
+    fn i32_at(data: &[u8], offset: usize) -> Result<i32, DexCpiError> {
+        data.get(offset..offset + 4)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map(i32::from_le_bytes)
+            .ok_or_else(|| DexCpiError::InvalidPoolData(format!("whirlpool: i32 @{offset}")))
+    }
+
+    fn u16_at(data: &[u8], offset: usize) -> Result<u16, DexCpiError> {
+        data.get(offset..offset + 2)
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+            .map(u16::from_le_bytes)
+            .ok_or_else(|| DexCpiError::InvalidPoolData(format!("whirlpool: u16 @{offset}")))
+    }
+
+    /// PDA `["tick_array", pool, start_index.to_string()]` — seed string decimal.
+    pub fn tick_array_pda(pool: &Pubkey, start_index: i32) -> Pubkey {
+        let program = parse_pk(WHIRLPOOL_PROGRAM).expect("whirlpool const");
+        Pubkey::find_program_address(
+            &[b"tick_array", pool.as_ref(), start_index.to_string().as_bytes()],
+            &program,
+        )
+        .0
+    }
+
+    /// PDA `["oracle", pool]`.
+    pub fn oracle_pda(pool: &Pubkey) -> Pubkey {
+        let program = parse_pk(WHIRLPOOL_PROGRAM).expect("whirlpool const");
+        Pubkey::find_program_address(&[b"oracle", pool.as_ref()], &program).0
+    }
+
+    /// Monta a `Instruction` de `swap` Whirlpool (11 contas).
+    ///
+    /// `a_to_b = (input_mint == mint_a@101)`. As ATAs do pagador para
+    /// mint_a/mint_b devem existir. Tick arrays são derivados do
+    /// `tick_current_index@81` + `tick_spacing@41` na direção do swap.
+    /// `min_return` vira `other_amount_threshold` (exact-in).
+    pub fn swap_ix(
+        pool: &Pubkey,
+        pool_data: &[u8],
+        payer: &Pubkey,
+        input_mint: &Pubkey,
+        output_mint: &Pubkey,
+        owner_ata_a: &Pubkey,
+        owner_ata_b: &Pubkey,
+        amount_in: u64,
+        minimum_amount_out: u64,
+    ) -> Result<Instruction, DexCpiError> {
+        if pool_data.len() < off::POOL_LEN {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "whirlpool len {} < {}", pool_data.len(), off::POOL_LEN
+            )));
+        }
+        let a_to_b = input_mint == &pk_at(pool_data, off::MINT_A)?;
+        if !a_to_b && input_mint != &pk_at(pool_data, off::MINT_B)? {
+            return Err(DexCpiError::MintMismatch(input_mint.to_string(), pool.to_string()));
+        }
+        let _ = output_mint;
+        let tick_current = i32_at(pool_data, off::TICK_CURRENT_INDEX)?;
+        let tick_spacing = i32::from(u16_at(pool_data, off::TICK_SPACING)?);
+        let starts = traversed_array_starts(tick_current, tick_spacing, a_to_b);
+        let sqrt_price_limit = if a_to_b { MIN_SQRT_PRICE_X64 } else { MAX_SQRT_PRICE_X64 };
+
+        Ok(Instruction {
+            program_id: parse_pk(WHIRLPOOL_PROGRAM)?,
+            accounts: vec![
+                AccountMeta::new_readonly(spl_token_program(), false),
+                AccountMeta::new_readonly(*payer, true),
+                AccountMeta::new(*pool, false),
+                AccountMeta::new(*owner_ata_a, false),
+                AccountMeta::new(pk_at(pool_data, off::VAULT_A)?, false),
+                AccountMeta::new(*owner_ata_b, false),
+                AccountMeta::new(pk_at(pool_data, off::VAULT_B)?, false),
+                AccountMeta::new(tick_array_pda(pool, starts[0]), false),
+                AccountMeta::new(tick_array_pda(pool, starts[1]), false),
+                AccountMeta::new(tick_array_pda(pool, starts[2]), false),
+                AccountMeta::new_readonly(oracle_pda(pool), false),
+            ],
+            data: swap_data(amount_in, minimum_amount_out, sqrt_price_limit, true, a_to_b),
+        })
+    }
+
+    fn spl_token_program() -> Pubkey {
+        parse_pk("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA").expect("token const")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_layout() {
+        let d = swap_data(1_000, 999, MIN_SQRT_PRICE_X64, true, true);
+        assert_eq!(d.len(), 42);
+        assert_eq!(&d[..8], &[0xf8, 0xc6, 0x9e, 0x91, 0xe1, 0x75, 0x87, 0xc8]);
+        assert_eq!(d[40], 1); // amount_specified_is_input
+        assert_eq!(d[41], 1); // a_to_b
+    }
+
+    #[test]
+    fn array_starts_direction() {
+        // tick_current 23600, spacing 64 → stride 5632, first = 22528
+        assert_eq!(array_start_index(23600, 64), 22528);
+        assert_eq!(traversed_array_starts(23600, 64, false), [22528, 28160, 33792]);
+        assert_eq!(traversed_array_starts(23600, 64, true), [22528, 16896, 11264]);
+        // tick negativo: div_euclid pisa corretamente
+        assert_eq!(array_start_index(-1, 64), -5632);
+    }
+}

@@ -5,6 +5,8 @@
 //! e testado em fork (Surfpool).
 
 pub mod raydium_cpmm;
+pub mod raydium_v4;
+pub mod orca_whirlpool;
 
 /// Erros de construção de instruções CPI por venue.
 #[derive(Debug, thiserror::Error)]
