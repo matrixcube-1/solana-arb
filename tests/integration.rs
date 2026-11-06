@@ -145,6 +145,7 @@ fn n2_snapshot_to_graph_pipeline() {
         sqrt_price_x64: None, liquidity: None, pool_type: 0,
         pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
         active_id: None, bin_step: None,
+        vault_deduct: (0, 0),
     });
 
     let snap = svc.build_snapshot();

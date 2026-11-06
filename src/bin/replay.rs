@@ -195,6 +195,7 @@ fn pool_update_from_parsed(
         clmm_tick_data: parsed.clmm_tick_data,
         active_id: parsed.active_id,
         bin_step: parsed.bin_step,
+        vault_deduct: parsed.vault_deduct,
     }
 }
 
@@ -229,6 +230,7 @@ fn tick_envelope(
         }),
         active_id: None,
         bin_step: None,
+        vault_deduct: (0, 0),
     }
 }
 

@@ -58,6 +58,10 @@ pub struct SnapshotService {
     /// vault_address → pool addresses that draw reserves from it —
     /// routes incoming vault balances to live or pending pools.
     vault_to_pools: HashMap<String, HashSet<String>>,
+    /// [V4-FIX] Per-pool amounts subtracted from raw vault balances
+    /// before they become swap reserves (Raydium V4 `need_take_pnl_*`).
+    /// Absent / `(0, 0)` for every other vault-reserved pool.
+    vault_deductions: HashMap<String, (u64, u64)>,
     /// Vault addresses seen on updates but not yet announced to the
     /// subscription layer; drained via `drain_new_vault_addrs`.
     new_vault_addrs: Vec<String>,
@@ -117,6 +121,7 @@ impl SnapshotService {
             vault_tracker: arb_network::VaultTracker::new(),
             pending_vault_pools: HashMap::with_capacity(64),
             vault_to_pools: HashMap::with_capacity(128),
+            vault_deductions: HashMap::with_capacity(128),
             new_vault_addrs: Vec::with_capacity(64),
             watch_dirty: Vec::with_capacity(128),
             tick_arrays: HashMap::with_capacity(64),
@@ -367,8 +372,26 @@ impl SnapshotService {
             .entry(vb.to_string())
             .or_default()
             .insert(update.pool_address.clone());
+        if update.vault_deduct == (0, 0) {
+            self.vault_deductions.remove(&update.pool_address);
+        } else {
+            self.vault_deductions
+                .insert(update.pool_address.clone(), update.vault_deduct);
+        }
         self.pending_vault_pools
             .insert(update.pool_address.clone(), update.clone());
+    }
+
+    /// [V4-FIX] Raw vault balances → swap reserves for one pool:
+    /// `vault − deduct`, saturating (Raydium V4 `need_take_pnl_*`).
+    fn vault_reserves(&self, pool_address: &str, va: &str, vb: &str) -> Option<(u64, u64)> {
+        let (ra, rb) = self.vault_tracker.get_reserves(va, vb)?;
+        let (da, db) = self
+            .vault_deductions
+            .get(pool_address)
+            .copied()
+            .unwrap_or((0, 0));
+        Some((ra.saturating_sub(da), rb.saturating_sub(db)))
     }
 
     /// Materialise a pending vault pool once both balances are known.
@@ -381,9 +404,15 @@ impl SnapshotService {
         let (Some(va), Some(vb)) = (update.vault_a.clone(), update.vault_b.clone()) else {
             return;
         };
-        let Some((ra, rb)) = self.vault_tracker.get_reserves(&va, &vb) else {
+        let Some((ra, rb)) = self.vault_reserves(pool_address, &va, &vb) else {
             return;
         };
+        // [V4-FIX] A side that nets to zero after the PnL deduction would
+        // re-enter apply_update as invalid (→ re-stash → recursion). Keep
+        // it pending until a vault update makes both sides positive.
+        if ra == 0 || rb == 0 {
+            return;
+        }
         let Some(mut materialized) = self.pending_vault_pools.remove(pool_address) else {
             return;
         };
@@ -429,7 +458,8 @@ impl SnapshotService {
             let (Some(va), Some(vb)) = (pool.vault_a.clone(), pool.vault_b.clone()) else {
                 continue;
             };
-            let Some((ra, rb)) = self.vault_tracker.get_reserves(&va, &vb) else {
+            // [V4-FIX] Apply the pool's PnL deduction (V4) on live reprice.
+            let Some((ra, rb)) = self.vault_reserves(&pool_addr, &va, &vb) else {
                 continue;
             };
             let normalized = pool.reserves_normalized;
@@ -868,6 +898,7 @@ mod tests {
             sqrt_price_x64: None, liquidity: None, pool_type: 0,
             pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
             active_id: None, bin_step: None,
+            vault_deduct: (0, 0),
         }
     }
 
@@ -894,6 +925,7 @@ mod tests {
             vault_b: Some(vb.into()),
             clmm_tick_data: None,
             active_id: None, bin_step: None,
+            vault_deduct: (0, 0),
         }
     }
 
@@ -946,6 +978,7 @@ mod tests {
                 array_start: Some(start),
             }),
             active_id: None, bin_step: None,
+            vault_deduct: (0, 0),
         }
     }
 
@@ -1280,6 +1313,7 @@ mod tests {
             vault_b: Some(vb.into()),
             clmm_tick_data: None,
             active_id: None, bin_step: None,
+            vault_deduct: (0, 0),
         }
     }
 
@@ -1584,4 +1618,57 @@ mod tests {
         assert!(!path.with_extension("tmp").exists()); // tmp renamed away
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
+
+    // ── [V4-FIX] Raydium V4: reserves = vault − need_take_pnl ────────
+
+    fn make_v4_update(deduct: (u64, u64)) -> PoolUpdate {
+        let mut u = make_vault_update("p_v4", "v4Coin", "v4Pc");
+        u.dex = "raydium_v4".into();
+        u.pool_type = 0;
+        u.fee_rate = 0.0025;
+        u.vault_deduct = deduct;
+        u
+    }
+
+    #[test]
+    fn v4_pool_subscribes_vaults_and_prices_vault_minus_pnl() {
+        let mut ss = SnapshotService::new(100);
+        // need_take_pnl: 0.5 SOL, 2 USDC
+        ss.apply_update(&make_v4_update((500_000_000, 2_000_000)));
+        // Every V4 pool's vaults are handed to the subscription layer.
+        let mut subs = ss.drain_new_vault_addrs();
+        subs.sort();
+        assert_eq!(subs, vec!["v4Coin".to_string(), "v4Pc".to_string()]);
+        assert!(pool_reserves(&ss, "p_v4").is_none());
+
+        ss.apply_vault_account("v4Coin", &spl_vault_account(3_000_000_000));
+        ss.apply_vault_account("v4Pc", &spl_vault_account(302_000_000));
+        let (ra, rb) = pool_reserves(&ss, "p_v4").unwrap();
+        assert!((ra - 2.5).abs() < 1e-9, "ra={ra}"); // 3.0 − 0.5
+        assert!((rb - 300.0).abs() < 1e-9, "rb={rb}"); // 302 − 2
+
+        // Live vault update reprices with the deduction still applied.
+        ss.apply_vault_account("v4Coin", &spl_vault_account(4_500_000_000));
+        let (ra, _) = pool_reserves(&ss, "p_v4").unwrap();
+        assert!((ra - 4.0).abs() < 1e-9, "ra={ra}");
+
+        // A fresh pool-account update with a new deduction reprices
+        // immediately from the cached vault balances.
+        ss.apply_update(&make_v4_update((0, 0)));
+        let (ra, rb) = pool_reserves(&ss, "p_v4").unwrap();
+        assert!((ra - 4.5).abs() < 1e-9 && (rb - 302.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn v4_deduction_exceeding_vault_stays_pending_without_recursion() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_vault_account("v4Coin", &spl_vault_account(1_000));
+        ss.apply_vault_account("v4Pc", &spl_vault_account(1_000));
+        ss.apply_update(&make_v4_update((5_000, 0))); // saturates to 0
+        assert!(pool_reserves(&ss, "p_v4").is_none());
+        // Vault refills → materialises.
+        ss.apply_vault_account("v4Coin", &spl_vault_account(1_000_000_000_000));
+        assert!(pool_reserves(&ss, "p_v4").is_some());
+    }
+
 }

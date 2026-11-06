@@ -32,6 +32,9 @@ pub struct PoolUpdate {
     /// required for bin-price DLMM edge math. `None` for non-DLMM pools.
     pub active_id: Option<i32>,
     pub bin_step: Option<u16>,
+    /// [V4-FIX] Subtract from raw vault balances to get swap reserves
+    /// (Raydium V4: `need_take_pnl_coin/pc`). `(0, 0)` elsewhere.
+    pub vault_deduct: (u64, u64),
 }
 
 impl PoolUpdate {
@@ -61,6 +64,7 @@ mod tests {
             sqrt_price_x64: None, liquidity: None, pool_type: 0,
             pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
             active_id: None, bin_step: None,
+            vault_deduct: (0, 0),
         };
         assert!(pu.is_valid());
     }
@@ -80,6 +84,7 @@ mod tests {
             sqrt_price_x64: None, liquidity: None, pool_type: 0,
             pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
             active_id: None, bin_step: None,
+            vault_deduct: (0, 0),
         };
         assert!(!pu.is_valid());
     }

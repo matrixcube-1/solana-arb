@@ -1,0 +1,16 @@
+{
+  "sol_usdc": {
+    "amm": "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2",
+    "coin_vault": "DQyrAcCrDXQ7NeoqGgDCZwBvWDcYmFCjSb9JtteuvPpz",
+    "pc_vault": "HLmqeL62xR1QoZ1HKKbXRrdN1p3phKpxRMb2VVopvBBz",
+    "slot": 466104368,
+    "source": "getMultipleAccounts [amm, coin_vault, pc_vault] base64, commitment=confirmed, https://api.mainnet-beta.solana.com, 2026-11-06"
+  },
+  "ray_sol": {
+    "amm": "AVs9TA4nWDzfPJE9gGVNJMVhcQy3V9PGazuz33BfG2RA",
+    "coin_vault": "Em6rHi68trYgBFyJ5261A2nhwuQWfLcirgzZZYoRcrkX",
+    "pc_vault": "3mEFzHsJyu2Cpjrz6zPmTzP7uoLFj9SbbecGVzzkL1mJ",
+    "slot": 466104369,
+    "source": "getMultipleAccounts [amm, coin_vault, pc_vault] base64, commitment=confirmed, https://api.mainnet-beta.solana.com, 2026-11-06"
+  }
+}

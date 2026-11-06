@@ -432,6 +432,7 @@ async fn connect_and_stream(
                             }),
                             active_id: None,
                             bin_step: None,
+                            vault_deduct: (0, 0),
                         };
                         match sender.try_send(update) {
                             Ok(()) => {}
@@ -487,6 +488,7 @@ async fn connect_and_stream(
                             clmm_tick_data: parsed.clmm_tick_data,
                             active_id: parsed.active_id,
                             bin_step: parsed.bin_step,
+                            vault_deduct: parsed.vault_deduct,
                         };
 
                         parse_count += 1;

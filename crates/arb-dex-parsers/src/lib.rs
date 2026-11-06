@@ -84,6 +84,11 @@ pub struct ParsedPool {
     pub active_id: Option<i32>,
     /// [AUDIT-FIX DLMM] Bin step in basis points (LbPair @80).
     pub bin_step: Option<u16>,
+    /// [V4-FIX] Amounts to subtract from the raw vault balances
+    /// (`vault_a`, `vault_b`) to obtain swap reserves. Raydium V4:
+    /// `(need_take_pnl_coin, need_take_pnl_pc)` — the program prices
+    /// swaps on `vault − need_take_pnl`. `(0, 0)` for every other venue.
+    pub vault_deduct: (u64, u64),
 }
 
 // ── [JX/M5 PROD 2026-04-27 PHASE G' — GR1] Drop diagnostic ──
