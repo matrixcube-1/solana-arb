@@ -266,6 +266,7 @@ dependencies = [
 name = "arb-quote-exact"
 version = "0.1.0"
 dependencies = [
+ "arb-dex-parsers",
  "base64 0.22.1",
  "bs58",
  "curve25519-dalek 4.1.3",
