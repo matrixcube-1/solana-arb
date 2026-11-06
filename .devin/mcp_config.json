@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "blockrazor-docs": {
+      "url": "https://mcp.blockrazor.io/docs",
+      "transport": "http"
+    }
+  }
+}
