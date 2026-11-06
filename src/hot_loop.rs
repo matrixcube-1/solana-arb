@@ -485,13 +485,15 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         // costs ~30 s — any spread it sees is already closed. Ordinary
         // ticks rescan only the star neighbourhood of pools whose price
         // moved recently (their mints + every pool sharing those mints);
-        // the full sweep still runs every HOT_FULL_SCAN_EVERY ticks to
-        // catch standing gaps and refresh the map.
-        const HOT_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
-        const HOT_POOL_CAP: usize = 200;
-        const HOT_FULL_SCAN_EVERY: u64 = 150; // ticks (~30 s @ 200 ms)
+        // the full sweep still runs every `full_scan_every` ticks to
+        // catch standing gaps and refresh the map. All three knobs are
+        // ExecutionConfig fields (Optuna winner params); defaults equal
+        // the former constants.
+        let hot_window = std::time::Duration::from_millis(config.execution.hot_window_ms);
+        let hot_pool_cap = config.execution.hot_pool_cap;
+        let full_scan_every = config.execution.full_scan_every.max(1);
 
-        let full_scan = tick_count % HOT_FULL_SCAN_EVERY == 0;
+        let full_scan = tick_count % full_scan_every == 0;
         let mut scoped_mints: Vec<String> = Vec::new();
         let mut scoped_pools: std::collections::HashMap<String, Vec<arb_graph::PoolReserves>> =
             std::collections::HashMap::new();
@@ -505,12 +507,12 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             let mut hot: Vec<(&String, &std::time::Instant)> = snapshot_svc
                 .price_updated_at_ref()
                 .iter()
-                .filter(|(_, t)| now.duration_since(**t) <= HOT_WINDOW)
+                .filter(|(_, t)| now.duration_since(**t) <= hot_window)
                 .collect();
             hot.sort_by(|a, b| b.1.cmp(a.1));
             let hot_addrs: std::collections::HashSet<&str> = hot
                 .iter()
-                .take(HOT_POOL_CAP)
+                .take(hot_pool_cap)
                 .map(|(a, _)| a.as_str())
                 .collect();
             if hot_addrs.is_empty() {
@@ -1637,13 +1639,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                         used.insert(leg.pool_program.as_str());
                                         used.insert(leg.pool_authority.as_str());
                                     }
-                                    used.insert(
-                                        resolved.kamino.lending_market_authority.as_str(),
-                                    );
+                                    used.insert(resolved.kamino.lending_market_authority.as_str());
                                     used.insert(resolved.kamino.lending_market.as_str());
-                                    used.insert(
-                                        resolved.kamino.reserve_liquidity_mint.as_str(),
-                                    );
+                                    used.insert(resolved.kamino.reserve_liquidity_mint.as_str());
                                     used.iter()
                                         .filter(|s| {
                                             s.parse::<Pubkey>()

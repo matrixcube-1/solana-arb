@@ -227,10 +227,33 @@ pub struct ExecutionConfig {
     /// exists.
     #[serde(default)]
     pub jitodontfront_enabled: bool,
+    /// [CALIBRATION 2026-11-05] Hot-pool scoping knobs — previously
+    /// compile-time constants in `hot_loop` (HOT_WINDOW 2 s,
+    /// HOT_POOL_CAP 200, HOT_FULL_SCAN_EVERY 150 ticks). Exposed so the
+    /// Optuna winner params deploy verbatim; defaults reproduce the old
+    /// constants for existing TOMLs.
+    #[serde(default = "default_hot_window_ms")]
+    pub hot_window_ms: u64,
+    #[serde(default = "default_hot_pool_cap")]
+    pub hot_pool_cap: usize,
+    #[serde(default = "default_full_scan_every")]
+    pub full_scan_every: u64,
 }
 
 fn default_bundle_rate_limit_ms() -> u64 {
     200
+}
+
+fn default_hot_window_ms() -> u64 {
+    2000
+}
+
+fn default_hot_pool_cap() -> usize {
+    200
+}
+
+fn default_full_scan_every() -> u64 {
+    150
 }
 
 /// BlockRazor's default plan caps `sendTransaction` at 3 TPS. When it is
