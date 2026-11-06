@@ -67,7 +67,7 @@ flowchart TB
     EDGE -->|vault balances & decimals| VAULT
     EDGE --> DECO --> SNAP
     SNAP --> GRAPH --> DFS --> MILP --> GATE --> EXECB
-    EXECB -->|simulate gate (edge RPC)| EDGE
+    EXECB -->|"simulate gate (edge RPC)"| EDGE
     EXECB --> BR --> CHAIN
     BR -.->|primary failure| JTO --> CHAIN
     KAM <--> EXECB
