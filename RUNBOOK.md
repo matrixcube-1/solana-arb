@@ -98,7 +98,13 @@ ps aux | grep -E 'solana-arb|surfpool|optuna|fork_shim|replay_driver' | grep -v 
    turns `compile_and_sign_real` into a stub — the binary boots fine but
    can never produce a signed TX (this exact miss blocked PoC stage 4).
 4. **Decimals store** — confirm `decimals_store.tsv` is present in the
-   bot cwd (§4) or restore the backup first.
+   bot cwd (§4). On a wiped/cold host, `cp decimals_store.seed.tsv
+   decimals_store.tsv` restores the 249-mint seed committed in git
+   (~105K credits of re-fetch avoided).
+   **PoC artifacts in git** — `config_poc_fork.toml` (exact fork config),
+   `tools/fork_shim.py` (Jito→fork shim with skipPreflight injection) and
+   `tools/run_poc.sh` (detached launcher) are committed — reproduction
+   needs no archaeology.
 5. **Choose the rung** — cheapest proof first, never skip a rung:
    `replay` (offline tape, free) → **fork PoC** (surfpool + shim, §6) →
    **dry-run live** (real Geyser, `[DRY]` logs) → **canary** (real TX,
