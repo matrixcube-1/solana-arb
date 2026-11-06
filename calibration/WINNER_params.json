@@ -1,0 +1,19 @@
+{
+ "min_profit_threshold_pct": 0.06717818566187829,
+ "l_min": 3,
+ "l_span": 1,
+ "top_k_for_solver": 64,
+ "stale_pool_ttl_ms": 169421,
+ "mlofi_k": 0.003719520463677073,
+ "hot_window_ms": 1524,
+ "hot_pool_cap": 398,
+ "budget_sol": 28.47723353812837,
+ "reference_trade_sol": 0.12110635267595177,
+ "min_pool_liquidity_usd": 324.1604317454053,
+ "full_scan_every": 133,
+ "min_profit_threshold_solver": 0.005289734920191815,
+ "mip_time_limit": 0.054861137699624384,
+ "latency_budget_ms": 151.76944795417512,
+ "max_simultaneous_cycles": 4,
+ "tip_profit_share_pct": 58.03080456145469
+}

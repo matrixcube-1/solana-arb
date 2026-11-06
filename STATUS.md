@@ -63,9 +63,28 @@ Audit complet de l'arborescence demandé par l'utilisateur (« vérifier que les
 | `liquidity_usd` hardcodé `0.0` → `min_pool_liquidity_usd` inerte (TR5) | `pool_liquidity_usd` = 2× côté ancré (USDC au pair, SOL × `sol_usd_price` opérateur) ; filtre `min_liquidity_usd` en param du graph build ; pools non-mesurables exclus sous floor positif (fail-closed) | tests anchors/gate |
 | `pyth_sol_usd_feed` déclaré, jamais lu | `[scanner] sol_usd_price` (config opérateur, `0` = inconnu → SOL non-mesurable) → `set_sol_price` au boot ; lecteur Pyth on-chain reste un sprint externe documenté | main.rs + warn log |
 
-**État opérationnel honnête** : la chaîne ingestion→graphe→solver→plan→comptes→compile est désormais cohérente de bout en bout *en code*. **Pas de validation d'exécution réelle** — les blocages externes restants : keypair payer corrompu/non-fundé, quota edge RPC épuisé (décimales long-tail + ALT provisioning), smoke edge-RPC en attente. Dry-run reste sûr : aucune écriture on-chain possible.
+**État opérationnel honnête** : la chaîne ingestion→graphe→solver→plan→comptes→compile est désormais cohérente de bout en bout *en code* et le modèle est verrouillé (voir § Calibration). **Pas de validation d'exécution réelle** — blocages externes restants : `ERPC_API_KEY`/`ERPC_EDGE_KEY`/`BLOCKRAZOR_API_KEY` non provisionnés sur le serveur (upload-secrets requis), canary on-chain en attente. Keypair payer vérifié on-chain : `Exxw4d…WhcEB`, 0,12 SOL. Dry-run reste sûr : aucune écriture on-chain possible.
 
-Tests cette session : arb-math **45/45** · arb-graph **95/95** · arb-network **110/110** · arb-executor **127/127** (+ tests précédents session : 15/15 builder, 117/117 compile-gate).
+Tests cette session : arb-math **45/45** · arb-graph **95/95** · arb-network **110/110** · arb-executor **127/127** (+ tests précédents session : 15/15 builder, 117/117 compile-gate). Session audit chirurgical : **623 tests / 0 échec** sous `--features solana` (Linux).
+
+---
+
+### 🕐 5 novembre 2026 — **Calibration verrouillée — gagnant HFT `arb_pareto` t#23**
+
+Campagne Optuna complète sur le tape Substreams (protocole : warmup 10k / train 30k / holdout 20k slots, holdout évalué **une fois** à résolution pleine `eval_every=1`). Rapport complet : `calibration/VERDICT.txt`, params : `calibration/WINNER_params.json`.
+
+| | arb_tpe t#24 | **arb_pareto t#23 (verrouillé)** |
+|---|---|---|
+| pnl_sum holdout | 1 220,80 | **2 176,18** |
+| cycles exécutés | 10 137 | **17 288** (~7 770 cyc/h) |
+| pnl/cycle | 0,120 | 0,126 |
+| dégradation train→holdout | −17 % pnl/h | **~0 %** |
+
+Stabilité t#24 vérifiée sur moitiés disjointes (1329,89 / 1251,87). PedAnova : `budget_sol` 0,59 (mécanique), `mlofi_k` 0,12, `stale_pool_ttl_ms` 0,075. Les 3 knobs hot-scan (`hot_window_ms`, `hot_pool_cap`, `full_scan_every`) promus de constantes `hot_loop` en champs `ExecutionConfig` pour la parité calibrage/production — defaults inchangés pour les autres TOMLs.
+
+Bugs pipeline corrigés en cours de route : bi-clé TOML `priority_fee_*` (compat binaire), watchers `pgrep` self-match (heredoc), `trial.report` interdit en multi-objectif (pareto brûlait ses trials).
+
+**Verdict shredstream** : endpoint eRPC Direct Shreds volontairement **non implémenté** — Monte-Carlo sur le tape : ~6-8 % de reverts évitables × 5 k lamports ≈ $0,15-4/mois sauvés vs coût du endpoint ; `simulate_before_send` couvre le résidu.
 
 ---
 

@@ -1,0 +1,25 @@
+=== VERDICT solana-arb — 2026-11-05 ===
+GAGNANT: arb_pareto t#23 (profil HFT) — domine arb_tpe t#24 sur holdout vierge
+
+--- HOLDOUT UNIQUE [463040000,463060000) eval_every=1 ---
+p#23 : pnl_sum=2176.18  exec=17288  (~7770 cyc/h, ~0.126 pnl/cycle)  gen: ~0% degradation pnl/h
+t#24 : pnl_sum=1220.80  exec=10137  (~4564 cyc/h, ~0.120 pnl/cycle)  gen: -17% pnl/h
+
+--- STABILITE t#24 (moities train) ---
+h1=1329.89  h2=1251.87  => stable
+
+--- PARAMS GAGNANTS (WINNER_params.json) ---
+l_min=3 l_max=4 (span 1)  top_k=64  budget=28.48 SOL  ref_trade=0.121
+min_profit_pct=0.067  solver_gate=0.0053  stale_ttl=169s  hot_win=1524ms cap=398
+full_scan=133  mip_t=0.055  lat_budget=152ms  max_cycles=4  tip_share=58%  mlofi_k=0.0037
+
+--- PEDANOVA arb_tpe ---
+budget_sol 0.59 (mecanique) | mlofi_k 0.12 | stale_ttl 0.075 | min_liq 0.041 | max_cycles 0.032
+
+--- CONTRAINTES PROD ---
+7770 cyc/h = 2.16 TPS modele -> tient dans BlockRazor 3 TPS (~72% canal)
+simulate_before_send + account-lock + stale/synth gates : verifies OK
+
+--- CAVEATS ---
+modele = replay sur tape; live attendra dedup+competition -> canary requis
+secrets ERPC/BLOCKRAZOR non provisionnes -> pas de live test encore
