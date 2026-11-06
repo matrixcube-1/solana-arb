@@ -46,6 +46,7 @@ arb-graph = { path = "crates/arb-graph" }
 arb-tropical = { path = "crates/arb-tropical" }
 arb-solver = { path = "crates/arb-solver" }
 arb-gate = { path = "crates/arb-gate" }
+arb-quote-exact = { path = "crates/arb-quote-exact" }
 arb-executor = { path = "crates/arb-executor" }
 tokio = { workspace = true }
 tracing = { workspace = true }

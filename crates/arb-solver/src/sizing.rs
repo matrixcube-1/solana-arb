@@ -47,6 +47,10 @@ pub enum SizingMethod {
     ClosedFormCp,
     /// Golden-section search on a unimodal (concave) PnL curve.
     GoldenSection,
+    /// Golden-section on **integer** base units over the bit-exact
+    /// on-chain quotes (`arb-quote-exact`): `q*`, `out(q*)` and `gross`
+    /// are what the programs would produce on the current state.
+    ExactInteger,
     /// No positive-gross size exists in `(0, q_max]`.
     NoProfitableSize,
 }
@@ -228,6 +232,113 @@ pub fn size_on_curve<F: FnMut(f64) -> Option<f64>>(
         Some((q, g, evals)) if q > 0.0 && g > 0.0 => {
             let o = out(q).unwrap_or(0.0);
             Sized { q, out: o, gross: g, evals: evals + 1, method: SizingMethod::GoldenSection }
+        }
+        Some((_, _, evals)) => none(evals),
+        None => none(0),
+    }
+}
+
+/// Integer golden-section: maximise a unimodal `f` on `[lo, hi]` (base
+/// units). `None` = −∞ (unavailable suffix, e.g. size walks past the
+/// arrays we hold). Finishes with an exhaustive scan of the last
+/// ≤ `scan` points, so flat integer plateaus (floor rounding) cannot
+/// strand it. Returns `(x*, f(x*), evals)`.
+pub fn argmax_unimodal_int<F: FnMut(u64) -> Option<i128>>(
+    mut f: F,
+    lo: u64,
+    hi: u64,
+    max_evals: u32,
+) -> Option<(u64, i128, u32)> {
+    if hi < lo {
+        return None;
+    }
+    let mut evals = 0u32;
+    let mut eval = |x: u64, evals: &mut u32| -> Option<i128> {
+        *evals += 1;
+        f(x)
+    };
+    let better = |a: Option<i128>, b: Option<i128>| match (a, b) {
+        (Some(x), Some(y)) => x >= y,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => true,
+    };
+    let mut best: Option<(u64, i128)> = None;
+    let note = |x: u64, v: Option<i128>, best: &mut Option<(u64, i128)>| {
+        if let Some(v) = v {
+            if best.map_or(true, |(_, b)| v > b) {
+                *best = Some((x, v));
+            }
+        }
+    };
+    let (mut a, mut b) = (lo, hi);
+    let fa = eval(a, &mut evals);
+    note(a, fa, &mut best);
+    let fb = eval(b, &mut evals);
+    note(b, fb, &mut best);
+    const SCAN: u64 = 8;
+    let golden = |a: u64, b: u64| -> (u64, u64) {
+        let w = (b - a) as f64 * INV_PHI;
+        let x2 = a + (w.round() as u64).min(b - a);
+        let x1 = b - (w.round() as u64).min(b - a);
+        (x1.min(x2), x1.max(x2))
+    };
+    let (mut x1, mut x2) = golden(a, b);
+    let mut f1 = eval(x1, &mut evals);
+    let mut f2 = eval(x2, &mut evals);
+    note(x1, f1, &mut best);
+    note(x2, f2, &mut best);
+    while b - a > SCAN && evals < max_evals {
+        if better(f1, f2) {
+            b = x2;
+        } else {
+            a = x1;
+        }
+        let (n1, n2) = golden(a, b);
+        // reuse whichever interior point survived
+        f1 = if n1 == x1 { f1 } else if n1 == x2 { f2 } else { eval(n1, &mut evals) };
+        f2 = if n2 == x2 { f2 } else if n2 == x1 { f1 } else { eval(n2, &mut evals) };
+        x1 = n1;
+        x2 = n2;
+        note(x1, f1, &mut best);
+        note(x2, f2, &mut best);
+    }
+    for x in a..=b {
+        if evals >= max_evals.saturating_add(SCAN as u32 + 1) {
+            break;
+        }
+        let v = eval(x, &mut evals);
+        note(x, v, &mut best);
+    }
+    best.map(|(x, v)| (x, v, evals))
+}
+
+/// Size a cycle on an **integer** chained output `out(q)` (base units of
+/// the cycle mint, e.g. lamports): maximise `out(q) − ⌈(1+β)·q⌉` on
+/// `[1, q_max]`. `scale` converts base units to the f64 unit of
+/// [`Sized`] (e.g. 1e9 for SOL).
+pub fn size_on_int_curve<F: FnMut(u64) -> Option<u64>>(
+    mut out: F,
+    linear_cost_rate: f64,
+    q_max: u64,
+    scale: f64,
+) -> Sized {
+    let none = |evals| Sized { q: 0.0, out: 0.0, gross: 0.0, evals, method: SizingMethod::NoProfitableSize };
+    if q_max == 0 || !(scale > 0.0) {
+        return none(0);
+    }
+    let cost = |q: u64| -> i128 { (q as f64 * (1.0 + linear_cost_rate)).ceil() as i128 };
+    let res = argmax_unimodal_int(|q| out(q).map(|o| o as i128 - cost(q)), 1, q_max, 200);
+    match res {
+        Some((q, g, evals)) if g > 0 => {
+            let o = out(q).unwrap_or(0);
+            Sized {
+                q: q as f64 / scale,
+                out: o as f64 / scale,
+                gross: g as f64 / scale,
+                evals: evals + 1,
+                method: SizingMethod::ExactInteger,
+            }
         }
         Some((_, _, evals)) => none(evals),
         None => none(0),
@@ -489,5 +600,36 @@ mod tests {
         assert_eq!(calls, 3);
         assert!(out.accepted.is_none());
         assert_eq!(out.attempts, 3);
+    }
+
+    #[test]
+    fn integer_golden_section_matches_brute_force_on_floor_cp_chain() {
+        // two floor-rounded CP legs, 25 bps ceil fee each — the kind of
+        // stepped curve exact quotes produce
+        let leg = |x: u64, ri: u64, ro: u64| -> Option<u64> {
+            let fee = (x as u128 * 25).div_ceil(10_000) as u64;
+            let xin = (x - fee) as u128;
+            let o = xin * ro as u128 / (ri as u128 + xin);
+            (o > 0).then_some(o as u64)
+        };
+        let out = |q: u64| leg(q, 1_000_000, 101_000_000).and_then(|y| leg(y, 99_000_000, 1_000_000));
+        let s = size_on_int_curve(out, 0.0009, 50_000, 1.0);
+        assert_eq!(s.method, SizingMethod::ExactInteger);
+        let brute = (1..=50_000u64)
+            .filter_map(|q| out(q).map(|o| (q, o as i128 - (q as f64 * 1.0009).ceil() as i128)))
+            .max_by_key(|&(_, g)| g)
+            .unwrap();
+        // Floor/ceil rounding makes the staircase only *approximately*
+        // unimodal (±1-unit ripples), so the search may stop one ripple
+        // away from the global max: allow a couple of base units.
+        let gap = brute.1 - s.gross as i128;
+        assert!((0..=2).contains(&gap), "gap {gap} (search {} vs brute {})", s.gross, brute.1);
+        assert!(s.evals < 120, "evals {}", s.evals);
+    }
+
+    #[test]
+    fn integer_sizing_unprofitable_is_none() {
+        let s = size_on_int_curve(|q| Some(q * 99 / 100), 0.0, 1_000_000, 1.0);
+        assert_eq!(s.method, SizingMethod::NoProfitableSize);
     }
 }

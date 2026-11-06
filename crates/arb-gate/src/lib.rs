@@ -6,5 +6,5 @@
 pub mod pre_trade;
 pub mod risk_manager;
 
-pub use pre_trade::{PreTradeChecker, CheckResult};
+pub use pre_trade::{CheckResult, ExactPnl, PreTradeChecker};
 pub use risk_manager::RiskManager;

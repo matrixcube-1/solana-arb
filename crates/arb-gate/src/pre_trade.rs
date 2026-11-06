@@ -47,6 +47,20 @@ pub struct PreTradeChecker {
     /// Kept at 0.5 for back-compat; operators can tighten to 0.3 or
     /// loosen to 0.7 depending on risk appetite.
     pub max_margin_ratio: f64,
+    /// [FIX-2 exact quotes] Keep the legacy `impact_k·√(q/depth)` AMM
+    /// slippage proxy **in addition to** the exact-PnL check for cycles
+    /// sized on bit-exact quotes. Default `false`: an exactly-quoted
+    /// cycle is judged on its exact net PnL at `q*` only. Cycles without
+    /// exact quotes always keep the √ proxy (fallback).
+    pub legacy_sqrt_slippage_gate: bool,
+}
+
+/// Exact sizing result for the AMM gate: net PnL at `q*` computed from
+/// the bit-exact on-chain quotes of every leg (`arb-quote-exact`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExactPnl {
+    pub pnl_net_sol: f64,
+    pub min_profit_sol: f64,
 }
 
 impl Default for PreTradeChecker {
@@ -64,6 +78,7 @@ impl Default for PreTradeChecker {
             impact_k: 0.01,
             flashloan_mode: false,
             max_margin_ratio: 0.5,
+            legacy_sqrt_slippage_gate: false,
         }
     }
 }
@@ -87,6 +102,39 @@ impl PreTradeChecker {
         // `<= 0.0` (unknown depth) fails safe with `UNKNOWN_POOL_DEPTH`
         // rather than trusting the legacy `best_price * 1000` proxy.
         pool_depth: f64,
+    ) -> CheckResult {
+        self.check_exact(
+            quantity_sol,
+            notional_usd,
+            current_position_sol,
+            portfolio_usd,
+            best_price,
+            exec_price,
+            book_levels,
+            book_age_ms,
+            pool_depth,
+            None,
+        )
+    }
+
+    /// [`check`](Self::check) with an optional exact-quote PnL. AMM mode
+    /// (empty book): `Some(exact)` replaces the √ slippage proxy by
+    /// `exact.pnl_net_sol ≥ exact.min_profit_sol` (`EXACT_PNL_BELOW_MIN`);
+    /// the proxy still runs when `exact` is `None` or
+    /// `legacy_sqrt_slippage_gate` is set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_exact(
+        &self,
+        quantity_sol: f64,
+        notional_usd: f64,
+        current_position_sol: f64,
+        portfolio_usd: f64,
+        best_price: f64,
+        exec_price: f64,
+        book_levels: Option<&[(f64, f64)]>,
+        book_age_ms: i64,
+        pool_depth: f64,
+        exact: Option<ExactPnl>,
     ) -> CheckResult {
         // Check 1: Fat finger qty
         if quantity_sol > self.max_order_sol {
@@ -154,7 +202,16 @@ impl PreTradeChecker {
             // fraction). The old `best_price * 1000.0` proxy was a magic
             // number unrelated to real depth: it passed shallow pools
             // blind and could reject nothing. Unknown depth → fail safe.
-            if notional_usd > 0.0 && quantity_sol > 0.0 {
+            if let Some(x) = exact {
+                // Bit-exact: the curve impact is already inside pnl_net.
+                if !(x.pnl_net_sol >= x.min_profit_sol) {
+                    return CheckResult::reject("EXACT_PNL_BELOW_MIN");
+                }
+            }
+            if (exact.is_none() || self.legacy_sqrt_slippage_gate)
+                && notional_usd > 0.0
+                && quantity_sol > 0.0
+            {
                 if pool_depth <= 0.0 {
                     return CheckResult::reject("UNKNOWN_POOL_DEPTH");
                 }
@@ -376,5 +433,23 @@ mod tests {
         let r = c.check(10.0, 100.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, 0.0);
         assert!(!r.passed);
         assert_eq!(r.reject_code, "UNKNOWN_POOL_DEPTH");
+    }
+
+    #[test]
+    fn exact_pnl_replaces_sqrt_proxy_unless_legacy_flag() {
+        let c = amm_checker();
+        // q = depth/4 → √ proxy = 0.01·0.5·1e4 = 50 bps > 10 bps → reject
+        let c = PreTradeChecker { max_slippage_bps: 10.0, ..c };
+        let legacy = c.check(1.0, 1.0, 0.0, 1.0, 1.0, 1.0, Some(&[]), 0, 4.0);
+        assert_eq!(legacy.reject_code, "AMM_SLIPPAGE_TOO_HIGH");
+        let ok = ExactPnl { pnl_net_sol: 0.002, min_profit_sol: 0.001 };
+        let r = c.check_exact(1.0, 1.0, 0.0, 1.0, 1.0, 1.0, Some(&[]), 0, 4.0, Some(ok));
+        assert!(r.passed, "{}", r.reject_code);
+        let low = ExactPnl { pnl_net_sol: 0.0005, min_profit_sol: 0.001 };
+        let r = c.check_exact(1.0, 1.0, 0.0, 1.0, 1.0, 1.0, Some(&[]), 0, 4.0, Some(low));
+        assert_eq!(r.reject_code, "EXACT_PNL_BELOW_MIN");
+        let c2 = PreTradeChecker { legacy_sqrt_slippage_gate: true, ..c };
+        let r = c2.check_exact(1.0, 1.0, 0.0, 1.0, 1.0, 1.0, Some(&[]), 0, 4.0, Some(ok));
+        assert_eq!(r.reject_code, "AMM_SLIPPAGE_TOO_HIGH");
     }
 }

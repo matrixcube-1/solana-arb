@@ -100,6 +100,14 @@ pub struct VaultFeed {
     pub data_tx: mpsc::Sender<(String, Vec<u8>)>,
     /// Vault addresses discovered by the snapshot since last resubscribe.
     pub new_vaults_rx: mpsc::Receiver<Vec<String>>,
+    /// [FIX-2] Raw-account side channel for the exact-quote store
+    /// (`arb_quote_exact::store::AccountStore`): `(pubkey, slot, data)` of
+    /// every vault update and of every account owned by `exact_owners`
+    /// (pools, AmmConfigs, tick/bin arrays — already delivered by the
+    /// DEX owner filter, previously dropped as ParserFailed). The
+    /// consumer keeps only tracked keys. `None` = disabled.
+    pub exact_tx: Option<mpsc::Sender<(String, u64, Vec<u8>)>>,
+    pub exact_owners: Vec<String>,
 }
 
 /// Build the subscribe `accounts` filter map: DEX program owners plus an
@@ -370,6 +378,13 @@ async fn connect_and_stream(
                             .read()
                             .map(|g| g.contains(&pubkey))
                             .unwrap_or(false);
+                        if let Some(tx) = feed.exact_tx.as_ref() {
+                            if is_vault || feed.exact_owners.iter().any(|o| *o == owner) {
+                                // best effort: a full channel drops the update
+                                // (the store refetches on demand)
+                                let _ = tx.try_send((pubkey.clone(), slot, account_info.data.clone()));
+                            }
+                        }
                         if is_vault {
                             let data = account_info.data.clone();
                             if let Err(e) = feed.data_tx.try_send((pubkey.clone(), data)) {

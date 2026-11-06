@@ -46,6 +46,10 @@ pub struct HotLoopCtx {
     pub rpc_client_arc: std::sync::Arc<solana_client::nonblocking::rpc_client::RpcClient>,
     #[cfg(feature = "solana")]
     pub keypair_arc: Option<std::sync::Arc<solana_sdk::signer::keypair::Keypair>>,
+    /// [FIX-2] Raw-account store for bit-exact quotes (`None` =
+    /// `execution.exact_quotes = false`). Fed live by the Geyser side
+    /// channel (main.rs) and on demand by the per-tick fetch below.
+    pub exact_store: Option<std::sync::Arc<std::sync::RwLock<arb_quote_exact::store::AccountStore>>>,
 }
 
 /// Per-tick arbitrage loop: drain updates → snapshot → graph → tropical
@@ -70,6 +74,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         ref mut risk,
         ref mut ys_rx,
         ref mut flash_router,
+        ref exact_store,
         ..
     } = *ctx;
     #[cfg(feature = "solana")]
@@ -105,6 +110,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         });
     }
     let mut tick_count = 0u64;
+    // [FIX-2] one on-demand exact-state fetch in flight at a time
+    let exact_fetch_inflight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Vault addresses that failed to reach the Geyser resubscribe
     // channel (full during a stream outage) — retried every tick so an
     // announced-once vault is never lost.
@@ -869,18 +876,103 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             tip_share: config.fees.tip_profit_share_pct / 100.0,
             min_profit: config.solver.min_profit_threshold_solver,
         };
-        let attempt_plan = arb_graph::sizing::plan_attempts(
+        // [FIX-2] Bit-exact quoters. Track every pool on a candidate path
+        // (+ its AmmConfig / tick / bin arrays) in the raw-account store;
+        // anything not yet held is fetched in the background (Geyser
+        // only streams *changes*), so a pool first seen this tick is
+        // exactly quoted from the next tick on. Until then its legs use
+        // the f64 model (DLMM legs stay UNSIZABLE_DLMM).
+        let exact_radius = config.execution.exact_array_radius.max(1);
+        if let Some(store) = exact_store.as_ref() {
+            let mut want: Vec<String> = Vec::new();
+            if let Ok(mut st) = store.write() {
+                let mut seen = std::collections::HashSet::new();
+                for c in &latency_ok {
+                    let expanded = arb_graph::expand_synthetic_path(&c.path, &graph.edge_info);
+                    for w in expanded.windows(2) {
+                        let Some(ei) = graph.edge_info.get(&(w[0] as usize, w[1] as usize)) else { continue };
+                        if !seen.insert(ei.pool_ref.clone()) {
+                            continue;
+                        }
+                        let Some(p) = snapshot_svc.get_pool_reserves(&ei.pool_ref) else { continue };
+                        let (Some(v), Some(k)) = (
+                            arb_quote_exact::store::Venue::from_dex(&p.dex),
+                            arb_quote_exact::pda::from_b58(&p.pool_address),
+                        ) else {
+                            continue;
+                        };
+                        want.extend(st.wanted_keys(v, &k, exact_radius).iter().map(arb_quote_exact::pda::b58));
+                    }
+                }
+            }
+            if !want.is_empty()
+                && !exact_fetch_inflight.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                let (store, flag, client) = (store.clone(), exact_fetch_inflight.clone(), http_client.clone());
+                let url = config.effective_rpc_url();
+                want.sort();
+                want.dedup();
+                tokio::spawn(async move {
+                    for chunk in want.chunks(100) {
+                        match arb_network::fetch_accounts_with_nulls(&client, &url, chunk).await {
+                            Some((slot, accts)) => {
+                                if let Ok(mut st) = store.write() {
+                                    for (k, d) in accts {
+                                        let Some(key) = arb_quote_exact::pda::from_b58(&k) else { continue };
+                                        match d {
+                                            Some(d) => st.upsert(key, slot, &d),
+                                            None => st.mark_absent(key),
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                warn!("[EXACT] getMultipleAccounts failed ({} keys) — retry next tick", chunk.len());
+                                break;
+                            }
+                        }
+                    }
+                    flag.store(false, std::sync::atomic::Ordering::Release);
+                });
+            }
+        }
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        // one build per pool per tick (a pool recurs across many cycles)
+        let exact_cache: std::cell::RefCell<
+            std::collections::HashMap<String, Option<std::sync::Arc<arb_quote_exact::ExactPool>>>,
+        > = Default::default();
+        let exact_of = |p: &arb_graph::PoolReserves| -> Option<std::sync::Arc<arb_quote_exact::ExactPool>> {
+            if let Some(hit) = exact_cache.borrow().get(&p.pool_address) {
+                return hit.clone();
+            }
+            let built = (|| {
+                let store = exact_store.as_ref()?;
+                let venue = arb_quote_exact::store::Venue::from_dex(&p.dex)?;
+                let key = arb_quote_exact::pda::from_b58(&p.pool_address)?;
+                let mut st = store.write().ok()?;
+                let slot = st.max_slot();
+                st.build(venue, &key, exact_radius, now_ts, slot).ok().map(std::sync::Arc::new)
+            })();
+            exact_cache.borrow_mut().insert(p.pool_address.clone(), built.clone());
+            built
+        };
+        let attempt_plan = arb_graph::sizing::plan_attempts_exact(
             &result.cycles,
             &latency_ok,
             mints_view,
             &graph.edge_info,
             |a| snapshot_svc.get_pool_reserves(a),
+            exact_of,
             &cost_model,
             arb_solver::sizing::DEFAULT_MAX_ATTEMPTS_PER_TICK,
         );
         info!(
-            "[SIZE] attempts={} (milp_selected={:?}) unsizable={} unprofitable_at_q*={} top={}",
+            "[SIZE] attempts={} exact={} (milp_selected={:?}) unsizable={} unprofitable_at_q*={} top={}",
             attempt_plan.attempts.len(),
+            attempt_plan.exact_ids.len(),
             attempt_plan.milp_ids,
             attempt_plan.unsizable.len(),
             attempt_plan.unprofitable,
@@ -996,7 +1088,16 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             } else {
                 150.0
             };
-            let gate_result = amm_gate.check(
+            // [FIX-2] Exactly-quoted cycle: the gate judges the exact net
+            // PnL at q* (curve impact included) instead of the
+            // impact_k·√(q/depth) proxy (kept behind
+            // `execution.legacy_sqrt_slippage_gate`, and for cycles
+            // without exact quotes).
+            let exact_pnl = attempt_plan.exact_ids.contains(&selected.id).then(|| arb_gate::ExactPnl {
+                pnl_net_sol: selected.pnl_net_sol,
+                min_profit_sol: cost_model.min_profit,
+            });
+            let gate_result = amm_gate.check_exact(
                 selected.quantity_sol,
                 flash_risk_sol * sol_usd, // notional_usd = risk capital, not borrowed
                 0.0,
@@ -1006,6 +1107,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 Some(&[]), // empty book = skip book checks with min_levels=0
                 0,
                 cycle_depth,
+                exact_pnl,
             );
             if !gate_result.passed {
                 // [B2] NOGO no longer ends the tick: fall through to the

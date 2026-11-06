@@ -22,7 +22,7 @@ pub use grpc_stream::{run_yellowstone_stream, VaultFeed};
 pub use http_client::{build_router_client, fetch_router_quote};
 pub use jito_submitter::{send_transaction, submit_bundle, JitoSubmitError};
 pub use mint_decimals::{
-    fetch_account_datas, fetch_mint_decimals, spl_mint_decimals, spl_mint_decimals_checked,
+    fetch_account_datas, fetch_accounts_with_nulls, fetch_mint_decimals, spl_mint_decimals, spl_mint_decimals_checked,
     MINTS_PER_RPC_BATCH,
 };
 pub use pool_update::PoolUpdate;

@@ -380,6 +380,8 @@ async fn main() -> Result<()> {
         // never read. Now wired: operator controls the AMM slippage gate.
         max_slippage_bps: config.execution.max_slippage_bps as f64,
         flashloan_mode: true, // PT7: skip margin check in flashloan mode
+        // [FIX-2] √ proxy only for non-exact cycles unless forced
+        legacy_sqrt_slippage_gate: config.execution.legacy_sqrt_slippage_gate,
         ..arb_gate::PreTradeChecker::default()
     };
 
@@ -504,10 +506,40 @@ async fn main() -> Result<()> {
     // newly-seen vault addresses to the resubscribe path.
     let (vault_data_tx, vault_data_rx) = tokio::sync::mpsc::channel::<(String, Vec<u8>)>(4096);
     let (new_vaults_tx, new_vaults_rx) = tokio::sync::mpsc::channel::<Vec<String>>(64);
+    // [FIX-2] Raw-account store for bit-exact quotes: the Geyser stream
+    // forwards vault updates and every account owned by the five quoted
+    // programs (pools, AmmConfigs, tick/bin arrays — already in the owner
+    // filter); this task keeps only keys the hot loop tracks.
+    let exact_store = config.execution.exact_quotes.then(|| {
+        std::sync::Arc::new(std::sync::RwLock::new(arb_quote_exact::store::AccountStore::new()))
+    });
+    let exact_tx = exact_store.as_ref().map(|store| {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, u64, Vec<u8>)>(8192);
+        let store = store.clone();
+        tokio::spawn(async move {
+            while let Some((k, slot, data)) = rx.recv().await {
+                if let Ok(mut st) = store.write() {
+                    st.upsert_if_tracked(&k, slot, &data);
+                }
+            }
+        });
+        tx
+    });
     let vault_feed = std::sync::Arc::new(tokio::sync::Mutex::new(arb_network::VaultFeed {
         watch: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         data_tx: vault_data_tx,
         new_vaults_rx,
+        exact_tx,
+        exact_owners: [
+            arb_quote_exact::pda::RAYDIUM_V4,
+            arb_quote_exact::pda::RAYDIUM_CPMM,
+            arb_quote_exact::pda::RAYDIUM_CLMM,
+            arb_quote_exact::pda::WHIRLPOOL,
+            arb_quote_exact::pda::METEORA_DLMM,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
     }));
     tokio::spawn(async move {
         let mut backoff_ms: u64 = 500;
@@ -571,6 +603,7 @@ async fn main() -> Result<()> {
         rpc_client_arc,
         #[cfg(feature = "solana")]
         keypair_arc,
+        exact_store,
     };
     hot_loop::run(&mut ctx).await
 }

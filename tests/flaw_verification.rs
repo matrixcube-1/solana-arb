@@ -184,7 +184,11 @@ fn flaw_f20_slippage_no_nan_on_bad_fee() {
 #[test]
 fn flaw_f16_gate_called_in_main() {
     let content = std::fs::read_to_string("src/hot_loop.rs").unwrap();
-    assert!(content.contains("amm_gate.check("), "F16: Gate must be called in main loop");
+    // [FIX-2] `check_exact` = `check` + optional exact-PnL criterion.
+    assert!(
+        content.contains("amm_gate.check(") || content.contains("amm_gate.check_exact("),
+        "F16: Gate must be called in main loop"
+    );
     assert!(content.contains("gate_result.passed"), "F16: Gate result must be checked");
     assert!(content.contains("NOGO"), "F16: NOGO handling must exist");
 }

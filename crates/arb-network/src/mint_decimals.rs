@@ -180,6 +180,54 @@ pub async fn fetch_account_datas(
     out
 }
 
+#[derive(Deserialize)]
+struct CtxResponse {
+    result: Option<CtxResult>,
+}
+#[derive(Deserialize)]
+struct CtxResult {
+    context: CtxSlot,
+    value: Vec<Option<RpcAccount>>,
+}
+#[derive(Deserialize)]
+struct CtxSlot {
+    slot: u64,
+}
+
+/// `getMultipleAccounts` keeping **nulls** and the context slot:
+/// `Some((slot, [(addr, Some(data) | None)]))`, or `None` on any
+/// transport / RPC failure (so a failed call is never mistaken for
+/// "accounts do not exist"). Used by the exact-quote account store.
+pub async fn fetch_accounts_with_nulls(
+    client: &Client,
+    rpc_url: &str,
+    addrs: &[String],
+) -> Option<(u64, Vec<(String, Option<Vec<u8>>)>)> {
+    if addrs.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getMultipleAccounts",
+        "params": [addrs, { "encoding": "base64" }],
+    });
+    let res = client.post(rpc_url).json(&body).send().await.ok()?.error_for_status().ok()?;
+    let r = res.json::<CtxResponse>().await.ok()?.result?;
+    if r.value.len() != addrs.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(addrs.len());
+    for (addr, acct) in addrs.iter().zip(r.value) {
+        let data = match acct {
+            None => None,
+            Some(a) => Some(base64::engine::general_purpose::STANDARD.decode(a.data.first()?).ok()?),
+        };
+        out.push((addr.clone(), data));
+    }
+    Some((r.context.slot, out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -244,6 +244,26 @@ pub struct ExecutionConfig {
     pub hot_pool_cap: usize,
     #[serde(default = "default_full_scan_every")]
     pub full_scan_every: u64,
+    /// [FIX-2] Bit-exact quotes (`arb-quote-exact`) for sizing + gate.
+    /// Needs the raw-account store: pool accounts, vaults, AmmConfig,
+    /// tick/bin arrays (fetched on demand, then kept live by Geyser).
+    #[serde(default = "default_true")]
+    pub exact_quotes: bool,
+    /// Tick/bin arrays held on each side of the current one.
+    #[serde(default = "default_exact_array_radius")]
+    pub exact_array_radius: i32,
+    /// [FIX-2] Keep the old `impact_k·√(q/depth)` AMM slippage gate on
+    /// cycles that are exactly quoted (cycles without exact quotes keep
+    /// it regardless). Default off: exact net PnL ≥ min is the check.
+    #[serde(default)]
+    pub legacy_sqrt_slippage_gate: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_exact_array_radius() -> i32 {
+    3
 }
 
 fn default_bundle_rate_limit_ms() -> u64 {
@@ -777,6 +797,9 @@ mod tests {
             hot_window_ms: 2000,
             hot_pool_cap: 200,
             full_scan_every: 150,
+            exact_quotes: true,
+            exact_array_radius: 3,
+            legacy_sqrt_slippage_gate: false,
         }
     }
 
