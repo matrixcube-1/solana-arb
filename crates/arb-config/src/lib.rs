@@ -763,6 +763,9 @@ mod tests {
             simulate_before_send: false,
             max_accounts_per_tx: 0,
             jitodontfront_enabled: false,
+            hot_window_ms: 2000,
+            hot_pool_cap: 200,
+            full_scan_every: 150,
         }
     }
 
