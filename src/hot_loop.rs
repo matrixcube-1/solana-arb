@@ -233,6 +233,12 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     // every 30 s while dirty.
     let mut last_dec_store_flush = Instant::now() - Duration::from_secs(31);
 
+    // [RPC-METER] Provider-billed call accounting: drains the
+    // per-method counters every 60 s so the log line reads calls/min
+    // directly — the burn source (stream vs JSON-RPC vs settle path)
+    // is visible at a glance instead of only on the eRPC dashboard.
+    let mut last_rpc_meter = Instant::now() - Duration::from_secs(60);
+
     loop {
         let t0 = Instant::now();
         tick_count += 1;
@@ -248,6 +254,11 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             );
             snapshot_svc.flush_decimals_store();
             break;
+        }
+
+        if last_rpc_meter.elapsed() >= Duration::from_secs(60) {
+            info!("[RPC-METER] last 60s: {}", arb_metrics::rpc_report());
+            last_rpc_meter = Instant::now();
         }
 
         // [AUDIT-FIX E] Settle submitted txs against the cluster. For each

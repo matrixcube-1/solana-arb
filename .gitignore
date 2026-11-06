@@ -74,6 +74,9 @@ vendor/
 # out of Cargo.toml means the tracked manifest never carries vendor/ paths.
 .cargo/
 
+# Server credentials kit — lives in repo dir for convenience, NEVER committable
+access_server_storage.txt
+
 # Risk state persistence — session-local, never committed.
 risk_state*.json
 

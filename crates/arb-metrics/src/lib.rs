@@ -39,6 +39,18 @@ pub struct Metrics {
     /// Tick latency tracking (microseconds for precision)
     pub tick_latency_us_sum: AtomicU64,
     pub tick_latency_us_count: AtomicU64,
+
+    /// Outbound JSON-RPC calls (provider-metered cost), by method.
+    /// Counted per HTTP request — batched payloads count once.
+    pub rpc_get_multiple_accounts: AtomicU64,
+    pub rpc_get_signature_status: AtomicU64,
+    pub rpc_get_transaction: AtomicU64,
+    pub rpc_get_balance: AtomicU64,
+    pub rpc_get_latest_blockhash: AtomicU64,
+    pub rpc_other: AtomicU64,
+    /// Yellowstone/gRPC stream messages received — providers may meter
+    /// stream throughput separately from JSON-RPC calls.
+    pub grpc_msgs: AtomicU64,
 }
 
 impl Metrics {
@@ -59,6 +71,13 @@ impl Metrics {
             pnl_loss_count: AtomicU64::new(0),
             tick_latency_us_sum: AtomicU64::new(0),
             tick_latency_us_count: AtomicU64::new(0),
+            rpc_get_multiple_accounts: AtomicU64::new(0),
+            rpc_get_signature_status: AtomicU64::new(0),
+            rpc_get_transaction: AtomicU64::new(0),
+            rpc_get_balance: AtomicU64::new(0),
+            rpc_get_latest_blockhash: AtomicU64::new(0),
+            rpc_other: AtomicU64::new(0),
+            grpc_msgs: AtomicU64::new(0),
         }
     }
 
@@ -100,6 +119,44 @@ impl Metrics {
         if reverted {
             self.tx_reverted.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Record one outbound JSON-RPC call.
+    pub fn record_rpc(&self, m: RpcMethod) {
+        match m {
+            RpcMethod::GetMultipleAccounts => &self.rpc_get_multiple_accounts,
+            RpcMethod::GetSignatureStatus => &self.rpc_get_signature_status,
+            RpcMethod::GetTransaction => &self.rpc_get_transaction,
+            RpcMethod::GetBalance => &self.rpc_get_balance,
+            RpcMethod::GetLatestBlockhash => &self.rpc_get_latest_blockhash,
+            RpcMethod::Other => &self.rpc_other,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record `n` received gRPC stream messages (batched by the caller).
+    pub fn record_grpc_msgs(&self, n: u64) {
+        self.grpc_msgs.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Drain the RPC/gRPC counters and format them for a periodic log
+    /// line: `getMultipleAccounts=1234 get_signature_status=56 ...`.
+    /// A 60 s caller cadence therefore reports calls/min directly.
+    pub fn rpc_report_reset(&self) -> String {
+        let pairs = [
+            ("getMultipleAccounts", &self.rpc_get_multiple_accounts),
+            ("getSignatureStatus", &self.rpc_get_signature_status),
+            ("getTransaction", &self.rpc_get_transaction),
+            ("getBalance", &self.rpc_get_balance),
+            ("getLatestBlockhash", &self.rpc_get_latest_blockhash),
+            ("other", &self.rpc_other),
+            ("grpc_msgs", &self.grpc_msgs),
+        ];
+        pairs
+            .iter()
+            .map(|(name, c)| format!("{name}={}", c.swap(0, Ordering::Relaxed)))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Record profit/loss (in lamports).
@@ -214,6 +271,17 @@ pub enum RelayType {
     Jito,
 }
 
+/// JSON-RPC methods whose calls are provider-metered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcMethod {
+    GetMultipleAccounts,
+    GetSignatureStatus,
+    GetTransaction,
+    GetBalance,
+    GetLatestBlockhash,
+    Other,
+}
+
 /// Global singleton instance (lazy-initialized).
 pub static METRICS: Metrics = Metrics::new();
 
@@ -239,6 +307,21 @@ pub fn record_tx(relay: RelayType, confirmed: bool, reverted: bool) {
 /// Convenience function to record PnL.
 pub fn record_profit(pnl_lamports: i64) {
     METRICS.record_pnl(pnl_lamports);
+}
+
+/// Record one outbound JSON-RPC call (provider-metered).
+pub fn count_rpc(m: RpcMethod) {
+    METRICS.record_rpc(m);
+}
+
+/// Record `n` received gRPC stream messages.
+pub fn count_grpc(n: u64) {
+    METRICS.record_grpc_msgs(n);
+}
+
+/// Drain RPC/gRPC counters into a log line (see `Metrics::rpc_report_reset`).
+pub fn rpc_report() -> String {
+    METRICS.rpc_report_reset()
 }
 
 /// Convenience function to record tick latency.
@@ -503,6 +586,29 @@ mod tests {
     fn test_default_metrics() {
         let m: Metrics = Default::default();
         assert_eq!(m.cycles_detected_l3.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_rpc_meter_counts_and_resets() {
+        let m = Metrics::new();
+        m.record_rpc(RpcMethod::GetMultipleAccounts);
+        m.record_rpc(RpcMethod::GetMultipleAccounts);
+        m.record_rpc(RpcMethod::GetSignatureStatus);
+        m.record_grpc_msgs(4096);
+        let report = m.rpc_report_reset();
+        assert!(
+            report.contains("getMultipleAccounts=2"),
+            "report missing gMA count: {report}"
+        );
+        assert!(
+            report.contains("getSignatureStatus=1"),
+            "report missing sig count: {report}"
+        );
+        assert!(report.contains("grpc_msgs=4096"));
+        // Counters drained — next report must read zeros.
+        let empty = m.rpc_report_reset();
+        assert!(empty.contains("getMultipleAccounts=0"));
+        assert!(empty.contains("grpc_msgs=0"));
     }
 
     // ─── P5.4: HTTP endpoint integration tests ────────────────

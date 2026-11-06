@@ -11,6 +11,7 @@ solana = ["dep:solana-sdk", "dep:solana-client", "dep:borsh", "dep:sha2", "dep:b
 arb-config = { path = "../arb-config" }
 arb-network = { path = "../arb-network" }
 arb-math = { path = "../arb-math" }
+arb-metrics = { path = "../arb-metrics" }
 solana-sdk = { workspace = true, optional = true }
 solana-client = { workspace = true, optional = true }
 solana-transaction-status = { workspace = true, optional = true }

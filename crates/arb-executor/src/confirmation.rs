@@ -109,6 +109,7 @@ pub mod real {
     /// flaky endpoint never drops a sig that may still land; expiry is
     /// the caller's call (`PendingTx::expired`).
     pub async fn probe_status(rpc: &RpcClient, sig: &Signature) -> SigVerdict {
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::GetSignatureStatus);
         match rpc.get_signature_status(sig).await {
             Ok(Some(Ok(()))) => SigVerdict::ConfirmedOk,
             Ok(Some(Err(e))) => SigVerdict::ConfirmedErr(e.to_string()),
@@ -128,6 +129,7 @@ pub mod real {
             EncodedTransaction, UiMessage, UiTransactionEncoding,
         };
 
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::GetTransaction);
         let tx = rpc
             .get_transaction(sig, UiTransactionEncoding::Json)
             .await
@@ -226,12 +228,14 @@ pub mod real {
         payer: &Pubkey,
         wsol_mint: &Pubkey,
     ) -> Result<f64, String> {
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::GetBalance);
         let lamports = rpc
             .get_balance(payer)
             .await
             .map_err(|e| format!("getBalance: {}", e))?;
         let mut sol = lamports as f64 / 1e9;
 
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
         let atas = rpc
             .get_token_accounts_by_owner(
                 payer,
@@ -246,6 +250,7 @@ pub mod real {
                 .pubkey
                 .parse()
                 .map_err(|_| format!("bad ata pubkey {}", keyed.pubkey))?;
+            arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
             match rpc.get_token_account_balance(&ata).await {
                 Ok(b) => {
                     sol += b.ui_amount.unwrap_or_else(|| {

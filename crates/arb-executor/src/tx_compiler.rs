@@ -196,6 +196,7 @@ pub mod real {
     /// when a shared `Arc<RpcClient>` is available at the call site.
     pub fn get_recent_blockhash(rpc_url: &str) -> Result<Hash, TxCompileError> {
         let client = RpcClient::new(rpc_url.to_string());
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
         client
             .get_latest_blockhash()
             .map_err(|e| TxCompileError::BlockhashFetch(e.to_string()))
@@ -209,6 +210,7 @@ pub mod real {
     pub fn get_recent_blockhash_with_client(
         rpc: &RpcClient,
     ) -> Result<Hash, TxCompileError> {
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
         rpc.get_latest_blockhash()
             .map_err(|e| TxCompileError::BlockhashFetch(e.to_string()))
     }

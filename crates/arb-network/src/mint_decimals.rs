@@ -102,6 +102,7 @@ pub async fn fetch_mint_decimals(
         "params": [mints, { "encoding": "base64" }],
     });
 
+    arb_metrics::count_rpc(arb_metrics::RpcMethod::GetMultipleAccounts);
     let res = client
         .post(rpc_url)
         .json(&body)
@@ -151,6 +152,7 @@ pub async fn fetch_account_datas(
         "method": "getMultipleAccounts",
         "params": [addrs, { "encoding": "base64" }],
     });
+    arb_metrics::count_rpc(arb_metrics::RpcMethod::GetMultipleAccounts);
     let Ok(res) = client
         .post(rpc_url)
         .json(&body)
@@ -212,6 +214,7 @@ pub async fn fetch_accounts_with_nulls(
         "method": "getMultipleAccounts",
         "params": [addrs, { "encoding": "base64" }],
     });
+    arb_metrics::count_rpc(arb_metrics::RpcMethod::GetMultipleAccounts);
     let res = client.post(rpc_url).json(&body).send().await.ok()?.error_for_status().ok()?;
     let r = res.json::<CtxResponse>().await.ok()?.result?;
     if r.value.len() != addrs.len() {

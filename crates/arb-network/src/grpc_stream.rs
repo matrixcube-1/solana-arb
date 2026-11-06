@@ -363,6 +363,12 @@ async fn connect_and_stream(
         if let Some(update) = msg.update_oneof {
             if let UpdateOneof::Account(account_update) = update {
                 msg_count += 1;
+                // Batched meter: one atomic op per 2048 msgs (~40k msg/s
+                // makes per-message counting wasteful); ±2047 msgs lost
+                // on reconnect is negligible for a rate meter.
+                if msg_count % 2048 == 0 {
+                    arb_metrics::count_grpc(2048);
+                }
                 if let Some(ref account_info) = account_update.account {
                     let pubkey = bs58::encode(&account_info.pubkey).into_string();
                     let owner = bs58::encode(&account_info.owner).into_string();
