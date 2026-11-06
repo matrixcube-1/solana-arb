@@ -86,11 +86,14 @@ source /home/ubuntu/restic.env      # never echo this file
 Prune policy when approaching quota: `restic forget --keep-last 5 --prune`.
 
 **Restoring credentials**: the restic access key is the single point of
-failure for this backup. Keep the operator-side copy (password manager)
-— the server copy and the in-snapshot copy cover host loss, not account
-loss. If credentials must be recoverable *via this repo*, store them
-**encrypted only** (`gpg -c restic.env` → commit `restic.env.gpg` with
-the passphrase held by the operator) — never the plaintext file.
+failure for this backup. Three recovery paths exist:
+1. `/home/ubuntu/restic.env` (mode 600) — host copy
+2. Inside snapshot `c5d460ee` itself — needs the keys to open (circular)
+3. **`restic.env.gpg` committed in this repo** — AES256, decrypt with:
+   `gpg -d restic.env.gpg > /home/ubuntu/restic.env && chmod 600 /home/ubuntu/restic.env`
+   using the operator-held passphrase (32-char, shown once 2026-11-06 —
+   stored by the operator in the password manager).
+**Never commit the plaintext `restic.env`** — only the `.gpg`.
 
 ---
 
