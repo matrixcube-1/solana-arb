@@ -382,6 +382,13 @@ async fn main() -> Result<()> {
         flashloan_mode: true, // PT7: skip margin check in flashloan mode
         // [FIX-2] √ proxy only for non-exact cycles unless forced
         legacy_sqrt_slippage_gate: config.execution.legacy_sqrt_slippage_gate,
+        // [issue #3] Cold-start fail-closed: reject cycles whose exact
+        // quote is unavailable (AccountStore not yet warm) instead of
+        // falling back to the imprecise √ proxy. Default true
+        // (config.execution.skip_cold_start_cycles defaults to true in
+        // arb-config). Operators who explicitly want the legacy fallback
+        // can set `skip_cold_start_cycles = false` in the TOML.
+        skip_cold_start_cycles: config.execution.skip_cold_start_cycles,
         ..arb_gate::PreTradeChecker::default()
     };
 

@@ -44,12 +44,17 @@ fn edge(pool: &str, reserve_in: f64) -> EdgeInfo {
 }
 
 /// Mirrors `src/main.rs` `amm_gate` with the shipped config (50 bps).
+/// [issue #3] skip_cold_start_cycles=false: this test suite exercises the
+/// √ slippage proxy path (exact=None is the default in `gate.check`).
+/// The production default is `true` (fail-closed); tests that need the
+/// proxy must opt back in explicitly.
 fn amm_gate() -> arb_gate::PreTradeChecker {
     arb_gate::PreTradeChecker {
         min_levels: 0,
         min_wall_usd: 0.0,
         max_slippage_bps: 50.0,
         flashloan_mode: true,
+        skip_cold_start_cycles: false,
         ..Default::default()
     }
 }

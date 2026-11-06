@@ -196,10 +196,13 @@ fn flaw_f16_gate_called_in_main() {
 #[test]
 fn flaw_f16_gate_wont_reject_all() {
     // AMM-mode gate with min_levels=0 should PASS for valid quantities
+    // [issue #3] skip_cold_start_cycles=false keeps the legacy √ proxy
+    // fallback when exact=None — the test exercises that proxy path.
     let gate = arb_gate::PreTradeChecker {
         min_levels: 0,
         min_wall_usd: 0.0,
         max_slippage_bps: 500.0,
+        skip_cold_start_cycles: false,
         ..arb_gate::PreTradeChecker::default()
     };
     // 1e9 pool_depth: a deep pool — the AMM slippage ratio is ~0 so the

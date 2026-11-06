@@ -53,6 +53,27 @@ pub struct PreTradeChecker {
     /// cycle is judged on its exact net PnL at `q*` only. Cycles without
     /// exact quotes always keep the √ proxy (fallback).
     pub legacy_sqrt_slippage_gate: bool,
+    /// [issue #3] Cold-start fail-closed. When `true`, a cycle whose
+    /// `exact` argument is `None` (the `AccountStore` couldn't build
+    /// the bit-exact quoter — typically because `wanted_keys` hasn't
+    /// filled yet for a pool first seen this tick) is rejected with
+    /// `COLD_START_NO_EXACT_QUOTE` instead of falling back to the
+    /// `impact_k·√(q/depth)` proxy.
+    ///
+    /// Rationale: the √ proxy is a magic-number estimate unrelated to
+    /// the real curve impact. Trading a cycle on the proxy while the
+    /// exact store is warming up means the gate judges a PnL it cannot
+    /// actually compute — the cold-start window is exactly when the
+    /// detection f64 reserves are most likely stale (the pool was just
+    /// added). Fail-closed skips the cycle; the next tick the store is
+    /// warm and the cycle is judged on its real exact PnL.
+    ///
+    /// Default `false`: preserves back-compat with existing operators
+    /// who accept the √ proxy on cold-start. Pre-canary operators
+    /// SHOULD set this to `true` — the cost is a few skipped cycles
+    /// per cold-start pool, the benefit is no trades judged on a
+    /// known-bad estimate.
+    pub skip_cold_start_cycles: bool,
 }
 
 /// Exact sizing result for the AMM gate: net PnL at `q*` computed from
@@ -79,6 +100,10 @@ impl Default for PreTradeChecker {
             flashloan_mode: false,
             max_margin_ratio: 0.5,
             legacy_sqrt_slippage_gate: false,
+            // [issue #3] Conservative default — fail-closed on cold-start
+            // cycles. Operators who explicitly want the legacy √ proxy
+            // fallback can set this to false in their TOML.
+            skip_cold_start_cycles: true,
         }
     }
 }
@@ -207,6 +232,15 @@ impl PreTradeChecker {
                 if !(x.pnl_net_sol >= x.min_profit_sol) {
                     return CheckResult::reject("EXACT_PNL_BELOW_MIN");
                 }
+            } else if self.skip_cold_start_cycles {
+                // [issue #3] Cold-start fail-closed: `exact = None` means
+                // the AccountStore couldn't build the bit-exact quoter
+                // (typically `wanted_keys` hasn't filled yet for a pool
+                // first seen this tick). Reject rather than fall back to
+                // the √ proxy — the proxy is a magic number unrelated to
+                // the real curve impact, and the cold-start window is
+                // exactly when detection f64 reserves are most stale.
+                return CheckResult::reject("COLD_START_NO_EXACT_QUOTE");
             }
             if (exact.is_none() || self.legacy_sqrt_slippage_gate)
                 && notional_usd > 0.0
@@ -390,11 +424,18 @@ mod tests {
 
     fn amm_checker() -> PreTradeChecker {
         // Mirrors src/main.rs `amm_gate`: empty book, min_levels=0.
+        // [issue #3] Tests that exercise the √ slippage proxy need
+        // `skip_cold_start_cycles = false` — otherwise `exact = None`
+        // short-circuits to `COLD_START_NO_EXACT_QUOTE` before the
+        // depth check runs. The production default is `true`
+        // (fail-closed); this helper explicitly opts back into the
+        // legacy behaviour so the depth-based tests still pass.
         PreTradeChecker {
             min_levels: 0,
             min_wall_usd: 0.0,
             max_slippage_bps: 500.0,
             flashloan_mode: true,
+            skip_cold_start_cycles: false,
             ..Default::default()
         }
     }
@@ -451,5 +492,74 @@ mod tests {
         let c2 = PreTradeChecker { legacy_sqrt_slippage_gate: true, ..c };
         let r = c2.check_exact(1.0, 1.0, 0.0, 1.0, 1.0, 1.0, Some(&[]), 0, 4.0, Some(ok));
         assert_eq!(r.reject_code, "AMM_SLIPPAGE_TOO_HIGH");
+    }
+
+    // ── [issue #3] Cold-start fail-closed ──
+
+    /// When `skip_cold_start_cycles = true` and `exact = None`, the gate
+    /// rejects with `COLD_START_NO_EXACT_QUOTE` before the √ proxy runs.
+    /// This is the production default — fail-closed on cycles whose
+    /// exact quote is unavailable (AccountStore not yet warm).
+    #[test]
+    fn cold_start_rejects_when_skip_cold_start_cycles_is_true() {
+        // Same baseline as amm_checker but with the production default
+        // (skip_cold_start_cycles = true).
+        let c = PreTradeChecker {
+            min_levels: 0,
+            min_wall_usd: 0.0,
+            max_slippage_bps: 500.0,
+            flashloan_mode: true,
+            skip_cold_start_cycles: true,
+            ..Default::default()
+        };
+        // A cycle that would normally pass the √ proxy (10% utilisation
+        // → 31.6 bps < 500 bps) is rejected because `exact = None`.
+        let r = c.check_exact(10.0, 100.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, 100.0, None);
+        assert!(!r.passed);
+        assert_eq!(r.reject_code, "COLD_START_NO_EXACT_QUOTE");
+    }
+
+    /// When `skip_cold_start_cycles = false` (legacy operator opt-in),
+    /// cold-start cycles fall back to the √ proxy — back-compat.
+    #[test]
+    fn cold_start_falls_back_to_sqrt_proxy_when_disabled() {
+        let c = amm_checker(); // skip_cold_start_cycles = false
+        // 10% utilisation → 31.6 bps < 500 bps cap → passes.
+        let r = c.check_exact(10.0, 100.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, 100.0, None);
+        assert!(r.passed, "legacy mode must accept cold-start via √ proxy, got {}", r.reject_code);
+    }
+
+    /// When `exact = Some(_)` is provided (warm store), the cold-start
+    /// check is bypassed entirely — the gate judges on the exact PnL.
+    #[test]
+    fn cold_start_check_bypassed_when_exact_quote_available() {
+        let c = PreTradeChecker {
+            min_levels: 0,
+            min_wall_usd: 0.0,
+            max_slippage_bps: 500.0,
+            flashloan_mode: true,
+            skip_cold_start_cycles: true,
+            ..Default::default()
+        };
+        let ok = ExactPnl { pnl_net_sol: 0.002, min_profit_sol: 0.001 };
+        let r = c.check_exact(10.0, 100.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, 100.0, Some(ok));
+        assert!(r.passed, "warm store must bypass cold-start check, got {}", r.reject_code);
+        // Even with skip_cold_start_cycles = true, an exact quote below
+        // min_profit still rejects — with the correct code, not COLD_START.
+        let low = ExactPnl { pnl_net_sol: 0.0005, min_profit_sol: 0.001 };
+        let r = c.check_exact(10.0, 100.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, 100.0, Some(low));
+        assert_eq!(r.reject_code, "EXACT_PNL_BELOW_MIN");
+    }
+
+    /// Production default: `skip_cold_start_cycles = true`. Operators
+    /// who explicitly want the legacy √ proxy on cold-start must opt
+    /// in by setting the field to `false`. This test guards against
+    /// accidentally flipping the default back.
+    #[test]
+    fn default_skip_cold_start_cycles_is_true() {
+        assert!(
+            PreTradeChecker::default().skip_cold_start_cycles,
+            "Production default must be fail-closed on cold-start"
+        );
     }
 }

@@ -257,6 +257,24 @@ pub struct ExecutionConfig {
     /// it regardless). Default off: exact net PnL ≥ min is the check.
     #[serde(default)]
     pub legacy_sqrt_slippage_gate: bool,
+    /// [issue #3] Cold-start fail-closed. When `true` (default), a cycle
+    /// whose bit-exact quote is unavailable (AccountStore not yet warm
+    /// — typically a pool first seen this tick whose `wanted_keys`
+    /// hasn't filled) is rejected with `COLD_START_NO_EXACT_QUOTE`
+    /// instead of falling back to the `impact_k·√(q/depth)` proxy.
+    ///
+    /// Rationale: the √ proxy is a magic-number estimate unrelated to
+    /// the real curve impact. The cold-start window is exactly when the
+    /// detection f64 reserves are most stale (the pool was just added).
+    /// Fail-closed skips the cycle; the next tick the store is warm and
+    /// the cycle is judged on its real exact PnL.
+    ///
+    /// Operators who explicitly want the legacy √ proxy on cold-start
+    /// (e.g. for back-compat with a soak where every cycle was on the
+    /// proxy) can set this to `false`. Pre-canary deployments SHOULD
+    /// keep the default `true`.
+    #[serde(default = "default_true")]
+    pub skip_cold_start_cycles: bool,
 }
 
 fn default_true() -> bool {
@@ -800,6 +818,7 @@ mod tests {
             exact_quotes: true,
             exact_array_radius: 3,
             legacy_sqrt_slippage_gate: false,
+            skip_cold_start_cycles: true,
         }
     }
 
