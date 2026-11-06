@@ -382,8 +382,8 @@ program-side accounting.
 
 | Profile | File | `dry_run` | Yellowstone | Budget | Use |
 |---|---|---|---|---|---|
-| **Frankfurt RT prod** | `config_frankfurt.toml` | currently `true` (validation phase) | AllenHark `185.191.118.175:10001` | 100 SOL | Live mainnet stream, dry-run validation, then canary |
-| **Mainnet canary** | `config_mainnet_canary.toml` | `false` | AllenHark | 1 SOL | First real submissions, kill-switch armed |
+| **Frankfurt RT prod** | `config_frankfurt.toml` | currently `true` (validation phase) | eRPC Geyser | 100 SOL | Live mainnet stream, dry-run validation, then canary |
+| **Mainnet canary** | `config_mainnet_canary.toml` | `false` | eRPC Geyser | 1 SOL | First real submissions, kill-switch armed |
 | **Devnet harness** | `config_devnet.toml` | `false` | placeholder (empty stream) | 1 SOL | Boot-test only — confirms init pipeline + watchdog |
 | **Local / dev** | `config.toml`, `config_tokyo.toml` | `true` | various | 1 SOL | Compilation sanity, unit-test fixtures |
 
@@ -424,11 +424,8 @@ A representative live line (from JX/M5 dry-run, 2026-04-27):
 - The boot keypair lives **only on disk**, at the path declared in
   `[wallet] keypair_path`. It is never logged, never serialised. The bot
   exits on any read/parse failure (validated 2026-04-27).
-- AllenHark API key is in `[allenhark] api_key` (TOML). The repo's
-  `.gitignore` excludes `*.json` keypairs and any file matching
-  `**/keys/**`, but **TOML configs with secrets are committed** today — this
-  is acceptable because the secrets are co-tenant scoped. A future
-  hardening (P3 in ROADMAP) will move them to `--config-secret <path>` env.
+- eRPC + BlockRazor API keys live in `~/secrets.env` on the server (mode
+  600, never committed — loaded via environment, not TOML).
 - Kill-switch is file-based to keep it readable from any TTY; future
   hardening: SIGUSR1 + JSON-RPC kill endpoint.
 - No outbound network besides RPC, gRPC, QUIC/HTTPS to whitelisted hosts.
@@ -454,4 +451,3 @@ A representative live line (from JX/M5 dry-run, 2026-04-27):
   Token API REST = lowest-hanging fruit, Substreams for backtest only.
 - `docs/dryrun_M4_2026-04-26.md` — last localnet dry-run report.
 - `docs/p42_flash_loan_validation.md` — Kamino/Solend wiring proof.
-- `docs/ALLENHARK_COLOCATION_FRANKFURT.md` — colo + IP whitelisting.

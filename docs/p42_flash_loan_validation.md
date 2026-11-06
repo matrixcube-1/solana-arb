@@ -1,5 +1,9 @@
 # P4.2 — Kamino Flash Loan — Validation Technique
 
+> **⚠️ SUPERSEDED 2026-11-06** — la 5ᵉ couche (mainnet simulation) est
+> désormais PROUVÉE sur fork Surfpool : Kamino flash borrow→swaps→repay
+> landé (sig `5ZMiTZtFJ…`, voir STATUS.md). AllenHark n'existe plus.
+
 > **Statut** : 4/4 couches de validation Kamino passées sur localnet fork (logical equivalence proved vs SDK officiel). 5ᵉ couche (mainnet simulation) SUSPENDUE en attente AllenHark AH8 RPC.
 > **Date** : 2026-04-21 21:54 UTC+2
 > **Source de vérité référence** : `@kamino-finance/klend-sdk@3.2.18` (unpkg.com)

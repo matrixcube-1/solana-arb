@@ -25,7 +25,7 @@
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Geyser as AllenHark gRPC<br/>(Yellowstone)
+    participant Geyser as eRPC Geyser<br/>(Yellowstone)
     participant Stream as YellowstoneClient<br/>(arb-network)
     participant Snap as SnapshotService<br/>(arb-graph)
     participant Trop as Tropical Scanner<br/>(arb-tropical)

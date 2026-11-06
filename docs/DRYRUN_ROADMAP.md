@@ -1,5 +1,8 @@
 # 🗺️ ROADMAP COMPLÈTE — JX/M1 → Premier Dry-Run End-to-End
 
+> **⚠️ SUPERSEDED 2026-11-05** — ère AllenHark/Slipstream. Stack actuelle :
+> eRPC Geyser + BlockRazor primaire + Jito fallback. Historique uniquement.
+
 > **Auteur** : session 24 avril 2026
 > **État de départ** : commit `31095e3` (JX/M1 livré)
 > **Objectif final** : `cargo run --release --features solana -- config.toml` exécute une boucle complète où chaque candidate d'arbitrage produit un `SignedTxResult` sous `--features solana` en mode `dry_run = true`, **sans soumission on-chain**, mais avec toutes les étapes réelles (keypair, blockhash, plan_to_instructions, compile_sign_encode_with_alts).

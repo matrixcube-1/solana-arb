@@ -551,7 +551,7 @@ parts = [
     "## Contexte: Pourquoi Substreams pour l'Arbitrage Solana\n\n",
     "Substreams permet de recevoir les blocs Solana **avant** que le polling RPC classique ne les détecte.\n",
     "Combiné avec Yellowstone gRPC pour les updates sub-slot, cela donne la stack optimale:\n\n",
-    "1. **Yellowstone gRPC** (Jito/AllenHark) → updates accounts/transactions en temps réel\n",
+    "1. **Yellowstone gRPC** (eRPC/Jito) → updates accounts/transactions en temps réel\n",
     "2. **Substreams + Firehose** → analyse historique, backtesting, enrichissement données DEX\n",
     "3. **Modules Rust Wasm** → filtrage ultra-rapide côté serveur\n\n",
     "---\n\n",

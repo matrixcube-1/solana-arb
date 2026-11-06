@@ -225,9 +225,16 @@ crates/arb-executor/
 ├── Cargo.toml
 └── src/
     ├── lib.rs                                   # public re-exports + crate-level invariants
-    ├── account_resolver.rs                      # Kamino + DEX router + Jito tip account resolution
+    ├── account_resolver.rs                      # Kamino + DEX pool + Jito tip account resolution
     ├── alt_manager.rs                           # AltManager: cache, extend (AM6), evict-warn (AM2)
-    ├── dex_router_cpi.rs                        # generic DEX router CPI (real)
+    ├── dex_cpi/                                 # direct per-venue CPI (OKX router dead on mainnet):
+    │   ├── mod.rs                               #   DexVenue dispatch, fail-closed on missing pool_data
+    │   ├── raydium_cpmm.rs                      #   swap_base_input (Anchor disc)
+    │   ├── raydium_v4.rs                        #   SwapBaseInV2 tag 0x10, 8 accounts (post-OpenBook)
+    │   ├── orca_whirlpool.rs                    #   swap + 3 tick arrays + oracle PDA
+    │   ├── raydium_clmm.rs                      #   swap 9 fixed + tick-array/bitmap-ext remaining
+    │   └── meteora_dlmm.rs                      #   swap2 16 fixed + bin arrays, host_fee_in=program id
+    ├── dex_router_cpi.rs                        # LEGACY generic router CPI — OKX 6m2CDdhR dead on mainnet (kept for accounts/types)
     ├── flashloan.rs                             # FlashloanRouter, ProviderStats (FL4 default reserve=0)
     ├── kamino_flash.rs                          # Kamino flash_borrow / flash_repay ix builders + PDA derivations
     ├── keypair.rs                               # secure load + zeroize-on-drop

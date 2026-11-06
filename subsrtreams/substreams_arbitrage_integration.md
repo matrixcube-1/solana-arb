@@ -15,7 +15,7 @@ Substreams permet de recevoir les blocs Solana **avant** que le polling RPC clas
 Combiné avec Yellowstone gRPC pour les updates sub-slot, cela donne la stack optimale:
 
 
-1. **Yellowstone gRPC** (Jito/AllenHark) → updates accounts/transactions en temps réel
+1. **Yellowstone gRPC** (eRPC/Jito) → updates accounts/transactions en temps réel
 
 2. **Substreams + Firehose** → analyse historique, backtesting, enrichissement données DEX
 
