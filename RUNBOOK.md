@@ -66,11 +66,15 @@ recovery option.
 Restic binary: `/home/ubuntu/bin/restic` (v0.18.0, static). Repo
 already initialized — **verified** `restic check` = no errors.
 
-**Covered** (first snapshot `c5d460ee`, 2026-11-06, ~3.6 GiB stored):
-`substreams/` tapes, `optuna/` (optuna_arb.db), `logs/`, `secrets.env`,
-`restic.env`, `solana-arb/` source incl. `decimals_store.tsv`, and the
-release binary `target/release/solana-arb`. **`target/` excluded**
-(rebuildable).
+**Snapshots (2026-11-06, ~3.84 GiB total):**
+- `c5d460ee` — data: `substreams/` tapes, `optuna/` (optuna_arb.db),
+  `logs/`, `secrets.env`, `restic.env`, `solana-arb/` source incl.
+  `decimals_store.tsv`, release binary `target/release/solana-arb`.
+  **`target/` excluded** (rebuildable).
+- `892401f8` — `/etc/solana-arb/keypair.json` (hot wallet, now empty).
+- `71d25937` — new-host pack: `.cargo/` toolchain+registry,
+  `optuna_env` venv, `.ssh/authorized_keys`, `bin/`, `.local/`,
+  dotfiles + `.bash_history`, `/tmp/arb_poc*.log` forensic logs.
 
 ```bash
 source /home/ubuntu/restic.env      # never echo this file
@@ -99,8 +103,10 @@ gpg -d restic.env.gpg > ~/restic.env && chmod 600 ~/restic.env && source ~/resti
 
 # 2. restore data → recreates /home/ubuntu/{substreams,optuna,logs,
 #    secrets.env,restic.env,solana-arb} + /etc/solana-arb/keypair.json
+#    + toolchain/venv/dotfiles/forensic-logs (3rd snapshot)
 ~/bin/restic restore c5d460ee --target /
 ~/bin/restic restore 892401f8 --target /
+~/bin/restic restore 71d25937 --target /
 chmod 600 ~/secrets.env ~/restic.env
 
 # 3. code + build (snapshot already carries a working binary)
