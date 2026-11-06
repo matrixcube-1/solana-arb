@@ -1382,6 +1382,16 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // [AUDIT-FIX C + E2] Build with the real per-leg DEX names and
             // raise the LAST leg's min_return to the repay amount whenever
             // the cycle closes back into wSOL (the borrowed mint).
+            //
+            // [issue #2] Thread the bit-exact expected profit into the
+            // last-leg min_return floor so the TX reverts at the swap ix
+            // if the realized output is below `repay + pnl_net`. Without
+            // this floor, a TX landing at exactly `repay` succeeds but
+            // burns gas + Jito tip for zero PnL — a silent money loser.
+            // `pnl_net_sol` comes from the sizing layer (bit-exact when
+            // the cycle is in `attempt_plan.exact_ids`, f64 proxy
+            // otherwise). Lamports = SOL × 1e9; saturating cast.
+            let expected_profit_lamports = (selected.pnl_net_sol.max(0.0) * 1_000_000_000.0) as u64;
             let tx_plan = match arb_executor::build_tx_plan_for_provider_with_dex(
                 &swap_pairs,
                 &leg_dex_types,
@@ -1395,6 +1405,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 // [PRIORITY-FEE FIX] config.fees.priority_fee_micro_lamports finally
                 // reaches the builder (was declared, forwarded, dropped).
                 config.fees.priority_fee_micro_lamports,
+                // [issue #2] Expected profit floor on the last leg.
+                expected_profit_lamports,
             ) {
                 Ok(plan) => plan,
                 Err(e) => {

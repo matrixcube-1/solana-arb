@@ -156,6 +156,9 @@ pub fn build_tx_plan_for_provider(
         fee_bps,
         "",
         priority_fee_micro_lamports,
+        // [issue #2] Legacy callers don't thread expected profit — keeps
+        // the old `min_return = repay` floor. Pre-canary only.
+        0,
     )
 }
 
@@ -169,6 +172,18 @@ pub fn build_tx_plan_for_provider(
 /// an under-returning final swap then fails at the swap ix itself (same
 /// atomicity, better error signal) instead of relying solely on the repay
 /// ix. Intermediate legs keep `min_return = 1` (see TB2 rationale below).
+///
+/// [issue #2] `min_return_last_leg_profit_lamports`: optional extra floor
+/// added to the last-leg `min_return` when the cycle returns to the hub
+/// mint. The floor becomes `repay_amount + expected_profit_lamports`,
+/// enforcing on-chain that the cycle produces at least the profit the
+/// gate thought it was getting. `0` keeps the legacy behaviour
+/// (floor = repay only — preserves backwards compatibility with existing
+/// callers that have not threaded the expected profit through). Pre-canary
+/// callers MUST pass the bit-exact `pnl_net_sol × 1e9` from the sizing
+/// layer; a `0` value here means the TX can land at exactly the repay
+/// amount (zero profit, gas + tip wasted) — acceptable for dry-run / fork
+/// PoC, NOT acceptable before signing with real funds.
 #[allow(clippy::too_many_arguments)]
 pub fn build_tx_plan_for_provider_with_dex(
     swap_pairs: &[(String, String)],
@@ -181,6 +196,7 @@ pub fn build_tx_plan_for_provider_with_dex(
     fee_bps: f64,
     hub_mint: &str,
     priority_fee_micro_lamports: u64,
+    min_return_last_leg_profit_lamports: u64,
 ) -> Result<TxPlan, TxBuildError> {
     if swap_pairs.is_empty() {
         return Err(TxBuildError::EmptyRoute);
@@ -258,11 +274,19 @@ pub fn build_tx_plan_for_provider_with_dex(
         // Atomicity already protects principal — this just turns the
         // failure into a swap-ix revert with a meaningful error instead
         // of a cryptic repay-ix shortfall.
+        //
+        // [issue #2] The floor is `repay_amount + expected_profit_lamports`
+        // when the caller has threaded the bit-exact net PnL from the
+        // sizing layer. Without the profit floor, a TX landing at exactly
+        // `repay_amount` succeeds — burning gas + Jito tip for zero PnL.
+        // A TX landing at `repay + 0.0001 SOL` also succeeds — far below
+        // the profit the gate thought it was getting. Both are silent
+        // money losers. The profit floor reverts those at the swap ix.
         let min_return = if i + 1 == swap_pairs.len()
             && !hub_mint.is_empty()
             && output == hub_mint
         {
-            repay_amount
+            repay_amount.saturating_add(min_return_last_leg_profit_lamports)
         } else {
             1
         };
@@ -329,7 +353,7 @@ mod tests {
             "RaydiumClmmSwap".to_string(),
         ];
         let plan = build_tx_plan_for_provider_with_dex(
-            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0,
+            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0, 0,
         )
         .unwrap();
         let got: Vec<String> = plan
@@ -348,7 +372,7 @@ mod tests {
     fn test_dex_types_empty_defaults_raydium() {
         let pairs = vec![("SOL".into(), "A".into()), ("A".into(), "SOL".into())];
         let plan = build_tx_plan_for_provider_with_dex(
-            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0,
+            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0, 0,
         )
         .unwrap();
         for ix in &plan.instructions {
@@ -363,7 +387,7 @@ mod tests {
         let pairs = vec![("SOL".into(), "A".into()), ("A".into(), "SOL".into())];
         let dex = vec!["Whirlpool".to_string()];
         let err = build_tx_plan_for_provider_with_dex(
-            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0,
+            &pairs, &dex, 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0, 0,
         )
         .expect_err("1 dex for 2 legs must error");
         assert!(matches!(err, TxBuildError::DexTypeMismatch(1, 2)));
@@ -371,6 +395,10 @@ mod tests {
 
     /// [AUDIT-FIX E2] Final leg returning to the hub mint must demand the
     /// repay amount — intermediate legs keep the 1-lamport floor.
+    ///
+    /// [issue #2] When `min_return_last_leg_profit_lamports = 0` (legacy
+    /// callers), the floor stays at `repay` exactly — back-compat for
+    /// callers that have not threaded the expected profit through.
     #[test]
     fn test_last_leg_min_return_is_repay_when_output_is_hub() {
         let pairs = vec![
@@ -380,7 +408,7 @@ mod tests {
         let borrow = 1_000_000_000u64;
         let plan = build_tx_plan_for_provider_with_dex(
             &pairs, &[], borrow, 10_000, "TIP", 800_000, "kamino", 9.0,
-            "SOL", 0,
+            "SOL", 0, 0,
         )
         .unwrap();
         let repay = plan.flash_repay_amount;
@@ -399,6 +427,65 @@ mod tests {
         ));
     }
 
+    /// [issue #2] Pre-canary path: when the caller threads the bit-exact
+    /// expected profit (in lamports), the last-leg floor becomes
+    /// `repay + expected_profit`. A TX landing below this floor reverts
+    /// at the swap ix — atomic, no silent money-losing success.
+    #[test]
+    fn test_last_leg_min_return_includes_expected_profit() {
+        let pairs = vec![
+            ("SOL".into(), "A".into()),
+            ("A".into(), "SOL".into()),
+        ];
+        let borrow = 1_000_000_000u64; // 1 SOL
+        let expected_profit_lamports = 50_000u64; // 0.00005 SOL = 50k lamports
+        let plan = build_tx_plan_for_provider_with_dex(
+            &pairs, &[], borrow, 10_000, "TIP", 800_000, "kamino", 9.0,
+            "SOL", 0, expected_profit_lamports,
+        )
+        .unwrap();
+        let repay = plan.flash_repay_amount;
+        let last = plan
+            .instructions
+            .iter()
+            .filter(|ix| matches!(ix, TxInstruction::DexRouterSwap { .. }))
+            .last()
+            .unwrap();
+        let expected_floor = repay + expected_profit_lamports;
+        assert!(
+            matches!(last, TxInstruction::DexRouterSwap { min_return, .. } if *min_return == expected_floor),
+            "last leg min_return must be repay ({}) + profit ({}) = {}, got {:?}",
+            repay, expected_profit_lamports, expected_floor, last
+        );
+    }
+
+    /// [issue #2] The profit floor is saturated: passing `u64::MAX` does
+    /// not panic, it saturates to `repay + u64::MAX = u64::MAX`. This is
+    /// the conservative behaviour — a misconfigured huge profit floor
+    /// simply reverts every TX rather than panicking or underflowing.
+    #[test]
+    fn test_last_leg_min_return_saturates_on_huge_profit() {
+        let pairs = vec![
+            ("SOL".into(), "A".into()),
+            ("A".into(), "SOL".into()),
+        ];
+        let plan = build_tx_plan_for_provider_with_dex(
+            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0,
+            "SOL", 0, u64::MAX,
+        )
+        .unwrap();
+        let last = plan
+            .instructions
+            .iter()
+            .filter(|ix| matches!(ix, TxInstruction::DexRouterSwap { .. }))
+            .last()
+            .unwrap();
+        assert!(
+            matches!(last, TxInstruction::DexRouterSwap { min_return: u64::MAX, .. }),
+            "saturating add must clamp to u64::MAX, got {:?}", last
+        );
+    }
+
     /// Hub-floor must NOT fire when the last leg outputs a different mint
     /// (arbs ending in a non-hub token are settled elsewhere — leaving a
     /// repay-sized floor would falsely reject them).
@@ -410,7 +497,7 @@ mod tests {
         ];
         let plan = build_tx_plan_for_provider_with_dex(
             &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0,
-            "SOL", 0,
+            "SOL", 0, 0,
         )
         .unwrap();
         let last = plan
@@ -433,7 +520,7 @@ mod tests {
             ("A".into(), "SOL".into()),
         ];
         let plan = build_tx_plan_for_provider_with_dex(
-            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0,
+            &pairs, &[], 1_000_000_000, 10_000, "TIP", 800_000, "kamino", 9.0, "", 0, 0,
         )
         .unwrap();
         for ix in &plan.instructions {
