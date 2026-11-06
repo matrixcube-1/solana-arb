@@ -12,6 +12,7 @@ members = [
     "crates/arb-executor",
     "crates/arb-rt",
     "crates/arb-metrics",
+    "crates/arb-quote-exact",
     ".",
 ]
 

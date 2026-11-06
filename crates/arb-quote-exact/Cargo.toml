@@ -1,0 +1,26 @@
+[package]
+name = "arb-quote-exact"
+version = "0.1.0"
+edition = "2021"
+description = "Bit-exact (integer, on-chain rounding) amount_out quotes per venue"
+license = "Apache-2.0"
+
+[lib]
+# vendored upstream doc comments contain non-compiling examples
+doctest = false
+
+[dependencies]
+# Raydium CLMM vendored math (Apache-2.0) uses parity `uint` big integers.
+uint = "=0.9.5"
+# Orca: last Apache-2.0 releases. >=1.0.5 switched to the Orca License —
+# both crates pinned exactly so cargo can never float to them.
+orca_whirlpools_core = { version = "=1.0.4", default-features = false }
+orca_whirlpools_macros = "=1.0.4"
+# Live account store: base58 keys + PDA derivation (pure Rust, no solana-sdk).
+bs58 = { workspace = true }
+sha2 = { workspace = true }
+curve25519-dalek = { version = "4.1", default-features = false }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+base64 = { workspace = true }

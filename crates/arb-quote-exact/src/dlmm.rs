@@ -1,0 +1,562 @@
+//! Meteora DLMM (lb_clmm) exact-in quote.
+//!
+//! Re-implementation of the algorithm in MeteoraAg/dlmm-sdk @1532e54
+//! `commons/src/quote.rs` + `extensions/{lb_pair,bin,bin_array}.rs` +
+//! `math/*` (the SDK the program team tests against the real program
+//! with litesvm). The repo declares no licence, so nothing is copied
+//! verbatim; formulas/rounding follow it 1:1:
+//! * base fee  = base_factor · bin_step · 10 · 10^base_fee_power_factor
+//! * var. fee  = ceil(variable_fee_control · (va · bin_step)² / 1e11)
+//! * total     = min(base + var, MAX_FEE_RATE=1e8), precision 1e9
+//! * `update_references(now)` once, `update_volatility_accumulator()` per bin
+//! * bin fill: MM liquidity, then processed / open limit orders
+//! * fee on input (InputOnly) or on Y only (`collect_fee_mode = OnlyY`).
+//! Fail-closed: bitmap-extension ranges, missing bin arrays.
+use std::collections::BTreeMap;
+
+use crate::bytes::*;
+use crate::raydium_clmm::vendor::big_num::{U1024, U256};
+use crate::{ExactQuote, Quote, QuoteError};
+
+const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
+const BIN_ARRAY_DISC: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
+pub const LB_PAIR_LEN: usize = 904;
+pub const BIN_ARRAY_LEN: usize = 10136;
+pub const MAX_BIN_PER_ARRAY: i32 = 70;
+const BIN_LEN: usize = 144;
+const BASIS_POINT_MAX: u64 = 10_000;
+const MAX_FEE_RATE: u128 = 100_000_000;
+const FEE_PRECISION: u128 = 1_000_000_000;
+const MIN_BIN_ID: i32 = -443636;
+const MAX_BIN_ID: i32 = 443636;
+const BIN_ARRAY_BITMAP_SIZE: i32 = 512;
+#[allow(dead_code)] // maker/taker fee split: not part of the taker amount_out
+const LIMIT_ORDER_FEE_SHARE: u64 = 5000;
+const SCALE_OFFSET: u32 = 64;
+const ONE: u128 = 1u128 << SCALE_OFFSET;
+
+pub mod off {
+    // StaticParameters @8
+    pub const BASE_FACTOR: usize = 8;
+    pub const FILTER_PERIOD: usize = 10;
+    pub const DECAY_PERIOD: usize = 12;
+    pub const REDUCTION_FACTOR: usize = 14;
+    pub const VARIABLE_FEE_CONTROL: usize = 16;
+    pub const MAX_VOLATILITY_ACCUMULATOR: usize = 20;
+    pub const PROTOCOL_SHARE: usize = 32;
+    pub const BASE_FEE_POWER_FACTOR: usize = 34;
+    pub const FUNCTION_TYPE: usize = 35;
+    pub const COLLECT_FEE_MODE: usize = 36;
+    // VariableParameters @40
+    pub const VOLATILITY_ACCUMULATOR: usize = 40;
+    pub const VOLATILITY_REFERENCE: usize = 44;
+    pub const INDEX_REFERENCE: usize = 48;
+    pub const LAST_UPDATE_TIMESTAMP: usize = 56;
+    pub const PAIR_TYPE: usize = 75;
+    pub const ACTIVE_ID: usize = 76;
+    pub const BIN_STEP: usize = 80;
+    pub const STATUS: usize = 82;
+    pub const ACTIVATION_TYPE: usize = 86;
+    pub const TOKEN_X_MINT: usize = 88;
+    pub const TOKEN_Y_MINT: usize = 120;
+    pub const RESERVE_X: usize = 152;
+    pub const RESERVE_Y: usize = 184;
+    pub const REWARD_INFOS: usize = 264; // 2 × 144, mint @0
+    pub const BIN_ARRAY_BITMAP: usize = 584;
+    pub const ACTIVATION_POINT: usize = 816;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Bin {
+    pub amount_x: u64,
+    pub amount_y: u64,
+    pub price: u128,
+    pub open_order_amount: u64,
+    pub processed_order_remaining_amount: u64,
+    pub limit_order_ask_side: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct DlmmPool {
+    pub base_factor: u16,
+    pub filter_period: u16,
+    pub decay_period: u16,
+    pub reduction_factor: u16,
+    pub variable_fee_control: u32,
+    pub max_volatility_accumulator: u32,
+    pub protocol_share: u16,
+    pub base_fee_power_factor: u8,
+    pub function_type: u8,
+    pub collect_fee_mode: u8,
+    pub volatility_accumulator: u32,
+    pub volatility_reference: u32,
+    pub index_reference: i32,
+    pub last_update_timestamp: i64,
+    pub pair_type: u8,
+    pub active_id: i32,
+    pub bin_step: u16,
+    pub status: u8,
+    pub activation_type: u8,
+    pub activation_point: u64,
+    pub rewards_unset: bool,
+    pub bin_array_bitmap: [u64; 16],
+    pub bin_arrays: BTreeMap<i64, Vec<Bin>>,
+    /// Bitmap extension account exists (we do not parse it → fail-closed
+    /// when the walk leaves the default ±512-array range).
+    pub has_bitmap_extension: bool,
+    /// Clock of the slot the swap lands in (fees decay with time).
+    pub now_ts: i64,
+    pub now_slot: u64,
+}
+
+pub fn parse_bin_array(d: &[u8]) -> Result<(i64, Vec<Bin>), QuoteError> {
+    if d.len() != BIN_ARRAY_LEN || !disc_ok(d, &BIN_ARRAY_DISC) {
+        return Err(QuoteError::BadAccount("dlmm BinArray"));
+    }
+    let e = QuoteError::BadAccount("dlmm bin read");
+    let index = i64_at(d, 8).ok_or(e)?;
+    let mut bins = Vec::with_capacity(70);
+    for i in 0..MAX_BIN_PER_ARRAY as usize {
+        let b = 56 + i * BIN_LEN;
+        bins.push(Bin {
+            amount_x: u64_at(d, b).ok_or(e)?,
+            amount_y: u64_at(d, b + 8).ok_or(e)?,
+            price: u128_at(d, b + 16).ok_or(e)?,
+            open_order_amount: u64_at(d, b + 112).ok_or(e)?,
+            processed_order_remaining_amount: u64_at(d, b + 128).ok_or(e)?,
+            limit_order_ask_side: u8_at(d, b + 140).ok_or(e)?,
+        });
+    }
+    Ok((index, bins))
+}
+
+pub fn bin_id_to_bin_array_index(bin_id: i32) -> i32 {
+    bin_id.div_euclid(MAX_BIN_PER_ARRAY)
+}
+
+// ── u64x64 math ─────────────────────────────────────────────────────
+fn mul_div(x: u128, y: u128, den: u128, up: bool) -> Option<u128> {
+    if den == 0 {
+        return None;
+    }
+    let prod = U256::from(x).checked_mul(U256::from(y))?;
+    let den = U256::from(den);
+    let (q, r) = prod.div_mod(den);
+    let q = if up && !r.is_zero() { q.checked_add(U256::one())? } else { q };
+    if q > U256::from(u128::MAX) {
+        return None;
+    }
+    Some(q.as_u128())
+}
+fn mul_shr(x: u128, y: u128, up: bool) -> Option<u128> {
+    mul_div(x, y, ONE, up)
+}
+fn shl_div(x: u128, y: u128, up: bool) -> Option<u128> {
+    mul_div(x, ONE, y, up)
+}
+fn to_u64(x: Option<u128>) -> Result<u64, QuoteError> {
+    x.and_then(|v| u64::try_from(v).ok()).ok_or(QuoteError::Math)
+}
+
+/// `pow(base, exp)` in Q64.64, bit-for-bit with the program's version.
+pub fn pow(base: u128, exp: i32) -> Option<u128> {
+    let mut invert = exp.is_negative();
+    if exp == 0 {
+        return Some(ONE);
+    }
+    let exp: u32 = exp.unsigned_abs();
+    if exp >= 0x80000 {
+        return None;
+    }
+    let mut squared_base = base;
+    let mut result = ONE;
+    if squared_base >= result {
+        squared_base = u128::MAX.checked_div(squared_base)?;
+        invert = !invert;
+    }
+    for bit in 0..19u32 {
+        if bit > 0 {
+            squared_base = squared_base.checked_mul(squared_base)? >> SCALE_OFFSET;
+        }
+        if exp & (1 << bit) > 0 {
+            result = result.checked_mul(squared_base)? >> SCALE_OFFSET;
+        }
+    }
+    if result == 0 {
+        return None;
+    }
+    if invert {
+        result = u128::MAX.checked_div(result)?;
+    }
+    Some(result)
+}
+
+pub fn get_price_from_id(active_id: i32, bin_step: u16) -> Option<u128> {
+    let bps = (u128::from(bin_step) << SCALE_OFFSET) / u128::from(BASIS_POINT_MAX);
+    pow(ONE.checked_add(bps)?, active_id)
+}
+
+fn bin_amount_out(amount_in: u64, price: u128, swap_for_y: bool, up: bool) -> Result<u64, QuoteError> {
+    if swap_for_y {
+        to_u64(mul_shr(price, amount_in.into(), up))
+    } else {
+        to_u64(shl_div(amount_in.into(), price, up))
+    }
+}
+fn bin_amount_in(amount_out: u64, price: u128, swap_for_y: bool, up: bool) -> Result<u64, QuoteError> {
+    if swap_for_y {
+        to_u64(shl_div(amount_out.into(), price, up))
+    } else {
+        to_u64(mul_shr(amount_out.into(), price, up))
+    }
+}
+
+struct Fill {
+    amount_in: u64,
+    amount_left: u64,
+    out: u64,
+}
+
+impl Bin {
+    fn lo_amounts(&self, swap_for_y: bool) -> (u64, u64) {
+        let ask = self.limit_order_ask_side != 0;
+        if (swap_for_y && !ask) || (!swap_for_y && ask) {
+            (self.open_order_amount, self.processed_order_remaining_amount)
+        } else {
+            (0, 0)
+        }
+    }
+    fn max_out(&self, swap_for_y: bool, lo: bool) -> u64 {
+        let mm = if swap_for_y { self.amount_y } else { self.amount_x };
+        if !lo {
+            return mm;
+        }
+        let (o, p) = self.lo_amounts(swap_for_y);
+        mm.saturating_add(o).saturating_add(p)
+    }
+}
+
+fn fill(price: u128, amount: u64, max_out: u64, swap_for_y: bool) -> Result<Fill, QuoteError> {
+    if max_out == 0 {
+        return Ok(Fill { amount_in: 0, amount_left: amount, out: 0 });
+    }
+    let max_in = bin_amount_in(max_out, price, swap_for_y, true)?;
+    if amount >= max_in {
+        Ok(Fill { amount_in: max_in, amount_left: amount - max_in, out: max_out })
+    } else {
+        let out = bin_amount_out(amount, price, swap_for_y, false)?;
+        Ok(Fill { amount_in: amount, amount_left: 0, out })
+    }
+}
+
+impl DlmmPool {
+    pub fn from_accounts(
+        lb_pair: &[u8],
+        bin_arrays: &[&[u8]],
+        has_bitmap_extension: bool,
+        now_ts: i64,
+        now_slot: u64,
+    ) -> Result<Self, QuoteError> {
+        if lb_pair.len() != LB_PAIR_LEN || !disc_ok(lb_pair, &LB_PAIR_DISC) {
+            return Err(QuoteError::BadAccount("dlmm LbPair"));
+        }
+        let d = lb_pair;
+        let e = QuoteError::BadAccount("dlmm read");
+        let mut bitmap = [0u64; 16];
+        for (i, w) in bitmap.iter_mut().enumerate() {
+            *w = u64_at(d, off::BIN_ARRAY_BITMAP + 8 * i).ok_or(e)?;
+        }
+        let mut arrays = BTreeMap::new();
+        for a in bin_arrays {
+            let (idx, bins) = parse_bin_array(a)?;
+            arrays.insert(idx, bins);
+        }
+        let reward_mint = |i: usize| key_at(d, off::REWARD_INFOS + i * 144);
+        Ok(Self {
+            base_factor: u16_at(d, off::BASE_FACTOR).ok_or(e)?,
+            filter_period: u16_at(d, off::FILTER_PERIOD).ok_or(e)?,
+            decay_period: u16_at(d, off::DECAY_PERIOD).ok_or(e)?,
+            reduction_factor: u16_at(d, off::REDUCTION_FACTOR).ok_or(e)?,
+            variable_fee_control: u32_at(d, off::VARIABLE_FEE_CONTROL).ok_or(e)?,
+            max_volatility_accumulator: u32_at(d, off::MAX_VOLATILITY_ACCUMULATOR).ok_or(e)?,
+            protocol_share: u16_at(d, off::PROTOCOL_SHARE).ok_or(e)?,
+            base_fee_power_factor: u8_at(d, off::BASE_FEE_POWER_FACTOR).ok_or(e)?,
+            function_type: u8_at(d, off::FUNCTION_TYPE).ok_or(e)?,
+            collect_fee_mode: u8_at(d, off::COLLECT_FEE_MODE).ok_or(e)?,
+            volatility_accumulator: u32_at(d, off::VOLATILITY_ACCUMULATOR).ok_or(e)?,
+            volatility_reference: u32_at(d, off::VOLATILITY_REFERENCE).ok_or(e)?,
+            index_reference: i32_at(d, off::INDEX_REFERENCE).ok_or(e)?,
+            last_update_timestamp: i64_at(d, off::LAST_UPDATE_TIMESTAMP).ok_or(e)?,
+            pair_type: u8_at(d, off::PAIR_TYPE).ok_or(e)?,
+            active_id: i32_at(d, off::ACTIVE_ID).ok_or(e)?,
+            bin_step: u16_at(d, off::BIN_STEP).ok_or(e)?,
+            status: u8_at(d, off::STATUS).ok_or(e)?,
+            activation_type: u8_at(d, off::ACTIVATION_TYPE).ok_or(e)?,
+            activation_point: u64_at(d, off::ACTIVATION_POINT).ok_or(e)?,
+            rewards_unset: reward_mint(0).ok_or(e)? == [0; 32] && reward_mint(1).ok_or(e)? == [0; 32],
+            bin_array_bitmap: bitmap,
+            bin_arrays: arrays,
+            has_bitmap_extension,
+            now_ts,
+            now_slot,
+        })
+    }
+
+    fn support_limit_order(&self) -> bool {
+        match self.function_type {
+            2 => true,
+            1 => false,
+            0 => self.rewards_unset,
+            _ => false,
+        }
+    }
+    fn fee_on_input(&self, swap_for_y: bool) -> bool {
+        match self.collect_fee_mode {
+            0 => true,
+            1 => !swap_for_y,
+            _ => true,
+        }
+    }
+    pub fn base_fee(&self) -> u128 {
+        u128::from(self.base_factor)
+            * u128::from(self.bin_step)
+            * 10
+            * 10u128.pow(u32::from(self.base_fee_power_factor))
+    }
+    fn variable_fee(&self, va: u32) -> u128 {
+        if self.variable_fee_control == 0 {
+            return 0;
+        }
+        let sq = (u128::from(va) * u128::from(self.bin_step)).pow(2);
+        (u128::from(self.variable_fee_control) * sq + 99_999_999_999) / 100_000_000_000
+    }
+    fn total_fee(&self, va: u32) -> u128 {
+        (self.base_fee() + self.variable_fee(va)).min(MAX_FEE_RATE)
+    }
+    fn compute_fee(&self, va: u32, amount: u64) -> Result<u64, QuoteError> {
+        let rate = self.total_fee(va);
+        let den = FEE_PRECISION - rate;
+        to_u64(Some((u128::from(amount) * rate + den - 1) / den))
+    }
+    fn compute_fee_from_amount(&self, va: u32, amount: u64) -> Result<u64, QuoteError> {
+        let rate = self.total_fee(va);
+        to_u64(Some((u128::from(amount) * rate + FEE_PRECISION - 1) / FEE_PRECISION))
+    }
+
+    /// Next bin-array index with liquidity in the internal bitmap.
+    fn next_array_internal(&self, swap_for_y: bool, start: i32) -> (i32, bool) {
+        let bm = U1024(self.bin_array_bitmap);
+        let offset = (start + BIN_ARRAY_BITMAP_SIZE) as usize;
+        if swap_for_y {
+            let shifted = bm << (1023usize - offset);
+            if shifted.is_zero() {
+                (-BIN_ARRAY_BITMAP_SIZE - 1, false)
+            } else {
+                (start - shifted.leading_zeros() as i32, true)
+            }
+        } else {
+            let shifted = bm >> offset;
+            if shifted.is_zero() {
+                (BIN_ARRAY_BITMAP_SIZE, false)
+            } else {
+                (start + shifted.trailing_zeros() as i32, true)
+            }
+        }
+    }
+
+    fn overflow_default(idx: i32) -> bool {
+        idx > BIN_ARRAY_BITMAP_SIZE - 1 || idx < -BIN_ARRAY_BITMAP_SIZE
+    }
+
+    fn next_array_with_liquidity(&self, active_id: i32, swap_for_y: bool) -> Result<i32, QuoteError> {
+        let start = bin_id_to_bin_array_index(active_id);
+        if Self::overflow_default(start) {
+            return Err(if self.has_bitmap_extension {
+                QuoteError::Unsupported("dlmm bin-array bitmap extension")
+            } else {
+                QuoteError::InsufficientLiquidity
+            });
+        }
+        let (idx, found) = self.next_array_internal(swap_for_y, start);
+        if found {
+            Ok(idx)
+        } else if self.has_bitmap_extension {
+            Err(QuoteError::Unsupported("dlmm bin-array bitmap extension"))
+        } else {
+            Err(QuoteError::InsufficientLiquidity)
+        }
+    }
+}
+
+impl ExactQuote for DlmmPool {
+    /// `a_to_b` = X → Y (`swap_for_y`), exact in.
+    fn quote_exact_in(&self, amount_in: u64, swap_for_y: bool) -> Result<Quote, QuoteError> {
+        if amount_in == 0 {
+            return Err(QuoteError::ZeroAmount);
+        }
+        // validate_swap_activation
+        if self.status != 0 {
+            return Err(QuoteError::Disabled);
+        }
+        if self.pair_type == 1 || self.pair_type == 2 {
+            let point = if self.activation_type == 0 { self.now_slot } else { self.now_ts as u64 };
+            if point < self.activation_point {
+                return Err(QuoteError::Disabled);
+            }
+        }
+        // update_references(now)
+        let mut va = self.volatility_accumulator;
+        let mut vr = self.volatility_reference;
+        let mut index_ref = self.index_reference;
+        let elapsed = self.now_ts.checked_sub(self.last_update_timestamp).ok_or(QuoteError::Math)?;
+        if elapsed >= i64::from(self.filter_period) {
+            index_ref = self.active_id;
+            if elapsed < i64::from(self.decay_period) {
+                vr = ((u64::from(va) * u64::from(self.reduction_factor)) / BASIS_POINT_MAX) as u32;
+            } else {
+                vr = 0;
+            }
+        }
+        let lo = self.support_limit_order();
+        let fee_on_input = self.fee_on_input(swap_for_y);
+        let mut active_id = self.active_id;
+        let mut left = amount_in;
+        let mut total_out: u64 = 0;
+        let mut total_fee: u64 = 0;
+
+        while left > 0 {
+            let arr_idx = self.next_array_with_liquidity(active_id, swap_for_y)?;
+            let bins = self.bin_arrays.get(&i64::from(arr_idx)).ok_or(QuoteError::MissingArrays)?;
+            let lower = arr_idx * MAX_BIN_PER_ARRAY;
+            let upper = lower + MAX_BIN_PER_ARRAY - 1;
+            // shift_active_bin_if_empty_gap
+            if bin_id_to_bin_array_index(active_id) != arr_idx {
+                active_id = if swap_for_y { upper } else { lower };
+            }
+            loop {
+                if !(lower..=upper).contains(&active_id) || left == 0 {
+                    break;
+                }
+                let bin = &bins[(active_id - lower) as usize];
+                let max_out = bin.max_out(swap_for_y, lo);
+                if max_out > 0 {
+                    // update_volatility_accumulator
+                    let delta = (i64::from(index_ref) - i64::from(active_id)).unsigned_abs();
+                    let acc = u64::from(vr) + delta * BASIS_POINT_MAX;
+                    va = acc.min(u64::from(self.max_volatility_accumulator)) as u32;
+
+                    let price = if bin.price == 0 {
+                        get_price_from_id(active_id, self.bin_step).ok_or(QuoteError::Math)?
+                    } else {
+                        bin.price
+                    };
+                    // swap_exact_in_quote_at_bin
+                    let mut trading_fee = 0u64;
+                    let mut excl_in = left;
+                    if fee_on_input {
+                        trading_fee = self.compute_fee_from_amount(va, left)?;
+                        excl_in = left.checked_sub(trading_fee).ok_or(QuoteError::Math)?;
+                    }
+                    let mm = if swap_for_y { bin.amount_y } else { bin.amount_x };
+                    let mm_fill = fill(price, excl_in, mm, swap_for_y)?;
+                    let (mut f_in, mut f_out) = (mm_fill.amount_in, mm_fill.out);
+                    if lo && mm_fill.amount_left > 0 {
+                        let (open, processed) = bin.lo_amounts(swap_for_y);
+                        let pf = fill(price, mm_fill.amount_left, processed, swap_for_y)?;
+                        f_in = f_in.checked_add(pf.amount_in).ok_or(QuoteError::Math)?;
+                        f_out = f_out.checked_add(pf.out).ok_or(QuoteError::Math)?;
+                        if pf.amount_left > 0 {
+                            let of = fill(price, pf.amount_left, open, swap_for_y)?;
+                            f_in = f_in.checked_add(of.amount_in).ok_or(QuoteError::Math)?;
+                            f_out = f_out.checked_add(of.out).ok_or(QuoteError::Math)?;
+                        }
+                    }
+                    let amount_left_bin = excl_in.checked_sub(f_in).ok_or(QuoteError::Math)?;
+                    let mut incl_in = left;
+                    if amount_left_bin > 0 {
+                        excl_in = excl_in.checked_sub(amount_left_bin).ok_or(QuoteError::Math)?;
+                        if fee_on_input {
+                            trading_fee = self.compute_fee(va, excl_in)?;
+                            incl_in = excl_in.checked_add(trading_fee).ok_or(QuoteError::Math)?;
+                        } else {
+                            incl_in = excl_in;
+                        }
+                    }
+                    let mut out = f_out;
+                    if !fee_on_input {
+                        trading_fee = self.compute_fee_from_amount(va, f_out)?;
+                        out = f_out.checked_sub(trading_fee).ok_or(QuoteError::Math)?;
+                    }
+                    if incl_in > 0 {
+                        left = left.checked_sub(incl_in).ok_or(QuoteError::Math)?;
+                        total_out = total_out.checked_add(out).ok_or(QuoteError::Math)?;
+                        total_fee = total_fee.checked_add(trading_fee).ok_or(QuoteError::Math)?;
+                    }
+                }
+                if left > 0 {
+                    active_id = if swap_for_y { active_id - 1 } else { active_id + 1 };
+                    if !(MIN_BIN_ID..=MAX_BIN_ID).contains(&active_id) {
+                        return Err(QuoteError::InsufficientLiquidity);
+                    }
+                }
+            }
+        }
+        if total_out == 0 {
+            return Err(QuoteError::ZeroAmount);
+        }
+        Ok(Quote { amount_in, amount_out: total_out, fee: total_fee })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn price_from_id_matches_closed_form() {
+        // bin_step 10 bps, id 0 → 1.0; id ±100 ≈ 1.001^±100
+        assert_eq!(get_price_from_id(0, 10), Some(ONE));
+        let p = get_price_from_id(100, 10).unwrap() as f64 / ONE as f64;
+        assert!((p - 1.001f64.powi(100)).abs() < 1e-9, "{p}");
+        let p = get_price_from_id(-100, 10).unwrap() as f64 / ONE as f64;
+        assert!((p - 1.001f64.powi(-100)).abs() < 1e-9, "{p}");
+    }
+
+    #[test]
+    fn fee_includes_power_factor_and_variable_part() {
+        let mut p = DlmmPool {
+            base_factor: 10_000,
+            filter_period: 30,
+            decay_period: 600,
+            reduction_factor: 5000,
+            variable_fee_control: 7500,
+            max_volatility_accumulator: 150_000,
+            protocol_share: 500,
+            base_fee_power_factor: 1,
+            function_type: 0,
+            collect_fee_mode: 0,
+            volatility_accumulator: 0,
+            volatility_reference: 0,
+            index_reference: 0,
+            last_update_timestamp: 0,
+            pair_type: 0,
+            active_id: 0,
+            bin_step: 10,
+            status: 0,
+            activation_type: 0,
+            activation_point: 0,
+            rewards_unset: true,
+            bin_array_bitmap: [0; 16],
+            bin_arrays: BTreeMap::new(),
+            has_bitmap_extension: false,
+            now_ts: 0,
+            now_slot: 0,
+        };
+        // base = 10000·10·10·10^1 = 10_000_000 / 1e9 = 1 %
+        assert_eq!(p.base_fee(), 10_000_000);
+        // va = 10_000 (one bin away): var = ceil(7500·(1e4·10)²/1e11) = 750
+        assert_eq!(p.variable_fee(10_000), 750);
+        p.base_fee_power_factor = 0;
+        assert_eq!(p.total_fee(10_000), 1_000_000 + 750);
+    }
+}
