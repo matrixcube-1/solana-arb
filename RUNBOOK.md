@@ -46,9 +46,51 @@ in git and nothing should ever be.
 | `ERPC_EDGE_KEY` | Edge JSON-RPC — `?api-key=` query param | `edge.erpc.global` |
 | `BLOCKRAZOR_API_KEY` | `apikey` header on submit | `frankfurt.solana.blockrazor.io` |
 | `SOLANA_KEYPAIR` | Payer/signer — **file**, not env | `/etc/solana-arb/keypair.json` |
+| `RESTIC_REPOSITORY` | eRPC off-site backup backend | `rest:https://user-api.erpc.global/v3/storage/restic/` |
+| `RESTIC_PASSWORD` | restic repo encryption key (generated, in `restic.env`) | — |
 
 The keypair signs real transactions for wallet `Exxw4d…WhcEB` holding
 ~0.12 real SOL — treat it as a hot wallet with real funds, however small.
+
+**Restic credentials** live in `/home/ubuntu/restic.env` (mode `600`),
+containing the full `RESTIC_REPOSITORY` URL (access-key-id + secret
+embedded) and a generated `RESTIC_PASSWORD`. Both are required to read
+the backup — losing them loses it. The same file is itself included in
+the backup snapshot. **Do not commit it** — see §4b for the encrypted
+recovery option.
+
+---
+
+## 4b. Off-site backup — eRPC restic storage (10 GB)
+
+Restic binary: `/home/ubuntu/bin/restic` (v0.18.0, static). Repo
+already initialized — **verified** `restic check` = no errors.
+
+**Covered** (first snapshot `c5d460ee`, 2026-11-06, ~3.6 GiB stored):
+`substreams/` tapes, `optuna/` (optuna_arb.db), `logs/`, `secrets.env`,
+`restic.env`, `solana-arb/` source incl. `decimals_store.tsv`, and the
+release binary `target/release/solana-arb`. **`target/` excluded**
+(rebuildable).
+
+```bash
+source /home/ubuntu/restic.env      # never echo this file
+~/bin/restic snapshots              # list
+~/bin/restic backup /home/ubuntu/substreams /home/ubuntu/optuna \
+  /home/ubuntu/logs /home/ubuntu/secrets.env /home/ubuntu/restic.env \
+  /home/ubuntu/solana-arb --exclude=target   # incremental, ~2 min
+~/bin/restic check                  # integrity (metadata)
+# restore on a cold host: restic restore c5d460ee --target /restore
+```
+
+10 GB quota: ~3.6 GiB used → room for ~20+ incremental snapshots.
+Prune policy when approaching quota: `restic forget --keep-last 5 --prune`.
+
+**Restoring credentials**: the restic access key is the single point of
+failure for this backup. Keep the operator-side copy (password manager)
+— the server copy and the in-snapshot copy cover host loss, not account
+loss. If credentials must be recoverable *via this repo*, store them
+**encrypted only** (`gpg -c restic.env` → commit `restic.env.gpg` with
+the passphrase held by the operator) — never the plaintext file.
 
 ---
 
