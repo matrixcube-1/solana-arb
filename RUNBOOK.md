@@ -1,7 +1,9 @@
 # RUNBOOK — solana-arb operations (pause / resume)
 
-> **State: PAUSED 2026-11-06.** This is the operations runbook to stop the
-> project cleanly and resume it later without re-discovering anything.
+> **State: ACTIVE 2026-11-06 (evening).** Resumed — direct-CPI execution
+> proven on fork, market-truth replay running. This is the operations
+> runbook to stop the project cleanly and resume it later without
+> re-discovering anything.
 > Read it top to bottom on resume; §3 (kill procedure) is the first and
 > last thing you run on the server, every session.
 >
@@ -12,24 +14,25 @@
 
 ---
 
-## 1. Project state snapshot (2026-11-06, PAUSED)
+## 1. Project state snapshot (2026-11-06, ACTIVE)
 
 |||
 |---|---|
-| Code | `main` @ `bc08013` — GitHub authoritative, server in sync |
-| Host | `82.24.88.202` (Frankfurt, ubuntu) — repo `/home/ubuntu/solana-arb` |
-| Processes | **0 running** — no bot, no surfpool, no optuna (verify, §3) |
-| Secrets | Provisioned in `/home/ubuntu/secrets.env` (mode 600) — never commit |
-| Wallet | `Exxw4d1vMsWAd7wqBPVZkfP3PnWv68m23cqXysaWhcEB` — ~0.12 SOL real, keypair at `/etc/solana-arb/keypair.json` |
-| Model | `arb_pareto` t#23 locked, holdout-verified (`calibration/VERDICT.txt`), params in `config_live5.toml` |
-| Last milestone | Surfpool fork PoC — plumbing proven end-to-end, **no arb TX landed** (phantom dominance, gates correctly fail-closed) — `docs/SURFPOOL_POC.md` |
-| Resume gate | `docs/VIABILITY.md` — read the decision gates **before** spending any compute |
+| Code | `main` @ `9972469` — GitHub authoritative, server in sync |
+| Host | `185.191.119.28` (ubuntu) — repo `/home/ubuntu/solana-arb` |
+| Processes | **Surfpool fork UP** (`systemd-run`, `127.0.0.1:8899`, upstream = eRPC edge) · holdout replay `--exact` running in background |
+| Secrets | `/home/ubuntu/secrets.env` (600) : `ERPC_API_KEY`, `ERPC_EDGE_KEY`, `BLOCKRAZOR_API_KEY`, `SUBSTREAMS_API_TOKEN` — never commit |
+| Wallet | `Exxw4d1vMsWAd7wqBPVZkfP3PnWv68m23cqXysaWhcEB` — keypair `/home/ubuntu/poc_kp.json` (PoC/fork ops) |
+| Execution | **OKX router dead → `dex_cpi/` direct CPI, 5 venues proven on fork**; full flash cycle landed `5ZMiTZtFJ…` (synthetic edge) — `STATUS.md` |
+| Model | `arb_pareto` t#23 locked (`calibration/VERDICT.txt`), params `~/optuna/WINNER_params.json` |
+| Last milestone | Fork PoC COMPLETE: borrow→2 real CPI swaps→repay→tip atomic cycle + min_return revert proven (Raydium `SlippageExceeded 0x1e`) |
+| Open question | **Market truth**: does a real executable edge exist → replay `--exact` on holdout tape (`~/replay_holdout_exact.json`) |
 
-Verify the host is really idle (expect an empty list / count = 0):
+Verify running processes:
 
 ```bash
-ssh -i ~/.ssh/fra_server ubuntu@82.24.88.202 \
-  'ps aux | grep -E "solana-arb|surfpool|optuna" | grep -v grep'
+ssh -i ~/.ssh/fra_server ubuntu@185.191.119.28 \
+  'ps aux | grep -E "surfpool|bin/replay|solana-arb" | grep -v grep'
 ```
 
 ---
@@ -131,10 +134,11 @@ failure for this backup. Three recovery paths exist:
 ```bash
 pkill -f 'solana-arb/target'
 pkill -f fork_shim
-pkill -f surfpool
+pkill -f 'bin/replay'
+systemctl stop surfpool-fork 2>/dev/null || pkill -f surfpool
 pkill -f 'optuna\|replay_driver\|chain_'
 # then verify — count MUST be 0:
-ps aux | grep -E 'solana-arb|surfpool|optuna|fork_shim|replay_driver' | grep -v grep | wc -l
+ps aux | grep -E 'solana-arb|surfpool|optuna|fork_shim|replay' | grep -v grep | wc -l
 ```
 
 > ⚠️ **An orphaned bot once burned edge credits all night.** `pkill` is
