@@ -1,0 +1,183 @@
+# RUNBOOK — solana-arb operations (pause / resume)
+
+> **State: PAUSED 2026-11-06.** This is the operations runbook to stop the
+> project cleanly and resume it later without re-discovering anything.
+> Read it top to bottom on resume; §3 (kill procedure) is the first and
+> last thing you run on the server, every session.
+>
+> Canonical overview: `README.md` · engineering internals:
+> `docs/ARCHITECTURE.md` · work log: `STATUS.md` · fork PoC evidence:
+> `docs/SURFPOOL_POC.md` · decision gates: `docs/VIABILITY.md` ·
+> calibration procedure: `calibration/OPTUNA_PLAYBOOK.md`.
+
+---
+
+## 1. Project state snapshot (2026-11-06, PAUSED)
+
+|||
+|---|---|
+| Code | `main` @ `bc08013` — GitHub authoritative, server in sync |
+| Host | `82.24.88.202` (Frankfurt, ubuntu) — repo `/home/ubuntu/solana-arb` |
+| Processes | **0 running** — no bot, no surfpool, no optuna (verify, §3) |
+| Secrets | Provisioned in `/home/ubuntu/secrets.env` (mode 600) — never commit |
+| Wallet | `Exxw4d1vMsWAd7wqBPVZkfP3PnWv68m23cqXysaWhcEB` — ~0.12 SOL real, keypair at `/etc/solana-arb/keypair.json` |
+| Model | `arb_pareto` t#23 locked, holdout-verified (`calibration/VERDICT.txt`), params in `config_live5.toml` |
+| Last milestone | Surfpool fork PoC — plumbing proven end-to-end, **no arb TX landed** (phantom dominance, gates correctly fail-closed) — `docs/SURFPOOL_POC.md` |
+| Resume gate | `docs/VIABILITY.md` — read the decision gates **before** spending any compute |
+
+Verify the host is really idle (expect an empty list / count = 0):
+
+```bash
+ssh -i ~/.ssh/fra_server ubuntu@82.24.88.202 \
+  'ps aux | grep -E "solana-arb|surfpool|optuna" | grep -v grep'
+```
+
+---
+
+## 2. Secrets inventory (names only — never values, never commit)
+
+All secrets live in `/home/ubuntu/secrets.env` (mode `600`) on the host;
+configs carry `{ENV_VAR}` placeholders expanded at boot. Nothing below is
+in git and nothing should ever be.
+
+| Variable | Consumed by | Endpoint |
+|---|---|---|
+| `ERPC_API_KEY` | Yellowstone Geyser gRPC (market data) | `grpc-fra1-1.erpc.global` |
+| `ERPC_EDGE_KEY` | Edge JSON-RPC — `?api-key=` query param | `edge.erpc.global` |
+| `BLOCKRAZOR_API_KEY` | `apikey` header on submit | `frankfurt.solana.blockrazor.io` |
+| `SOLANA_KEYPAIR` | Payer/signer — **file**, not env | `/etc/solana-arb/keypair.json` |
+
+The keypair signs real transactions for wallet `Exxw4d…WhcEB` holding
+~0.12 real SOL — treat it as a hot wallet with real funds, however small.
+
+---
+
+## 3. Kill procedure — do FIRST on resume, LAST before leaving
+
+```bash
+pkill -f 'solana-arb/target'
+pkill -f fork_shim
+pkill -f surfpool
+pkill -f 'optuna\|replay_driver\|chain_'
+# then verify — count MUST be 0:
+ps aux | grep -E 'solana-arb|surfpool|optuna|fork_shim|replay_driver' | grep -v grep | wc -l
+```
+
+> ⚠️ **An orphaned bot once burned edge credits all night.** `pkill` is
+> not enough — the verify step is mandatory, every time, no exceptions.
+> If the count is not 0, kill by PID and re-verify.
+
+---
+
+## 4. Credit management (eRPC edge)
+
+- **`getMultipleAccounts` = 420 credits/call** — the most expensive call
+  in the system. Anything that batch-fetches accounts (decimals oracle,
+  fork lazy-fetch, vault poller fallback) burns budget fast.
+- **`decimals_store.tsv`** (bot cwd on the server) persists resolved
+  mint→decimals mappings across boots (commit `bc08013`). **Back it up
+  before wiping the workspace** — without it every boot re-fetches the
+  whole mint universe through the edge at 420 credits/call.
+- **Budget rule:** check the eRPC dashboard **daily** during any campaign
+  (PoC, calibration, live). An unexplained `401` is probably **quota
+  exhaustion, not key rotation** — check the dashboard before touching
+  keys. See `docs/2026-11-06_INCIDENT_REPORT.md` for the 29M-credit
+  incident anatomy.
+
+---
+
+## 5. Resume checklist (ordered)
+
+1. **Secrets + edge health** — `source /home/ubuntu/secrets.env` exists,
+   then `curl "https://edge.erpc.global?api-key=$ERPC_EDGE_KEY"` with a
+   `getHealth` body → expect HTTP 200.
+2. **Sync code** — `cd /home/ubuntu/solana-arb && git pull` (or apply
+   the latest git bundle if HTTPS fetch has no credentials).
+3. **Build** — `/home/ubuntu/.cargo/bin/cargo build --release
+   --features solana`. The flag is **REQUIRED**: omitting it silently
+   turns `compile_and_sign_real` into a stub — the binary boots fine but
+   can never produce a signed TX (this exact miss blocked PoC stage 4).
+4. **Decimals store** — confirm `decimals_store.tsv` is present in the
+   bot cwd (§4) or restore the backup first.
+5. **Choose the rung** — cheapest proof first, never skip a rung:
+   `replay` (offline tape, free) → **fork PoC** (surfpool + shim, §6) →
+   **dry-run live** (real Geyser, `[DRY]` logs) → **canary** (real TX,
+   tiny size).
+6. **Read `docs/VIABILITY.md` decision gates BEFORE spending compute** —
+   the gates decide whether the next paid action (fork credits, EPYC
+   provision, canary SOL) is justified at all.
+
+---
+
+## 6. Fork PoC procedure
+
+Full detail lives in **`docs/SURFPOOL_POC.md`** (setup, shim, config
+deltas, evidence chain, quirks). Operational launch pattern — SSH drops
+kill inline launches, so always use a launcher script + `setsid` +
+`disown`:
+
+```bash
+setsid /home/ubuntu/run_poc.sh > /tmp/arb_poc.log 2>&1 < /dev/null &
+disown
+```
+
+Never launch `surfpool`, `fork_shim.py`, or the bot directly on an
+interactive SSH line — the process dies with the session and, worse, a
+half-dead pipeline can leave one component orphaned and billing (§3).
+
+---
+
+## 7. Monitoring
+
+Structured log tags, by pipeline stage:
+
+| Tag | Stage | Healthy signal |
+|---|---|---|
+| `[VAULT]` | Geyser vault feed (ingestion) | `balances applied`, growing count |
+| `[BRAIN]` | oracle / MILP (detection) | candidates/tick, `cycles_selected`, scan ms |
+| `[GATE]` | risk gates | `NOGO` + reason — high NOGO rate on phantoms is **correct** |
+| `[ALT]` / `[TX]` | compile / simulate / submit | `tx_plan` sizes, simulate `err: null` |
+| `[DECIMALS]` | decimals oracle / store | unresolved count trending to 0; store hits |
+
+Telemetry one-liner:
+
+```bash
+tail -F /tmp/arb_poc.log | grep -E 'GATE|TX|simulate'
+```
+
+---
+
+## 8. Known pitfalls index
+
+Full post-mortem: **`docs/2026-11-06_INCIDENT_REPORT.md`**. Headlines:
+
+- **Synthetic blockhash → `skipPreflight`** — fork `getLatestBlockhash`
+  returns `SURFNETxSAFEHASH…`; the shim must inject `skipPreflight=true`
+  on `sendTransaction`. **Never** acceptable on mainnet.
+- **Fork datasource dies when edge quota empties** — lazy-fetch pulls
+  mainnet state at 420 credits/account; a quota-exhausted fork silently
+  stops resolving new accounts.
+- **Orphan risk** — an unverified `pkill` once left a bot running all
+  night; §3 verify step is mandatory.
+- **GP sampler needs `torch`** — `GPSampler` fails lazily at fit time;
+  install torch before use or don't use it (`OPTUNA_PLAYBOOK.md` §3/P6).
+- **Timeout-env ordering** — env vars must precede `timeout` in wrapper
+  commands or the child runs unbounded (see incident report).
+
+---
+
+## 9. 5M-block campaign gate
+
+**DO NOT provision the 32-core EPYC box** until `docs/VIABILITY.md` gates
+1–3 pass. The 60k-slot campaign locked a model; the 5M campaign is a
+paid compute commitment that is only justified once viability is
+demonstrated on the fork/live rungs.
+
+When the gates pass, the full procedure — tape slicing, worker sizing,
+eval density, storage backend (SQLite→PostgreSQL), monitoring — is
+`calibration/OPTUNA_PLAYBOOK.md` §9.
+
+---
+
+*Work log: `STATUS.md` · doc index: `docs/INDEX.md` · last code commit:
+`bc08013` (persistent decimals store).*

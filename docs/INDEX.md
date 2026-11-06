@@ -1,4 +1,8 @@
-# docs/ — Index (2026-11-05 — model locked, secrets pending)
+# docs/ — Index (2026-11-06 — PAUSED)
+
+> **⏸ PAUSED 2026-11-06** — all processes stopped on `82.24.88.202`;
+> resume via [`RUNBOOK.md`](../RUNBOOK.md), decision gates in
+> [`VIABILITY.md`](VIABILITY.md).
 
 > **Current state** — eRPC.global (Geyser + edge RPC) + BlockRazor primary +
 > Jito fallback. **AllenHark/Slipstream fully excised** (vendor docs archived
@@ -6,13 +10,23 @@
 > `arb_pareto` t#23 — holdout-verified (`calibration/VERDICT.txt`), params
 > live in `config_live5.toml` on host `82.24.88.202`. Wallet
 > `Exxw4d1vMsWAd7wqBPVZkfP3PnWv68m23cqXysaWhcEB` funded 0.12 SOL on-chain.
-> Single remaining blocker: provision `ERPC_API_KEY` / `ERPC_EDGE_KEY` /
-> `BLOCKRAZOR_API_KEY` on the host, then live canary. Canonical overview:
-> `README.md`; engineering internals: `ARCHITECTURE.md`.
+> Secrets **provisioned** on the host (`/home/ubuntu/secrets.env`, 600).
+> Surfpool fork PoC ran end-to-end — plumbing proven, no arb TX landed
+> (phantom dominance). Project paused pending the `VIABILITY.md` gates.
+> Canonical overview: `README.md`; engineering internals: `ARCHITECTURE.md`.
 >
 > *April-2026 entries below (`WHITEPAPER_2026-04-28`, soak reports, wiring
 > plans) describe the pre-migration AllenHark/Slipstream build — kept for
 > provenance; treat their vendor/infra sections as historical.*
+
+## 2026-11-06 — Pause & PoC
+
+| Doc | Purpose | When to read |
+|---|---|---|
+| [`../RUNBOOK.md`](../RUNBOOK.md) | **Operations runbook** — state snapshot, secrets inventory, kill procedure (mandatory first/last step), credit rules, resume checklist, monitoring, pitfalls index | First file to open on resume; before and after every server session |
+| [SURFPOOL_POC.md](SURFPOOL_POC.md) | **Fork PoC report** — surfpool mainnet-fork run: real Geyser ingestion → gates (1,500+ correct NOGOs) → fork simulate/submit, lamport-exact landing; honest limits (no arb TX landed, phantom dominance) + reproduction procedure | Before rerunning the fork PoC or judging execution readiness |
+| [VIABILITY.md](VIABILITY.md) | **Viability decision gates** — the numbered gates that decide whether paid compute (EPYC 5M campaign, canary SOL, edge credits) is justified | BEFORE spending any compute on resume; before provisioning hardware |
+| [2026-11-06_INCIDENT_REPORT.md](2026-11-06_INCIDENT_REPORT.md) | **Credit incident post-mortem** — ~29M edge credits burned; synthetic blockhash→skipPreflight quirk; fork datasource death on quota; orphan-process risk; GP/torch; timeout-env ordering | Before any campaign touching the eRPC edge or forking |
 
 ## Active (read me first)
 
@@ -52,9 +66,13 @@ est actuel est dans la racine `docs/` + `STATUS.md` + `ROADMAP.md`.
 
 ## Pour reprendre la session (post-2026-11-05)
 
-1. **Provisioner les secrets** sur le serveur (jamais en clair, jamais dans git) :
-   `ERPC_API_KEY`, `ERPC_EDGE_KEY`, `BLOCKRAZOR_API_KEY` — via `upload-secrets`
-   ou env file systemd. Vérifiés absents le 2026-11-05.
+> **Superseded by [`../RUNBOOK.md`](../RUNBOOK.md) (2026-11-06)** — secrets
+> are now provisioned; the authoritative resume checklist, kill procedure
+> and viability gates live there. Kept below for provenance.
+
+1. ~~**Provisioner les secrets**~~ — fait le 2026-11-06 :
+   `/home/ubuntu/secrets.env` (600) contient `ERPC_API_KEY`,
+   `ERPC_EDGE_KEY`, `BLOCKRAZOR_API_KEY` ; payer `/etc/solana-arb/keypair.json`.
 2. SSH : `ssh -i ~/.ssh/fra_server ubuntu@82.24.88.202` — repo `/home/ubuntu/solana-arb`
    (sync via git bundle ; fetch HTTPS sans credentials sur le serveur).
 3. Binaire : `/home/ubuntu/solana-arb/target/release/solana-arb config_live5.toml`

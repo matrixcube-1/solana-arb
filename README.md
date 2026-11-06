@@ -6,6 +6,8 @@
 [![Execute](https://img.shields.io/badge/executor-BlockRazor%20Frankfurt%20%2B%20Jito-blue)](#execution-plane)
 [![License](https://img.shields.io/badge/license-private-red)](#)
 
+> **Status 2026-11-06: PAUSED** — PoC fork done (see docs/SURFPOOL_POC.md), viability review in docs/VIABILITY.md, resume via RUNBOOK.md.
+
 > **Single-process Solana arbitrage pipeline for colocated deployment.** Confirmed
 > account updates stream in from **eRPC.global** (Yellowstone Geyser), DEX pool
 > states feed a log-rate graph, a bounded DFS oracle enumerates SOL-closed cycles,
@@ -13,14 +15,17 @@
 > atomic flash-loan transaction is submitted through **BlockRazor Frankfurt** with
 > a signed **Jito** fallback.
 
-> **Operational posture (2026-11-05).** Model **locked** — Optuna winner
-> `arb_pareto` t#23, holdout-verified on unseen tape (`calibration/VERDICT.txt`).
-> Binary `release --features solana` deployed on the Frankfurt host
-> (`82.24.88.202`, same metro as the eRPC far-point edge and BlockRazor endpoints).
-> Remaining blocker before live canary: provider credentials
-> (`ERPC_API_KEY`, `ERPC_EDGE_KEY`, `BLOCKRAZOR_API_KEY`) not yet provisioned on
-> the host. Wallet `Exxw4d…WhcEB` funded 0.12 SOL, verified on-chain.
-> Dry-run is safe by construction — no on-chain write path can fire.
+> **Operational posture (2026-11-06 — PAUSED).** Model **locked** — Optuna
+> winner `arb_pareto` t#23, holdout-verified on unseen tape
+> (`calibration/VERDICT.txt`). Binary `release --features solana` deployed
+> on the Frankfurt host (`82.24.88.202`, same metro as the eRPC far-point
+> edge and BlockRazor endpoints). Provider credentials
+> (`ERPC_API_KEY`, `ERPC_EDGE_KEY`, `BLOCKRAZOR_API_KEY`) provisioned in
+> `/home/ubuntu/secrets.env` (600). Surfpool fork PoC done — plumbing
+> proven, no arb TX landed (`docs/SURFPOOL_POC.md`); project paused pending
+> `docs/VIABILITY.md` gates. Wallet `Exxw4d…WhcEB` funded 0.12 SOL,
+> verified on-chain. Dry-run is safe by construction — no on-chain write
+> path can fire.
 
 ---
 
@@ -186,11 +191,12 @@ openssl-sys); Windows builds cover the default-feature crates only.
 
 | Stage | State |
 |---|---|
-| Code | `main` @ `1b2932b` — GitHub authoritative |
-| Frankfurt host | `82.24.88.202` (ubuntu) — repo synced via bundle, binaries installed |
+| Code | `main` @ `bc08013` — GitHub authoritative |
+| Frankfurt host | `82.24.88.202` (ubuntu) — repo synced, **all processes stopped** |
 | Wallet | `Exxw4d1vMsWAd7wqBPVZkfP3PnWv68m23cqXysaWhcEB` — 0.12 SOL on-chain |
 | Model | locked (§3) — params live in `config_live5.toml` |
-| Live canary | pending provider credentials (upload-secrets) |
+| Secrets | provisioned — `/home/ubuntu/secrets.env` (600), `keypair.json` installed |
+| Live canary | paused — resume via `RUNBOOK.md`; gates in `docs/VIABILITY.md` |
 
 ---
 

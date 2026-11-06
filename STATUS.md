@@ -3,6 +3,23 @@
 
 ---
 
+### 🕐 6 novembre 2026 — **PAUSED — Surfpool fork PoC done, decimals store shipped, secrets provisioned, all processes stopped** (`bc08013`)
+
+**Project paused.** Resume procedure: **`RUNBOOK.md`** (root) — kill procedure, secrets inventory, resume checklist, credit rules. Go/no-go gates before any paid compute: **`docs/VIABILITY.md`**.
+
+| Item | State |
+|---|---|
+| Surfpool fork PoC | **Plumbing proven end-to-end** (`docs/SURFPOOL_POC.md`) : real Geyser ingestion → oracle/MILP → fail-closed gates (1 500+ correct NOGOs) → simulate/submit landing on fork (lamport-exact). **No arb TX ever landed** — dominant cycle = slippage phantom correctly rejected ; the one gate-passed cycle died at compile (`--features solana` missing). Harness validation, **not** strategy validation |
+| Decimals store | Commit `bc08013` — persistent `decimals_store.tsv` (mint→decimals), kills the edge re-fetch storm at boot. Back it up before wiping the workspace |
+| Credit incident | ~29M eRPC edge credits burned (`getMultipleAccounts` = 420 credits/call) — post-mortem `docs/2026-11-06_INCIDENT_REPORT.md`. Rule : check eRPC dashboard daily during campaigns ; unexplained 401 = quota, not rotation |
+| Secrets | **Provisioned** on host : `/home/ubuntu/secrets.env` (600) — `ERPC_API_KEY`, `ERPC_EDGE_KEY`, `BLOCKRAZOR_API_KEY` ; payer `/etc/solana-arb/keypair.json` (`Exxw4d…WhcEB`, ~0,12 SOL). The 2026-11-05 blocker is lifted |
+| Processes | **All stopped** — 0 bot / surfpool / optuna on `82.24.88.202` (verified). An orphaned bot burned credits all night once — the kill+verify procedure in `RUNBOOK.md` §3 is mandatory on resume and before leaving |
+| Git | `main` @ `bc08013` — GitHub authoritative, server in sync |
+
+**Next on resume** : rebuild `--features solana`, rerun fork PoC (a gate-passed, well-sized cycle will then compile → simulate → land), read `docs/VIABILITY.md` gates 1-3 — **do not** provision the 32-core EPYC / 5M-block campaign until they pass (`calibration/OPTUNA_PLAYBOOK.md` §9 when ready).
+
+---
+
 ### 🕐 4 novembre 2026 — **Phase calibrage historique : tape Substreams + binaire replay + Optuna** (`4891187`)
 
 Décision utilisateur : gRPC/Shared **coupés** — optimisation uniquement sur données extraites thegraph.market (quota 5 Gio / 7M blocs, clé `server_…`). Pas d'enregistrement live.
