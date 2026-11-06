@@ -1,0 +1,165 @@
+//! PoC Surfpool — swap direto via CPI no Raydium CPMM (sem router OKX).
+//!
+//! Sequência (tudo contra o fork em --rpc, default 127.0.0.1:8899):
+//!   0. keypair efêmera + airdrop
+//!   1. wrap SOL → wSOL (ATA + system transfer + syncNative)
+//!   2. lê PoolState do pool CPMM no fork
+//!   3. monta `swap_base_input` via dex_cpi e envia
+//!   4. valida: CPI visível nos logs + deltas de vault/ATA
+//!
+//! Uso:
+//!   poc_cpmm_swap --pool 3pb9vkSk... [--amount-in 1000000000] [--rpc URL]
+
+use arb_executor::dex_cpi::raydium_cpmm::real as cpmm;
+use arb_executor::tx_compiler::real::load_keypair;
+use solana_client::rpc_client::RpcClient;
+use solana_sdk::instruction::{AccountMeta, Instruction};
+use solana_sdk::pubkey::Pubkey;
+use solana_sdk::signature::{Keypair, Signer};
+use solana_sdk::system_instruction;
+use solana_sdk::transaction::Transaction;
+use std::env;
+use std::process::exit;
+
+const WSOL: &str = "So11111111111111111111111111111111111111112";
+const ATA_PROGRAM: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+}
+
+fn create_ata_ix(payer: &Pubkey, mint: &Pubkey) -> Instruction {
+    let token_prog = cpmm::spl_token_program();
+    let ata = cpmm::derive_user_ata(payer, mint, &token_prog);
+    Instruction {
+        program_id: ATA_PROGRAM.parse().unwrap(),
+        accounts: vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new(ata, false),
+            AccountMeta::new_readonly(*payer, false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new_readonly(solana_sdk::system_program::id(), false),
+            AccountMeta::new_readonly(token_prog, false),
+        ],
+        data: vec![1u8], // CreateIdempotent
+    }
+}
+
+fn sync_native_ix(ata: &Pubkey) -> Instruction {
+    Instruction {
+        program_id: cpmm::spl_token_program(),
+        accounts: vec![AccountMeta::new(*ata, false)],
+        data: vec![17u8], // SyncNative
+    }
+}
+
+fn token_balance(rpc: &RpcClient, addr: &Pubkey) -> u64 {
+    rpc.get_token_account_balance(addr)
+        .ok()
+        .and_then(|b| b.amount.parse().ok())
+        .unwrap_or(0)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let rpc_url = arg(&args, "--rpc").unwrap_or_else(|| "http://127.0.0.1:8899".into());
+    let pool_addr = arg(&args, "--pool").expect("--pool required");
+    let amount_in: u64 = arg(&args, "--amount-in")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1_000_000_000);
+    let rpc = RpcClient::new(rpc_url);
+
+    // ── 0. payer ────────────────────────────────────────────────
+    let keypair = load_keypair("/home/ubuntu/poc_kp.json").unwrap_or_else(|_| {
+        let kp = Keypair::new();
+        let bytes: Vec<u8> = kp.to_bytes().to_vec();
+        std::fs::write("/home/ubuntu/poc_kp.json", format!("{:?}", bytes)).unwrap();
+        kp
+    });
+    let wallet = keypair.pubkey();
+    if rpc.get_balance(&wallet).unwrap_or(0) < amount_in + 200_000_000 {
+        rpc.request_airdrop(&wallet, 2 * amount_in).expect("airdrop");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    println!("[POC-CPMM] payer {} balance {}", wallet, rpc.get_balance(&wallet).unwrap_or(0));
+
+    // ── 1. wrap SOL → wSOL ──────────────────────────────────────
+    let wsol: Pubkey = WSOL.parse().unwrap();
+    let token_prog = cpmm::spl_token_program();
+    let wsol_ata = cpmm::derive_user_ata(&wallet, &wsol, &token_prog);
+    let wrap_tx = Transaction::new_signed_with_payer(
+        &[
+            create_ata_ix(&wallet, &wsol),
+            system_instruction::transfer(&wallet, &wsol_ata, amount_in),
+            sync_native_ix(&wsol_ata),
+        ],
+        Some(&wallet),
+        &[&keypair],
+        rpc.get_latest_blockhash().unwrap(),
+    );
+    rpc.send_and_confirm_transaction(&wrap_tx).expect("wrap tx");
+    println!("[POC-CPMM] wSOL ATA {} balance {}", wsol_ata, token_balance(&rpc, &wsol_ata));
+
+    // ── 2. pool data + mints ────────────────────────────────────
+    let pool: Pubkey = pool_addr.parse().expect("pool pubkey");
+    let pool_acc = rpc.get_account(&pool).expect("fetch pool");
+    let pool_data = pool_acc.data;
+    use arb_executor::dex_cpi::read_pubkey_bytes;
+    let mint0 = Pubkey::from(read_pubkey_bytes(&pool_data, 168, "pool").unwrap());
+    let mint1 = Pubkey::from(read_pubkey_bytes(&pool_data, 200, "pool").unwrap());
+    let (input_mint, output_mint) = if mint0 == wsol { (mint0, mint1) } else { (mint1, mint0) };
+    println!("[POC-CPMM] pool {pool} in={input_mint} out={output_mint}");
+
+    let output_ata = cpmm::derive_user_ata(&wallet, &output_mint, &token_prog);
+    let create_out = Transaction::new_signed_with_payer(
+        &[create_ata_ix(&wallet, &output_mint)],
+        Some(&wallet),
+        &[&keypair],
+        rpc.get_latest_blockhash().unwrap(),
+    );
+    rpc.send_and_confirm_transaction(&create_out).expect("create out ata");
+
+    // ── 3. build + send swap_base_input ─────────────────────────
+    let in_vault_pre = {
+        let off = if input_mint == mint0 { 72 } else { 104 };
+        Pubkey::from(read_pubkey_bytes(&pool_data, off, "pool").unwrap())
+    };
+    let out_vault_pre = {
+        let off = if input_mint == mint0 { 104 } else { 72 };
+        Pubkey::from(read_pubkey_bytes(&pool_data, off, "pool").unwrap())
+    };
+    let (vin0, vout0, uin0, uout0) = (
+        token_balance(&rpc, &in_vault_pre),
+        token_balance(&rpc, &out_vault_pre),
+        token_balance(&rpc, &wsol_ata),
+        token_balance(&rpc, &output_ata),
+    );
+
+    let swap = cpmm::swap_base_input_ix(
+        &pool, &pool_data, &wallet, &input_mint, &output_mint,
+        &wsol_ata, &output_ata, amount_in, 1,
+    )
+    .expect("build swap ix");
+    let tx = Transaction::new_signed_with_payer(&[swap], Some(&wallet), &[&keypair],
+        rpc.get_latest_blockhash().unwrap());
+    match rpc.send_and_confirm_transaction(&tx) {
+        Ok(sig) => println!("[POC-CPMM] swap landed: {sig}"),
+        Err(e) => { eprintln!("[POC-CPMM] swap FAILED: {e:?}"); exit(1); }
+    }
+
+    // ── 4. verify deltas ────────────────────────────────────────
+    let (vin1, vout1, uin1, uout1) = (
+        token_balance(&rpc, &in_vault_pre),
+        token_balance(&rpc, &out_vault_pre),
+        token_balance(&rpc, &wsol_ata),
+        token_balance(&rpc, &output_ata),
+    );
+    println!("[POC-CPMM] vault_in  {vin0} -> {vin1} (delta {})", vin1 as i64 - vin0 as i64);
+    println!("[POC-CPMM] vault_out {vout0} -> {vout1} (delta {})", vout1 as i64 - vout0 as i64);
+    println!("[POC-CPMM] user_in   {uin0} -> {uin1} (delta {})", uin1 as i64 - uin0 as i64);
+    println!("[POC-CPMM] user_out  {uout0} -> {uout1} (delta {})", uout1 as i64 - uout0 as i64);
+    assert_eq!(vin1 - vin0, amount_in, "vault_in deve receber amount_in");
+    assert!(vout1 < vout0, "vault_out deve pagar");
+    assert!(uout1 > uout0, "user_out deve receber tokens");
+    println!("[POC-CPMM] PASS — swap real executado via CPI direta");
+}

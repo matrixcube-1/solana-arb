@@ -19,6 +19,7 @@ pub mod solana_tx;
 pub mod kamino_flash;
 pub mod solend_flash;
 pub mod dex_router_cpi;
+pub mod dex_cpi;
 pub mod tx_compiler;
 pub mod account_resolver;
 pub mod alt_manager;
