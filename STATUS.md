@@ -3,6 +3,30 @@
 
 ---
 
+### 🕐 6 novembre 2026 (soir) — **PoC fork COMPLET : routeur OKX mort → CPI directes 5 venues + cycle flash profitable LANDÉ** (`bda165c` / `4c61ae5`)
+
+Découverte majeure : le routeur OKX `6m2CDdhR` (toute la couche `dex_router_cpi`) est **mort sur mainnet** — programdata fermé, 0 activité depuis ~4 mois, 2 derniers swaps réels en échec, et la *vraie* ix mainnet rejouée byte-pour-byte sur le fork produit le même no-op 2 CUs. Ce n'était jamais notre format.
+
+**Remplacé par `dex_cpi` — CPI directe dans chaque programme DEX, prouvée sur fork (deltas vault/user exacts) :**
+
+| Venue | Programme | Ix | Sig fork | Deltas |
+|---|---|---|---|---|
+| Raydium CPMM | `CPMMoo8L…` | `swap_base_input` (Anchor) | `3YPQoSDW…` | +100M wSOL / −9.05M out |
+| Raydium V4 | `675kPX9M…` | `SwapBaseInV2` tag `0x10`, 17B, **8 comptes** (post-OpenBook) | `53SZHFrH…` | +300M wSOL / −27M USDC |
+| Orca Whirlpool | `whirLbMi…` | `swap` (tick arrays + oracle PDA) | `2tj9wb5cg…` | +200M wSOL / −18.04 USDC |
+| Raydium CLMM | `CAMMCzo5…` | `swap` **9 comptes fixes** + remaining `[tick_array, bitmap_ext, …]` | `45vJRE6t…` | +100M wSOL / −9.05 USDC |
+| Meteora DLMM | `LBUZKhRx…` | `swap2` 16 fixes + 3 bin arrays, `host_fee_in`=program id | `2w7t8Qmj…` | +100M wSOL / −9.02 USDC |
+
+**Cycle flash complet LANDÉ** — sig `5ZMiTZtFJ…` (Whirlpool→V4, edge **SYNTHÉTIQUE** via `surfnet_setAccount` sur le vault wSOL V4, marqué comme tel) : borrow 1 SOL → 2 vrais swaps CPI → repay 1.0009 → tip, atomique. Profit +32.67M lamports en ATA wSOL. Le même cycle en marché honnête revient au repay (`insufficient funds`) — rollback total prouvé.
+
+**Test révert `min_return`** : `min_out` impossible → le programme Raydium réel rejette `SlippageExceeded` (`0x1e`), rollback complet. La protection est enforcée on-chain par le DEX.
+
+**Câblage production** : `DexRouterSwapAccounts`/`PoolInfo` portent `pool_data` (bytes bruts depuis `AccountStore`) + `dlmm_bitmap_ext` ; dispatcher `dex_cpi::real::swap_ix` choisit la venue par `pool_program` (`DexType` perd V4/CPMM) ; fail-closed sur venue inconnue / `pool_data` absent / `amount_in=0`. `SelectedCycle.leg_amounts_raw` : chaîne raw u64 par leg (les CPI directes ne lisent pas les soldes — fini la convention cascade `amount_in=0`).
+
+**Reste avant live** : tests workspace post-intégration ; mesure marché (`replay --exact` sur tape réelle — fréquence/profit des edges, **donnée inexistante**) ; canary + ops. Le edge du cycle prouvé est synthétique — la viabilité n'est PAS encore démontrée.
+
+---
+
 ### 🕐 6 novembre 2026 — **PAUSED — Surfpool fork PoC done, decimals store shipped, secrets provisioned, all processes stopped** (`bc08013`)
 
 **Project paused.** Resume procedure: **`RUNBOOK.md`** (root) — kill procedure, secrets inventory, resume checklist, credit rules. Go/no-go gates before any paid compute: **`docs/VIABILITY.md`**.
