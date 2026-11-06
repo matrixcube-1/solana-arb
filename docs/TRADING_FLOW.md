@@ -1,5 +1,12 @@
 # Trading Flow — UML / Mermaid
 
+> **⚠️ SUPERSEDED 2026-11-05 (submission leg)** — The diagrams that show
+> **Slipstream cascade (QUIC→HTTPS→Jito)** and AllenHark endpoints describe
+> the retired build. Current submission: `simulateTransaction` gate →
+> **BlockRazor `sendTransaction`** (primary) → **Jito `sendTransaction`**
+> signed fallback → `SubmissionTracker`. Ingestion is eRPC Geyser only.
+> The oracle→MILP→gate→flash-loan→ALT internals remain accurate.
+>
 > Sequence and state diagrams for the Solana arbitrage bot. These describe
 > the **runtime behaviour** of one production tick, not the source-tree
 > layout (see `ARCHITECTURE.md` for that). All diagrams are Mermaid; render

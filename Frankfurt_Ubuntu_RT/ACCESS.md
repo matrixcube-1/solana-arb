@@ -1,5 +1,11 @@
 # ACCESS.md — Tous les accès & credentials Frankfurt HFT
 
+> **⚠️ SUPERSEDED 2026-11-05** — Infrastructure obsolète : l'instance AWS
+> `i-0ecf43c3ededd255e` / EIP `18.199.22.32` / clé `frankfurt-rt-key.pem`
+> décrites ici sont **retirées**. Accès production actuel :
+> `ssh -i ~/.ssh/fra_server ubuntu@82.24.88.202`. Ce fichier reste comme
+> référence des procédures AWS (les secrets actuels ne vivent pas dans git).
+>
 > **🔒 CONFIDENTIEL** — Ce fichier contient toutes les informations d'accès.
 > Les dossiers `keys/` et `credentials/` ont des permissions NTFS restreintes (user `mlade` only).
 > **Ne JAMAIS commit dans un repo Git public.**

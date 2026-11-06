@@ -1,21 +1,26 @@
-# solana-arb — Institutional-grade Solana DEX arbitrage engine
+# solana-arb — Solana DEX arbitrage engine (HFT profile)
 
-[![Tests](https://img.shields.io/badge/tests-29%20binaries%20green-brightgreen)](#testing)
-[![Pipeline](https://img.shields.io/badge/pipeline-live%20validated-brightgreen)](#live-validation)
-[![Ingest](https://img.shields.io/badge/ingest-eRPC%20Geyser%20%2B%20Shredstream-blue)](#market-data-plane)
-[![Execute](https://img.shields.io/badge/executor-BlockRazor%20Frankfurt-blue)](#execution-plane)
+[![Tests](https://img.shields.io/badge/tests-623%20green%20(--features%20solana)-brightgreen)](#testing)
+[![Model](https://img.shields.io/badge/model-locked%20(holdout%20verified)-brightgreen)](#calibration)
+[![Ingest](https://img.shields.io/badge/ingest-eRPC.global%20Geyser-blue)](#market-data-plane)
+[![Execute](https://img.shields.io/badge/executor-BlockRazor%20Frankfurt%20%2B%20Jito-blue)](#execution-plane)
 [![License](https://img.shields.io/badge/license-private-red)](#)
 
-> **Solana DEX arbitrage engine designed for colocated deployment.** A single-process
-> pipeline that ingests **pre-block shreds and confirmed account updates from eRPC**,
-> detects negative-rate cycles on a max-plus (tropical) graph, sizes them with a
-> bounded **HiGHS MILP** solver, gates them through layered risk checks, and executes
-> atomically via **BlockRazor** with Jito-compatible tip bidding.
+> **Single-process Solana arbitrage pipeline for colocated deployment.** Confirmed
+> account updates stream in from **eRPC.global** (Yellowstone Geyser), DEX pool
+> states feed a log-rate graph, a bounded DFS oracle enumerates SOL-closed cycles,
+> a **HiGHS MILP** sizes and selects them, layered risk gates fail closed, and the
+> atomic flash-loan transaction is submitted through **BlockRazor Frankfurt** with
+> a signed **Jito** fallback.
 
-> **Operational posture.** Dry-run validated end-to-end on live mainnet data from a
-> development workstation. Target deployment: **bare-metal Frankfurt, colocated with
-> the eRPC edge** (`far-point` region) — Geyser, Shredstream, edge RPC and BlockRazor
-> in the same metro for single-digit-millisecond market-data and submission paths.
+> **Operational posture (2026-11-05).** Model **locked** — Optuna winner
+> `arb_pareto` t#23, holdout-verified on unseen tape (`calibration/VERDICT.txt`).
+> Binary `release --features solana` deployed on the Frankfurt host
+> (`82.24.88.202`, same metro as the eRPC far-point edge and BlockRazor endpoints).
+> Remaining blocker before live canary: provider credentials
+> (`ERPC_API_KEY`, `ERPC_EDGE_KEY`, `BLOCKRAZOR_API_KEY`) not yet provisioned on
+> the host. Wallet `Exxw4d…WhcEB` funded 0.12 SOL, verified on-chain.
+> Dry-run is safe by construction — no on-chain write path can fire.
 
 ---
 
@@ -25,87 +30,98 @@
 flowchart TB
     subgraph CHAIN["Solana mainnet"]
         LDR[Leader / validators]
+        KAM["Kamino Lend<br/><i>flash borrow / repay</i>"]
     end
 
-    subgraph ERPC["eRPC edge — far-point (Frankfurt)"]
-        SH["Shredstream gRPC<br/><i>pre-block entries<br/>SubscribeEntries</i>"]
-        GY["Geyser gRPC<br/><i>confirmed account updates<br/>Yellowstone</i>"]
-        EDGE["Edge JSON-RPC<br/><i>getMultipleAccounts</i>"]
+    subgraph ERPC["eRPC.global — far-point edge (Frankfurt)"]
+        GY["Geyser gRPC (Yellowstone)<br/><i>confirmed account updates — pushed, no polling</i>"]
+        EDGE["Edge JSON-RPC<br/><i>getMultipleAccounts · simulateTransaction<br/>getLatestBlockhash · getSignatureStatuses</i>"]
     end
 
     subgraph BOT["solana-arb — single process"]
-        subgraph INGEST["Market-data plane (arb-network)"]
-            DEC["shred_entries decoder<br/><i>wincode v1 + bincode v0/legacy<br/>SIMD-0385</i>"]
-            PARSE["DEX account parsers<br/><i>Anchor discriminator gates<br/>Raydium V4/CLMM/CPMM · Orca · Meteora · PumpSwap</i>"]
-            VAULT["VaultTracker + vault poller<br/><i>SPL vault → pool reserves</i>"]
-            DECO["Decimals oracle<br/><i>getMultipleAccounts batching</i>"]
+        subgraph INGEST["Market-data plane (arb-network, arb-dex-parsers)"]
+            PARSE["DEX account parsers<br/><i>Anchor discriminator gates<br/>Raydium V4/CLMM/CPMM · Orca Whirlpool<br/>Meteora DLMM · PumpSwap</i>"]
+            VAULT["VaultTracker<br/><i>SPL vault → pool reserves<br/>via Geyser (zero RPC credits)</i>"]
+            DECO["Decimals oracle<br/><i>edge batching, cached</i>"]
         end
 
         SNAP["SnapshotService (arb-graph)<br/>pools · vaults · tick-arrays · decimals"]
         GRAPH["Log-rate graph W<br/><i>max-plus semiring</i>"]
-        TROP["Tropical scan W²…W⁸<br/><i>cycle candidates</i>"]
-        MILP["HiGHS MILP<br/><i>binary decision vars, bounded workers,<br/>latency budget</i>"]
-        GATE["Pre-trade gate (arb-gate)<br/><i>depth, slippage, cooldown,<br/>kill-switch, risk accounting</i>"]
-        EXECB["TX builder + ALT (arb-executor)<br/><i>versioned tx, flash-loan legs,<br/>deterministic tip</i>"]
+        DFS["find_simple_cycles DFS oracle (arb-tropical)<br/><i>direct edges only, SOL→…→SOL</i>"]
+        MILP["HiGHS MILP (arb-solver)<br/><i>binary vars, latency budget 152 ms</i>"]
+        GATE["Risk gates (arb-gate + hot_loop)<br/><i>stale/synth fail-closed · depth ·<br/>simulate_before_send · account-lock<br/>ALT size · revert-rate ceiling</i>"]
+        EXECB["TX builder (arb-executor)<br/><i>CU limit+price → flash borrow →<br/>swaps → repay → Jito tip</i>"]
     end
 
     subgraph SUBMIT["Execution plane"]
-        BR["BlockRazor Frankfurt<br/><i>sendTransaction + tip accounts<br/>+ health keep-alive</i>"]
+        BR["BlockRazor Frankfurt (primary)<br/><i>sendTransaction + getTipAccounts<br/>3 TPS floor · health keep-alive</i>"]
+        JTO["Jito sendTransaction (fallback)<br/><i>signed variant, revert protection</i>"]
     end
 
-    LDR --> SH
-    CHAIN --> GY
-    CHAIN --> EDGE
-
-    SH -->|Entry{slot, entries}| DEC
-    DEC -->|pool/vault/program hits<br/>pre-block signal| SNAP
-    GY -->|account updates| PARSE
-    PARSE --> SNAP
-    EDGE -->|vault balances| VAULT --> SNAP
-    EDGE -->|mint decimals| DECO --> SNAP
-
-    SNAP --> GRAPH --> TROP --> MILP --> GATE --> EXECB --> BR --> CHAIN
+    CHAIN -->|account updates| GY --> PARSE --> SNAP
+    EDGE -->|vault balances & decimals| VAULT
+    EDGE --> DECO --> SNAP
+    SNAP --> GRAPH --> DFS --> MILP --> GATE --> EXECB
+    EXECB -->|simulate gate (edge RPC)| EDGE
+    EXECB --> BR --> CHAIN
+    BR -.->|primary failure| JTO --> CHAIN
+    KAM <--> EXECB
 ```
 
-**Two-layer market data.** Confirmed state flows through eRPC Geyser (authoritative
-snapshot updates); **pre-block** transaction signals flow through eRPC Shredstream —
-the same entries a validator sees before block finalization. The shred decoder
-extracts each transaction's static account keys and matches them against the static
-DEX-program filter and the live watch-set of tracked pool/vault addresses, giving a
-~300–500 ms early signal on which pools are being touched.
+**Single confirmed-state plane.** Market data flows through eRPC Geyser
+account updates only — deterministic, authoritative. The optional eRPC
+**Direct Shreds** pre-block feed was evaluated and **deliberately not
+subscribed**: Monte-Carlo on the account tape put its residual value at
+~$0.15–4/month (the `simulate_before_send` gate already covers the revert
+surface it would have trimmed). The `shredstream_endpoint` TOML key is kept
+as an inert, documented placeholder.
+
+**Atomic transaction.** Every cycle compiles to one versioned transaction:
+compute-budget ixs → Kamino flash borrow → router swap legs → flash repay →
+Jito tip transfer. Revert is on-chain atomic and costs ~5 k lamports — the
+tip inside the TX is never paid on failure.
 
 ---
 
-## 2. Data plane
+## 2. Partners / infrastructure
 
-| Layer | Component | Role |
-|---|---|---|
-| Pre-block feed | `shredstream_grpc.rs` + `shred_entries.rs` | Jito-compatible `ShredstreamProxy/SubscribeEntries` client (TLS, x-token, bounded channel, exp-backoff ≤30 s). Custom decoder walks `Vec<Entry>` without solana-ledger deps — **legacy, v0 and v1 (wincode, SIMD-0385) transactions** |
-| Confirmed feed | `grpc_stream.rs` | Yellowstone Geyser `Subscribe` on DEX owner programs + vault watch; auto-reconnect, drop-category counters |
-| RPC plane | `mint_decimals.rs`, vault poller | eRPC edge `getMultipleAccounts` batching — mint decimals + SPL vault balances; `{ENV_VAR}` placeholder expansion keeps keys out of TOML |
-| Account parsers | `arb-dex-parsers` | Real on-chain layouts verified against account dumps: Raydium V4/CLMM/CPMM, Orca Whirlpool, Meteora DLMM/Pools, PumpSwap — all gated by Anchor discriminators or exact-size checks. Tick-array accounts route CLMM tick data to the owning pool |
-| Graph | `arb-graph` | `SnapshotService`: pool/vault/tick/decimals store; pending-materialization for vault-reserved pools (DLMM, PumpSwap); `tracked_addresses()` feeds the shred watch-set |
-| Cycle search | `arb-tropical` | Max-plus `W²…W⁸` negative-cycle enumeration with `NEG_INF` dead-edge sentinel, LRU `BTreeMap` eviction |
-| Sizing | `arb-solver` | HiGHS MILP with **binary decision variables** (true MILP, not LP-relaxation), bounded in-flight workers, monotonic latency budget, deterministic tropical fallback |
-| Risk | `arb-gate` | Pre-trade checks: measured pool depth (MLOFI), slippage, monotonic cooldowns, exposure caps, kill-switch file, persisted risk accounting (paper vs. live counters separated) |
-| Execution | `arb-executor` | Versioned TX build, ALT auto-extend, deterministic round-robin tip selection, fee validation (rejects corrupt values instead of clamping) |
-| Submission | `blockrazor.rs` | BlockRazor `sendTransaction`, tip-account fetch, 30 s health keep-alive, plan-floor TPS guard |
+| Role | Provider | Region | Facts (verified 2026-11-05) |
+|---|---|---|---|
+| Market data + RPC | **eRPC.global** (ELSOUL LABO B.V.) | `far-point` edge, Frankfurt | Yellowstone Geyser gRPC (push, no polling), edge JSON-RPC, Direct Shreds (not subscribed — see above), SWQoS staked lane, VPS/baremetal colo |
+| TX submission (primary) | **BlockRazor** | Frankfurt (10 endpoints) | Leader-optimized routing via Jito + Harmonic + high-staked bandwidth; #1 Frankfurt DurableNonce benchmark (vs Temporal, Helius, Astralane); partners incl. Wintermute, Flow Traders |
+| TX submission (fallback) | **Jito** direct | — | Signed `sendTransaction` with revert protection; fires only on primary failure |
+| Flash liquidity | **Kamino Lend** | on-chain | `KLend2g3cP87f…` market `7u3HeH…5PfF`, 0.1 bp borrow fee |
+| Chain | **Solana mainnet-beta** | — | Atomic SOL→…→SOL cycles only; every route closes on SOL |
+
+Secrets live in env vars only (`{ENV_VAR}` TOML placeholders expanded at
+boot) — never committed, never logged.
 
 ---
 
-## 3. Correctness program (audit-driven)
+## 3. Calibration (model locked 2026-11-05)
 
-Three independent audits were consolidated into one remediation plan and implemented
-with test-first discipline (Red → Green → Refactor). Headline items:
+Optuna campaign over the Substreams account tape — warmup `10 000` slots /
+train `30 000` / holdout `20 000`, holdout evaluated **once** at full slot
+resolution (`eval_every=1`):
 
-| Domain | Fixes |
-|---|---|
-| **Solver** | True MILP via binary vars; C8 latency-budget bug that silently zeroed every cycle selection; bounded solver workers; latency measured monotonically |
-| **AMM math** | CLMM tick traversal end-to-end; MLOFI depth penalties; measured pool depth in the gate; defensive VWAP sorting |
-| **Wire formats** | Anchor discriminator gates (stops configs/positions/arrays being parsed as pools — eliminated the "mints = 111…" class of false pools); **real** PumpSwap + Meteora `LbPair` layouts (previous offsets were guesses); Shredstream wincode v1 decode — **0% bad batches** after fix |
-| **Reserves** | `VaultTracker` bridge: DLMM/PumpSwap reserves live in separate SPL vault accounts — updates stash + index vault→pool and materialize on balance arrival; single normalization path |
-| **Risk** | Monotonic cooldown timing; persisted risk state across restarts; dry-run cycles no longer mutate production counters; corrupt fees rejected |
-| **Structural** | ~950-line hot loop extracted from `main.rs`; `route_mapper` shadowing removed; configurable kill-switch; direct pool-address indexing |
+| Candidate | holdout `pnl_sum` | executed | cyc/h | train→holdout |
+|---|---|---|---|---|
+| `arb_tpe` t#24 | 1 220,80 | 10 137 | ~4 564 | −17 % pnl/h |
+| **`arb_pareto` t#23 — locked** | **2 176,18** | **17 288** | **~7 770** | **~0 %** |
+
+Winner params wired into `config_live5.toml` (`[brain]`, `[scanner]`,
+`[solver]`, `[execution]`, `[fees]`) and versioned in
+`calibration/WINNER_params.json`. The three hot-scan knobs
+(`hot_window_ms`, `hot_pool_cap`, `full_scan_every`) were promoted from
+`hot_loop` constants to `ExecutionConfig` fields so the calibrated profile
+deploys verbatim; serde defaults reproduce the old constants for every
+other TOML.
+
+Full protocol + sampler ablation (TPE / Random / GP / Pareto) + PedAnova:
+`calibration/README.md`, `calibration/VERDICT.txt`.
+
+**Production headroom**: 7 770 modeled cyc/h ≈ 2.2 TPS — inside the
+BlockRazor 3 TPS tier (~72 % of the submission channel).
 
 ---
 
@@ -113,100 +129,85 @@ with test-first discipline (Red → Green → Refactor). Headline items:
 
 ```
 solana-arb/
-├── src/main.rs            Orchestrator: boot, stream wiring, shred consumer, hot_loop spawn
-├── src/hot_loop.rs        The per-tick pipeline (was inlined in main.rs)
+├── src/main.rs            Boot, stream wiring, hot_loop spawn
+├── src/hot_loop.rs        Per-tick pipeline (scan → oracle → MILP → gates → TX → submit)
+├── src/bin/replay.rs      Tape replay binary (calibration driver)
 ├── crates/
-│   ├── arb-config         TOML + env-placeholder expansion, per-region configs, token registry
-│   ├── arb-network        eRPC Geyser + Shredstream + edge RPC, BlockRazor, AllenHark/Slipstream legacy
-│   ├── arb-dex-parsers    7 DEX layouts + tick-arrays, discriminator-gated
-│   ├── arb-graph          SnapshotService, VaultTracker, decimals store, log-matrix builder
-│   ├── arb-tropical       Max-plus cycle enumeration
-│   ├── arb-solver         HiGHS MILP + fallback
-│   ├── arb-gate           Pre-trade risk checks, risk manager
-│   ├── arb-executor       TX builder, flash loans (Kamino/Solend), ALT, keypair, BlockRazor submit path
+│   ├── arb-config         TOML + env placeholders, per-region schemas
+│   ├── arb-network        eRPC Geyser + edge RPC, BlockRazor, Jito submit, tip oracle
+│   ├── arb-dex-parsers    6 DEX layouts + tick-arrays, discriminator-gated, fail-closed
+│   ├── arb-graph          SnapshotService, VaultTracker, log-matrix, pipeline filters
+│   ├── arb-tropical       Max-plus algebra, DFS simple-cycle oracle
+│   ├── arb-solver         HiGHS MILP + deterministic tropical fallback
+│   ├── arb-gate           Pre-trade risk checks, persisted risk accounting
+│   ├── arb-executor       TX plan/builder/compiler, Kamino flash, ALT, keypair
 │   ├── arb-metrics        Prometheus exposition
 │   ├── arb-math           CLMM/CPMM closed-form math
-│   └── arb-rt             Linux RT helpers (CPU isolation, mlockall) — dev-stub on Windows
-├── docs/                  Architecture, whitepaper, audits, soak reports (see docs/INDEX.md)
-└── config*.toml           Per-region configs (Frankfurt RT, canary, devnet, Tokyo)
+│   └── arb-rt             Linux RT helpers (CPU isolation, mlockall)
+├── calibration/           Optuna suite + verdict + winner params
+├── docs/                  Architecture, audits, soak reports (see docs/INDEX.md)
+└── config*.toml           Per-region configs (Frankfurt live, canary, devnet)
 ```
 
 ---
 
-## 5. Configuration & secrets
+## 5. Execution path (one cycle)
 
-`config.toml` is eRPC+BlockRazor wired. Secrets are **never** committed — the loader
-expands `{ENV_VAR}` placeholders at boot:
-
-```toml
-[erpc]
-grpc_endpoint       = "https://grpc-far-point.erpc.global"        # Geyser
-shredstream_endpoint = "https://shreds-far-point-2.erpc.global"   # Shredstream (additive; empty = off)
-api_key_env         = "ERPC_API_KEY"                              # x-token metadata
-rpc_endpoint        = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
-
-[blockrazor]
-endpoint   = "https://frankfurt.solana.blockrazor.io"
-api_key_env = "BLOCKRAZOR_API_KEY"
+```
+tick (200 ms) → fresh snapshot? → hot-pool scoping (window 1.5 s, cap 398)
+  → DFS simple-cycle oracle (direct edges, SOL-closed, l_min..l_max)
+  → stale/synth gates (fail closed) → MILP select+size (≤152 ms budget)
+  → account-lock gate (≤25 explicit non-ALT accounts)
+  → ALT coverage (intersection of TX accounts ∩ table, not table size)
+  → compile+sign (real keypair) → simulateTransaction gate
+  → BlockRazor sendTransaction ──fail──► Jito sendTransaction (signed fallback)
+  → confirmation tracking on the real signature
 ```
 
-Environment (`build_env.bat`, gitignored): `ERPC_API_KEY`, `ERPC_EDGE_KEY`,
-`BLOCKRAZOR_API_KEY`, `SOLANA_KEYPAIR`.
+Rejected submissions are accounted zero-cost (never realized losses); dry-run
+cycles go through `risk.record_simulated`, not the live counters.
 
 ---
 
-## 6. Live validation
-
-Dry-run on live mainnet (Windows dev workstation, eRPC far-point):
-
-| Signal | Evidence |
-|---|---|
-| Shredstream | Connected + subscribed; **decode `bad=0`** on every 5 s window; ~6 000–9 000 txs/5 s; ~1 400 dex_hits / ~1 200–2 500 pool_hits |
-| Geyser | ~39 k account updates parsed; vaults registering live |
-| Solver | `cycles_selected = 1–3` per tick at 5–14 ms (was 0 — latency-budget bug) |
-| Depth/PnL | `depth = 0.117 SOL` realistic (was 4e12 pre-normalization); +0.014–0.018 SOL/cycle dry-run margin |
-| Execution (dry) | TX built with ALTs ≤ 1232 B, ~24 bundles/min, tip ≈ 50% PnL floor |
-
-Before the v1 decoder fix, ~85–90 % of shred batches failed — transactions v1
-(SIMD-0385, active since epoch 1035, ~60 % of observed txs) have no bincode
-representation.
-
----
-
-## 7. Testing
+## 6. Testing
 
 ```bash
-cargo test --workspace            # 29 test binaries, 0 failures
-cargo test -p arb-network         # 108 tests (grpc feature)
-cargo test -p arb-graph           # 73
-cargo test -p arb-dex-parsers     # 34
+cargo test --workspace --features solana   # 623 passed / 0 failed (Linux, authoritative)
+cargo test --workspace                   # default features (Windows-capable subset)
+cargo check --features solana            # EXIT=0 on the Frankfurt host
 ```
 
-Windows builds run through `build_env.bat` (MSVC toolchain, vendored protoc,
-Strawberry Perl for openssl-sys, libclang for HiGHS bindgen).
+Note: `--features solana` requires the Linux toolchain (HiGHS cmake +
+openssl-sys); Windows builds cover the default-feature crates only.
 
 ---
 
-## 8. Deployment path
+## 7. Deployment state
 
 | Stage | State |
 |---|---|
-| Local dev (Windows) | Current — full pipeline dry-run on live data |
-| Frankfurt colocation | Target — eRPC colo: Geyser/Shredstream/edge/BlockRazor same metro; `config_frankfurt_rt.toml` rebasing on eRPC; `arb-rt` real-time path activates on the RT kernel; UDP raw-shred listener (`shredstream.rs`) ready if microseconds matter |
-| Wallet funding | ~0.5 SOL for on-chain ALT creation, then canary (1 SOL) → 24 h soak → production |
+| Code | `main` @ `1b2932b` — GitHub authoritative |
+| Frankfurt host | `82.24.88.202` (ubuntu) — repo synced via bundle, binaries installed |
+| Wallet | `Exxw4d1vMsWAd7wqBPVZkfP3PnWv68m23cqXysaWhcEB` — 0.12 SOL on-chain |
+| Model | locked (§3) — params live in `config_live5.toml` |
+| Live canary | pending provider credentials (upload-secrets) |
 
 ---
 
-## 9. Design invariants
+## 8. Design invariants
 
-1. **Additive streams** — Shredstream never replaces confirmed Geyser state; it annotates pre-block signals.
-2. **Deterministic fallbacks** — every fast path has a bounded timeout and a deterministic fallback (MILP → tropical).
-3. **Atomic execution** — flash-loan borrow/repay inside one versioned transaction; revert is on-chain atomic.
-4. **Fail-closed risk** — kill-switch file, persisted exposure accounting, paper/live counters separated.
-5. **No secrets in git** — env placeholders only; endpoint auth via `x-token`/query keys resolved at boot.
+1. **Confirmed-state only** — decisions are made on Geyser-confirmed
+   accounts; no pre-block feed feeds the pricing path.
+2. **Deterministic fallbacks** — every fast path has a bounded timeout and a
+   deterministic fallback (MILP → tropical; BlockRazor → Jito).
+3. **Atomic execution** — flash borrow/repay inside one versioned TX;
+   revert is on-chain atomic and tip-free.
+4. **Fail-closed** — stale pools, synthetic displacement, simulation
+   reverts, account-lock overflow, revert-rate ceiling: all skip, never
+   gamble.
+5. **No secrets in git** — env placeholders only.
 
 ---
 
-*Institutional documentation: `docs/WHITEPAPER_2026-04-28.md` (peer-review narrative
-+ 18 mermaid diagrams) · engineering map: `docs/ARCHITECTURE.md` · work log:
-`STATUS.md`*
+*Work log: `STATUS.md` · calibration: `calibration/` · engineering map:
+`docs/ARCHITECTURE.md` (internals) · doc index: `docs/INDEX.md`*

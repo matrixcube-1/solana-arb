@@ -6,6 +6,15 @@
 **Document version**: 1.0 — *2026-04-28*
 **Audience**: institutional investors, fund CTOs, peer reviewers, infrastructure partners
 **Authors**: solana-arb engineering, Frankfurt RT colocation
+
+> **⚠️ SUPERSEDED 2026-11-05** — Written during the AllenHark/Slipstream era
+> (April 2026). Vendor topology below is **historical**: current providers
+> are eRPC.global (Geyser + edge RPC), BlockRazor Frankfurt (primary submit)
+> and Jito (fallback); AllenHark/Slipstream are fully excised from code and
+> config. AWS instance / EIP / old wallet references are retired (host:
+> `82.24.88.202`; wallet: `Exxw4d…WhcEB`). The pipeline-theory sections
+> (tropical semiring, MILP, atomic flash loans) remain accurate. Canonical
+> current doc: `README.md`.
 **Status**: software pipeline closed (Phase H), awaiting wallet funding for Phase Mainnet-beta
 
 ---

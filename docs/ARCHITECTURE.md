@@ -1,21 +1,27 @@
 # Architecture — Solana DEX Arbitrage Bot
 
-> **Update 2026-11-02 (commit `fe660ad`).** The market-data and execution
-> planes migrated: **eRPC** now serves Geyser gRPC (confirmed accounts),
-> Shredstream gRPC (pre-block entries, decoded with a wincode/v1-aware
-> walker — SIMD-0385), and edge JSON-RPC (decimals + vault balances);
-> **BlockRazor** is the primary submission backend. The shred→Geyser→
-> snapshot→MILP→BlockRazor path is live-validated (`bad=0` decode,
-> ~7k txs/5s, real pool hits). See `README.md` for the current
-> institutional overview and architecture diagram. Sections below remain
-> accurate for pipeline internals; AllenHark endpoints are retained as
-> legacy/fallback paths.
+> **Update 2026-11-05 (commit `1b2932b`).** Architecture **current**:
+> eRPC.global (Geyser + edge RPC only — Direct Shreds not subscribed),
+> BlockRazor Frankfurt primary submit, Jito signed fallback. **AllenHark and
+> Slipstream are fully excised** — no config key, no module, no code path
+> remains. The calibrating Optuna run locked model `arb_pareto` t#23
+> (holdout-verified); its parameters live in `config_live5.toml`. Host is
+> now `82.24.88.202` (Frankfurt); the AWS instance `i-0ecf43c3ededd255e` /
+> EIP `18.199.22.32` documented below is **retired**. Wallet funded 0.12 SOL
+> (`Exxw4d…WhcEB`); remaining blocker = provider credentials, not code.
+> `README.md` is the canonical current-state doc; this file is the
+> engineering internals map — sections below that mention
+> Slipstream/Shredstream-UDP/AllenHark describe the **pre-migration**
+> mechanics kept for provenance (submission cascade → replaced by
+> BlockRazor+Jito; Shredstream UDP → replaced by eRPC Geyser; AllenHark →
+> removed).
 >
-> **Source of truth** for the system topology, crate ownership, dataflow, and
-> the production hot loop. Last verified live on Frankfurt RT 2026-04-27/28
-> with the JX/M5 + Phase G' + Phase H build (commits up to `4d3ce3c`,
-> branch `main`). The pipeline is software-complete; the only remaining
-> step is funding the payer wallet so the on-chain ALT can be created.
+> **Source of truth** for pipeline internals (parser → snapshot → graph →
+> oracle → MILP → gates → TX compile → submit). The submission tail
+> (steps 8–12 of the hot loop below) now reads: `simulateTransaction` gate
+> → `BlockRazorSubmitter::send_transaction` → on failure → `JitoSubmitter::
+> send_transaction` (signed, revert-protected) → `SubmissionTracker` on the
+> real signature — see `src/hot_loop.rs` and `README.md §5`.
 >
 > For the high-level institutional narrative (executive summary, theoretical
 > foundations, operational track record, real expansion possibilities), see
@@ -38,17 +44,16 @@
                  ┌────────────────────────────────────────────────────────────┐
                  │                  SOLANA MAINNET                            │
                  │                                                            │
-   gRPC Geyser   │   ┌─────────────────┐         ┌──────────────────────┐    │
-  (PoolUpdate) ◄─┼───┤ AllenHark Geyser│         │  Jito Block Engine   │    │
-                 │   │ 185.191.118.175 │         │  Frankfurt           │    │
-                 │   └─────────────────┘         └──────────────────────┘    │
-                 │            │                            ▲                 │
-                 │            │                            │ bundle (≤5 ix)  │
-                 │            ▼                            │                 │
-                 │   ┌─────────────────────────────────────┴──────────────┐  │
-                 │   │              Frankfurt RT Bot (this repo)         │  │
-                 │   │            i-0ecf43c3ededd255e / 18.199.22.32     │  │
-                 │   └────────────────────────────────────────────────────┘  │
+   gRPC Geyser   │   ┌──────────────────────┐      ┌───────────────────────┐  │
+  (PoolUpdate) ◄─┼───┤ eRPC.global far-point│      │ BlockRazor Frankfurt  │  │
+   edge JSON-RPC │   │ Geyser + edge RPC    │      │ (primary submit)      │  │
+        (calls) ◄─┼───┤                      │      └──────────┬────────────┘  │
+                 │   └──────────────────────┘                 │               │
+                 │                                            │ tx / fallback │
+                 │   ┌─────────────────────────────────────┐  │  Jito signed  │
+                 │   │   Frankfurt host 82.24.88.202       │◄─┴───────────────│
+                 │   │   solana-arb (this repo)            │                  │
+                 │   └─────────────────────────────────────┘                  │
                  └────────────────────────────────────────────────────────────┘
 ```
 
@@ -65,8 +70,9 @@ The bot is a **single-process pipeline** that:
    a flash borrow that funds the cycle atomically;
 7. compiles a versioned Solana TX, attaches an Address Lookup Table when
    needed (>32 unique accounts), and signs it with the boot keypair;
-8. cascades submission across **Slipstream** (QUIC → HTTPS → Jito), with a
-   circuit breaker on consecutive AllFailed legs;
+8. submits the signed TX via **BlockRazor** `sendTransaction` (primary);
+   on primary failure, a **Jito**-signed `sendTransaction` acts as fallback
+   with revert protection;
 9. stamps every cycle with logs structured for grep-driven post-mortem.
 
 ---
@@ -113,7 +119,7 @@ are published as zero-runtime-dep utilities, while the heavy ones
 | `arb-config` | TOML schema, defaults, validation | `Config::load(path) -> Result<Config>` | No |
 | `arb-rt` | Real-time isolation: CPU affinity, `SCHED_FIFO`, NTP guard | `init_rt(&RtConfig) -> Result<RtHandle>` | No |
 | `arb-dex-parsers` | Pool account layouts (Raydium V4, Orca v1/v2, Meteora, Whirlpool, Phoenix) | `parse_pool(program_id, data) -> Option<PoolInfo>` | Yes (read-only) |
-| `arb-network` | gRPC Yellowstone client, Slipstream cascade (QUIC/HTTPS/Jito), Shredstream UDP listener | `YellowstoneClient`, `SlipstreamClient`, `ShredstreamReceiver` | Yes |
+| `arb-network` | eRPC Geyser client, edge JSON-RPC, BlockRazor submitter (+ health), Jito fallback, tip oracle | `BlockRazorSubmitter`, `JitoSubmitter`, `SubmissionTracker`, `TipFloorOracle` | Yes |
 | `arb-graph` | `SnapshotService` (mint registry + pool index), `RouteMapper` (cycle → leg list), `pipeline::candidates_to_solver_inputs` | mostly types | Yes (Pubkey only) |
 | `arb-tropical` | Max-plus matrix mul, **production: DFS simple-cycle oracle** (`find_simple_cycles`), legacy dense scan kept for tests | `oracle::find_simple_cycles`, `tropical_multiply`, `scan_all_lengths` (test-only), `Candidate` | No |
 | `arb-solver` | HiGHS MILP wrapper, tropical top-1 fallback, time-limit guard | `solve_mip(inputs, budget, …)`, `solve_mip_with_timeout` | No |
@@ -136,7 +142,7 @@ T+0.10  init_metrics_server(:9091)                arb-metrics
 T+0.15  KaminoStaticAccounts::resolve(payer)      arb-executor  # market + reserve PDAs
 T+0.20  AltManager::new(rpc, keypair)             arb-executor  # ALT cache empty
 T+0.20  NonblockingRpcClient::new(rpc_url)        solana-rpc    # ⚠ Arc-shared, see TC1
-T+0.25  SlipstreamClient::build(allenhark_cfg)    arb-network
+T+0.25  BlockRazorSubmitter::new(blockrazor_cfg)  arb-network   # + JitoSubmitter fallback
 T+0.30  TipFloorOracle::load(history_path)        arb-network
 T+0.35  PreTradeChecker::new(flashloan_mode=true) arb-gate      # M5/PT7 hoist
 T+0.40  RouteMapper::new(mints_ref())             arb-graph     # M3 hoist
@@ -227,8 +233,8 @@ every tick, costing ~1 ms per cycle in pure allocator pressure.
         │                     ├── dry_run=true ─► [DRY] log       │
         │                     ▼                                   │
         │    ┌──────────────────────────────────────┐             │
-        │    │11. SlipstreamClient::submit(tx)      │  arb-network│
-        │    │    QUIC → HTTPS → Jito (cascade)     │             │
+        │    │11. BlockRazor::send_transaction(tx)   │  arb-network│
+        │    │    fail → Jito::send_transaction     │  (fallback) │
         │    └────────────────┬─────────────────────┘             │
         │                     ▼                                   │
         │    ┌──────────────────────────────────────┐             │
@@ -252,9 +258,8 @@ The binary spawns the following Tokio tasks alongside the hot loop:
 
 | Task | Owner | Cadence | Failure mode |
 |---|---|---|---|
-| **Yellowstone gRPC stream** | `arb-network::yellowstone` | continuous, push | M4 watchdog: exp-backoff 500 ms → 30 s, stamp `last_grpc_event_ms` |
-| **Shredstream UDP** | `arb-network::shredstream` | continuous, push | best-effort, drops silently |
-| **Slipstream QUIC keep-alive** | `arb-network::slipstream` | 5 s ping | logged only |
+| **eRPC Geyser stream** | `arb-network::grpc_stream` | continuous, push | M4 watchdog: exp-backoff 500 ms → 30 s, stamp `last_grpc_event_ms` |
+| **BlockRazor health keep-alive** | `arb-network::blockrazor` | 30 s | logged only; 3 TPS floor guard |
 | **Tip floor oracle** | `arb-network::tip_oracle` | 30 s pull | falls back to last known |
 | **Prometheus exporter** | `arb-metrics::server` | on demand `:9091` | unaffected by hot loop |
 | **Pool snapshot writer** | `arb-graph::snapshot` | on every gRPC msg | bounded chan, drops oldest |

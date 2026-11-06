@@ -1,10 +1,18 @@
-# docs/ — Index (2026-04-28 — Phase H closed, awaiting wallet funding)
+# docs/ — Index (2026-11-05 — model locked, secrets pending)
 
-> **Last update** — `2026-04-28 18:00 UTC+02:00`. Phase H **software pipeline closed**
-> (commits `6b4d836` + `4d3ce3c`): G1 expansion + H-2c pubkey + H-3 builder + H-4 M10
-> cascade + H-5 ALT pre-flight. Soak 30 min: 0 ERROR / 0 FATAL / 0 panic over
-> 291 hot-loop cycles. The single remaining blocker is **funding the payer wallet**
-> `43tn6WiSD5qzHZNLqEk5imsiJbJt7KgbbFecNLnkzimq` with ~0.5 SOL Mainnet (ops action).
+> **Current state** — eRPC.global (Geyser + edge RPC) + BlockRazor primary +
+> Jito fallback. **AllenHark/Slipstream fully excised** (vendor docs archived
+> under `archive/2026-11-05_allenhark/`). Optuna campaign locked model
+> `arb_pareto` t#23 — holdout-verified (`calibration/VERDICT.txt`), params
+> live in `config_live5.toml` on host `82.24.88.202`. Wallet
+> `Exxw4d1vMsWAd7wqBPVZkfP3PnWv68m23cqXysaWhcEB` funded 0.12 SOL on-chain.
+> Single remaining blocker: provision `ERPC_API_KEY` / `ERPC_EDGE_KEY` /
+> `BLOCKRAZOR_API_KEY` on the host, then live canary. Canonical overview:
+> `README.md`; engineering internals: `ARCHITECTURE.md`.
+>
+> *April-2026 entries below (`WHITEPAPER_2026-04-28`, soak reports, wiring
+> plans) describe the pre-migration AllenHark/Slipstream build — kept for
+> provenance; treat their vendor/infra sections as historical.*
 
 ## Active (read me first)
 
@@ -22,11 +30,10 @@
 | [THEGRAPH_ECOSYSTEM_AUDIT.md](THEGRAPH_ECOSYSTEM_AUDIT.md) | **Audit ultra profond The Graph ecosystem complet (v2)** : 7 produits distincts (Subgraphs, Substreams, Token API, Graph Node, Firehose, Hypergraph, AI Suite MCP), latences réelles vs Yellowstone, **Token API REST = fruit bas 2 h POC**, phase P7 restructurée | Avant toute évaluation The Graph / décision infra analytics |
 | [SUBSTREAMS_AUDIT.md](SUBSTREAMS_AUDIT.md) | Pointeur redirection vers `THEGRAPH_ECOSYSTEM_AUDIT.md` | Référencé par anciens docs |
 | [WIRING_AUDIT.md](WIRING_AUDIT.md) | État de câblage de chaque nouveau module dans `main.rs` (snapshot 21 avril) | Pour lecture rapide quels modules sont dormants |
-| [p42_flash_loan_validation.md](p42_flash_loan_validation.md) | Les 4 couches Kamino validées + blocage AH8 | Reprise P4.2 |
-| [allenhark_ah8_request.md](allenhark_ah8_request.md) | Template Discord pour demander le RPC AH8 | Lancer la demande AH8 |
+| [p42_flash_loan_validation.md](p42_flash_loan_validation.md) | Les 4 couches Kamino validées (blocage AH8 — obsolète, vendor mort) | Reprise P4.2 |
 | [p37b_bench_results.md](p37b_bench_results.md) | MILP vs tropical — chiffres Frankfurt | Avant de toucher aux budgets latence |
 | [p46_cyclictest_results.md](p46_cyclictest_results.md) | Kernel RT jitter 60 s cyclictest | Debug kernel / SLO G4 |
-| [ALLENHARK_COLOCATION_FRANKFURT.md](ALLENHARK_COLOCATION_FRANKFURT.md) | Doc colocation Frankfurt (reprise 20 avril) | Si changement d'infra |
+| [archive/2026-11-05_allenhark/](archive/2026-11-05_allenhark/) | Docs vendor AllenHark gelés (colocation, ticket gRPC, request AH8, doc officielle) | Référence historique uniquement |
 
 ## Archived
 
@@ -43,18 +50,19 @@ est actuel est dans la racine `docs/` + `STATUS.md` + `ROADMAP.md`.
 - `docs/<short>.md` → docs *actives* (vivantes). Peuvent être éditées.
 - `docs/archive/<date>/<FILE>.md` → docs *figées* (snapshots). Read-only.
 
-## Pour reprendre la session demain (post-2026-04-28)
+## Pour reprendre la session (post-2026-11-05)
 
-1. **Funder** le wallet payer Mainnet : `43tn6WiSD5qzHZNLqEk5imsiJbJt7KgbbFecNLnkzimq` avec ~0.5 SOL.
-2. `aws ec2 start-instances --region eu-central-1 --instance-ids i-0ecf43c3ededd255e` (EIP `18.199.22.32` reste stable).
-3. SSH + relancer le binaire :
-   ```
-   ssh -i Frankfurt_Ubuntu_RT/keys/frankfurt-rt-key.pem ubuntu@18.199.22.32 \
-       "cd /opt/solana-arb && nohup ./target/release/solana-arb config_frankfurt.toml > /var/tmp/h6_launch.log 2>&1 &"
-   ```
-4. Après 60 s : `grep -c 'real TX compiled' /var/tmp/h6_launch.log` → attendu `> 0`.
-5. Ensuite ouvrir `WHITEPAPER_2026-04-28.md` §9 « Real Expansion Possibilities » pour prioriser
-   le prochain incrément (typiquement Token API POC P7.1, 2 h, zéro risque sur le pipeline live).
+1. **Provisioner les secrets** sur le serveur (jamais en clair, jamais dans git) :
+   `ERPC_API_KEY`, `ERPC_EDGE_KEY`, `BLOCKRAZOR_API_KEY` — via `upload-secrets`
+   ou env file systemd. Vérifiés absents le 2026-11-05.
+2. SSH : `ssh -i ~/.ssh/fra_server ubuntu@82.24.88.202` — repo `/home/ubuntu/solana-arb`
+   (sync via git bundle ; fetch HTTPS sans credentials sur le serveur).
+3. Binaire : `/home/ubuntu/solana-arb/target/release/solana-arb config_live5.toml`
+   (build : `/home/ubuntu/.cargo/bin/cargo build --release --features solana`).
+4. Après secrets → boot dry-run → grep `Geyser stream`/`cycles_selected` → canary
+   1 TX contrôlée → landing rate mesuré avant tout scale.
+5. Modèle verrouillé : `calibration/VERDICT.txt` + `WINNER_params.json` —
+   ne pas recalibrer sans refaire un holdout propre.
 
 ### Pour reprendre une vieille session (≤ 24 avril 2026)
 

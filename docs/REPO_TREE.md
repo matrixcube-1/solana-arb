@@ -1,5 +1,10 @@
 # Repository Tree — Solana Arbitrage Bot
 
+> **⚠️ SUPERSEDED 2026-11-05** — Snapshot avril 2026 (ère AllenHark/Slipstream).
+> Depuis : AllenHark excisé (9 fichiers), arb-network = eRPC+BlockRazor+Jito,
+> `calibration/` ajouté, `src/bin/replay.rs` ajouté. Pour la structure
+> actuelle : `git ls-files` ou `README.md §4`.
+>
 > Generated 2026-04-28 against commit `4d3ce3c` (Phase H closed: software
 > pipeline 100 % validated, awaiting wallet funding). One annotation per
 > significant file. Bytes counts come from the working tree at that commit;

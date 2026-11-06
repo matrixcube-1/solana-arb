@@ -1,5 +1,11 @@
 # Frankfurt Ubuntu RT — Instance HFT Production
 
+> **⚠️ SUPERSEDED 2026-11-05** — L'instance AWS documentée ici
+> (`i-0ecf43c3ededd255e`, EIP `18.199.22.32`) est **retirée**. Hôte de
+> production actuel : `82.24.88.202` (Ubuntu, clé `~/.ssh/fra_server`,
+> repo `/home/ubuntu/solana-arb`). Conservé comme référence de tuning
+> RT kernel.
+
 **Backup complet + documentation de l'instance AWS Frankfurt optimisée HFT pour MN Engine (Solana arbitrage).**
 
 Date du snapshot : **2026-04-19**

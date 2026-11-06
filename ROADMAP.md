@@ -1,5 +1,15 @@
-# 🗺️ ROADMAP INTÉGRALE — Solana DEX Arbitrage (Frankfurt RT + AllenHark)
+# 🗺️ ROADMAP INTÉGRALE — Solana DEX Arbitrage
 
+> **⚠️ SUPERSEDED 2026-11-05** — Ce document date de l'ère AllenHark/Slipstream
+> (avril 2026). L'architecture actuelle = **eRPC.global + BlockRazor + Jito** ;
+> l'instance AWS `i-0ecf43c3ededd255e` / `18.199.22.32` est **retirée** (hôte
+> actuel : `82.24.88.202`) ; le wallet `43tn6…` est remplacé par
+> `Exxw4d…WhcEB` (0,12 SOL vérifié). **Source de vérité actuelle : `README.md`
+> + `STATUS.md` + `calibration/VERDICT.txt`.** Conservé pour traçabilité du
+> parcours.
+>
+> ---historique---
+>
 > **Dernière mise à jour** : 2026-04-28 18:00 UTC+02:00 — **PHASE H CLOSED, AWAITING WALLET FUNDING**.
 > Software pipeline 100 % validated: 6 bugs eliminated this week (TR2/FL5/GR1 in Phase G', then G1/H-2c/H-3/H-4/H-5 in Phase H).
 > Last soak — 30 min on Frankfurt RT post-Phase-H — produced **291 hot-loop cycles, 0 ERROR, 0 FATAL, 0 panic, 0 compile_failed**. RSS 96-150 MB stable.
