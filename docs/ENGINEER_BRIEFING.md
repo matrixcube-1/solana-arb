@@ -1,5 +1,15 @@
 # Engineer Briefing — Weekend Scope
 
+> **UPDATE 2026-11-06 (evening).** Since this doc was written: the OKX
+> router is **dead on mainnet** → replaced by `crates/arb-executor/src/dex_cpi/`
+> (direct per-venue CPI, **all 5 venues swap-proven on Surfpool fork**, full
+> borrow→swap→swap→repay cycle landed `5ZMiTZtFJ…`). Task A is largely done
+> (raw `pool_data` flows `AccountStore` → `PoolInfo` → `DexRouterSwapAccounts`).
+> **Remaining deliverable unchanged**: Task C (exact-quote resize — the B1
+> wall) and §5 disambiguation (replay `--exact` on holdout in progress —
+> that IS experiment §5.2). Do NOT touch the dex_cpi layer — it is
+> fork-verified; work above it.
+
 **Audience:** engineers joining to work on the Solana atomic-arbitrage engine.
 **Read first:** this file, then `BLOCKERS.md`, then `EXTERNAL_REPOS_AUDIT.md`.
 **Repo:** `matrixcube-1/solana-arb` (private) · Rust workspace · HEAD `main`.
