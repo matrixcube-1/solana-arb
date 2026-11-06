@@ -845,10 +845,62 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         // per cycle saves 320 kB/cycle alloc churn on 200 mints.
         let route_mapper = arb_executor::RouteMapper::new(snapshot_svc.mints_ref().to_vec());
 
-        // 5h. For each selected cycle: gate → execute
+        // 5g-bis. [B1+B2 FIX] Post-selection resize + runner-up list.
+        // The MILP objective is linear in q, so it always proposes
+        // q = min(depth, budget) — the max-slippage size the gate then
+        // rejects (BLOCKERS §B1). Re-size every latency-feasible solver
+        // input on its pool curve (argmax of the concave
+        // out(q) − (1+β)q), rank by resized net PnL, and walk that list
+        // through the gates so a rejected argmax falls through to the
+        // runner-ups instead of ending the tick (BLOCKERS §B2).
+        let latency_ok: Vec<arb_solver::CycleInput> = solver_inputs
+            .iter()
+            .filter(|c| {
+                config.solver.latency_budget_ms <= 0.0
+                    || c.latency_ms <= config.solver.latency_budget_ms
+            })
+            .cloned()
+            .collect();
+        let cost_model = arb_graph::sizing::CostModel {
+            beta: config.fees.kamino_flash_fee_bps / 10_000.0,
+            budget: config.brain.budget_sol,
+            base_fee: config.fees.base_tx_fee_sol,
+            tip_floor: effective_floor_sol,
+            tip_share: config.fees.tip_profit_share_pct / 100.0,
+            min_profit: config.solver.min_profit_threshold_solver,
+        };
+        let attempt_plan = arb_graph::sizing::plan_attempts(
+            &result.cycles,
+            &latency_ok,
+            mints_view,
+            &graph.edge_info,
+            |a| snapshot_svc.get_pool_reserves(a),
+            &cost_model,
+            arb_solver::sizing::DEFAULT_MAX_ATTEMPTS_PER_TICK,
+        );
+        info!(
+            "[SIZE] attempts={} (milp_selected={:?}) unsizable={} unprofitable_at_q*={} top={}",
+            attempt_plan.attempts.len(),
+            attempt_plan.milp_ids,
+            attempt_plan.unsizable.len(),
+            attempt_plan.unprofitable,
+            attempt_plan
+                .attempts
+                .first()
+                .map(|c| format!("id={} q*={:.6} pnl={:+.6}", c.id, c.quantity_sol, c.pnl_net_sol))
+                .unwrap_or_else(|| "-".into()),
+        );
+        // At most `max_simultaneous_cycles` candidates may clear the
+        // gate per tick (the MILP's C3 cap, now enforced on the walk).
+        let mut gate_passed_this_tick: usize = 0;
+
+        // 5h. For each candidate (resized, PnL-desc): gate → execute
         // [H8] Intra-tick claim set — reset each scan tick.
         let mut claimed_pools: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for selected in &result.cycles {
+        for selected in &attempt_plan.attempts {
+            if gate_passed_this_tick >= config.brain.max_simultaneous_cycles {
+                break;
+            }
             info!(
                 "[JX/M2c] HOT_LOOP_ENTER cycle_id={} qty_sol={:.6} pnl_sol={:.6} path_len={}",
                 selected.id,
@@ -956,9 +1008,15 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 cycle_depth,
             );
             if !gate_result.passed {
-                warn!("[GATE] NOGO: {}", gate_result.reject_code);
+                // [B2] NOGO no longer ends the tick: fall through to the
+                // next resized candidate.
+                warn!(
+                    "[GATE] NOGO: {} (cycle {} q*={:.6}) — trying runner-up",
+                    gate_result.reject_code, selected.id, selected.quantity_sol
+                );
                 continue;
             }
+            gate_passed_this_tick += 1;
 
             // F5 FIX: Rate limit — max 1 bundle/sec for Jito
             let now_ms = std::time::SystemTime::now()

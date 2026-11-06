@@ -11,6 +11,7 @@
 pub mod cycle_dedup;
 pub mod snapshot;
 pub mod pipeline;
+pub mod sizing;
 
 pub use cycle_dedup::RecentPoolTracker;
 pub use pipeline::{filter_non_overlapping_cycles, extract_cycle_pools};

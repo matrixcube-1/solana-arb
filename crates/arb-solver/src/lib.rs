@@ -5,6 +5,8 @@
 //! F15: Objective max Σ[(α-β)·q - (γ+ε)·z]
 //! F16: Constraints C1(budget), C2(big-M), C3(max simul), C8(latency)
 
+pub mod sizing;
+
 use good_lp::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;

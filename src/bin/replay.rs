@@ -74,6 +74,16 @@ struct Stats {
     gated_synth: u64,
     executed_model: u64,
     pnl_sum: f64,
+    // [B1+B2] Resized + gated + runner-up walk (parallel to the legacy
+    // `executed_model` / `pnl_sum`, which keep the MILP's q = min(depth,
+    // budget) and run NO slippage gate — kept for comparability).
+    resize_attempts: u64,
+    resize_unsizable: u64,
+    resize_unprofitable: u64,
+    resize_gate_rejects: u64,
+    resize_accepted: u64,
+    resize_accepted_runner_up: u64,
+    resize_pnl_sum: f64,
     scan_ms_sum: f64,
     scan_ms_max: f64,
 }
@@ -478,6 +488,11 @@ fn main() -> Result<()> {
         "selected": s.selected, "gated_stale": s.gated_stale,
         "gated_synth": s.gated_synth, "executed_model": s.executed_model,
         "pnl_sum": s.pnl_sum,
+        "resize_attempts": s.resize_attempts, "resize_unsizable": s.resize_unsizable,
+        "resize_unprofitable": s.resize_unprofitable,
+        "resize_gate_rejects": s.resize_gate_rejects, "resize_accepted": s.resize_accepted,
+        "resize_accepted_runner_up": s.resize_accepted_runner_up,
+        "resize_pnl_sum": s.resize_pnl_sum,
         "scan_ms_avg": if s.evals>0 {s.scan_ms_sum/s.evals as f64} else {0.0},
         "scan_ms_max": s.scan_ms_max,
     });
@@ -816,6 +831,93 @@ fn eval_block(
         }));
     }
 
+    // ── [B1+B2] Resize every latency-feasible candidate on its pool
+    // curve, rank by resized net PnL, walk the same AMM gate the hot loop
+    // uses (src/main.rs `amm_gate`) with runner-up fallthrough.
+    let latency_ok: Vec<arb_solver::CycleInput> = solver_inputs
+        .iter()
+        .filter(|c| cfg.solver.latency_budget_ms <= 0.0 || c.latency_ms <= cfg.solver.latency_budget_ms)
+        .cloned()
+        .collect();
+    let cost = arb_graph::sizing::CostModel {
+        beta: cfg.fees.kamino_flash_fee_bps / 10_000.0,
+        budget: cfg.brain.budget_sol,
+        base_fee: cfg.fees.base_tx_fee_sol,
+        tip_floor: cfg.fees.jito_tip_sol, // no live floor on tape (same proxy as legacy path)
+        tip_share: cfg.fees.tip_profit_share_pct / 100.0,
+        min_profit: cfg.solver.min_profit_threshold_solver,
+    };
+    let plan = {
+        let svc = &ds.svc;
+        arb_graph::sizing::plan_attempts(
+            &result.cycles,
+            &latency_ok,
+            mints_view,
+            &graph.edge_info,
+            |a| svc.get_pool_reserves(a),
+            &cost,
+            arb_solver::sizing::DEFAULT_MAX_ATTEMPTS_PER_TICK,
+        )
+    };
+    let gate = arb_gate::PreTradeChecker {
+        min_levels: 0,
+        min_wall_usd: 0.0,
+        max_slippage_bps: cfg.execution.max_slippage_bps as f64,
+        flashloan_mode: true,
+        ..arb_gate::PreTradeChecker::default()
+    };
+    ds.stats.resize_attempts += plan.attempts.len() as u64;
+    ds.stats.resize_unsizable += plan.unsizable.len() as u64;
+    ds.stats.resize_unprofitable += plan.unprofitable as u64;
+    let mut resized_rows: Vec<serde_json::Value> = Vec::new();
+    let mut claimed: HashSet<String> = HashSet::new();
+    let mut passed = 0usize;
+    for (rank, cand) in plan.attempts.iter().enumerate() {
+        if passed >= cfg.brain.max_simultaneous_cycles {
+            break;
+        }
+        let expanded = arb_graph::expand_synthetic_path(&cand.path, &graph.edge_info);
+        let legs_pools: Vec<String> = (0..expanded.len().saturating_sub(1))
+            .filter_map(|i| {
+                graph
+                    .edge_info
+                    .get(&(expanded[i] as usize, expanded[i + 1] as usize))
+                    .map(|ei| ei.pool_ref.clone())
+            })
+            .collect();
+        let verdict: &str = if legs_pools.iter().any(|p| claimed.contains(p)) {
+            "POOL_CLAIMED"
+        } else if legs_pools.iter().any(|p| {
+            stale(p, t_eval, preblock_win, &ds.touched_ms, &ds.confirmed_ms)
+        }) {
+            "PREBLOCK_STALE"
+        } else {
+            let depth = solver_inputs
+                .iter()
+                .find(|c| c.id == cand.id)
+                .map(|c| c.depth)
+                .unwrap_or(0.0);
+            let g = gate.check(cand.quantity_sol, 1.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, depth);
+            if g.passed { "PASSED" } else { g.reject_code }
+        };
+        resized_rows.push(serde_json::json!({
+            "rank": rank, "id": cand.id, "q": cand.quantity_sol,
+            "pnl": cand.pnl_net_sol, "milp_pick": plan.milp_ids.contains(&cand.id),
+            "verdict": verdict,
+        }));
+        if verdict != "PASSED" {
+            ds.stats.resize_gate_rejects += 1;
+            continue;
+        }
+        passed += 1;
+        claimed.extend(legs_pools);
+        ds.stats.resize_accepted += 1;
+        if rank > 0 {
+            ds.stats.resize_accepted_runner_up += 1;
+        }
+        ds.stats.resize_pnl_sum += cand.pnl_net_sol;
+    }
+
     let scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
     ds.stats.scan_ms_sum += scan_ms;
     ds.stats.scan_ms_max = ds.stats.scan_ms_max.max(scan_ms);
@@ -826,6 +928,8 @@ fn eval_block(
         "solver_inputs": solver_inputs.len(), "milp_status": result.status,
         "selected": result.cycles.len(), "executed": exec_rows,
         "sel_probe": sel_probe,
+        "resized": resized_rows,
+        "unsizable": plan.unsizable.iter().map(|(id, r)| serde_json::json!({"id": id, "why": r})).collect::<Vec<_>>(),
         "full_scan": full_scan, "scan_ms": scan_ms,
     });
     writeln!(w, "{}", row)?;
