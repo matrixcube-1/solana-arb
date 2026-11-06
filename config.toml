@@ -75,6 +75,12 @@ simulate_before_send = true
 max_accounts_per_tx = 25
 # Min interval between bundle submissions (BlockRazor floor = 334).
 bundle_rate_limit_ms = 200
+# Fail-closed cold start: skip cycles for which no exact quote exists yet
+# in the AccountStore window. true = refuse rather than fall back to f64.
+skip_cold_start_cycles = true
+# Max slot distance between legs of a multi-hop exact quote (issue #5
+# slot-pinning). Quotes spanning >N slots are rejected as incoherent.
+exact_max_slot_lag = 2
 
 [risk]
 min_hub_balance_sol = 0.5

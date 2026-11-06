@@ -305,7 +305,10 @@ pub fn build_tx_plan_for_provider_with_dex(
             1
         };
         instructions.push(TxInstruction::DexRouterSwap {
-            program_id: DEX_ROUTER_PROGRAM.to_string(),
+            // Dead field: nothing consumes program_id — the compile path
+            // resolves the real venue program from accts.pool_program
+            // (dex_cpi dispatch). Left empty so no corpse is stamped.
+            program_id: String::new(),
             input_mint: input.clone(),
             output_mint: output.clone(),
             amount_in,

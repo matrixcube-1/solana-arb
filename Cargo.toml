@@ -25,6 +25,21 @@ edition = "2021"
 name = "solana-arb"
 path = "src/main.rs"
 
+[[bin]]
+name = "replay"
+path = "src/bin/replay.rs"
+required-features = ["solana"]
+
+[[bin]]
+name = "poc_fork"
+path = "src/bin/poc_fork.rs"
+required-features = ["solana"]
+
+[[bin]]
+name = "poc_cpmm_swap"
+path = "src/bin/poc_cpmm_swap.rs"
+required-features = ["solana"]
+
 # JX/M2c (2026-04-24): forward the `solana` feature from the root package
 # to arb-executor so `cargo build --features solana` at the workspace root
 # enables the real on-chain path end-to-end. Also makes `#[cfg(feature =
