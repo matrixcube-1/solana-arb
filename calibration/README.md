@@ -4,6 +4,9 @@ Reproducible parameter calibration for the production binary. Optimizes the
 17-dimension config space on the Substreams account tape, validates the winner
 on a single held-out window, and locks the result into the live TOML.
 
+**→ How to launch/calibrate a campaign (samplers, temporal split, pitfalls,
+scaling to 5M blocks): [`OPTUNA_PLAYBOOK.md`](OPTUNA_PLAYBOOK.md).**
+
 ## Artifacts
 
 | File | Role |
