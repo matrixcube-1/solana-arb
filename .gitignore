@@ -89,3 +89,11 @@ tests/shred_probe.rs
 smoke.bat
 config_live*.toml
 id_boot_tmp*
+
+# Working artifacts (server sync bundles, RPC probes, debug dumps)
+*.bundle
+probe*.json
+cpmm*.json
+pools.json
+real_mints.json
+rpc_probe.json
