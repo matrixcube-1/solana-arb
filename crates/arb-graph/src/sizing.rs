@@ -208,6 +208,17 @@ pub fn size_legs(legs: &[LegCurve<'_>], beta: f64, q_max: f64) -> Sized {
 
 /// All legs exact → integer golden-section in base units of the cycle
 /// mint (lamports for SOL). `None` if any leg is not exact.
+///
+/// Monotone 3-region bracketing (`TooSmall` · `Valid` · `TooLarge`):
+/// - `TooSmall`: some leg returned `QuoteError::ZeroAmount` or `amount_out == 0`
+///   (e.g. 1 lamport of 9-dec SOL rounding to 0 raw units of a 6-dec token).
+/// - `Valid(out)`: every leg produced a positive output within `MAX_TX_ARRAYS`.
+/// - `TooLarge`: some leg exhausted its 3-array liquidity window (`InsufficientLiquidity`
+///   or other capacity error).
+///
+/// Exact binary search isolates `[lo_ok, hi_ok]` before running
+/// `size_on_int_curve_range`, so thin 3-array CLMM/DLMM pools at `q_max = 100 SOL`
+/// never step over a narrow profitable interval.
 pub fn size_legs_exact(legs: &[LegCurve<'_>], beta: f64, q_max: f64) -> Option<Sized> {
     let mut chain = Vec::with_capacity(legs.len());
     for l in legs {
@@ -226,12 +237,128 @@ pub fn size_legs_exact(legs: &[LegCurve<'_>], beta: f64, q_max: f64) -> Option<S
         return None;
     }
     let q_max_raw = q_max_raw.min(u64::MAX as f64) as u64;
-    Some(sizing::size_on_int_curve(
-        |q| chain.iter().try_fold(q, |amt, (p, dir, _, _)| p.quote_exact_in(amt, *dir).ok().map(|x| x.amount_out)),
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ChainQuote {
+        TooSmall,
+        Valid(u64),
+        TooLarge,
+    }
+    let classify = |q: u64| -> ChainQuote {
+        let mut amt = q;
+        for (p, dir, _, _) in &chain {
+            if amt == 0 {
+                return ChainQuote::TooSmall;
+            }
+            match p.quote_exact_in(amt, *dir) {
+                Ok(res) if res.amount_out == 0 => return ChainQuote::TooSmall,
+                Ok(res) => amt = res.amount_out,
+                Err(arb_quote_exact::QuoteError::ZeroAmount) => return ChainQuote::TooSmall,
+                Err(_) => return ChainQuote::TooLarge,
+            }
+        }
+        ChainQuote::Valid(amt)
+    };
+
+    let mut pre_evals = 0u32;
+    let mut eval_cls = |q: u64| -> ChainQuote {
+        pre_evals += 1;
+        classify(q)
+    };
+
+    // 1. Find `lo_ok`: smallest `q` in `[1, q_max_raw]` that is NOT `TooSmall`.
+    let (lo_ok, lo_cls) = match eval_cls(1) {
+        ChainQuote::TooSmall if q_max_raw == 1 => {
+            return Some(Sized {
+                q: 0.0,
+                out: 0.0,
+                gross: 0.0,
+                evals: pre_evals,
+                method: SizingMethod::NoProfitableSize,
+            });
+        }
+        ChainQuote::TooSmall => {
+            // Exponential search from 1 (`2, 4, 8, ...`) for fast startup on typical
+            // 6..9 decimal ratios, capped at `q_max_raw`.
+            let mut bad = 1u64;
+            let mut step = 1u64;
+            let (mut ok, mut ok_cls) = loop {
+                let cand = (1u64).saturating_add(step).min(q_max_raw);
+                let c = eval_cls(cand);
+                if c != ChainQuote::TooSmall {
+                    break (cand, c);
+                }
+                if cand == q_max_raw {
+                    return Some(Sized {
+                        q: 0.0,
+                        out: 0.0,
+                        gross: 0.0,
+                        evals: pre_evals,
+                        method: SizingMethod::NoProfitableSize,
+                    });
+                }
+                bad = cand;
+                step = step.saturating_mul(2);
+            };
+            while ok - bad > 1 {
+                let mid = bad + (ok - bad) / 2;
+                let c = eval_cls(mid);
+                if c == ChainQuote::TooSmall {
+                    bad = mid;
+                } else {
+                    ok = mid;
+                    ok_cls = c;
+                }
+            }
+            (ok, ok_cls)
+        }
+        other => (1u64, other),
+    };
+
+    // If even `lo_ok` already overflows capacity (`TooLarge`), no feasible size exists.
+    if !matches!(lo_cls, ChainQuote::Valid(_)) {
+        return Some(Sized {
+            q: 0.0,
+            out: 0.0,
+            gross: 0.0,
+            evals: pre_evals,
+            method: SizingMethod::NoProfitableSize,
+        });
+    }
+
+    // 2. Find `hi_ok`: largest `q` in `[lo_ok, q_max_raw]` that is `Valid`.
+    let hi_ok = if lo_ok == q_max_raw {
+        lo_ok
+    } else {
+        match eval_cls(q_max_raw) {
+            ChainQuote::Valid(_) => q_max_raw,
+            _ => {
+                let (mut ok, mut bad) = (lo_ok, q_max_raw);
+                while bad - ok > 1 {
+                    let mid = ok + (bad - ok) / 2;
+                    if matches!(eval_cls(mid), ChainQuote::Valid(_)) {
+                        ok = mid;
+                    } else {
+                        bad = mid;
+                    }
+                }
+                ok
+            }
+        }
+    };
+
+    let mut s = sizing::size_on_int_curve_range(
+        |q| match classify(q) {
+            ChainQuote::Valid(o) => Some(o),
+            _ => None,
+        },
         beta,
-        q_max_raw,
+        lo_ok,
+        hi_ok,
         scale,
-    ))
+    );
+    s.evals = s.evals.saturating_add(pre_evals);
+    Some(s)
 }
 
 /// Fully-costed resize result for one cycle.
@@ -401,6 +528,7 @@ where
         sized.push(arb_solver::SelectedCycle {
             id: c.id,
             quantity_sol: r.sized.q,
+            pnl_gross_sol: r.sized.gross,
             pnl_net_sol: r.pnl_net,
             path: c.path.clone(),
             leg_amounts_raw,
@@ -544,7 +672,7 @@ mod tests {
             id, alpha: 0.01, beta: 0.0009, gamma: 0.0, depth: 1_000.0, latency_ms: 80.0, path: vec![0, mid, 0],
         };
         let inputs = vec![ci(0, 1), ci(1, 2), ci(2, 3)];
-        let milp = vec![arb_solver::SelectedCycle { id: 0, quantity_sol: 10.0, pnl_net_sol: 0.1, path: vec![0, 1, 0], leg_amounts_raw: None }];
+        let milp = vec![arb_solver::SelectedCycle { id: 0, quantity_sol: 10.0, pnl_gross_sol: 0.2, pnl_net_sol: 0.1, path: vec![0, 1, 0], leg_amounts_raw: None }];
         let cost = CostModel { beta: 0.0009, budget: 10.0, base_fee: 5e-6, tip_floor: 1e-5, tip_share: 0.5, min_profit: 0.0 };
         let plan = plan_attempts(&milp, &inputs, &mints, &ei, |a| pools.iter().find(|p| p.pool_address == a), &cost, 16);
         assert_eq!(plan.unsizable, vec![(0, "UNSIZABLE_DLMM")]);
@@ -611,5 +739,130 @@ mod tests {
         assert_eq!(leg_curve(&d, "X").unwrap_err(), "UNSIZABLE_DLMM");
         let l = leg_curve_with_exact(&d, "X", Some(v4_exact(99_000_000_000, 1_000_000_000_000))).unwrap();
         assert!(matches!(l, LegCurve::Exact { a_to_b: true, dec_in: 6, dec_out: 9, .. }));
+    }
+
+    #[test]
+    fn thin_three_array_dlmm_cycle_at_100_sol_q_max_finds_exact_optimum_and_gross_pnl() {
+        use arb_quote_exact::dlmm::{Bin, DlmmPool, MAX_BIN_PER_ARRAY};
+        use std::collections::BTreeMap;
+
+        // Build a real 3-array-capped Meteora DLMM pool (X = SOL 9-dec, Y = USDC 6-dec)
+        // priced at ~100 USDC/SOL (`Y_raw / X_raw = 0.1` in Q64.64):
+        // - Small inputs `q <= 10` lamports round to 0 raw USDC (`TooSmall`).
+        // - Arrays 0, -1, -2 hold 5 USDC (`5_000_000` raw) each (~0.15 SOL total capacity);
+        //   array -3 holds more, but `max_arrays = MAX_TX_ARRAYS = 3` forces
+        //   `Err(QuoteError::InsufficientLiquidity)` (`TooLarge`) above ~0.15 SOL up to `q_max = 100 SOL`!
+        let price_q64: u128 = (1u128 << 64) / 10;
+        let mk_array = |bin_offset: usize, amount_y: u64| -> Vec<Bin> {
+            let mut bins = vec![Bin::default(); MAX_BIN_PER_ARRAY as usize];
+            bins[bin_offset] = Bin {
+                amount_x: 50_000_000,
+                amount_y,
+                price: price_q64,
+                ..Bin::default()
+            };
+            bins
+        };
+        let mut bin_arrays = BTreeMap::new();
+        bin_arrays.insert(0, mk_array(0, 5_000_000));   // bin 0
+        bin_arrays.insert(-1, mk_array(69, 5_000_000)); // bin -1
+        bin_arrays.insert(-2, mk_array(69, 5_000_000)); // bin -71
+        bin_arrays.insert(-3, mk_array(69, 50_000_000)); // bin -141 (4th array -> unreachable under MAX_TX_ARRAYS=3)
+
+        let mut bitmap = [0u64; 16];
+        // Array indices -3, -2, -1, 0 map to bitmap bit indices 509, 510, 511, 512:
+        bitmap[7] = (1u64 << 61) | (1u64 << 62) | (1u64 << 63);
+        bitmap[8] = 1u64;
+
+        let dlmm = Arc::new(ExactPool::MeteoraDlmm(DlmmPool {
+            base_factor: 100, // ~1 bp with bin_step=1
+            filter_period: 30,
+            decay_period: 600,
+            reduction_factor: 5000,
+            variable_fee_control: 0,
+            max_volatility_accumulator: 350_000,
+            protocol_share: 0,
+            base_fee_power_factor: 0,
+            function_type: 0,
+            collect_fee_mode: 0,
+            volatility_accumulator: 0,
+            volatility_reference: 0,
+            index_reference: 0,
+            last_update_timestamp: 1_700_000_000,
+            pair_type: 0,
+            active_id: 0,
+            bin_step: 1,
+            status: 0,
+            activation_type: 0,
+            activation_point: 0,
+            rewards_unset: true,
+            bin_array_bitmap: bitmap,
+            bin_arrays,
+            has_bitmap_extension: false,
+            now_ts: 1_700_000_010,
+            now_slot: 100,
+            max_arrays: arb_quote_exact::MAX_TX_ARRAYS,
+        }));
+        // Sanity check the 3 regions at 1 lamport, 0.10 SOL, and 100 SOL:
+        assert!(matches!(
+            dlmm.quote_exact_in(1, true),
+            Err(arb_quote_exact::QuoteError::ZeroAmount)
+        ));
+        assert!(dlmm.quote_exact_in(100_000_000, true).is_ok());
+        assert!(matches!(
+            dlmm.quote_exact_in(100_000_000_000, true),
+            Err(arb_quote_exact::QuoteError::InsufficientLiquidity)
+        ));
+
+        // Return leg: X (USDC 6-dec) -> SOL (9-dec) at ~2% richer rate (~98 USDC/SOL)
+        let e_back = v4_exact(98_000_000_000, 1_000_000_000_000);
+
+        let mut p1 = cp_pool("dlmm1", "SOL", "USDC", 10.0, 1_000.0, 0.0001);
+        p1.pool_math = PoolMathType::BinLiquidity;
+        (p1.decimals_a, p1.decimals_b) = (Some(9), Some(6));
+        let mut p2 = cp_pool("v4_back", "USDC", "SOL", 98_000.0, 1_000.0, 0.0025);
+        (p2.decimals_a, p2.decimals_b) = (Some(6), Some(9));
+
+        let mints = vec!["SOL".to_string(), "USDC".to_string()];
+        let mut ei = HashMap::new();
+        ei.insert((0, 1), edge("dlmm1"));
+        ei.insert((1, 0), edge("v4_back"));
+        let pools = [p1, p2];
+
+        let ci = vec![arb_solver::CycleInput {
+            id: 7,
+            alpha: 0.02,
+            beta: 0.00001,
+            gamma: 0.00005,
+            depth: 500.0,
+            latency_ms: 80.0,
+            path: vec![0, 1, 0],
+        }];
+        let cost = CostModel {
+            beta: 0.00001, // 0.1 bp Kamino
+            budget: 100.0, // q_max = 100 SOL!
+            base_fee: 0.000005,
+            tip_floor: 0.000036,
+            tip_share: 0.5803,
+            min_profit: 0.00001,
+        };
+        let plan = plan_attempts_exact(
+            &[],
+            &ci,
+            &mints,
+            &ei,
+            |a| pools.iter().find(|p| p.pool_address == a),
+            |p| Some(if p.pool_address == "dlmm1" { dlmm.clone() } else { e_back.clone() }),
+            &cost,
+            16,
+        );
+        assert_eq!(plan.attempts.len(), 1, "thin 3-array cycle must be sized & accepted");
+        let sel = &plan.attempts[0];
+        assert!(sel.quantity_sol > 0.10 && sel.quantity_sol <= 0.16, "q*={}", sel.quantity_sol);
+        assert!(sel.pnl_gross_sol > sel.pnl_net_sol && sel.pnl_net_sol > cost.min_profit);
+        assert_eq!(
+            sel.leg_amounts_raw.as_ref().unwrap()[0],
+            (sel.quantity_sol * 1e9).round() as u64
+        );
     }
 }

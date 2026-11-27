@@ -31,7 +31,7 @@ pub fn resolve_endpoint(ys: &YellowstoneConfig, erpc: &ErpcConfig) -> (String, O
         let token = if key.is_empty() { None } else { Some(key) };
         info!(
             "[GRPC] Using eRPC Geyser endpoint {} (token: {})",
-            erpc.grpc_endpoint,
+            arb_config::redact_url(&erpc.grpc_endpoint),
             if token.is_some() { "api-key" } else { "none" }
         );
         (erpc.grpc_endpoint.clone(), token)
@@ -249,7 +249,10 @@ pub async fn run_yellowstone_stream(
     let max_delay = Duration::from_millis(config.reconnect_delay_ms.max(1000));
 
     loop {
-        info!("[GRPC] Connecting to {}...", config.endpoint);
+        info!(
+            "[GRPC] Connecting to {}...",
+            arb_config::redact_url(&config.endpoint)
+        );
 
         // The feed outlives individual connections — vault addresses
         // learned on one session are re-subscribed on the next.
@@ -278,7 +281,11 @@ pub async fn run_yellowstone_stream(
                     _ => Duration::ZERO,
                 };
                 let wait = delay.max(hinted);
-                error!("[GRPC] Stream error: {}. Reconnecting in {:?}", e, wait);
+                error!(
+                    "[GRPC] Stream error: {}. Reconnecting in {:?}",
+                    arb_config::redact_url(&e.to_string()),
+                    wait
+                );
                 sleep(wait).await;
                 delay = (delay * 2).min(max_delay);
                 continue;
@@ -349,7 +356,10 @@ async fn connect_and_stream(
         .await
         .map_err(|e| GrpcStreamError::Connection(e.to_string(), None))?;
 
-    info!("[GRPC] Connected to {}", config.endpoint);
+    info!(
+        "[GRPC] Connected to {}",
+        arb_config::redact_url(&config.endpoint)
+    );
 
     // 2. Build subscription: all DEX program accounts, plus every SPL
     //    vault account discovered so far (survives reconnect — the watch
@@ -445,7 +455,7 @@ async fn connect_and_stream(
                             "[GRPC] vault resubscribe rejected ({}): provider \
                              may not support mid-stream request updates — \
                              keeping dex_pools subscription only",
-                            e
+                            arb_config::redact_url(&e.to_string())
                         );
                         resubscribe_broken = true;
                     } else {
@@ -459,7 +469,7 @@ async fn connect_and_stream(
         }
 
         let msg = msg_result.map_err(|e| {
-            error!("[GRPC] Stream error: {}", e);
+            error!("[GRPC] Stream error: {}", arb_config::redact_url(&e.to_string()));
             GrpcStreamError::StreamBroken(status_retry_secs(&e))
         })?;
 
@@ -1009,5 +1019,17 @@ mod tests {
         };
         let (ep, _) = resolve_endpoint(&ys, &erpc);
         assert_eq!(ep, "http://ys.example:10000");
+    }
+
+    #[test]
+    fn test_grpc_endpoint_log_redaction_strips_query_and_userinfo_secrets() {
+        let raw_q = "https://grpc.erpc.example/?api-key=DEMO_SECRET_TOKEN_123";
+        let redacted_q = arb_config::redact_url(raw_q);
+        assert_eq!(redacted_q, "https://grpc.erpc.example/?api-key=<REDACTED>");
+        assert!(!redacted_q.contains("DEMO_SECRET_TOKEN_123"));
+
+        let raw_auth = "https://user:DEMO_PASS_456@grpc.erpc.example:10000";
+        let redacted_auth = arb_config::redact_url(raw_auth);
+        assert!(!redacted_auth.contains("DEMO_PASS_456"));
     }
 }

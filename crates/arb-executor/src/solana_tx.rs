@@ -81,13 +81,23 @@ pub fn select_relay(
     tip_profit_share_pct: f64,
     jito_min_tip_lamports: u64,
 ) -> (RelayChoice, u64) {
-    let jito_tip = ((estimated_pnl_sol * tip_profit_share_pct / 100.0) * 1_000_000_000.0) as u64;
+    let pnl = if estimated_pnl_sol.is_finite() {
+        estimated_pnl_sol.max(0.0)
+    } else {
+        0.0
+    };
+    let share = if tip_profit_share_pct.is_finite() {
+        tip_profit_share_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let jito_tip = ((pnl * share / 100.0) * 1_000_000_000.0).round() as u64;
     let jito_tip = jito_tip.max(jito_min_tip_lamports);
 
-    if estimated_pnl_sol > 0.0005 {
+    if pnl > 0.0005 {
         // Jito sendTransaction for medium PnL
         (RelayChoice::JitoSendTransaction, jito_tip)
-    } else if estimated_pnl_sol > 0.0001 {
+    } else if pnl > 0.0001 {
         // Jito bundle for small PnL (lowest tip)
         (RelayChoice::JitoBundle, jito_min_tip_lamports)
     } else {

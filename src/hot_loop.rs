@@ -368,6 +368,13 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             last_rpc_meter = Instant::now();
         }
 
+        let tx_fee_lamports = arb_executor::compute_tx_fee_lamports(
+            config.fees.base_tx_fee_sol,
+            config.execution.compute_unit_limit,
+            config.fees.priority_fee_micro_lamports,
+        );
+        let tx_fee_sol = tx_fee_lamports as f64 / 1_000_000_000.0;
+
         // [AUDIT-FIX E] Settle submitted txs against the cluster.
         #[cfg(feature = "solana")]
         if !pending_txs.is_empty() && !config.execution.dry_run {
@@ -378,7 +385,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 payer_pk.as_ref(),
                 &mut revert_window,
                 risk,
-                config.fees.base_tx_fee_sol,
+                tx_fee_sol,
                 &config.risk.state_path,
             )
             .await;
@@ -810,7 +817,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             &graph.edge_types,
             graph.n,
             config.fees.default_pool_fee_rate,
-            config.fees.base_tx_fee_sol,
+            tx_fee_sol,
             effective_floor_sol, // [A1] real floor, not bare jito_tip_sol
             config.brain.top_k_for_solver,
             config.fees.kamino_flash_fee_bps / 10_000.0, // W1 FIX: from config
@@ -933,7 +940,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         let cost_model = arb_graph::sizing::CostModel {
             beta: config.fees.kamino_flash_fee_bps / 10_000.0,
             budget: config.brain.budget_sol,
-            base_fee: config.fees.base_tx_fee_sol,
+            base_fee: tx_fee_sol,
             tip_floor: effective_floor_sol,
             tip_share: config.fees.tip_profit_share_pct / 100.0,
             min_profit: config.solver.min_profit_threshold_solver,
@@ -1136,27 +1143,33 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // the static jito_tip_sol (~40 µSOL) the old estimate used —
             // undercounting worst-case outlay by 10×+ in congestion.
             // flash_risk_sol is now the true revert cost.
-            let min_tip_lamports = (config.fees.jito_tip_sol * 1_000_000_000.0) as u64;
+            let min_tip_lamports =
+                (config.fees.jito_tip_sol.max(0.0) * 1_000_000_000.0).round() as u64;
             let dynamic_tip = arb_network::calculate_dynamic_tip(
-                selected.pnl_net_sol,
+                selected.pnl_gross_sol.max(0.0),
                 config.fees.tip_profit_share_pct,
                 &tip_floor,
                 min_tip_lamports,
             );
-            // [F5 FIX] Fail-closed tip gate: if the tip we would pay (live
-            // floor spiking on a small-margin cycle) plus the
-            // base fee meets or exceeds the expected net, the attempt can
-            // only lose — a landed "success" would pay tip ≥ margin. Skip
-            // rather than submit a guaranteed-dead TX.
+            // [BUG-A2 + BUG-A3 FIX] Compute dynamic tip on GROSS PnL (`pnl_gross_sol`),
+            // include Agave `div_ceil` priority fee in `tx_fee_sol`, and reject iff
+            // `real_net_sol = pnl_gross_sol - tip_sol - tx_fee_sol` fails `min_profit`
+            // (replaces the inverted `tip_sol + base_fee >= pnl_net_sol` gate that
+            // rejected profitable cycles whenever `tip_share > 50%`).
             let tip_sol = dynamic_tip as f64 / 1_000_000_000.0;
-            if tip_sol + config.fees.base_tx_fee_sol >= selected.pnl_net_sol {
+            let real_net_sol = selected.pnl_gross_sol - tip_sol - tx_fee_sol;
+            if !(real_net_sol > 0.0) || real_net_sol < cost_model.min_profit {
                 warn!(
-                    "[TIP] cycle skipped: tip {:.6} + base {:.6} ≥ expected pnl {:.6} SOL",
-                    tip_sol, config.fees.base_tx_fee_sol, selected.pnl_net_sol
+                    "[TIP] cycle skipped: net {:.6} SOL (gross {:.6} - tip {:.6} - tx_fee {:.6}) < min_profit {:.6}",
+                    real_net_sol,
+                    selected.pnl_gross_sol,
+                    tip_sol,
+                    tx_fee_sol,
+                    cost_model.min_profit
                 );
                 continue;
             }
-            let flash_risk_sol = tip_sol + config.fees.base_tx_fee_sol * 10.0;
+            let flash_risk_sol = tip_sol + tx_fee_sol * 10.0;
             // [AUDIT #6] Real measured depth for the AMM slippage gate:
             // the binding leg's input-side reserve, in the same units as
             // `selected.quantity_sol` (both derive from `reserve_in`, so
@@ -1183,7 +1196,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // `execution.legacy_sqrt_slippage_gate`, and for cycles
             // without exact quotes).
             let exact_pnl = attempt_plan.exact_ids.contains(&selected.id).then(|| arb_gate::ExactPnl {
-                pnl_net_sol: selected.pnl_net_sol,
+                pnl_net_sol: real_net_sol,
                 min_profit_sol: cost_model.min_profit,
             });
             let gate_result = amm_gate.check_exact(
@@ -1236,7 +1249,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // [AUDIT-FIX] use the REAL dynamic tip (computed before the
             // risk gate above) — under congestion the floor far exceeds
             // the static jito_tip_sol and this check lied 10x+.
-            let min_balance_for_tx = tip_sol + config.fees.base_tx_fee_sol * 10.0;
+            let min_balance_for_tx = tip_sol + tx_fee_sol * 10.0;
             if risk.balance() < min_balance_for_tx {
                 warn!(
                     "[BALANCE] Insufficient for gas+tip: {:.6} < {:.6}",
@@ -1526,7 +1539,21 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // at boot, the tip SystemTransfer MUST target a BlockRazor tip
             // account — that's what buys priority inclusion on their path.
             // Otherwise we keep the existing Jito tip-accounts rotation.
-            let borrow_lamports = (selected.quantity_sol * 1_000_000_000.0) as u64;
+            let borrow_lamports = if swap_pairs
+                .first()
+                .map(|(m, _)| m.as_str() == arb_executor::solana_tx::WSOL_MINT)
+                .unwrap_or(false)
+            {
+                selected
+                    .leg_amounts_raw
+                    .as_ref()
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or_else(|| {
+                        (selected.quantity_sol.max(0.0) * 1_000_000_000.0).round() as u64
+                    })
+            } else {
+                (selected.quantity_sol.max(0.0) * 1_000_000_000.0).round() as u64
+            };
             // [JX/M5 PROD 2026-04-27] M11 fix: minimize String allocations.
             // For the BlockRazor path the pick must remain owned (the
             // rotation is per-cycle). For the Jito path we borrow directly
@@ -1591,7 +1618,17 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // `pnl_net_sol` comes from the sizing layer (bit-exact when
             // the cycle is in `attempt_plan.exact_ids`, f64 proxy
             // otherwise). Lamports = SOL × 1e9; saturating cast.
-            let expected_profit_lamports = (selected.pnl_net_sol.max(0.0) * 1_000_000_000.0) as u64;
+            // [BUG-A4 FIX] On-chain, Kamino borrow/repay settles in the wSOL ATA
+            // (`wsol_delta = out_last - repay_amount`), whereas `tx_fee_lamports + dynamic_tip`
+            // are debited from native SOL (`lamport_delta = -(tx_fee_lamports + dynamic_tip)`).
+            // Passing `pnl_net` (`< tip + tx_fee` whenever `tip_share > 50%`) let slipped swaps
+            // in `[repay + pnl_net, repay + tx_fee + tip)` SUCCEED on-chain and lose real SOL.
+            // Enforce `min_return = repay + tx_fee_lamports + dynamic_tip + ceil(min_profit * 1e9)`.
+            let min_gross_surplus_lamports = arb_executor::compute_min_last_leg_surplus_lamports(
+                tx_fee_lamports,
+                dynamic_tip,
+                cost_model.min_profit,
+            );
             let tx_plan = match arb_executor::build_tx_plan_for_provider_with_dex(
                 &swap_pairs,
                 &leg_dex_types,
@@ -1605,8 +1642,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 // [PRIORITY-FEE FIX] config.fees.priority_fee_micro_lamports finally
                 // reaches the builder (was declared, forwarded, dropped).
                 config.fees.priority_fee_micro_lamports,
-                // [issue #2] Expected profit floor on the last leg.
-                expected_profit_lamports,
+                // [BUG-A4 FIX] Minimum gross wSOL surplus (`tx_fee + tip + min_profit`).
+                min_gross_surplus_lamports,
                 // [DEX-CPI] Per-leg raw input amounts from the exact
                 // sizing chain (None → cascade-0 → direct CPI compiles
                 // leg 0 only; legs >0 revert on-chain — fail-closed).
@@ -2289,16 +2326,18 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     ix_data_bytes,
                 );
                 info!(
-                    "[DRY] L={} | q={:.4} SOL | pnl={:+.6} SOL | ixs={} | accounts={} | \
-                     flash_fee={} lamports | tip={} lamports | \
+                    "[DRY] L={} | q={:.4} SOL | pnl={:+.6} SOL | gross={:+.6} SOL | ixs={} | accounts={} | \
+                     flash_fee={} lamports | tip={} lamports | tx_fee={} lamports | \
                      tx_size: no_alt={}B with_alt={}B max={}B fits_no_alt={} fits_with_alt={}",
                     selected.path.len().saturating_sub(1),
                     selected.quantity_sol,
-                    selected.pnl_net_sol,
+                    real_net_sol,
+                    selected.pnl_gross_sol,
                     tx_plan.instructions.len(),
                     ix_accounts,
                     tx_plan.flash_repay_amount - tx_plan.flash_borrow_amount,
                     dynamic_tip,
+                    tx_fee_lamports,
                     dry_no_alt,
                     dry_with_alt,
                     arb_executor::MAX_TX_SIZE,
@@ -2312,7 +2351,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     claimed_pools.insert(p.clone());
                 }
                 pool_tracker.mark_many_used(cycle_pools.clone());
-                risk.record_simulated(selected.pnl_net_sol);
+                risk.record_simulated(real_net_sol);
                 last_bundle_sent_ms = now_ms;
             } else {
                 match real_signed {
@@ -2445,8 +2484,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 arb_metrics::record_tx(relay_type, false, false);
                                 info!(
                                     "[EXEC] ✓ TX submitted via {}: {} — awaiting confirmation \
-                                     (expected_pnl={:+.6} NOT credited yet)",
-                                    via, sig, selected.pnl_net_sol
+                                     (expected_pnl={:+.6} gross={:+.6} NOT credited yet)",
+                                    via, sig, real_net_sol, selected.pnl_gross_sol
                                 );
                                 #[cfg(feature = "solana")]
                                 {
@@ -2465,7 +2504,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     };
                                     match arb_executor::confirmation::real::PendingTx::new(
                                         &track_sig,
-                                        selected.pnl_net_sol,
+                                        real_net_sol,
                                     ) {
                                         Some(p) => pending_txs.push(p),
                                         None => warn!(
@@ -2529,6 +2568,12 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     // PnL / revert fees from the final ticks are never orphaned.
     #[cfg(feature = "solana")]
     if !pending_txs.is_empty() && !config.execution.dry_run {
+        let shutdown_tx_fee_sol = arb_executor::compute_tx_fee_lamports(
+            config.fees.base_tx_fee_sol,
+            config.execution.compute_unit_limit,
+            config.fees.priority_fee_micro_lamports,
+        ) as f64
+            / 1_000_000_000.0;
         info!(
             "[SHUTDOWN] Draining {} in-flight transaction(s) before exit...",
             pending_txs.len()
@@ -2542,7 +2587,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 payer_pk.as_ref(),
                 &mut revert_window,
                 risk,
-                config.fees.base_tx_fee_sol,
+                shutdown_tx_fee_sol,
                 &config.risk.state_path,
             )
             .await;
@@ -2953,5 +2998,80 @@ mod tests {
         assert!(!is_blockrazor_definitely_not_accepted(
             &arb_network::BlockrazorError::Malformed("eof".into())
         ));
+    }
+
+    #[test]
+    fn bug_class_a_gross_tip_non_inverted_gate_and_min_return_invariants() {
+        // End-to-end invariant check for Bug Class A1..A4 at 58.03% tip share:
+        let gross_sol = 0.050_000; // 50_000_000 lamports gross above flash repay
+        let cu_limit = 800_000u32;
+        let cu_price_micro = 5_000u64; // 4_000 lamports priority fee
+        let tx_fee_lamports =
+            arb_executor::compute_tx_fee_lamports(0.000_005, cu_limit, cu_price_micro);
+        assert_eq!(tx_fee_lamports, 9_000);
+        let tx_fee_sol = tx_fee_lamports as f64 / 1e9;
+
+        let tip_floor = arb_network::TipFloor::default(); // p75 = 36_000 lamports
+        let dynamic_tip = arb_network::calculate_dynamic_tip(
+            gross_sol,
+            58.03,
+            &tip_floor,
+            40_000,
+        );
+        // A2: Tip is 58.03% of GROSS (29_015_000 lamports), NOT 24.35% double-deducted!
+        assert_eq!(dynamic_tip, 29_015_000);
+        let tip_sol = dynamic_tip as f64 / 1e9;
+
+        // A3: Non-inverted net PnL = gross - tip - tx_fee = +0.020976 SOL > min_profit
+        // (note tip_sol = 0.029015 > real_net_sol = 0.020976, so old `tip + base >= net` falsely rejected!)
+        let min_profit_sol = 0.000_100;
+        let real_net_sol = gross_sol - tip_sol - tx_fee_sol;
+        assert!(tip_sol > real_net_sol);
+        assert!(real_net_sol > min_profit_sol);
+        let sized_net =
+            arb_solver::sizing::net_after_costs(gross_sol, tx_fee_sol, tip_floor.p75_sol, 0.5803);
+        assert!((real_net_sol - sized_net).abs() < 1e-12);
+
+        // A4: Last-leg wSOL min_return = repay + tx_fee + tip + min_profit
+        let borrow = 10_000_000_000u64;
+        let surplus = arb_executor::compute_min_last_leg_surplus_lamports(
+            tx_fee_lamports,
+            dynamic_tip,
+            min_profit_sol,
+        );
+        let pairs = vec![
+            (arb_executor::solana_tx::WSOL_MINT.to_string(), "USDC".to_string()),
+            ("USDC".to_string(), arb_executor::solana_tx::WSOL_MINT.to_string()),
+        ];
+        let plan = arb_executor::build_tx_plan_for_provider_with_dex(
+            &pairs,
+            &[],
+            borrow,
+            dynamic_tip,
+            "TipAcct111111111111111111111111111111111111",
+            cu_limit,
+            arb_executor::KAMINO_PROVIDER_NAME,
+            arb_executor::KAMINO_FEE_BPS,
+            arb_executor::solana_tx::WSOL_MINT,
+            cu_price_micro,
+            surplus,
+            Some(&[borrow, 1_500_000_000]),
+        )
+        .unwrap();
+        let expected_out_last = plan.flash_repay_amount + (gross_sol * 1e9).round() as u64;
+        let last_min_return = plan
+            .instructions
+            .iter()
+            .filter_map(|ix| match ix {
+                arb_executor::TxInstruction::DexRouterSwap { min_return, .. } => Some(*min_return),
+                _ => None,
+            })
+            .last()
+            .unwrap();
+        assert!(expected_out_last >= last_min_return);
+        assert_eq!(
+            last_min_return,
+            plan.flash_repay_amount + tx_fee_lamports + dynamic_tip + 100_000
+        );
     }
 }

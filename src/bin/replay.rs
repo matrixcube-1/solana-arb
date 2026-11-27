@@ -1059,13 +1059,24 @@ fn eval_block(
         .position(|m| m == &cfg.hub.sol_mint)
         .unwrap_or(0);
     let sol_log_prices: Vec<f64> = (0..graph.n).map(|i| graph.w[i * graph.n + sol_idx]).collect();
+    let tx_fee_lamports = arb_executor::compute_tx_fee_lamports(
+        cfg.fees.base_tx_fee_sol,
+        cfg.execution.compute_unit_limit,
+        cfg.fees.priority_fee_micro_lamports,
+    );
+    let tx_fee_sol = tx_fee_lamports as f64 / 1_000_000_000.0;
+    let min_tip_lamports = (cfg.fees.jito_tip_sol.max(0.0) * 1_000_000_000.0).round() as u64;
+    let replay_tip_floor = arb_network::TipFloor {
+        p75_sol: cfg.fees.jito_tip_sol,
+        ..arb_network::TipFloor::default()
+    };
     let solver_inputs = pipeline::candidates_to_solver_inputs(
         &candidates,
         &graph.edge_info,
         &graph.edge_types,
         graph.n,
         cfg.fees.default_pool_fee_rate,
-        cfg.fees.base_tx_fee_sol,
+        tx_fee_sol,
         cfg.fees.jito_tip_sol,
         cfg.brain.top_k_for_solver,
         cfg.fees.kamino_flash_fee_bps / 10_000.0,
@@ -1156,7 +1167,7 @@ fn eval_block(
     let cost = arb_graph::sizing::CostModel {
         beta: cfg.fees.kamino_flash_fee_bps / 10_000.0,
         budget: cfg.brain.budget_sol,
-        base_fee: cfg.fees.base_tx_fee_sol,
+        base_fee: tx_fee_sol,
         tip_floor: cfg.fees.jito_tip_sol, // no live floor on tape (same proxy as legacy path)
         tip_share: cfg.fees.tip_profit_share_pct / 100.0,
         min_profit: cfg.solver.min_profit_threshold_solver,
@@ -1224,17 +1235,39 @@ fn eval_block(
             .filter_map(|p| ds.last_pool_mutation_block.get(p).copied())
             .max()
             .unwrap_or(0);
-        let g = f64_gate.check(cand.quantity_sol, 1.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, depth);
+        let dynamic_tip = arb_network::calculate_dynamic_tip(
+            cand.pnl_gross_sol.max(0.0),
+            cfg.fees.tip_profit_share_pct,
+            &replay_tip_floor,
+            min_tip_lamports,
+        );
+        let tip_sol = dynamic_tip as f64 / 1_000_000_000.0;
+        let real_net_sol = cand.pnl_gross_sol - tip_sol - tx_fee_sol;
+        let tip_gate_ok = real_net_sol > 0.0 && real_net_sol >= cost.min_profit;
+        let flash_risk_sol = tip_sol + tx_fee_sol * 10.0;
+        let g = f64_gate.check(
+            cand.quantity_sol,
+            flash_risk_sol * 150.0,
+            0.0,
+            cfg.brain.budget_sol.max(1.0) * 150.0,
+            1.0,
+            1.0,
+            Some(&[]),
+            0,
+            depth,
+        );
         let stale_leg = legs_pools
             .iter()
             .any(|p| stale(p, t_eval, preblock_win, &ds.touched_ms, &ds.confirmed_ms));
-        if g.passed && !stale_leg && !legs_pools.is_empty() {
+        if tip_gate_ok && g.passed && !stale_leg && !legs_pools.is_empty() {
             seen_this_eval.insert(legs_pools.clone());
         }
         let verdict: &str = if legs_pools.iter().any(|p| claimed.contains(p)) {
             "POOL_CLAIMED"
         } else if stale_leg {
             "PREBLOCK_STALE"
+        } else if !tip_gate_ok {
+            "TIP_EXCEEDS_GROSS"
         } else if !g.passed {
             g.reject_code
         } else if model_opts.mutation_dedup
@@ -1247,7 +1280,9 @@ fn eval_block(
         };
         resized_rows.push(serde_json::json!({
             "rank": rank, "id": cand.id, "q": cand.quantity_sol,
-            "pnl": cand.pnl_net_sol, "milp_pick": plan.milp_ids.contains(&cand.id),
+            "pnl_gross": cand.pnl_gross_sol, "pnl": real_net_sol,
+            "tip_sol": tip_sol, "tx_fee_sol": tx_fee_sol,
+            "milp_pick": plan.milp_ids.contains(&cand.id),
             "verdict": verdict,
         }));
         if verdict != "PASSED" {
@@ -1269,7 +1304,7 @@ fn eval_block(
         if !milp_vertex_passes {
             ds.stats.resize_rescued += 1;
         }
-        ds.stats.resize_pnl_sum += model_opts.expected_pnl(cand.pnl_net_sol);
+        ds.stats.resize_pnl_sum += model_opts.expected_pnl(real_net_sol);
     }
 
     let scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1352,18 +1387,28 @@ fn eval_block(
                 .filter_map(|p| ds.last_pool_mutation_block.get(p).copied())
                 .max()
                 .unwrap_or(0);
+            let dynamic_tip = arb_network::calculate_dynamic_tip(
+                cand.pnl_gross_sol.max(0.0),
+                cfg.fees.tip_profit_share_pct,
+                &replay_tip_floor,
+                min_tip_lamports,
+            );
+            let tip_sol = dynamic_tip as f64 / 1_000_000_000.0;
+            let real_net_sol = cand.pnl_gross_sol - tip_sol - tx_fee_sol;
+            let tip_gate_ok = real_net_sol > 0.0 && real_net_sol >= cost.min_profit;
+            let flash_risk_sol = tip_sol + tx_fee_sol * 10.0;
             let exact_pnl = exact_plan
                 .exact_ids
                 .contains(&cand.id)
                 .then(|| arb_gate::ExactPnl {
-                    pnl_net_sol: cand.pnl_net_sol,
+                    pnl_net_sol: real_net_sol,
                     min_profit_sol: cost.min_profit,
                 });
             let g = exact_gate.check_exact(
                 cand.quantity_sol,
-                1.0,
+                flash_risk_sol * 150.0,
                 0.0,
-                0.0,
+                cfg.brain.budget_sol.max(1.0) * 150.0,
                 1.0,
                 1.0,
                 Some(&[]),
@@ -1374,13 +1419,15 @@ fn eval_block(
             let stale_leg = legs_pools
                 .iter()
                 .any(|p| stale(p, t_eval, preblock_win, &ds.touched_ms, &ds.confirmed_ms));
-            if g.passed && !stale_leg && !legs_pools.is_empty() {
+            if tip_gate_ok && g.passed && !stale_leg && !legs_pools.is_empty() {
                 seen_this_eval.insert(legs_pools.clone());
             }
             let verdict: &str = if legs_pools.iter().any(|p| exact_claimed.contains(p)) {
                 "POOL_CLAIMED"
             } else if stale_leg {
                 "PREBLOCK_STALE"
+            } else if !tip_gate_ok {
+                "TIP_EXCEEDS_GROSS"
             } else if !g.passed {
                 g.reject_code
             } else if model_opts.mutation_dedup
@@ -1393,7 +1440,8 @@ fn eval_block(
             };
             exact_rows.push(serde_json::json!({
                 "rank": rank, "id": cand.id, "q": cand.quantity_sol,
-                "pnl": cand.pnl_net_sol,
+                "pnl_gross": cand.pnl_gross_sol, "pnl": real_net_sol,
+                "tip_sol": tip_sol, "tx_fee_sol": tx_fee_sol,
                 "exact": exact_plan.exact_ids.contains(&cand.id),
                 "verdict": verdict,
             }));
@@ -1411,7 +1459,7 @@ fn eval_block(
             if !exact_plan.milp_ids.contains(&cand.id) || cand.quantity_sol < cost.budget.min(depth) * 0.95 {
                 ds.stats.exact_rescued += 1;
             }
-            ds.stats.exact_pnl_sum += model_opts.expected_pnl(cand.pnl_net_sol);
+            ds.stats.exact_pnl_sum += model_opts.expected_pnl(real_net_sol);
         }
     }
 

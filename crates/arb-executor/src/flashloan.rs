@@ -101,10 +101,10 @@ pub trait FlashloanProvider: Send + Sync + std::fmt::Debug {
     ) -> Result<Vec<u8>, FlashloanError>;
 
     /// Convenience: compute the fee due on a given principal.
-    /// `ceil(principal * fee_bps / 10_000)` — ceiling matches the on-chain
-    /// repay amount (programs round the fee up to the lamport).
+    /// Exact `u128` ceiling `ceil(principal * fee_bps / 10_000)` — matches
+    /// `tx_builder::compute_flash_fee_lamports` and `arb_solver::sizing::repay_ceil_u128`.
     fn compute_fee_lamports(&self, principal_lamports: u64) -> u64 {
-        (principal_lamports as f64 * self.fee_bps() / 10_000.0).ceil() as u64
+        crate::tx_builder::compute_flash_fee_lamports(principal_lamports, self.fee_bps())
     }
 }
 

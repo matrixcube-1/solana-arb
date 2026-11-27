@@ -239,29 +239,36 @@ pub fn size_on_curve<F: FnMut(f64) -> Option<f64>>(
 }
 
 /// Integer golden-section: maximise a unimodal `f` on `[lo, hi]` (base
-/// units). `None` = −∞ (unavailable suffix, e.g. size walks past the
-/// arrays we hold). Finishes with an exhaustive scan of the last
-/// ≤ `scan` points, so flat integer plateaus (floor rounding) cannot
-/// strand it. Returns `(x*, f(x*), evals)`.
+/// units). `None` = −∞ (unavailable prefix/suffix, e.g. tiny input rounding
+/// to zero on a 6-decimal leg or large input walking past the 3 tick/bin
+/// arrays we hold).
+///
+/// Three-stage exact domain + plateau-safe search:
+/// 1. **Feasible domain bracketing**: when `f(lo)` and/or `f(hi)` is `None`,
+///    exponential probing + binary search locates `[lo_feas, hi_feas]` to the
+///    single base unit in `O(log(hi - lo))` evaluations (`<= 37` at 100 SOL)
+///    instead of burning golden-section steps across a wide `None` suffix.
+/// 2. **Plateau-aware golden section**: when `f(x1) == f(x2)` on a discrete
+///    floor-rounded plateau, inspects the midpoint and endpoint heights
+///    `(f(a), f(b))` so ties never discard the half of a plateau containing
+///    a narrow peak.
+/// 3. **Exhaustive terminal scan**: scans the final `<= SCAN + 1` points so
+///    `±1`-lamport floor/ceil sawtooth ripples cannot strand the optimizer.
+///
+/// Returns `(x*, f(x*), evals)`.
 pub fn argmax_unimodal_int<F: FnMut(u64) -> Option<i128>>(
     mut f: F,
     lo: u64,
     hi: u64,
     max_evals: u32,
 ) -> Option<(u64, i128, u32)> {
-    if hi < lo {
+    if hi < lo || max_evals == 0 {
         return None;
     }
     let mut evals = 0u32;
     let mut eval = |x: u64, evals: &mut u32| -> Option<i128> {
         *evals += 1;
         f(x)
-    };
-    let better = |a: Option<i128>, b: Option<i128>| match (a, b) {
-        (Some(x), Some(y)) => x >= y,
-        (Some(_), None) => true,
-        (None, Some(_)) => false,
-        (None, None) => true,
     };
     let mut best: Option<(u64, i128)> = None;
     let note = |x: u64, v: Option<i128>, best: &mut Option<(u64, i128)>| {
@@ -271,38 +278,276 @@ pub fn argmax_unimodal_int<F: FnMut(u64) -> Option<i128>>(
             }
         }
     };
+
     let (mut a, mut b) = (lo, hi);
-    let fa = eval(a, &mut evals);
+    let mut fa = eval(a, &mut evals);
     note(a, fa, &mut best);
-    let fb = eval(b, &mut evals);
-    note(b, fb, &mut best);
-    const SCAN: u64 = 8;
+    if a == b {
+        return best.map(|(x, v)| (x, v, evals));
+    }
+    let mut fb = if evals < max_evals {
+        let v = eval(b, &mut evals);
+        note(b, v, &mut best);
+        v
+    } else {
+        None
+    };
+
+    // Stage 1a: If `fa` is `None`, locate `lo_feas` (smallest feasible input).
+    let mut right_none_bound: Option<u64> = fb.is_none().then_some(b);
+    if fa.is_none() {
+        if fb.is_some() {
+            let (mut bad, mut ok, mut fok) = (a, b, fb);
+            while ok - bad > 1 && evals < max_evals {
+                let mid = bad + (ok - bad) / 2;
+                let fm = eval(mid, &mut evals);
+                note(mid, fm, &mut best);
+                if fm.is_some() {
+                    ok = mid;
+                    fok = fm;
+                } else {
+                    bad = mid;
+                }
+            }
+            a = ok;
+            fa = fok;
+        } else {
+            // Both endpoints `None`: probe geometric steps (~1.5x) from `lo` so even a
+            // narrow interior feasible window `[lo_feas, hi_feas]` is hit reliably.
+            let mut prev_bad = a;
+            let mut step = 1u64;
+            let mut anchor: Option<(u64, Option<i128>)> = None;
+            while evals < max_evals {
+                let probe = a.saturating_add(step);
+                if probe >= b {
+                    break;
+                }
+                let fp = eval(probe, &mut evals);
+                note(probe, fp, &mut best);
+                if fp.is_some() {
+                    anchor = Some((probe, fp));
+                    break;
+                }
+                prev_bad = probe;
+                let next = step.saturating_add((step >> 1).max(1));
+                if next <= step {
+                    break;
+                }
+                step = next;
+            }
+            let Some((mut ok, mut fok)) = anchor else {
+                return best.map(|(x, v)| (x, v, evals));
+            };
+            let mut bad = prev_bad;
+            while ok - bad > 1 && evals < max_evals {
+                let mid = bad + (ok - bad) / 2;
+                let fm = eval(mid, &mut evals);
+                note(mid, fm, &mut best);
+                if fm.is_some() {
+                    ok = mid;
+                    fok = fm;
+                } else {
+                    bad = mid;
+                }
+            }
+            a = ok;
+            fa = fok;
+            right_none_bound = Some(b);
+        }
+    }
+
+    // Stage 1b: `fa` is `Some`. If `fb` is `None` (wide `InsufficientLiquidity`
+    // suffix), bisect `(a, bad_hi)` to pinpoint the exact feasible `hi_feas`.
+    if fb.is_none() {
+        let mut ok = a;
+        let mut fok = fa;
+        let mut bad = right_none_bound.unwrap_or(b);
+        while bad - ok > 1 && evals < max_evals {
+            let mid = ok + (bad - ok) / 2;
+            let fm = eval(mid, &mut evals);
+            note(mid, fm, &mut best);
+            if fm.is_some() {
+                ok = mid;
+                fok = fm;
+            } else {
+                bad = mid;
+            }
+        }
+        b = ok;
+        fb = fok;
+    }
+
+    // Stage 2: Golden-section on feasible `[a, b]` with discrete plateau handling.
+    const SCAN: u64 = 24;
     let golden = |a: u64, b: u64| -> (u64, u64) {
-        let w = (b - a) as f64 * INV_PHI;
-        let x2 = a + (w.round() as u64).min(b - a);
-        let x1 = b - (w.round() as u64).min(b - a);
+        let w = ((b - a) as f64 * INV_PHI).round() as u64;
+        let w = w.clamp(1, b - a);
+        let x2 = a + w;
+        let x1 = b - w;
         (x1.min(x2), x1.max(x2))
     };
-    let (mut x1, mut x2) = golden(a, b);
-    let mut f1 = eval(x1, &mut evals);
-    let mut f2 = eval(x2, &mut evals);
-    note(x1, f1, &mut best);
-    note(x2, f2, &mut best);
-    while b - a > SCAN && evals < max_evals {
-        if better(f1, f2) {
-            b = x2;
-        } else {
-            a = x1;
-        }
-        let (n1, n2) = golden(a, b);
-        // reuse whichever interior point survived
-        f1 = if n1 == x1 { f1 } else if n1 == x2 { f2 } else { eval(n1, &mut evals) };
-        f2 = if n2 == x2 { f2 } else if n2 == x1 { f1 } else { eval(n2, &mut evals) };
-        x1 = n1;
-        x2 = n2;
+    if b - a > SCAN && evals < max_evals {
+        let (mut x1, mut x2) = golden(a, b);
+        let mut f1 = eval(x1, &mut evals);
         note(x1, f1, &mut best);
-        note(x2, f2, &mut best);
+        let mut f2 = if x2 == x1 {
+            f1
+        } else if evals < max_evals {
+            let v = eval(x2, &mut evals);
+            note(x2, v, &mut best);
+            v
+        } else {
+            None
+        };
+
+        while b - a > SCAN && evals < max_evals {
+            let mut reused = true;
+            match (f1, f2) {
+                (Some(v1), Some(v2)) if v1 > v2 => {
+                    b = x2;
+                    fb = f2;
+                }
+                (Some(v1), Some(v2)) if v1 < v2 => {
+                    a = x1;
+                    fa = f1;
+                }
+                (Some(v), Some(_)) => {
+                    // `f1 == f2 == Some(v)` — discrete plateau across `[x1, x2]`.
+                    reused = false;
+                    let mid = x1 + (x2 - x1) / 2;
+                    let fmid = if mid > x1 && mid < x2 && evals < max_evals {
+                        let m = eval(mid, &mut evals);
+                        note(mid, m, &mut best);
+                        m
+                    } else {
+                        Some(v)
+                    };
+                    if matches!(fmid, Some(mv) if mv > v) {
+                        // Strictly higher level inside `(x1, x2)` -> bracket `[x1, x2]`.
+                        a = x1;
+                        fa = f1;
+                        b = x2;
+                        fb = f2;
+                    } else if matches!(fa, Some(va) if va > v) {
+                        b = x1;
+                        fb = f1;
+                    } else if matches!(fb, Some(vb) if vb > v) {
+                        a = x2;
+                        fa = f2;
+                    } else if fa < Some(v) && fb >= Some(v) {
+                        a = x1;
+                        fa = f1;
+                    } else if fb < Some(v) && fa >= Some(v) {
+                        b = x2;
+                        fb = f2;
+                    } else {
+                        // Both endpoints `<= v`: probe outer midpoints to tighten
+                        // unimodal lower tails or center symmetrically on the plateau.
+                        let m1 = a + (x1 - a) / 2;
+                        let m2 = x2 + (b - x2) / 2;
+                        let fm1 = if m1 > a && m1 < x1 && evals < max_evals {
+                            let m = eval(m1, &mut evals);
+                            note(m1, m, &mut best);
+                            m
+                        } else {
+                            fa
+                        };
+                        let fm2 = if m2 > x2 && m2 < b && evals < max_evals {
+                            let m = eval(m2, &mut evals);
+                            note(m2, m, &mut best);
+                            m
+                        } else {
+                            fb
+                        };
+                        if matches!(fm1, Some(mv) if mv > v) {
+                            b = x1;
+                            fb = f1;
+                        } else if matches!(fm2, Some(mv) if mv > v) {
+                            a = x2;
+                            fa = f2;
+                        } else {
+                            let left_below = fm1 < Some(v);
+                            let right_below = fm2 < Some(v);
+                            if left_below && right_below {
+                                a = m1;
+                                fa = fm1;
+                                b = m2;
+                                fb = fm2;
+                            } else if left_below {
+                                a = m1;
+                                fa = fm1;
+                            } else if right_below {
+                                b = m2;
+                                fb = fm2;
+                            } else if m2 > m1 {
+                                a = m1;
+                                fa = fm1;
+                                b = m2;
+                                fb = fm2;
+                            } else {
+                                b = x2;
+                                fb = f2;
+                            }
+                        }
+                    }
+                }
+                (Some(_), None) | (None, None) => {
+                    b = x2;
+                    fb = f2;
+                }
+                (None, Some(_)) => {
+                    a = x1;
+                    fa = f1;
+                }
+            }
+
+            if b - a <= SCAN || evals >= max_evals {
+                break;
+            }
+            let (n1, n2) = golden(a, b);
+            if reused {
+                let (old_x1, old_f1, old_x2, old_f2) = (x1, f1, x2, f2);
+                f1 = if n1 == old_x1 {
+                    old_f1
+                } else if n1 == old_x2 {
+                    old_f2
+                } else {
+                    let v = eval(n1, &mut evals);
+                    note(n1, v, &mut best);
+                    v
+                };
+                f2 = if n2 == n1 {
+                    f1
+                } else if n2 == old_x2 {
+                    old_f2
+                } else if n2 == old_x1 {
+                    old_f1
+                } else if evals < max_evals {
+                    let v = eval(n2, &mut evals);
+                    note(n2, v, &mut best);
+                    v
+                } else {
+                    None
+                };
+            } else {
+                f1 = eval(n1, &mut evals);
+                note(n1, f1, &mut best);
+                f2 = if n2 == n1 {
+                    f1
+                } else if evals < max_evals {
+                    let v = eval(n2, &mut evals);
+                    note(n2, v, &mut best);
+                    v
+                } else {
+                    None
+                };
+            }
+            x1 = n1;
+            x2 = n2;
+        }
     }
+
+    // Stage 3: Exhaustive terminal scan on `a..=b`.
     for x in a..=b {
         if evals >= max_evals.saturating_add(SCAN as u32 + 1) {
             break;
@@ -333,17 +578,30 @@ pub fn repay_ceil_u128(q: u64, linear_cost_rate: f64) -> i128 {
 /// `[1, q_max]`. `scale` converts base units to the f64 unit of
 /// [`Sized`] (e.g. 1e9 for SOL).
 pub fn size_on_int_curve<F: FnMut(u64) -> Option<u64>>(
-    mut out: F,
+    out: F,
     linear_cost_rate: f64,
     q_max: u64,
     scale: f64,
 ) -> Sized {
+    size_on_int_curve_range(out, linear_cost_rate, 1, q_max, scale)
+}
+
+/// Like [`size_on_int_curve`], searching an explicit feasible base-unit
+/// interval `[q_min, q_max]`.
+pub fn size_on_int_curve_range<F: FnMut(u64) -> Option<u64>>(
+    mut out: F,
+    linear_cost_rate: f64,
+    q_min: u64,
+    q_max: u64,
+    scale: f64,
+) -> Sized {
     let none = |evals| Sized { q: 0.0, out: 0.0, gross: 0.0, evals, method: SizingMethod::NoProfitableSize };
-    if q_max == 0 || !(scale > 0.0) {
+    let lo = q_min.max(1);
+    if q_max < lo || !(scale > 0.0) {
         return none(0);
     }
     let cost = |q: u64| -> i128 { repay_ceil_u128(q, linear_cost_rate) };
-    let res = argmax_unimodal_int(|q| out(q).map(|o| o as i128 - cost(q)), 1, q_max, 200);
+    let res = argmax_unimodal_int(|q| out(q).map(|o| o as i128 - cost(q)), lo, q_max, 256);
     match res {
         Some((q, g, evals)) if g > 0 => {
             let o = out(q).unwrap_or(0);
@@ -360,19 +618,17 @@ pub fn size_on_int_curve<F: FnMut(u64) -> Option<u64>>(
     }
 }
 
-/// Net PnL after fixed costs and the dynamic tip, consistent with the
-/// execution path: the hot loop pays `tip = max(share·net, floor)` where
-/// `net` is the estimate it is handed (`arb_network::calculate_dynamic_tip`),
-/// i.e. the share applies to the **post-tip** net. Fixed point when the
-/// share binds: `net = pre/(1+share)` (same encoding as
-/// `pipeline::candidates_to_solver_inputs`, T1b). With `pre = gross − base`:
-/// `tip = max(share·pre/(1+share), floor)`, `net = pre − tip`.
-/// Monotone increasing in `gross`, so maximising `gross` maximises `net`.
+/// Net PnL after non-flash TX fee (`base_fee`, including priority fee) and
+/// the dynamic relay tip (`tip = max(share · gross, tip_floor)`), matching
+/// `arb_network::calculate_dynamic_tip(pnl_gross_sol.max(0.0), ...)` and
+/// `hot_loop.rs` (`real_net_sol = pnl_gross_sol - tip_sol - tx_fee_sol`).
+///
+/// Monotone increasing in `gross` (`share` clamped to `[0, 0.95]`), so
+/// maximising `gross` on `[1, q_max]` also maximises `net_after_costs`.
 pub fn net_after_costs(gross: f64, base_fee: f64, tip_floor: f64, tip_share: f64) -> f64 {
-    let pre = gross - base_fee;
     let share = tip_share.clamp(0.0, 0.95);
-    let tip = (share * pre / (1.0 + share)).max(tip_floor);
-    pre - tip
+    let tip = (share * gross.max(0.0)).max(tip_floor.max(0.0));
+    gross - base_fee - tip
 }
 
 // ═══════════════════════════════════════════════════════
@@ -573,12 +829,11 @@ mod tests {
 
     #[test]
     fn net_after_costs_matches_tip_formula() {
-        // share binds: pre=1.0 → net = 1/1.5, and the hot loop's
-        // tip = share·net reproduces pre − net exactly (fixed point).
-        let net = net_after_costs(1.000005, 0.000005, 0.001, 0.5);
-        assert!((net - 1.0 / 1.5).abs() < 1e-12);
-        assert!(((1.0 - net) - 0.5 * net).abs() < 1e-12);
-        // floor binds: pre=0.001, share tip=0.000333 < floor 0.0008 → net 0.0002
+        // Share binds on GROSS PnL: tip = 0.5803 * 1.0 = 0.5803,
+        // net = 1.0 - 0.000005 - 0.5803 = 0.419695 (matches live calculate_dynamic_tip(gross)).
+        let net = net_after_costs(1.0, 0.000005, 0.001, 0.5803);
+        assert!((net - (1.0 - 0.000005 - 0.5803)).abs() < 1e-12, "got {net}");
+        // Floor binds: gross=0.001005, share*gross=0.0005025 < floor 0.0008 → net = 0.0002.
         assert!((net_after_costs(0.001005, 0.000005, 0.0008, 0.5) - 0.0002).abs() < 1e-12);
     }
 
@@ -659,5 +914,81 @@ mod tests {
         let big_q: u64 = 10_000_000_000_000_001;
         assert_eq!(repay_ceil_u128(big_q, 0.0), big_q as i128);
         assert_eq!(repay_ceil_u128(big_q, 1e-5), (big_q as i128) + 100_000_000_001);
+    }
+
+    #[test]
+    fn argmax_unimodal_int_100_sol_thin_3_array_pool_with_prefix_and_wide_none_suffix() {
+        // Adversarial thin 3-array pool at q_max = 100 SOL (100_000_000_000 lamports):
+        // - Small inputs q < 45_000 lamports round to 0 raw units on a 6-dec leg (`None`).
+        // - 3 tick/bin arrays hold liquidity only up to q_cap = 120_000_000 lamports (0.12 SOL);
+        //   all q > 120_000_000 return `None` (`InsufficientLiquidity`).
+        // - Inside [45_000, 120_000_000], piecewise-concave floor-rounded curve with interior optimum.
+        let q_max: u64 = 100_000_000_000; // 100 SOL
+        let q_min_ok: u64 = 45_000;
+        let q_cap: u64 = 120_000_000; // 0.12 SOL across 3 thin arrays
+        let out = |q: u64| -> Option<u64> {
+            if q < q_min_ok || q > q_cap {
+                return None;
+            }
+            // Concave CP-like output: 1.5% edge at zero size, depleting over 4 SOL virtual reserve
+            let r_in: u128 = 4_000_000_000;
+            let r_out: u128 = 4_060_000_000;
+            let o = (q as u128 * r_out) / (r_in + q as u128);
+            Some(o as u64)
+        };
+
+        let s = size_on_int_curve(out, 1e-5, q_max, 1e9);
+        assert_eq!(s.method, SizingMethod::ExactInteger);
+        let q_star = (s.q * 1e9).round() as u64;
+        assert!(
+            (q_min_ok..=q_cap).contains(&q_star),
+            "q*={q_star} must lie inside feasible 3-array window [{q_min_ok}, {q_cap}]"
+        );
+        // Closed-form continuous peak of (q * R_out)/(R_in + q) - (1 + 1e-5)*q is ~29.88M lamports:
+        let g_at = |q: u64| -> i128 { out(q).unwrap() as i128 - repay_ceil_u128(q, 1e-5) };
+        let g_star = g_at(q_star);
+        assert!(g_star > 200_000, "expected >0.0002 SOL gross profit, got {g_star} lamports");
+        for neighbor in [q_star.saturating_sub(100), q_star.saturating_sub(1), (q_star + 1).min(q_cap), (q_star + 100).min(q_cap), q_cap] {
+            assert!(
+                g_star >= g_at(neighbor) - 1,
+                "q*={q_star} (g={g_star}) beaten by neighbor {neighbor} (g={})",
+                g_at(neighbor)
+            );
+        }
+        assert!(s.evals <= 260, "expected bounded eval count, got {}", s.evals);
+    }
+
+    #[test]
+    fn argmax_unimodal_int_handles_discrete_plateaus_without_missing_peak() {
+        // 1. Smooth concave quadratic floored to integer:
+        //    h(x) = 6.02 - 0.00055 * (x - 78)^2 on [0, 100].
+        //    f(0)=2, f(38)=5, f(62)=5, unique global peak f(78)=6, f(100)=5.
+        //    Naive `f1 >= f2` sets b = 62 and misses x* = 78!
+        let quad_plateau = |x: u64| -> Option<i128> {
+            let dx = x as f64 - 78.0;
+            Some((6.02 - 0.00055 * dx * dx).floor() as i128)
+        };
+        let (x_best, v_best, _) = argmax_unimodal_int(quad_plateau, 0, 100, 200).unwrap();
+        assert_eq!(v_best, 6, "must find peak value 6 at x~78 (got x={x_best}, v={v_best})");
+
+        // 2. Wide staircase plateau (1,000-lamport steps, 5,000-lamport flat summit
+        //    [250_000_000, 250_005_000] at value 250_000) with wide `None` suffix
+        //    beyond 400_000_000 up to q_max = 100 SOL (also exercises left-step `old_f1`
+        //    reuse without overwriting `f2`):
+        let tent_plateau = |q: u64| -> Option<i128> {
+            if q > 400_000_000 {
+                None
+            } else {
+                Some((q.min(500_005_000 - q).min(250_000_000) / 1_000) as i128)
+            }
+        };
+        let (q_best, tv_best, evals) =
+            argmax_unimodal_int(tent_plateau, 1, 100_000_000_000, 256).unwrap();
+        assert!(
+            (250_000_000..=250_005_000).contains(&q_best),
+            "q_best={q_best} must land on summit plateau [250_000_000, 250_005_000]"
+        );
+        assert_eq!(tv_best, 250_000);
+        assert!(evals <= 260, "evals={evals}");
     }
 }

@@ -25,7 +25,9 @@ pub mod flashloan;
 pub use route_mapper::RouteMapper;
 pub use tx_builder::{
     TxPlan, TxInstruction, TxBuildError, build_tx_plan, build_tx_plan_for_provider,
-    build_tx_plan_for_provider_with_dex, KAMINO_PROVIDER_NAME, KAMINO_FEE_BPS,
+    build_tx_plan_for_provider_with_dex, compute_flash_fee_lamports,
+    compute_min_last_leg_surplus_lamports, compute_priority_fee_lamports,
+    compute_tx_fee_lamports, KAMINO_PROVIDER_NAME, KAMINO_FEE_BPS,
 };
 pub use keypair::load_keypair_path;
 pub use solana_tx::{

@@ -1,0 +1,161 @@
+{
+  "budget_verification": {
+    "budget_p99_passed": true,
+    "latency_budget_ms": 151.8,
+    "max_compiled_v0_tx_bytes": 1116,
+    "p50_headroom_ms": 121.669,
+    "p95_headroom_ms": 110.136,
+    "p99_headroom_ms": 101.755,
+    "solana_slot_period_ms": 400.0,
+    "solana_v0_tx_byte_cap": 1232,
+    "winner_calibrated_budget_ms": 151.76944795417512,
+    "within_budget_count": 1000,
+    "within_budget_pct": 100.0
+  },
+  "e2e_test_matrix": {
+    "test_1_happy_path_multi_dex_exact_lamport_parity": "PASS",
+    "test_2_cross_dex_slot_skew_and_reconnect_fail_closed": "PASS",
+    "test_3_competitor_front_run_min_return_loss_zone_caught": "PASS",
+    "test_4_blockrazor_502_timeout_vs_400_dual_sim_jito_fallback": "PASS",
+    "test_5_post_sim_revert_5000_lamports_and_revert_gate_halt": "PASS",
+    "test_6_okx_pallas_loopback_swap_tob_v3_zero_commission_guard": "PASS",
+    "test_7_1000_tick_stage_latency_budget_proof": "PASS"
+  },
+  "metadata": {
+    "build_profile": "debug",
+    "iterations": 1000,
+    "loopback_only": true,
+    "schema_version": "1.0.0",
+    "secret_and_external_host_audit": {
+      "external_hosts_contacted": 0,
+      "passed": true,
+      "raw_secrets_emitted": 0
+    },
+    "seed_hex": "0x20261127B34C1000",
+    "suite": "tests/ultra_e2e_latency_emulation.rs",
+    "wall_clock_elapsed_sec": 12.753,
+    "warmup_ticks": 20
+  },
+  "stage_latencies_ms": {
+    "L_geyser": {
+      "max_ms": 7.933134,
+      "mean_ms": 2.530115,
+      "min_ms": 0.875075,
+      "p50_ms": 2.370197,
+      "p95_ms": 4.229896,
+      "p99_ms": 5.387977,
+      "samples": 1000,
+      "std_ms": 0.929402
+    },
+    "L_relay": {
+      "max_ms": 3.607268,
+      "mean_ms": 1.460443,
+      "min_ms": 0.5817,
+      "p50_ms": 1.397487,
+      "p95_ms": 2.302849,
+      "p99_ms": 2.945863,
+      "samples": 1000,
+      "std_ms": 0.454536
+    },
+    "L_sim": {
+      "max_ms": 35.432799,
+      "mean_ms": 14.988564,
+      "min_ms": 6.334669,
+      "p50_ms": 14.389758,
+      "p95_ms": 22.827668,
+      "p99_ms": 26.423077,
+      "samples": 1000,
+      "std_ms": 4.143761
+    },
+    "compute_total": {
+      "max_ms": 57.8908,
+      "mean_ms": 12.371752,
+      "min_ms": 9.5967,
+      "p50_ms": 10.97705,
+      "p95_ms": 19.68397,
+      "p99_ms": 29.734459,
+      "samples": 1000,
+      "std_ms": 4.160931
+    },
+    "e2e_total": {
+      "max_ms": 77.197618,
+      "mean_ms": 31.350875,
+      "min_ms": 20.054844,
+      "p50_ms": 30.131095,
+      "p95_ms": 41.663807,
+      "p99_ms": 50.045475,
+      "samples": 1000,
+      "std_ms": 6.047849
+    },
+    "exact_resize": {
+      "max_ms": 17.4094,
+      "mean_ms": 3.953788,
+      "min_ms": 2.961,
+      "p50_ms": 3.5617,
+      "p95_ms": 6.533885,
+      "p99_ms": 7.783304,
+      "samples": 1000,
+      "std_ms": 1.252003
+    },
+    "gate_tx_compile": {
+      "max_ms": 26.981,
+      "mean_ms": 4.440487,
+      "min_ms": 3.5591,
+      "p50_ms": 4.0307,
+      "p95_ms": 6.82416,
+      "p99_ms": 7.829828,
+      "samples": 1000,
+      "std_ms": 1.446254
+    },
+    "graph_matrix": {
+      "max_ms": 0.184,
+      "mean_ms": 0.072933,
+      "min_ms": 0.0557,
+      "p50_ms": 0.06525,
+      "p95_ms": 0.1158,
+      "p99_ms": 0.12681,
+      "samples": 1000,
+      "std_ms": 0.018802
+    },
+    "highs_milp": {
+      "max_ms": 43.7455,
+      "mean_ms": 2.904844,
+      "min_ms": 1.8444,
+      "p50_ms": 2.5288,
+      "p95_ms": 4.350135,
+      "p99_ms": 9.517013,
+      "samples": 1000,
+      "std_ms": 2.216206
+    },
+    "parse": {
+      "max_ms": 6.0909,
+      "mean_ms": 0.636356,
+      "min_ms": 0.5522,
+      "p50_ms": 0.5968,
+      "p95_ms": 0.850015,
+      "p99_ms": 0.959182,
+      "samples": 1000,
+      "std_ms": 0.204336
+    },
+    "snapshot": {
+      "max_ms": 0.9923,
+      "mean_ms": 0.319698,
+      "min_ms": 0.2361,
+      "p50_ms": 0.2856,
+      "p95_ms": 0.52506,
+      "p99_ms": 0.588256,
+      "samples": 1000,
+      "std_ms": 0.094794
+    },
+    "tropical_dfs": {
+      "max_ms": 0.1444,
+      "mean_ms": 0.043646,
+      "min_ms": 0.0345,
+      "p50_ms": 0.0391,
+      "p95_ms": 0.065615,
+      "p99_ms": 0.078332,
+      "samples": 1000,
+      "std_ms": 0.010947
+    }
+  }
+}

@@ -36,6 +36,50 @@ pub struct OwnedTokenDelta {
     pub delta_ui: f64,
 }
 
+/// Parse a raw SPL token amount string (`amount` + `decimals`) into UI units
+/// **before** falling back to JSON `ui_amount`, avoiding RPC float truncation
+/// on large balances.
+#[inline]
+pub fn parse_token_amount_ui(amount: &str, decimals: u8, ui_amount_fallback: Option<f64>) -> f64 {
+    if let Ok(raw) = amount.trim().parse::<i128>() {
+        return raw as f64 / 10f64.powi(decimals as i32);
+    }
+    ui_amount_fallback.unwrap_or(0.0)
+}
+
+/// Exact integer-first SPL token balance delta `post - pre` in UI units.
+///
+/// Subtracts raw `i128` base-unit strings BEFORE dividing by `10^decimals`
+/// whenever decimals match, eliminating both JSON `uiAmount` float rounding
+/// AND IEEE-754 catastrophic cancellation on large wSOL/vault balances.
+#[inline]
+pub fn token_balance_delta_ui(
+    pre: Option<(&str, u8, Option<f64>)>,
+    post: Option<(&str, u8, Option<f64>)>,
+) -> f64 {
+    match (pre, post) {
+        (Some((pre_amt, pre_dec, pre_ui)), Some((post_amt, post_dec, post_ui))) => {
+            if pre_dec == post_dec {
+                if let (Ok(r_pre), Ok(r_post)) = (
+                    pre_amt.trim().parse::<i128>(),
+                    post_amt.trim().parse::<i128>(),
+                ) {
+                    return (r_post - r_pre) as f64 / 10f64.powi(post_dec as i32);
+                }
+            }
+            parse_token_amount_ui(post_amt, post_dec, post_ui)
+                - parse_token_amount_ui(pre_amt, pre_dec, pre_ui)
+        }
+        (None, Some((post_amt, post_dec, post_ui))) => {
+            parse_token_amount_ui(post_amt, post_dec, post_ui)
+        }
+        (Some((pre_amt, pre_dec, pre_ui)), None) => {
+            -parse_token_amount_ui(pre_amt, pre_dec, pre_ui)
+        }
+        (None, None) => 0.0,
+    }
+}
+
 /// Realized hub-balance delta (SOL units) for `payer` from a landed tx.
 ///
 /// `lamports_post - lamports_pre` captures the base fee, priority fee,
@@ -199,19 +243,23 @@ pub mod real {
             .map(|v| v.iter().map(|b| (b.account_index, b)).collect())
             .unwrap_or_default();
 
-        let ui = |b: &solana_transaction_status::UiTransactionTokenBalance| -> f64 {
-            b.ui_token_amount.ui_amount.unwrap_or_else(|| {
-                let raw: f64 = b.ui_token_amount.amount.parse().unwrap_or(0.0);
-                raw / 10f64.powi(b.ui_token_amount.decimals as i32)
-            })
-        };
+        fn as_tuple(
+            b: &solana_transaction_status::UiTransactionTokenBalance,
+        ) -> (&str, u8, Option<f64>) {
+            (
+                b.ui_token_amount.amount.as_str(),
+                b.ui_token_amount.decimals,
+                b.ui_token_amount.ui_amount,
+            )
+        }
 
         let mut deltas = Vec::new();
         for (idx, post) in &post_by_idx {
+            let pre_tup = pre_by_idx.get(idx).map(|p| as_tuple(p));
             deltas.push(OwnedTokenDelta {
                 mint: post.mint.clone(),
                 owner: post.owner.as_ref().map(|o| o.to_string()),
-                delta_ui: ui(post) - pre_by_idx.get(idx).map(|p| ui(p)).unwrap_or(0.0),
+                delta_ui: super::token_balance_delta_ui(pre_tup, Some(as_tuple(post))),
             });
         }
         for (idx, pre) in &pre_by_idx {
@@ -219,7 +267,7 @@ pub mod real {
                 deltas.push(OwnedTokenDelta {
                     mint: pre.mint.clone(),
                     owner: pre.owner.as_ref().map(|o| o.to_string()),
-                    delta_ui: -ui(pre),
+                    delta_ui: super::token_balance_delta_ui(Some(as_tuple(pre)), None),
                 });
             }
         }
@@ -245,7 +293,7 @@ pub mod real {
         let lamports = rpc
             .get_balance(payer)
             .await
-            .map_err(|e| format!("getBalance: {}", e))?;
+            .map_err(|e| format!("getBalance: {}", arb_config::redact_url(&e.to_string())))?;
         let mut sol = lamports as f64 / 1e9;
 
         arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
@@ -257,7 +305,12 @@ pub mod real {
                 ),
             )
             .await
-            .map_err(|e| format!("getTokenAccountsByOwner: {}", e))?;
+            .map_err(|e| {
+                format!(
+                    "getTokenAccountsByOwner: {}",
+                    arb_config::redact_url(&e.to_string())
+                )
+            })?;
         for keyed in atas {
             let ata: Pubkey = keyed
                 .pubkey
@@ -266,12 +319,13 @@ pub mod real {
             arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
             match rpc.get_token_account_balance(&ata).await {
                 Ok(b) => {
-                    sol += b.ui_amount.unwrap_or_else(|| {
-                        b.amount.parse::<f64>().unwrap_or(0.0)
-                            / 10f64.powi(b.decimals as i32)
-                    });
+                    sol += super::parse_token_amount_ui(&b.amount, b.decimals, b.ui_amount);
                 }
-                Err(e) => warn!("[CONFIRM] token balance {} unread: {}", keyed.pubkey, e),
+                Err(e) => warn!(
+                    "[CONFIRM] token balance {} unread: {}",
+                    keyed.pubkey,
+                    arb_config::redact_url(&e.to_string())
+                ),
             }
         }
         Ok(sol)
@@ -325,6 +379,22 @@ mod tests {
         ];
         let d = realized_delta_sol(5_000_000_000, 5_030_000_000, &deltas, PAYER, WSOL);
         assert!((d - 0.042).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_integer_amount_parsed_before_rounded_json_ui_amount() {
+        // RPC JSON `uiAmount` often truncates to ~6-7 sig figs on large balances
+        // (e.g. both pre and post report `1000.0`), which previously zeroed out real
+        // lamport-scale wSOL profits/losses!
+        let pre = Some(("1000000000000", 9u8, Some(1000.0)));
+        let post = Some(("1000000045678", 9u8, Some(1000.0)));
+        let d = token_balance_delta_ui(pre, post);
+        assert!(
+            (d - 0.000_045_678).abs() < 1e-15,
+            "integer amount must beat rounded ui_amount (got {d})"
+        );
+        // Fallback still works if raw amount string is malformed.
+        assert!((parse_token_amount_ui("invalid", 9, Some(1.25)) - 1.25).abs() < 1e-12);
     }
 
     #[cfg(feature = "solana")]

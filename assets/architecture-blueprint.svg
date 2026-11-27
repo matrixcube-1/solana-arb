@@ -1,0 +1,202 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-label="SOLANA-ARB 4-Plane Systems Architecture Blueprint">
+  <defs>
+    <linearGradient id="bgArch" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#060A12"/>
+      <stop offset="100%" stop-color="#0B1324"/>
+    </linearGradient>
+    <pattern id="gridArch" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1E293B" stroke-width="0.5" stroke-opacity="0.4"/>
+    </pattern>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#14F195"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#F59E0B"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#A78BFA"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect x="0" y="0" width="1200" height="720" rx="14" fill="url(#bgArch)"/>
+  <rect x="0" y="0" width="1200" height="720" rx="14" fill="url(#gridArch)"/>
+  <rect x="1" y="1" width="1198" height="718" rx="13" fill="none" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="38" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#38BDF8" letter-spacing="1.2">FIG 1. END-TO-END 4-PLANE SYSTEMS ARCHITECTURE BLUEPRINT</text>
+  <text x="32" y="60" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="14" fill="#94A3B8">Deterministic RT Thread Isolation, Coeval State Reconstruction, Tropical-MILP Concave Optimization &amp; Loss-Proof V0 Direct-CPI Execution</text>
+  <rect x="920" y="22" width="248" height="32" rx="6" fill="#0F172A" stroke="#334155" stroke-width="1"/>
+  <text x="1044" y="42" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4ADE80">BUDGET: 151.8 ms (p99: 50.05 ms)</text>
+
+  <!-- ==================== PLANE I: RT BOOT & THREAD TOPOLOGY ==================== -->
+  <g transform="translate(32, 82)">
+    <rect x="0" y="0" width="1136" height="86" rx="10" fill="#0F172A" fill-opacity="0.88" stroke="#334155" stroke-width="1.2"/>
+    <rect x="0" y="0" width="8" height="86" rx="4" fill="#38BDF8"/>
+    <text x="22" y="24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#38BDF8">PLANE I — DETERMINISTIC LINUX RT RUNTIME (src/main.rs, arb-config, arb-rt)</text>
+
+    <rect x="22" y="34" width="215" height="40" rx="6" fill="#1E293B" stroke="#475569" stroke-width="1"/>
+    <text x="34" y="51" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#F8FAFC">Fail-Closed Boot Gate</text>
+    <text x="34" y="66" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">validate_live_ready() + kill_switch</text>
+
+    <line x1="237" y1="54" x2="255" y2="54" stroke="#38BDF8" stroke-width="1.5" marker-end="url(#arrowCyan)"/>
+
+    <rect x="259" y="34" width="210" height="40" rx="6" fill="#1E293B" stroke="#475569" stroke-width="1"/>
+    <text x="271" y="51" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#F8FAFC">arb_rt::init_rt (Pre-Tokio)</text>
+    <text x="271" y="66" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">mlockall(CURRENT|FUTURE)</text>
+
+    <line x1="469" y1="54" x2="487" y2="54" stroke="#38BDF8" stroke-width="1.5" marker-end="url(#arrowCyan)"/>
+
+    <rect x="491" y="34" width="420" height="40" rx="6" fill="#0B1221" stroke="#38BDF8" stroke-width="1"/>
+    <text x="503" y="51" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#93C5FD">Pinned 3-Worker Tokio Runtime (prefault &lt;= 8 MiB)</text>
+    <text x="503" y="66" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">W0: Brain (SCHED_FIFO) | W1: Geyser/RPC | W2: V0 Submit</text>
+
+    <rect x="924" y="34" width="196" height="40" rx="6" fill="#1E293B" stroke="#475569" stroke-width="1"/>
+    <text x="936" y="51" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#F8FAFC">Unpinned Blocking Pool</text>
+    <text x="936" y="66" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">HiGHS FFI (MAX_INFLIGHT=1)</text>
+  </g>
+
+  <!-- ==================== PLANE II: COEVAL MARKET DATA & STATE ==================== -->
+  <g transform="translate(32, 184)">
+    <rect x="0" y="0" width="1136" height="148" rx="10" fill="#0F172A" fill-opacity="0.88" stroke="#334155" stroke-width="1.2"/>
+    <rect x="0" y="0" width="8" height="148" rx="4" fill="#14F195"/>
+    <text x="22" y="24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#14F195">PLANE II — COEVAL MARKET-DATA INGESTION &amp; WATERMARKED EXACT STATE (arb-network, arb-dex-parsers, arb-quote-exact)</text>
+
+    <!-- External Feed -->
+    <rect x="22" y="40" width="215" height="92" rx="8" fill="#07131E" stroke="#14F195" stroke-width="1.2"/>
+    <text x="34" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4ADE80">eRPC.global Frankfurt</text>
+    <text x="34" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">• Yellowstone Geyser Push</text>
+    <text x="34" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">• p50 Wire-to-Bot: 2.37 ms</text>
+    <text x="34" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">• Zero RPC vault polling</text>
+    <text x="34" y="125" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#64748B">redact_url() scrubbed logs</text>
+
+    <line x1="237" y1="86" x2="263" y2="86" stroke="#14F195" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+
+    <!-- 6 DEX Parsers + VaultTracker -->
+    <rect x="267" y="40" width="275" height="92" rx="8" fill="#111A2E" stroke="#334155" stroke-width="1.2"/>
+    <text x="279" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#F8FAFC">6 DEX Parsers + VaultTracker</text>
+    <text x="279" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Raydium V4 | CLMM (bit-4) | CPMM</text>
+    <text x="279" y="94" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Orca Whirlpool | Meteora DLMM</text>
+    <text x="279" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#FCD34D">PumpSwap: valuation-only non-eclipse</text>
+    <text x="279" y="124" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">SPL vaults + decimals_store.tsv (p50 0.60 ms)</text>
+
+    <line x1="542" y1="86" x2="568" y2="86" stroke="#14F195" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+
+    <!-- Watermarked AccountStore + SnapshotService -->
+    <rect x="572" y="40" width="290" height="92" rx="8" fill="#111A2E" stroke="#334155" stroke-width="1.2"/>
+    <text x="584" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#F8FAFC">SnapshotService &amp; AccountStore</text>
+    <text x="584" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">• Stream Watermark vs write_slot</text>
+    <text x="584" y="94" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#4ADE80">• SYN-F04: Purges 69.54% phantoms</text>
+    <text x="584" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">• Coeval guard: |Δslot| &lt;= 2 (fail-closed)</text>
+    <text x="584" y="124" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">Resets watermark cleanly on gRPC reconnect</text>
+
+    <line x1="862" y1="86" x2="888" y2="86" stroke="#14F195" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+
+    <!-- Exact Quoter Manifold -->
+    <rect x="892" y="40" width="228" height="92" rx="8" fill="#111A2E" stroke="#334155" stroke-width="1.2"/>
+    <text x="904" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#F8FAFC">arb-quote-exact Engine</text>
+    <text x="904" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">• Q64.64 Integer Swap Curves</text>
+    <text x="904" y="94" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">• U1024 Tick/Bin Traversal</text>
+    <text x="904" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#C4B5FD">• MAX_TX_ARRAYS = 3 bounded</text>
+    <text x="904" y="124" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#4ADE80">63/63 Mainnet @ 0-lamport error</text>
+  </g>
+
+  <!-- Vertical Connector Plane II -> Plane III -->
+  <line x1="1006" y1="332" x2="1006" y2="352" stroke="#A78BFA" stroke-width="2" marker-end="url(#arrowPurple)"/>
+
+  <!-- ==================== PLANE III: QUANTITATIVE OPTIMIZATION CORE ==================== -->
+  <g transform="translate(32, 356)">
+    <rect x="0" y="0" width="1136" height="154" rx="10" fill="#0F172A" fill-opacity="0.88" stroke="#334155" stroke-width="1.2"/>
+    <rect x="0" y="0" width="8" height="154" rx="4" fill="#A78BFA"/>
+    <text x="22" y="24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#C4B5FD">PLANE III — QUANTITATIVE OPTIMIZATION CORE (arb-graph, arb-tropical, arb-solver)</text>
+
+    <!-- Box 1: Log Graph -->
+    <rect x="22" y="40" width="248" height="98" rx="8" fill="#111A2E" stroke="#334155" stroke-width="1.2"/>
+    <text x="34" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#F8FAFC">1. Routable Log Matrix W</text>
+    <text x="34" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">W_ij = ln(r_ij) - MLOFI_k</text>
+    <text x="34" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Hot Window: 1,524 ms / 398 cap</text>
+    <text x="34" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Full Scan Every: 133 ticks</text>
+    <text x="34" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">SOL+USDC anchored | p50 0.065 ms</text>
+
+    <line x1="270" y1="89" x2="292" y2="89" stroke="#A78BFA" stroke-width="1.8" marker-end="url(#arrowPurple)"/>
+
+    <!-- Box 2: Tropical DFS -->
+    <rect x="296" y="40" width="252" height="98" rx="8" fill="#111A2E" stroke="#334155" stroke-width="1.2"/>
+    <text x="308" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#F8FAFC">2. Max-Plus DFS Oracle</text>
+    <text x="308" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Semiring (R U {-inf}, max, +)</text>
+    <text x="308" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">find_simple_cycles l in [3..4]</text>
+    <text x="308" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Alpha band (0, 0.20] | CU cap</text>
+    <text x="308" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">max_candidates=64 | p50 0.039 ms</text>
+
+    <line x1="548" y1="89" x2="570" y2="89" stroke="#A78BFA" stroke-width="1.8" marker-end="url(#arrowPurple)"/>
+
+    <!-- Box 3: HiGHS MILP -->
+    <rect x="574" y="40" width="260" height="98" rx="8" fill="#111A2E" stroke="#334155" stroke-width="1.2"/>
+    <text x="586" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#F8FAFC">3. HiGHS Binary MILP</text>
+    <text x="586" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">max sum [(a_c - b_c)q_c - (g_c+e)z_c]</text>
+    <text x="586" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">sum(z_c) &lt;= 4 | sum(l_c z_c) &lt;= 151.8ms</text>
+    <text x="586" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Timeout 55ms + mip_rel_gap</text>
+    <text x="586" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">Deterministic tropical fallback | 2.53ms</text>
+
+    <line x1="834" y1="89" x2="856" y2="89" stroke="#A78BFA" stroke-width="1.8" marker-end="url(#arrowPurple)"/>
+
+    <!-- Box 4: Integer Concave Sizer -->
+    <rect x="860" y="40" width="260" height="98" rx="8" fill="#16142C" stroke="#8B5CF6" stroke-width="1.4"/>
+    <text x="872" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#DDD6FE">4. Integer Concave Sizer q*</text>
+    <text x="872" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#E2E8F0">max_{q} [out_last(q) - repay(q)]</text>
+    <text x="872" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#4ADE80">Emits pnl_gross_sol + leg_amounts_raw</text>
+    <text x="872" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">O(log Q) 3-region + B2 16 runner-ups</text>
+    <text x="872" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">Solves Bang-Bang | p50 3.56 ms</text>
+  </g>
+
+  <!-- Vertical Connector Plane III -> Plane IV -->
+  <line x1="990" y1="510" x2="990" y2="530" stroke="#F59E0B" stroke-width="2" marker-end="url(#arrowAmber)"/>
+
+  <!-- ==================== PLANE IV: LOSS-PROOF ATOMIC EXECUTION & SETTLEMENT ==================== -->
+  <g transform="translate(32, 534)">
+    <rect x="0" y="0" width="1136" height="162" rx="10" fill="#0F172A" fill-opacity="0.88" stroke="#334155" stroke-width="1.2"/>
+    <rect x="0" y="0" width="8" height="162" rx="4" fill="#F59E0B"/>
+    <text x="22" y="24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#FCD34D">PLANE IV — FAIL-CLOSED RISK GATES, LOSS-PROOF V0 ATOMIC BUILDER &amp; ANTI-DOUBLE-SUBMIT (arb-gate, arb-executor)</text>
+
+    <!-- Box 1: Fail-Closed Gates -->
+    <rect x="22" y="40" width="256" height="106" rx="8" fill="#111A2E" stroke="#334155" stroke-width="1.2"/>
+    <text x="34" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#F8FAFC">5. Fail-Closed Risk Gates</text>
+    <text x="34" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Tip = max(0.5803 * gross, p75)</text>
+    <text x="34" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">tx_fee = base + Agave div_ceil</text>
+    <text x="34" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#4ADE80">net = gross - tip - tx_fee &gt;= min</text>
+    <text x="34" y="127" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#FCD34D">RevertGate &lt;=40% + Token2022 reject</text>
+
+    <line x1="278" y1="93" x2="298" y2="93" stroke="#F59E0B" stroke-width="1.8" marker-end="url(#arrowAmber)"/>
+
+    <!-- Box 2: V0 Atomic TX & min_return -->
+    <rect x="302" y="40" width="286" height="106" rx="8" fill="#1C1510" stroke="#D97706" stroke-width="1.3"/>
+    <text x="314" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#FDE68A">6. Atomic Kamino + 5-Venue V0 TX</text>
+    <text x="314" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#F8FAFC">[CUx2, Borrow, Swap x N, Repay, Tip]</text>
+    <text x="314" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Flash fee: u128 ceil 0.1 bp == KLend</text>
+    <text x="314" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#4ADE80">min_return = repay+tx_fee+tip+min</text>
+    <text x="314" y="127" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">ALT (s&gt;s0) | 1116B&lt;=1232B | &lt;=64 locks</text>
+
+    <line x1="588" y1="93" x2="608" y2="93" stroke="#F59E0B" stroke-width="1.8" marker-end="url(#arrowAmber)"/>
+
+    <!-- Box 3: Dual Sim & Relay -->
+    <rect x="612" y="40" width="256" height="106" rx="8" fill="#111A2E" stroke="#334155" stroke-width="1.2"/>
+    <text x="624" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#F8FAFC">7. Dual-Sim &amp; Relay Dispatch</text>
+    <text x="624" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">simulateTransaction (sig_verify=true)</text>
+    <text x="624" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Primary: BlockRazor (&gt;=334ms 3TPS)</text>
+    <text x="624" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#F87171">502/Timeout -&gt; HOLD (anti-2x-exec)</text>
+    <text x="624" y="127" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#38BDF8">Definite Reject -&gt; Signed Jito TX</text>
+
+    <line x1="868" y1="93" x2="888" y2="93" stroke="#14F195" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+
+    <!-- Box 4: Confirmation & Settlement -->
+    <rect x="892" y="40" width="228" height="106" rx="8" fill="#071915" stroke="#10B981" stroke-width="1.3"/>
+    <text x="904" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#6EE7B7">8. V0 Ledger &amp; Pallas Guard</text>
+    <text x="904" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#F8FAFC">getTransaction(maxVersion: 0)</text>
+    <text x="904" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#4ADE80">i128 lamport + wSOL ATA delta</text>
+    <text x="904" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">RiskManager + Prom :9091</text>
+    <text x="904" y="127" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">Pallas :8080/:9100 staged (Gate T1)</text>
+  </g>
+</svg>

@@ -30,6 +30,87 @@ pub const KAMINO_PROVIDER_NAME: &str = "kamino";
 /// Measured on-chain: `flashLoanFeeSf = 1e-5` = 0.1 bp (SOL/USDC reserves, offset 4904).
 pub const KAMINO_FEE_BPS: f64 = 0.1;
 
+/// Exact `u128` ceiling flash-loan fee `ceil(borrow_lamports * fee_bps / 10_000)`,
+/// matching `arb_solver::sizing::repay_ceil_u128(borrow, fee_bps / 10_000.0)` and
+/// Kamino KLend on-chain `flashLoanFeeSf` ceiling rounding (`0.1 bp = 10^-5`).
+///
+/// Uses `10^8` fixed-point scaling per basis point (`DENOM = 10^12` unitless),
+/// avoiding both IEEE-754 mantissa inflation (`(1e9_f64 * 1.00001).ceil()` =
+/// `1_000_010_001`) and `u64 -> f64` precision loss above `2^53`.
+#[inline]
+pub fn compute_flash_fee_lamports(borrow_lamports: u64, fee_bps: f64) -> u64 {
+    const BPS_SCALE: u128 = 100_000_000; // 1e8 per bp => DENOM = 10_000 * 1e8 = 1e12
+    const DENOM: u128 = 10_000 * BPS_SCALE;
+    if !(fee_bps > 0.0) || !fee_bps.is_finite() {
+        return 0;
+    }
+    let fee_num = (fee_bps * (BPS_SCALE as f64)).round() as u128;
+    let fee = (borrow_lamports as u128)
+        .saturating_mul(fee_num)
+        .div_ceil(DENOM);
+    u64::try_from(fee).unwrap_or(u64::MAX)
+}
+
+/// Agave `ComputeBudget` prioritization fee in lamports:
+/// `ceil(compute_unit_limit * priority_fee_micro_lamports / 1_000_000)`
+/// (matches Agave `PrioritizationFeeDetails::calculate_fee`, which uses
+/// `(micro_lamport_price as u128 * compute_unit_limit as u128).div_ceil(1_000_000)`).
+#[inline]
+pub fn compute_priority_fee_lamports(
+    compute_unit_limit: u32,
+    priority_fee_micro_lamports: u64,
+) -> u64 {
+    if compute_unit_limit == 0 || priority_fee_micro_lamports == 0 {
+        return 0;
+    }
+    let prod = (compute_unit_limit as u128).saturating_mul(priority_fee_micro_lamports as u128);
+    u64::try_from(prod.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+}
+
+/// Total deterministic non-flash native-SOL transaction fee in lamports:
+/// `round(base_tx_fee_sol * 1e9) + compute_priority_fee_lamports(cu_limit, micro_lamports)`.
+#[inline]
+pub fn compute_tx_fee_lamports(
+    base_tx_fee_sol: f64,
+    compute_unit_limit: u32,
+    priority_fee_micro_lamports: u64,
+) -> u64 {
+    let base_lamports = if base_tx_fee_sol.is_finite() && base_tx_fee_sol > 0.0 {
+        (base_tx_fee_sol * 1_000_000_000.0).round() as u64
+    } else {
+        0
+    };
+    base_lamports.saturating_add(compute_priority_fee_lamports(
+        compute_unit_limit,
+        priority_fee_micro_lamports,
+    ))
+}
+
+/// Minimum wSOL surplus above `flash_repay_amount` required on the final
+/// hub-returning swap leg so a landed TX can **never** lose native SOL:
+///
+/// On-chain, Kamino borrow/repay settles in the wSOL ATA
+/// (`wsol_delta = out_last - repay_amount`), whereas `tx_fee_lamports + dynamic_tip`
+/// are debited from native SOL (`lamport_delta = -(tx_fee_lamports + dynamic_tip)`).
+/// Enforcing `min_return = repay_amount + tx_fee_lamports + dynamic_tip + ceil(min_profit_sol * 1e9)`
+/// guarantees `wsol_delta + lamport_delta >= ceil(min_profit_sol * 1e9) >= 0`
+/// for every non-reverting execution.
+#[inline]
+pub fn compute_min_last_leg_surplus_lamports(
+    tx_fee_lamports: u64,
+    dynamic_tip_lamports: u64,
+    min_profit_sol: f64,
+) -> u64 {
+    let min_net_profit_lamports = if min_profit_sol.is_finite() && min_profit_sol > 0.0 {
+        (min_profit_sol * 1_000_000_000.0).ceil() as u64
+    } else {
+        0
+    };
+    tx_fee_lamports
+        .saturating_add(dynamic_tip_lamports)
+        .saturating_add(min_net_profit_lamports)
+}
+
 #[derive(Error, Debug)]
 pub enum TxBuildError {
     #[error("Empty swap route")]
@@ -174,17 +255,16 @@ pub fn build_tx_plan_for_provider(
 /// atomicity, better error signal) instead of relying solely on the repay
 /// ix. Intermediate legs keep `min_return = 1` (see TB2 rationale below).
 ///
-/// [issue #2] `min_return_last_leg_profit_lamports`: optional extra floor
-/// added to the last-leg `min_return` when the cycle returns to the hub
-/// mint. The floor becomes `repay_amount + expected_profit_lamports`,
-/// enforcing on-chain that the cycle produces at least the profit the
-/// gate thought it was getting. `0` keeps the legacy behaviour
-/// (floor = repay only — preserves backwards compatibility with existing
-/// callers that have not threaded the expected profit through). Pre-canary
-/// callers MUST pass the bit-exact `pnl_net_sol × 1e9` from the sizing
-/// layer; a `0` value here means the TX can land at exactly the repay
-/// amount (zero profit, gas + tip wasted) — acceptable for dry-run / fork
-/// PoC, NOT acceptable before signing with real funds.
+/// [issue #2 / BUG-A4 FIX] `min_last_leg_surplus_lamports`: minimum wSOL
+/// surplus above `repay_amount` required on the last leg when the cycle
+/// closes back into `hub_mint`. On-chain, flash borrow/repay settles in the
+/// wSOL ATA (`wsol_delta = out_last - repay_amount`), while `tx_fee + tip`
+/// are paid in native SOL (`lamport_delta = -(tx_fee + tip)`). Production
+/// callers MUST pass `tx_fee_lamports + dynamic_tip_lamports + min_net_profit_lamports`
+/// (see [`compute_min_last_leg_surplus_lamports`]) so any slippage landing
+/// below `repay + tx_fee + tip + min_profit` reverts atomically at the final
+/// swap instead of landing at a net SOL loss. `0` keeps legacy `repay`-only
+/// behaviour for offline tests.
 /// [DEX-CPI] `leg_amounts`: montants d'input explicites par leg (unités
 /// de base de l'input mint de chaque leg). Requis pour la CPI directe :
 /// les programmes DEX ne lisent pas les soldes — `amount_in = 0`
@@ -204,7 +284,7 @@ pub fn build_tx_plan_for_provider_with_dex(
     fee_bps: f64,
     hub_mint: &str,
     priority_fee_micro_lamports: u64,
-    min_return_last_leg_profit_lamports: u64,
+    min_last_leg_surplus_lamports: u64,
     leg_amounts: Option<&[u64]>,
 ) -> Result<TxPlan, TxBuildError> {
     if swap_pairs.is_empty() {
@@ -227,9 +307,9 @@ pub fn build_tx_plan_for_provider_with_dex(
         return Err(TxBuildError::DexTypeMismatch(dex_types.len(), swap_pairs.len()));
     }
 
-    // Ceiling fee math: ceil(borrow * fee_bps / 10_000), matching the
-    // but avoids FP rounding quirks for very large principals.
-    let flash_fee = (borrow_lamports as f64 * fee_bps / 10_000.0).ceil() as u64;
+    // Exact u128 ceiling fee math matching `arb_solver::sizing::repay_ceil_u128`
+    // and Kamino KLend `flashLoanFeeSf` ceiling rounding (no f64 mantissa drift).
+    let flash_fee = compute_flash_fee_lamports(borrow_lamports, fee_bps);
     let repay_amount = borrow_lamports.saturating_add(flash_fee);
 
     let mut instructions = Vec::with_capacity(swap_pairs.len() + 5);
@@ -300,7 +380,7 @@ pub fn build_tx_plan_for_provider_with_dex(
             && !hub_mint.is_empty()
             && output == hub_mint
         {
-            repay_amount.saturating_add(min_return_last_leg_profit_lamports)
+            repay_amount.saturating_add(min_last_leg_surplus_lamports)
         } else {
             1
         };
@@ -693,5 +773,94 @@ mod tests {
             &pairs, 1_000_000, 10_000, "TIP", 800_000, 0, "", 9.0,
         ).unwrap_err();
         assert!(matches!(err, TxBuildError::EmptyProvider));
+    }
+
+    #[test]
+    fn test_flash_fee_u128_boundary_parity_with_kamino_0_1bp() {
+        // Exact u128 ceiling `ceil(borrow * 10^-5)` across rounding boundaries and > 2^53:
+        let cases: &[(u64, u64)] = &[
+            (1, 1),
+            (99_999, 1),
+            (100_000, 1),
+            (100_001, 2),
+            (1_000_000_000, 10_000),            // 1 SOL -> 10,000 lamports (not 10,001!)
+            (28_480_000_000, 284_800),          // 28.48 SOL canary budget
+            (500_000_000_000, 5_000_000),       // 500 SOL
+            (10_000_000_000_000_001, 100_000_000_001), // > 2^53 where f64 loses the +1 lamport!
+        ];
+        let pairs = vec![("SOL".into(), "USDC".into()), ("USDC".into(), "SOL".into())];
+        for &(borrow, expected_fee) in cases {
+            assert_eq!(
+                compute_flash_fee_lamports(borrow, KAMINO_FEE_BPS),
+                expected_fee,
+                "borrow={borrow}"
+            );
+            let plan = build_tx_plan(&pairs, borrow, 10_000, "TIP", 800_000, 0).unwrap();
+            assert_eq!(
+                plan.flash_repay_amount,
+                borrow.saturating_add(expected_fee),
+                "repay mismatch at borrow={borrow}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_priority_and_tx_fee_match_agave_div_ceil() {
+        // Agave uses `(cu_limit * micro_lamports).div_ceil(1_000_000)`:
+        assert_eq!(compute_priority_fee_lamports(800_000, 0), 0);
+        assert_eq!(compute_priority_fee_lamports(0, 50_000), 0);
+        // 800_000 * 1 / 1_000_000 = 0.8 -> ceil = 1 lamport (floor would undercount to 0)
+        assert_eq!(compute_priority_fee_lamports(800_000, 1), 1);
+        // 800_000 * 5_000 / 1_000_000 = 4_000 exact
+        assert_eq!(compute_priority_fee_lamports(800_000, 5_000), 4_000);
+        // 350_000 * 333 / 1_000_000 = 116.55 -> ceil = 117 lamports
+        assert_eq!(compute_priority_fee_lamports(350_000, 333), 117);
+        assert_eq!(compute_tx_fee_lamports(0.000_005, 350_000, 333), 5_117);
+    }
+
+    #[test]
+    fn test_last_leg_surplus_prevents_native_sol_loss_under_58pct_tip_share() {
+        // Reproduce BUG-A4 at tip_share = 58.03% on a 0.10 SOL (100_000_000 lamport) gross arb:
+        let pairs = vec![("SOL".into(), "USDC".into()), ("USDC".into(), "SOL".into())];
+        let borrow = 10_000_000_000u64; // 10 SOL
+        let gross_lamports = 100_000_000u64; // 0.10 SOL gross above repay
+        let dynamic_tip = 58_030_000u64;     // 58.03% of gross
+        let tx_fee = compute_tx_fee_lamports(0.000_005, 800_000, 5_000); // 5_000 + 4_000 = 9_000
+        let min_profit_sol = 0.000_1;        // 100_000 lamports
+        let min_surplus = compute_min_last_leg_surplus_lamports(tx_fee, dynamic_tip, min_profit_sol);
+        assert_eq!(min_surplus, 9_000 + 58_030_000 + 100_000);
+
+        let plan = build_tx_plan_for_provider_with_dex(
+            &pairs, &[], borrow, dynamic_tip, "TIP", 800_000, "kamino", KAMINO_FEE_BPS,
+            "SOL", 5_000, min_surplus, None,
+        )
+        .unwrap();
+        let repay = plan.flash_repay_amount; // 10_000_100_000
+        let min_return = plan
+            .instructions
+            .iter()
+            .filter_map(|ix| match ix {
+                TxInstruction::DexRouterSwap { min_return, .. } => Some(*min_return),
+                _ => None,
+            })
+            .last()
+            .unwrap();
+
+        // 1) Old buggy floor `repay + pnl_net` (~repay + 41.96M) let slipped swaps in
+        //    [repay + 41.96M, repay + 58.039M) land on-chain and LOSE real SOL!
+        //    Prove any slipped output below `repay + tx_fee + tip + min_profit` fails `min_return`:
+        let pnl_net_lamports = gross_lamports - dynamic_tip - tx_fee; // 41_961_000 < 58_039_000!
+        let slipped_in_loss_band = repay + pnl_net_lamports;
+        let slipped_one_below_breakeven = repay + tx_fee + dynamic_tip + 99_999;
+        assert!(slipped_in_loss_band < min_return, "slipped swap in old loss band must revert");
+        assert!(slipped_one_below_breakeven < min_return, "1 lamport below min_profit floor must revert");
+
+        // 2) Unslipped gate-passing cycle (`expected_out_last = repay + gross`) satisfies `min_return`
+        //    and yields positive combined wSOL + native lamport PnL >= min_profit:
+        let expected_out_last = repay + gross_lamports;
+        assert!(expected_out_last >= min_return, "unslipped cycle must pass min_return");
+        let min_realized_net_lamports =
+            (min_return as i128 - repay as i128) - (tx_fee as i128 + dynamic_tip as i128);
+        assert_eq!(min_realized_net_lamports, 100_000);
     }
 }

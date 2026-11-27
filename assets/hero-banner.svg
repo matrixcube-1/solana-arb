@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 310" width="1200" height="310" role="img" aria-label="SOLANA-ARB Institutional HFT Engine Architecture Banner">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070B14"/>
+      <stop offset="55%" stop-color="#0B1221"/>
+      <stop offset="100%" stop-color="#091526"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#14F195"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#9945FF"/>
+    </linearGradient>
+    <linearGradient id="cardGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#111A2E"/>
+      <stop offset="100%" stop-color="#0D1424"/>
+    </linearGradient>
+    <pattern id="gridPattern" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1E293B" stroke-width="0.6" stroke-opacity="0.45"/>
+    </pattern>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="0" y="0" width="1200" height="310" rx="14" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1200" height="310" rx="14" fill="url(#gridPattern)"/>
+  <rect x="1" y="1" width="1198" height="308" rx="13" fill="none" stroke="#1E293B" stroke-width="1.5"/>
+  <rect x="0" y="0" width="1200" height="4" rx="2" fill="url(#accentGrad)"/>
+
+  <!-- Ambient Glow Shapes -->
+  <circle cx="1080" cy="70" r="140" fill="#9945FF" fill-opacity="0.06"/>
+  <circle cx="140" cy="60" r="120" fill="#14F195" fill-opacity="0.05"/>
+
+  <!-- Top Classification Strip -->
+  <g transform="translate(36, 26)">
+    <rect x="0" y="0" width="248" height="24" rx="4" fill="#0F172A" stroke="#334155" stroke-width="1"/>
+    <circle cx="14" cy="12" r="4" fill="#14F195"/>
+    <text x="26" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#94A3B8" letter-spacing="0.8">QUANTITATIVE SYSTEMS SPEC // 2026-11-27</text>
+
+    <rect x="858" y="0" width="270" height="24" rx="4" fill="#052E16" stroke="#166534" stroke-width="1"/>
+    <text x="993" y="16" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#4ADE80" letter-spacing="0.6">CODE: GO PRODUCTION · CAPITAL: SEQUENCED CANARY</text>
+  </g>
+
+  <!-- Hero Title & Subtitle -->
+  <g transform="translate(36, 86)">
+    <text x="0" y="0" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="40" font-weight="800" fill="#F8FAFC" letter-spacing="-0.8">SOLANA-ARB</text>
+    <rect x="258" y="-28" width="118" height="26" rx="13" fill="#172554" stroke="#3B82F6" stroke-width="1"/>
+    <text x="317" y="-11" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#93C5FD">HFT RUST ENGINE</text>
+
+    <rect x="386" y="-28" width="174" height="26" rx="13" fill="#1E1B4B" stroke="#7C3AED" stroke-width="1"/>
+    <text x="473" y="-11" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#DDD6FE">MAIN @ AEAE41F + AUDIT</text>
+
+    <text x="0" y="31" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" font-weight="500" fill="#CBD5E1">Sub-Slot Atomic Multi-Venue DEX Arbitrage Pipeline · Max-Plus Tropical Graph Enumeration, HiGHS Binary MILP,</text>
+    <text x="0" y="54" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" font-weight="500" fill="#94A3B8">Bit-Exact Piecewise Curve Sizing &amp; Loss-Proof 5-Venue Direct-CPI Execution over Kamino Lend Flashloans</text>
+  </g>
+
+  <!-- Subtle Divider -->
+  <line x1="36" y1="164" x2="1164" y2="164" stroke="#1E293B" stroke-width="1"/>
+
+  <!-- 6 KPI Cards -->
+  <!-- Card 1 -->
+  <g transform="translate(36, 184)">
+    <rect x="0" y="0" width="178" height="96" rx="8" fill="url(#cardGrad)" stroke="#1E293B" stroke-width="1.2"/>
+    <rect x="0" y="0" width="178" height="3" rx="1.5" fill="#38BDF8"/>
+    <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">WORKSPACE</text>
+    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">13 Packages</text>
+    <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#38BDF8">12 crates · 0 warnings</text>
+  </g>
+
+  <!-- Card 2 -->
+  <g transform="translate(226, 184)">
+    <rect x="0" y="0" width="178" height="96" rx="8" fill="url(#cardGrad)" stroke="#1E293B" stroke-width="1.2"/>
+    <rect x="0" y="0" width="178" height="3" rx="1.5" fill="#14F195"/>
+    <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">VERIFICATION</text>
+    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">777 / 777</text>
+    <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#4ADE80">--features solana (0 fail)</text>
+  </g>
+
+  <!-- Card 3 -->
+  <g transform="translate(416, 184)">
+    <rect x="0" y="0" width="178" height="96" rx="8" fill="url(#cardGrad)" stroke="#1E293B" stroke-width="1.2"/>
+    <rect x="0" y="0" width="178" height="3" rx="1.5" fill="#A78BFA"/>
+    <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">EXACT QUOTING</text>
+    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">63 / 63 Swaps</text>
+    <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#C4B5FD">0-lamport error · MAX=3</text>
+  </g>
+
+  <!-- Card 4 -->
+  <g transform="translate(606, 184)">
+    <rect x="0" y="0" width="178" height="96" rx="8" fill="url(#cardGrad)" stroke="#1E293B" stroke-width="1.2"/>
+    <rect x="0" y="0" width="178" height="3" rx="1.5" fill="#22D3EE"/>
+    <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">E2E LATENCY (1K)</text>
+    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">30.13 ms p50</text>
+    <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#67E8F9">p99 50.05 ms &lt; 151.8 ms</text>
+  </g>
+
+  <!-- Card 5 -->
+  <g transform="translate(796, 184)">
+    <rect x="0" y="0" width="178" height="96" rx="8" fill="url(#cardGrad)" stroke="#1E293B" stroke-width="1.2"/>
+    <rect x="0" y="0" width="178" height="3" rx="1.5" fill="#F59E0B"/>
+    <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">MONTE CARLO (100K)</text>
+    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">0 Loss TXs</text>
+    <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#FCD34D">across 1M regime-days</text>
+  </g>
+
+  <!-- Card 6 -->
+  <g transform="translate(986, 184)">
+    <rect x="0" y="0" width="178" height="96" rx="8" fill="url(#cardGrad)" stroke="#1E293B" stroke-width="1.2"/>
+    <rect x="0" y="0" width="178" height="3" rx="1.5" fill="#10B981"/>
+    <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">SAFETY POSTURE</text>
+    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">Fail-Closed</text>
+    <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#34D399">10/10 dry_run · 0 secrets</text>
+  </g>
+</svg>

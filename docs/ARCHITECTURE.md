@@ -1,453 +1,120 @@
-# Architecture — Solana DEX Arbitrage Bot
+# Systems & Crate Architecture Reference (`solana-arb`)
 
-> **Update 2026-11-05 (commit `1b2932b`).** Architecture **current**:
-> eRPC.global (Geyser + edge RPC only — Direct Shreds not subscribed),
-> BlockRazor Frankfurt primary submit, Jito signed fallback. **AllenHark and
-> Slipstream are fully excised** — no config key, no module, no code path
-> remains. The calibrating Optuna run locked model `arb_pareto` t#23
-> (holdout-verified); its parameters live in `config_live5.toml`. Host is
-> now `82.24.88.202` (Frankfurt); the AWS instance `i-0ecf43c3ededd255e` /
-> EIP `18.199.22.32` documented below is **retired**. Wallet funded 0.12 SOL
-> (`Exxw4d…WhcEB`); remaining blocker = provider credentials, not code.
-> `README.md` is the canonical current-state doc; this file is the
-> engineering internals map — sections below that mention
-> Slipstream/Shredstream-UDP/AllenHark describe the **pre-migration**
-> mechanics kept for provenance (submission cascade → replaced by
-> BlockRazor+Jito; Shredstream UDP → replaced by eRPC Geyser; AllenHark →
-> removed).
->
-> **Source of truth** for pipeline internals (parser → snapshot → graph →
-> oracle → MILP → gates → TX compile → submit). The submission tail
-> (steps 8–12 of the hot loop below) now reads: `simulateTransaction` gate
-> → `BlockRazorSubmitter::send_transaction` → on failure → `JitoSubmitter::
-> send_transaction` (signed, revert-protected) → `SubmissionTracker` on the
-> real signature — see `src/hot_loop.rs` and `README.md §5`.
->
-> For the high-level institutional narrative (executive summary, theoretical
-> foundations, operational track record, real expansion possibilities), see
-> [WHITEPAPER_2026-04-28.md](WHITEPAPER_2026-04-28.md). This document is the
-> low-level engineering map.
->
-> **Diagrams.** A consolidated set of ≈18 mermaid diagrams (component map,
-> deployment topology, boot sequence, hot-loop sequence, atomic flash loan,
-> G1 expansion, H-5 pre-flight, state machines, class diagram, decision
-> flowcharts, tropical-algebra primitives) lives in
-> [`WHITEPAPER_2026-04-28.md` — Annexe B](./WHITEPAPER_2026-04-28.md#13-annexe-b--diagrammes).
-> Read that annex first if you are onboarding; this file then provides the
-> per-component textual depth.
+> **Canonical Reference — `2026-11-27` (`main @ aeae41f` + Stream 1–4 verified tree).**
+> High-level overview & quantitative proofs live in [`../README.md`](../README.md) and [`GO_PRODUCTION_VERDICT_2026-11-27.md`](GO_PRODUCTION_VERDICT_2026-11-27.md). This document provides the **crate-level software engineering & protocol internals reference** across all `13` Cargo workspace packages. All credentials use `{ENV_VAR}` placeholders and all prior Frankfurt server instances are decommissioned (`0` active remote hosts).
 
 ---
 
-## 1. Bird's-eye view
+## 1. Workspace Package & Dependency Topology (`13` Packages)
 
+The workspace forms a strictly acyclic directed graph (`resolver = "2"`) compiling under both default features (`757` tests, lightweight local check) and `--features solana` (`777` tests, enabling `solana-sdk` V0 compilation, `solana-client` RPC, `AltManager`, direct 5-venue CPI, and real Kamino Lend execution).
+
+```mermaid
+flowchart BT
+    subgraph T0["Tier 0 — Leaf Primitives (Zero Intra-Workspace Deps)"]
+        CFG["arb-config"]
+        MTH["arb-math"]
+        DEX["arb-dex-parsers"]
+        MET["arb-metrics"]
+        RT["arb-rt"]
+        SLV["arb-solver"]
+    end
+
+    subgraph T1["Tier 1 — Domain Engines"]
+        QEX["arb-quote-exact"] --> DEX
+        TRP["arb-tropical"] --> MTH
+        GAT["arb-gate"] --> MTH
+        GAT --> CFG
+        NET["arb-network"] --> CFG
+        NET --> DEX
+        NET --> MET
+    end
+
+    subgraph T2["Tier 2 — Orchestration & Execution"]
+        EXE["arb-executor"] --> CFG
+        EXE --> NET
+        EXE --> MTH
+        EXE --> MET
+        GRP["arb-graph"] --> MTH
+        GRP --> DEX
+        GRP --> NET
+        GRP --> CFG
+        GRP --> TRP
+        GRP --> SLV
+        GRP --> QEX
+    end
+
+    subgraph T3["Tier 3 — Binaries"]
+        BIN["solana-arb / replay / poc_fork / poc_cpmm_swap"]
+    end
+
+    BIN --> CFG & MTH & DEX & NET & GRP & TRP & SLV & QEX & GAT & EXE & MET & RT
 ```
-                 ┌────────────────────────────────────────────────────────────┐
-                 │                  SOLANA MAINNET                            │
-                 │                                                            │
-   gRPC Geyser   │   ┌──────────────────────┐      ┌───────────────────────┐  │
-  (PoolUpdate) ◄─┼───┤ eRPC.global far-point│      │ BlockRazor Frankfurt  │  │
-   edge JSON-RPC │   │ Geyser + edge RPC    │      │ (primary submit)      │  │
-        (calls) ◄─┼───┤                      │      └──────────┬────────────┘  │
-                 │   └──────────────────────┘                 │               │
-                 │                                            │ tx / fallback │
-                 │   ┌─────────────────────────────────────┐  │  Jito signed  │
-                 │   │   Frankfurt host 82.24.88.202       │◄─┴───────────────│
-                 │   │   solana-arb (this repo)            │                  │
-                 │   └─────────────────────────────────────┘                  │
-                 └────────────────────────────────────────────────────────────┘
-```
-
-The bot is a **single-process pipeline** that:
-
-1. ingests pool deltas from a gRPC Yellowstone-compatible stream;
-2. updates a max-plus log-rate matrix `W` for tropical scanning;
-3. runs a tropical (max-plus) cycle search over `L=3..8` to enumerate top-k
-   arbitrage candidates;
-4. lifts the candidates into a small MILP (HiGHS) that picks at most one cycle
-   per slot, sized against a budget and depth constraint;
-5. validates the chosen cycle against a 9-check pre-trade gate;
-6. asks a `FlashloanRouter` (Kamino primary, Solend backup) to size and price
-   a flash borrow that funds the cycle atomically;
-7. compiles a versioned Solana TX, attaches an Address Lookup Table when
-   needed (>32 unique accounts), and signs it with the boot keypair;
-8. submits the signed TX via **BlockRazor** `sendTransaction` (primary);
-   on primary failure, a **Jito**-signed `sendTransaction` acts as fallback
-   with revert protection;
-9. stamps every cycle with logs structured for grep-driven post-mortem.
 
 ---
 
-## 2. Workspace layout
+## 2. Crate-by-Crate Internals Matrix
 
-```
-solana-arb/
-├── Cargo.toml                  # workspace root, 11 crates + 1 binary
-├── src/main.rs                 # the binary — boot + hot loop
-├── crates/
-│   ├── arb-config/             # TOML schema (network/wallet/scanner/…/rt)
-│   ├── arb-rt/                 # CPU pinning, NTP check, kernel tuning
-│   ├── arb-dex-parsers/        # Raydium/Orca/Meteora/Whirlpool layouts
-│   ├── arb-network/            # Yellowstone gRPC + Slipstream + Shredstream
-│   ├── arb-graph/              # SnapshotService, RouteMapper, pipeline
-│   ├── arb-tropical/           # max-plus algebra, cycle reconstruction
-│   ├── arb-solver/             # HiGHS MILP wrapper + tropical fallback
-│   ├── arb-gate/               # PreTradeChecker (9 risk checks)
-│   ├── arb-executor/           # tx builder/compiler, ALT mgr, flash routes
-│   ├── arb-math/               # ln-rate utilities, fixed-point helpers
-│   └── arb-metrics/            # Prometheus exporter + counters
-├── config_frankfurt.toml       # mainnet RT primary
-├── config_devnet.toml          # devnet validation harness
-├── config_mainnet_canary.toml  # 1 SOL canary rollout
-├── config.toml                 # legacy / local
-├── docs/                       # ARCHITECTURE.md, TRADING_FLOW.md, …
-├── ROADMAP.md                  # session-by-session log + next steps
-├── README.md                   # operator-facing entry point
-└── Frankfurt_Ubuntu_RT/        # remote deploy scripts + keys + state
-```
-
-The 11 crates form a directed graph with a **single root binary**. There are
-no circular deps. Lower-level crates (`arb-math`, `arb-metrics`, `arb-config`)
-are published as zero-runtime-dep utilities, while the heavy ones
-(`arb-network`, `arb-executor`, `arb-graph`) carry the Solana SDK weight.
-
----
-
-## 3. Crate-by-crate cartography
-
-| Crate | Owns | Public API surface | Touches Solana SDK? |
+| Crate | Core Responsibility | Key Public Surfaces | Invariants & Safeguards |
 |---|---|---|---|
-| `arb-config` | TOML schema, defaults, validation | `Config::load(path) -> Result<Config>` | No |
-| `arb-rt` | Real-time isolation: CPU affinity, `SCHED_FIFO`, NTP guard | `init_rt(&RtConfig) -> Result<RtHandle>` | No |
-| `arb-dex-parsers` | Pool account layouts (Raydium V4, Orca v1/v2, Meteora, Whirlpool, Phoenix) | `parse_pool(program_id, data) -> Option<PoolInfo>` | Yes (read-only) |
-| `arb-network` | eRPC Geyser client, edge JSON-RPC, BlockRazor submitter (+ health), Jito fallback, tip oracle | `BlockRazorSubmitter`, `JitoSubmitter`, `SubmissionTracker`, `TipFloorOracle` | Yes |
-| `arb-graph` | `SnapshotService` (mint registry + pool index), `RouteMapper` (cycle → leg list), `pipeline::candidates_to_solver_inputs` | mostly types | Yes (Pubkey only) |
-| `arb-tropical` | Max-plus matrix mul, **production: DFS simple-cycle oracle** (`find_simple_cycles`), legacy dense scan kept for tests | `oracle::find_simple_cycles`, `tropical_multiply`, `scan_all_lengths` (test-only), `Candidate` | No |
-| `arb-solver` | HiGHS MILP wrapper, tropical top-1 fallback, time-limit guard | `solve_mip(inputs, budget, …)`, `solve_mip_with_timeout` | No |
-| `arb-gate` | `PreTradeChecker` 9 checks + AMM slippage, `flashloan_mode` flag | `PreTradeChecker::check(…) -> CheckResult` | No |
-| `arb-executor` | `TxBuilder`, `tx_compiler::compile_and_sign[_real]`, `AltManager`, `KaminoFlashAccounts`, `SolendFlashAccounts`, `FlashloanRouter`, `AccountResolver`, `RouteMapper` (re-export) | many | Yes |
-| `arb-math` | `ln_rate`, `min_input_for_target_pnl`, fixed-point helpers | small util | No |
-| `arb-metrics` | Prometheus registry, gauges, histograms | `metrics::register_…`, server on `:9091` | No |
-
-The **bin** crate (`solana-arb`) imports almost every workspace crate and
-glues them in `src/main.rs:hot_loop`.
+| [`arb-config`](../crates/arb-config/src/lib.rs) | Strict TOML schema (`deny_unknown_fields`), `{VAR}`/`${VAR}` expansion, token registry, URL scrubbing | `AppConfig::load`, `validate_live_ready`, `redact_url`, `redact_rpc_str` | Live mode fails closed on `exact_max_slot_lag == 0`, unexpanded vars, or empty BlockRazor key; synthetic `z3z8` mints purged |
+| [`arb-rt`](../crates/arb-rt/src/lib.rs) | Linux RT OS isolation | `init_rt`, `pin_current_thread`, `elevate_current_thread_fifo`, `prefault_stack` | Executed before Tokio build; `mlockall`; stack prefault capped at `<= 8 MiB` + `2 MiB` margin; safe Windows no-op |
+| [`arb-dex-parsers`](../crates/arb-dex-parsers/src/lib.rs) | Zero-allocation binary decoders for `6` subscribed DEXs + SPL vaults + tick/bin arrays | `parse_account`, `all_program_ids` | Bit-4 CLMM swap guard; DLMM `10^power` fee factor; `METEORA_POOLS_PROGRAM` intentionally unsubscribed; parallel-safe `OnceLock` rejection metrics |
+| [`arb-math`](../crates/arb-math/src/lib.rs) | Fast analytical CP / CLMM / DLMM pricing helpers | `constant_product_out`, `ln_rate` helpers | Denormalized reserve / extreme exponent guards; finite outputs guaranteed |
+| [`arb-network`](../crates/arb-network/src/lib.rs) | Yellowstone Geyser gRPC push, `VaultTracker`, `MintDecimals`, BlockRazor, Jito, `TipOracle`, Pallas HTTP client | `run_yellowstone_stream`, `BlockrazorClient`, `BlockrazorError::is_definitely_not_accepted`, `calculate_dynamic_tip`, `PallasClient` | `vault_rpc_poller = false` default; `redact_url` on all stream logs; `334 ms` (3 TPS) BlockRazor send pacing; tip calculated on `pnl_gross_sol` |
+| [`arb-quote-exact`](../crates/arb-quote-exact/src/lib.rs) | Protocol-exact integer swap quoting (`cp`, `clmm`, `whirlpool`, `dlmm`) & state store | `AccountStore`, `ExactPool`, `build_at_slot_bounded`, `MAX_TX_ARRAYS = 3` | **`63/63`** mainnet fixtures @ `0`-lamport error; **`8,520`** Orca ticks exact; separates `write_slot` vs monotone Geyser watermark |
+| [`arb-tropical`](../crates/arb-tropical/src/lib.rs) | Max-plus semiring & DFS simple-cycle oracle | `find_simple_cycles`, branch-and-bound bounds | Hub-closed simple vertex paths ($l \in [l_{\min}, l_{\max}^{\text{CU}}]$), `alpha <= 0.20`, bounded by `max_candidates` |
+| [`arb-solver`](../crates/arb-solver/src/lib.rs) | HiGHS binary MILP portfolio selector & discrete concave optimizer | `solve_mip_with_timeout_and_gap`, `SelectedCycle` (`pnl_gross_sol`), `argmax_unimodal_int`, `repay_ceil_u128` | `mip_time_limit` + `mip_rel_gap` wired; deterministic `tropical_top1_fallback`; `O(log Q)` 3-region domain bracketing + plateau-safe golden section |
+| [`arb-graph`](../crates/arb-graph/src/lib.rs) | `SnapshotService`, routable log-rate matrix $W$, joint freshness, exact sizing bridge | `build_log_matrix_from_pools_routable`, `check_cycle_joint_freshness`, `plan_attempts_exact`, `size_legs_exact` | `PumpSwap` valuation-only non-eclipsing (`SYN-H01`); `scanner.dexes` intersection; propagates `pnl_gross_sol` & `leg_amounts_raw`; B2 16-attempt runner-up ranking |
+| [`arb-gate`](../crates/arb-gate/src/lib.rs) | Pre-trade AMM sanity gate & post-trade persistent ledger | `PreTradeChecker::check_exact`, `RiskManager`, `RiskState` | Cold-start `ExactPnl = None` fail-closed; monotonic `Instant` `10 s` cooldown after `5` losses; atomic temp-rename `RiskState` persistence |
+| [`arb-executor`](../crates/arb-executor/src/lib.rs) | 5-venue `dex_cpi/`, Kamino `0.1 bp` flashloan, V0 compiler/ALT, V0 confirmation, Pallas Borsh inspector | `build_tx_plan_for_provider_with_dex`, `compute_flash_fee_lamports`, `compute_priority_fee_lamports`, `compute_min_last_leg_surplus_lamports`, `AltManager`, `pallas_tob` | `u128` ceiling Kamino parity; Agave `div_ceil` priority fee; loss-proof `min_return = repay + tx_fee + tip + min_profit`; `AltManager` `active_from_slot = extend_slot + 1`; integer `i128`-first V0 confirmation |
+| [`arb-metrics`](../crates/arb-metrics/src/lib.rs) | Lock-free runtime telemetry & HTTP exporter | `RelayType::Blockrazor`, `AtomicI64` PnL, `:9091` exporter | Zero lock contention on hot loop; signed lamport PnL + Pallas / RPC method counters |
 
 ---
 
-## 4. Boot sequence (≤ 1 s)
+## 3. Boot Timeline & Concurrency Design (`src/main.rs`)
 
-```
-T+0     load_config(path)                         arb-config
-T+0.05  init_rt(rt_cfg)                           arb-rt        # CPU 1 pin, RT_PRIO=80
-T+0.10  init_metrics_server(:9091)                arb-metrics
-T+0.15  KaminoStaticAccounts::resolve(payer)      arb-executor  # market + reserve PDAs
-T+0.20  AltManager::new(rpc, keypair)             arb-executor  # ALT cache empty
-T+0.20  NonblockingRpcClient::new(rpc_url)        solana-rpc    # ⚠ Arc-shared, see TC1
-T+0.25  BlockRazorSubmitter::new(blockrazor_cfg)  arb-network   # + JitoSubmitter fallback
-T+0.30  TipFloorOracle::load(history_path)        arb-network
-T+0.35  PreTradeChecker::new(flashloan_mode=true) arb-gate      # M5/PT7 hoist
-T+0.40  RouteMapper::new(mints_ref())             arb-graph     # M3 hoist
-T+0.45  spawn YellowstoneClient::run(tx, rx)      arb-network   # M4 watchdog loop
-T+0.45  spawn ShredstreamReceiver::run(tx)        arb-network   # opt-in
-T+0.50  enter hot_loop ────────────────────────►  src/main.rs
+```text
+T+0.00s  AppConfig::load_and_expand(path)          -> Expand {VAR}/${VAR} placeholders
+T+0.01s  --features solana & validate_live_ready() -> Fail closed in live mode on lag=0 or unset keys
+T+0.02s  pre-boot kill_switch_path check           -> Abort immediately if kill sentinel exists
+T+0.03s  arb_rt::init_rt(config.rt)                -> Linux mlockall BEFORE spawning any async thread
+T+0.05s  tokio::runtime::Builder::new_multi_thread -> 3 pinned workers (CPU affinity + SCHED_FIFO W0 + prefault <= 8 MiB)
+T+0.08s  Single load_keypair() + fetch_hub_balance -> Seed RiskManager from real native + wSOL ATA balances
+T+0.15s  Load decimals_store.tsv (+ .seed.tsv)     -> Eliminates cold-start Edge RPC decimals burst
+T+0.20s  Spawn Geyser gRPC + async 2s blockhash + Prometheus :9091 -> Enter hot_loop
 ```
 
-Every component above is built **once** and reused across cycles. This is
-critical: the JX/M5 audit (ROUND 1, P1 smells) found that the legacy code was
-re-creating `RouteMapper`, `PreTradeChecker`, `RpcClient` and string parses on
-every tick, costing ~1 ms per cycle in pure allocator pressure.
+- **Strict Lock Discipline**: `exact_store` (`std::sync::RwLock`) is acquired **strictly inside synchronous blocks** (never held across `.await`); `alt_manager` uses `tokio::sync::RwLock` for async ALT extensions; `PendingTx` draining waits up to `5 s` on `SIGINT`/`SIGTERM` before atomically flushing `RiskState` and `decimals_store.tsv`.
 
 ---
 
-## 5. Hot loop (one cycle = ~200 ms ticker)
+## 4. AccountStore Watermarking & Mixed-Vintage Defense
 
-```
-                       ┌─────────────────────────┐
-                       │   main.rs hot loop      │
-                       │   tick = 200 ms         │
-                       └────────────┬────────────┘
-                                    │
-        ┌───────────────────────────┼─────────────────────────────┐
-        │                           ▼                             │
-        │    ┌──────────────────────────────────────┐             │
-        │    │ 1. SnapshotService.has_fresh_data()  │             │
-        │    │    if not → continue                 │             │
-        │    └────────────────┬─────────────────────┘             │
-        │                     │                                   │
-        │                     ▼                                   │
-        │    ┌──────────────────────────────────────┐             │
-        │    │ 2. oracle::find_simple_cycles(W,     │  arb-tropical
-        │    │    l_min..=l_max_eff) DFS over direct │             │
-        │    │    edges (edge_type==1) → top-k      │             │
-        │    └────────────────┬─────────────────────┘             │
-        │                     │                                   │
-        │                     ▼                                   │
-        │    ┌──────────────────────────────────────┐             │
-        │    │ 3. pipeline::candidates_to_solver_   │  arb-graph  │
-        │    │    inputs() → drop α>0.20, latency  │             │
-        │    │    >5ms, depth<budget, …             │             │
-        │    └────────────────┬─────────────────────┘             │
-        │                     │                                   │
-        │                     ▼                                   │
-        │    ┌──────────────────────────────────────┐             │
-        │    │ 4. solver::solve_mip_with_timeout()  │  arb-solver │
-        │    │    → 0..1 cycle in 0.2 ms            │             │
-        │    └────────────────┬─────────────────────┘             │
-        │                     │ (0 cycle → continue)              │
-        │                     ▼                                   │
-        │    ┌──────────────────────────────────────┐             │
-        │    │ 5. AmmGate.check(notional, slippage, │  arb-gate   │
-        │    │    flashloan_mode=true)              │             │
-        │    └────────────────┬─────────────────────┘             │
-        │                     │ (NOGO → log + continue)           │
-        │                     ▼                                   │
-        │    ┌──────────────────────────────────────┐             │
-        │    │ 6. RiskMgr.check_balance_and_         │             │
-        │    │    consecutive_failures()            │             │
-        │    └────────────────┬─────────────────────┘             │
-        │                     │                                   │
-        │                     ▼                                   │
-        │    ┌──────────────────────────────────────┐             │
-        │    │ 7. FlashloanRouter.pick(amount)      │  arb-executor
-        │    │    → Kamino or Solend                │             │
-        │    └────────────────┬─────────────────────┘             │
-        │                     │                                   │
-        │                     ▼                                   │
-        │    ┌──────────────────────────────────────┐             │
-        │    │ 8. TxBuilder::build_atomic_plan()    │  arb-executor
-        │    │    → TxPlan { ix list, payer, … }    │             │
-        │    └────────────────┬─────────────────────┘             │
-        │                     │                                   │
-        │                     ▼                                   │
-        │    ┌──────────────────────────────────────┐             │
-        │    │ 9. RouteMapper.resolve_legs(cycle)   │  arb-graph  │
-        │    │    → SwapLegs[]                      │             │
-        │    └────────────────┬─────────────────────┘             │
-        │                     │                                   │
-        │                     ▼                                   │
-        │    ┌──────────────────────────────────────┐             │
-        │    │10. tx_compiler::compile_and_sign_    │  arb-executor
-        │    │    real_with_keypair_and_rpc(…)      │             │
-        │    │    → SignedTx, may attach ALT        │             │
-        │    └────────────────┬─────────────────────┘             │
-        │                     │                                   │
-        │                     ├── dry_run=true ─► [DRY] log       │
-        │                     ▼                                   │
-        │    ┌──────────────────────────────────────┐             │
-        │    │11. BlockRazor::send_transaction(tx)   │  arb-network│
-        │    │    fail → Jito::send_transaction     │  (fallback) │
-        │    └────────────────┬─────────────────────┘             │
-        │                     ▼                                   │
-        │    ┌──────────────────────────────────────┐             │
-        │    │12. RiskMgr.record(success | revert)  │             │
-        │    │    + KillSwitch checks               │             │
-        │    └────────────────┬─────────────────────┘             │
-        └─────────────────────┴───────────────────────────────────┘
-                              ▼
-                          loop forever
-```
+Prior live logs (`1,943,674` lines across `21` files) revealed that **mixed-vintage spreads** (`|Δslot| > 2`) fabricated artificial cross-DEX arbitrage while `AccountStore` naively bumped global `max_slot` on slow/static `AmmConfig` reads. The remediated store separates:
+- **Per-account `write_slot`**: Timestamp recorded from Geyser `slot` or RPC lookup context.
+- **Stream-verified `stream_watermark`**: Monotonically tracks confirmed live Yellowstone Geyser slot progress and **resets cleanly on gRPC reconnect**.
 
-Each step is a hard boundary: failures bubble up as `tracing::warn!` or
-`error!` and the loop **never panics**. `?` is forbidden in the hot loop
-(audit rule, see `crates/arb-executor/src/lib.rs:11` for the doc-comment).
+During cycle construction, `AccountStore::build_at_slot_bounded(venue, key, radius, now_ts, watermark, max_lag, MAX_TX_ARRAYS = 3)` and `arb_graph::check_cycle_joint_freshness` jointly enforce `|Δslot| <= exact_max_slot_lag` (`2` slots = `800 ms`). As confirmed in `test_2` of [`tests/ultra_e2e_latency_emulation.rs`](../tests/ultra_e2e_latency_emulation.rs) and `calibration/part3_offline_verdict.json`, this eliminates **`69.54%`** (`1,363/day`) of spurious historical candidates with zero RPC submissions.
 
 ---
 
-## 6. Concurrent tasks
+## 5. Wire-Level Direct-CPI & Settlement Invariants
 
-The binary spawns the following Tokio tasks alongside the hot loop:
-
-| Task | Owner | Cadence | Failure mode |
-|---|---|---|---|
-| **eRPC Geyser stream** | `arb-network::grpc_stream` | continuous, push | M4 watchdog: exp-backoff 500 ms → 30 s, stamp `last_grpc_event_ms` |
-| **BlockRazor health keep-alive** | `arb-network::blockrazor` | 30 s | logged only; 3 TPS floor guard |
-| **Tip floor oracle** | `arb-network::tip_oracle` | 30 s pull | falls back to last known |
-| **Prometheus exporter** | `arb-metrics::server` | on demand `:9091` | unaffected by hot loop |
-| **Pool snapshot writer** | `arb-graph::snapshot` | on every gRPC msg | bounded chan, drops oldest |
-| **ALT extender** | `arb-executor::alt_manager` | async on overflow | logs + skip cycle |
-
-The hot loop runs on its own Tokio runtime pinned to **CPU 1** (the only
-isolated core on `c5n.xlarge`); auxiliary tasks share the housekeeping cores.
+1. **Direct-CPI Builders ([`crates/arb-executor/src/dex_cpi/`](../crates/arb-executor/src/dex_cpi/mod.rs))**:
+   - `RouteMapper::new(mints_view)` maps **scoped** cycle vertex IDs (fixing `SYN-F01` where `149/150` hot-window ticks diverged from global mint indices) and verifies bidirectional `(input_mint, output_mint)` containment on every pool.
+   - Explicit per-leg `leg_amounts_raw` feed every CPI swap (no zero-cascade OKX router assumptions).
+   - **Token-2022 Guard**: Pools carrying Token-2022 transfer-fee mints/programs (`@232`/`@264` on CPMM) are rejected fail-closed pre-compile.
+2. **Atomic Loss-Proof Floor (`tx_builder.rs`, `hot_loop.rs`)**:
+   - Kamino `flash_repay_reserve_liquidity` instruction carries `borrow_lamports` (matching KLend borrow-repay sysvar symmetry while Kamino computes its `0.1 bp` fee natively).
+   - Final wSOL swap sets `min_return = repay_amount + tx_fee_lamports + dynamic_tip + ceil(min_profit * 1e9)`, preventing native-SOL vs wSOL-ATA accounting bleed under intra-slot slippage (`0` negative `ConfirmedOk` TXs in `1,000,000` simulated days).
+3. **Relay & Confirmation State Machine**:
+   - Distinct V0 TXs are signed and independently verified with `simulateTransaction` (`Processed`, `sig_verify: true`) for both BlockRazor (primary) and Jito (fallback).
+   - `BlockrazorClient` checks `BlockrazorError::is_definitely_not_accepted()`; ambiguous failures (`408`/`502`/`503`/`504`/network timeout) suppress Jito fallback to guarantee single execution.
+   - `confirmation.rs` polls `getTransaction(maxSupportedTransactionVersion: Some(0))` and computes `token_balance_delta_ui` via raw `i128` subtraction prior to `ui_amount` fallback, crediting `RiskManager` and `arb-metrics` strictly on `ConfirmedOk`.
 
 ---
 
-## 7. Data structures and invariants
+## 6. Staged OKX Pallas Sidecar Boundary
 
-### `SnapshotService`
-
-- Index: `HashMap<Pubkey, PoolInfo>` keyed by **pool address**.
-- Mints: `Vec<Pubkey>` indexed 0..N (N≤1000 in production), used by
-  `RouteMapper` to translate matrix indices back to mint pubkeys.
-- Updated only by the gRPC consumer task. The hot loop reads via
-  `Arc<RwLock<…>>` with a 5 ms timeout (gives up if writer is busy — never
-  blocks the trade decision).
-
-### `tropical::W`
-
-- `W: Vec<Vec<f64>>` — `n×n` matrix of log-rates (NEG_INFINITY = no edge).
-- `W[i][j] = max log_rate(swap mint_i → mint_j)` after fees.
-- Re-derived from `SnapshotService` on every tick (fast: O(P) where P = pool
-  count, P ≤ 5000 in prod).
-- `oracle::find_simple_cycles(W, edge_pool, n, hub, l_min, l_max, top_k, τ)`
-  runs the production detector: a bounded DFS over **direct edges only**
-  (`edge_type == 1`) enumerating simple cycles hub→…→hub, pruned by
-  max-plus bounds and capped by `l_max_eff = min(l_max, cu_max_swaps(CU_limit))`
-  — lengths that could never fit the compute budget are not enumerated.
-  The legacy dense `scan_all_lengths(W, 3, 8)` (`W^L` diagonal read) remains
-  for tests only.
-- **TR2 guard (Phase G')**: `clamp_log_rate(r) = NEG_INF if r > 5.0 || !r.is_finite()`.
-  Filters cold-start pools where `(reserve_a, reserve_b) = (ε, very_large)`
-  produced log-rates near +∞; without it, the scan latency degraded from
-  5 ms to 10 s under live mainnet load (Frankfurt soak 2026-04-27).
-
-### `EdgeInfo` (G1 expansion contract)
-
-```rust
-pub struct EdgeInfo {
-    pub log_rate: f64,
-    pub dex: String,
-    pub pool_ref: String,
-    pub edge_type: u8,                   // 1 = direct pool, 2 = synthetic via hub
-    pub fee_rate: f64,
-    pub reserve_in: f64,
-    /// Phase H — G1 fix: when edge_type == 2, holds the mint index of
-    /// the SOL/USDC hub that connects the two underlying direct legs.
-    /// Used by `expand_synthetic_path()` to splice the hub back into
-    /// the cycle path before pool resolution.
-    pub synth_hub_idx: Option<usize>,
-}
-```
-
-`expand_synthetic_path(path, edge_info)` walks each consecutive pair of the
-cycle and, if `edge_info[(i,j)].edge_type == 2`, splices `synth_hub_idx`
-between `i` and `j`. The expansion runs iteratively up to `MAX_PASSES = 4`
-so chained synthetics (synth-of-synth) are also unrolled. Since the
-synth-guard fix, a synthetic edge is inserted **only where no direct edge
-exists** (`et[i,j] == 0`) — synthetics fill coverage gaps but can never
-displace a real direct route from the DFS edge pool
-(`et[i*n+h] == 1`), making the chained case extremely rare in practice;
-when it still happens, `main.rs` skips the cycle with a `[G1] skip` log
-to keep the on-chain compile path clean.
-
-### MILP inputs
-
-For each candidate cycle `c`:
-
-- `α_c = min(0.20, expected_log_pnl(c))` — gross ROI cap (PL1 fix).
-- `β_c = total_swap_fee_bps + flash_fee_bps` (Kamino 9, Solend 30).
-- `γ_c = base_tx_fee + min(estimated_tip, 50% × pnl_lamports)` (M11 cap).
-- `depth_c = min reserve along the cycle, in SOL`.
-- `latency_c = 80 + 10 × (path_len-3) ms` — observed wall-time floor.
-
-Variables: `z_c ∈ {0,1}` (pick this cycle), `q_c ∈ [0, depth_c]` (size).
-
-Objective: `Σ (α_c × q_c − β_c × q_c − γ_c × z_c)`.
-
-Constraints: `Σ z_c ≤ K` (max simultaneous, default 1), `Σ q_c ≤ B`
-(budget), big-M coupling `q_c ≤ depth_c × z_c`, soft latency cap.
-
-### `TxPlan`
-
-```rust
-pub struct TxPlan {
-    pub instructions: Vec<TxInstruction>, // Compute, FlashBorrow, Swap×N, FlashRepay, JitoTip
-    pub payer: Pubkey,
-    pub recent_blockhash: Option<Hash>,
-}
-```
-
-The `FlashRepay` reads `borrow_position_in_ixs` (KF3 fix, captured during
-`FlashBorrow` lowering) so an extra pre-borrow ix never desynchronises the
-program-side accounting.
-
-### `AltManager`
-
-- LRU cache of `Vec<AddressLookupTableAccount>` per "account fingerprint".
-- Only triggers compression when `unique_accounts > 32` (ST4 fix).
-- On full ALT (256 entries), logs `[ALT] cache entry full` and the caller
-  evicts (AM2 fix). Extension is async and reuses one recent blockhash for
-  the whole batch (AM6 fix).
-- **H-5 pre-flight (Phase H)**: before invoking `compile_and_sign_real`,
-  the hot loop computes `estimate_tx_size_*` against the resolved ALT
-  set; if the predicted size exceeds 1 232 B (Solana V0 message ceiling)
-  it logs `[H-5] skip cycle <id>: tx_size estimated at <N>B > 1232B cap`
-  and `continue`s. This separates "cycle structurally too large to fit
-  legally on-chain" from "compile bug" and prevents the
-  `compile_failed` counter from being polluted by a known-impossible
-  cycle (e.g. when the payer wallet is unfunded and `ensure_alt_or_create`
-  has returned an empty `alts_vec`).
-
----
-
-## 8. Configuration matrix
-
-| Profile | File | `dry_run` | Yellowstone | Budget | Use |
-|---|---|---|---|---|---|
-| **Frankfurt RT prod** | `config_frankfurt.toml` | currently `true` (validation phase) | eRPC Geyser | 100 SOL | Live mainnet stream, dry-run validation, then canary |
-| **Mainnet canary** | `config_mainnet_canary.toml` | `false` | eRPC Geyser | 1 SOL | First real submissions, kill-switch armed |
-| **Devnet harness** | `config_devnet.toml` | `false` | placeholder (empty stream) | 1 SOL | Boot-test only — confirms init pipeline + watchdog |
-| **Local / dev** | `config.toml`, `config_tokyo.toml` | `true` | various | 1 SOL | Compilation sanity, unit-test fixtures |
-
-The `[rt]` section is enabled only on RHEL-RT or Ubuntu-realtime hosts (e.g.
-the Frankfurt EC2). On Windows/macOS it auto-degrades to `enabled=false`
-("standard mode") so developers can `cargo run` without sudo.
-
----
-
-## 9. Observability
-
-Three layers of evidence per cycle:
-
-1. **Structured logs** with grep-friendly tags:
-   - `[GRPC]`, `[BRAIN]`, `[GATE]`, `[JX/M2c]`, `[JX/M2c-DRY]`, `[DRY]`,
-     `[EXEC]`, `[SLIPSTREAM]`, `[ALT]`, `[KILL]`.
-2. **Prometheus** scrape on `:9091`:
-   - `arb_cycles_scanned_total`, `arb_cycles_selected_total`,
-     `arb_dryrun_pnl_sol`, `arb_tx_size_bytes_bucket`,
-     `arb_grpc_lag_seconds`, `arb_milp_solve_seconds`.
-3. **Kill-switch flag-file** at `/tmp/solana-arb.kill` — touched by an
-   operator or the watchdog stops the hot loop without restarting the
-   process; metrics keep flowing for post-mortem.
-
-A representative live line (from JX/M5 dry-run, 2026-04-27):
-
-```
-[DRY] L=6 | q=49.4444 SOL | pnl=+8.208667 SOL | ixs=11 | accounts=50
-      | flash_fee=44500000 lamports | tip=4104333611 lamports
-      | tx_size: no_alt=2081B with_alt=597B max=1232B
-      | fits_no_alt=false fits_with_alt=true
-```
-
----
-
-## 10. Security boundaries
-
-- The boot keypair lives **only on disk**, at the path declared in
-  `[wallet] keypair_path`. It is never logged, never serialised. The bot
-  exits on any read/parse failure (validated 2026-04-27).
-- eRPC + BlockRazor API keys live in `~/secrets.env` on the server (mode
-  600, never committed — loaded via environment, not TOML).
-- Kill-switch is file-based to keep it readable from any TTY; future
-  hardening: SIGUSR1 + JSON-RPC kill endpoint.
-- No outbound network besides RPC, gRPC, QUIC/HTTPS to whitelisted hosts.
-
----
-
-## 11. References
-
-- [`docs/WHITEPAPER_2026-04-28.md`](WHITEPAPER_2026-04-28.md) — institutional
-  architecture document (≈3 500 words): exec summary, theoretical foundations,
-  performance gates, operational track record, **real expansion possibilities**.
-- [`PHASE_H_SESSION_RECAP_2026-04-27.md`](../PHASE_H_SESSION_RECAP_2026-04-27.md)
-  — Phase H closing report, fixes catalogue G1/H-2c/H-3/H-4/H-5, soak metrics,
-  resume plan for tomorrow.
-- `README.md` — operator runbook + JX/M5 + Phase G'/H fix tableaux.
-- `ROADMAP.md` — full session history + next-session checklist.
-- `docs/TRADING_FLOW.md` — sequence + state diagrams (UML mermaid),
-  including G1 expansion and H-5 pre-flight.
-- `docs/REPO_TREE.md` — full file tree with annotations.
-- `docs/SOAK_6H_GPRIME_REPORT.md` — Phase G' airworthiness certificate.
-- `docs/SOAK_24H_T1H40_FINDINGS.md` — pre-G' deep analysis (origin of TR2/G1/GR1).
-- `docs/THEGRAPH_ECOSYSTEM_AUDIT.md` — 71 KB audit of The Graph's 7 products,
-  Token API REST = lowest-hanging fruit, Substreams for backtest only.
-- `docs/dryrun_M4_2026-04-26.md` — last localnet dry-run report.
-- `docs/p42_flash_loan_validation.md` — Kamino/Solend wiring proof.
+Pallas integration ([`crates/arb-network/src/pallas.rs`](../crates/arb-network/src/pallas.rs), [`crates/arb-executor/src/pallas_tob.rs`](../crates/arb-executor/src/pallas_tob.rs), [`deploy/pallas/`](../deploy/pallas/README.md)) operates strictly on **loopback (`127.0.0.1:8080` API / `127.0.0.1:9100` Ops)** off the live hot loop until empirical **Gate T1** completes ([`PALLAS_EXECUTION_MATRIX.md`](PALLAS_EXECUTION_MATRIX.md)). Its `swap_tob_v3` Borsh parser verifies zero platform commission and rejects fee trimming, non-zero trim rates, or dead router addresses before any instruction enters V0 compilation.

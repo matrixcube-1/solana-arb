@@ -3,6 +3,22 @@
 
 ---
 
+### 🕐 27 novembre 2026 — **Audit ultra-avancé E2E, chirurgie mathématique (Bug Class A/B/C), émulation latence 1 000 ticks, Monte Carlo 100k & documentation institutionnelle** (`aeae41f` + Stream 1–4)
+
+- **Verdict Officiel ([`docs/GO_PRODUCTION_VERDICT_2026-11-27.md`](docs/GO_PRODUCTION_VERDICT_2026-11-27.md))** :
+  - **Architecture Logicielle, Formules & Sécurité Atomique : `GO PRODUCTION VALIDÉ`** (`777 passed / 0 failed / 1 ignored` sous `--features solana`, `757 / 0 / 1` défaut, `0` warning `rustc`).
+  - **Déploiement Capital Live : `GO CANARY SÉQUENCÉ`** (`0,50 SOL` wallet / `2,00 SOL` Flash $\to$ promotion conditionnée sur `2,00 SOL` / `28,48 SOL` Flash ; `10/10` profils `config*.toml` gardent `dry_run = true` et `simulate_before_send = true`).
+- **Remédiations Mathématiques & Comptables (Stream 1)** :
+  - **Bug Class A (A1–A4)** : Ajout de `pnl_gross_sol` à `arb_solver::SelectedCycle` ; enchère dynamique `calculate_dynamic_tip` corrigée sur le brut (`58,03 %` au lieu de `24,35 %`) ; frais de priorité Agave `div_ceil` câblés dans `tx_fee_lamports` et porte `[TIP]` dé-inversée (`real_net_sol >= min_profit`) ; plancher critique wSOL du dernier leg relevé à `min_return = repay + tx_fee_lamports + dynamic_tip + ceil(min_profit * 1e9)` (supprimant le vecteur de perte réelle native-SOL sur glissement intra-slot).
+  - **Bug Class B** : Parité entière `u128` exacte (`compute_flash_fee_lamports` $\equiv$ `repay_ceil_u128` à `0,1 bp` Kamino).
+  - **Bug Class C** : Correction `old_f1` + bracketing 3-régions `O(log Q)` à `100 SOL` dans `argmax_unimodal_int` ; delta V0 entier `i128`-first prioritaire sur `ui_amount` dans `confirmation.rs` ; masquage intégral `redact_url` dans `grpc_stream.rs` ; assertion concurrent-safe `>= 1` sur `OnceLock` dans `arb-dex-parsers`.
+- **Émulation E2E Mock Cluster & Monte Carlo (Streams 2–4)** :
+  - `tests/ultra_e2e_latency_emulation.rs` (`8/8 PASS` `--features solana`, `3/3 PASS` défaut) : `1 000 / 1 000` ticks sous le budget `151,8 ms` (`e2e_total` `p50 = 30,13 ms`, `p99 = 50,05 ms`, `max = 77,20 ms`, TX V0 `1 116 B`) + `calibration/e2e_latency_emulation_report.json`.
+  - `tools/monte_carlo_production_sim.py` (`6/6` `--self-test`, `100 000` jours/régime $\times$ `R1..R5`) $\to$ `calibration/monte_carlo_verdict.json` : **`0` TX `ConfirmedOk` déficitaire** sur `1 000 000` jours simulés, gain d'ablation `14,7x` sur `R3 Prod` (`+0,15767 SOL/j`, `DD99_30j = 0,000020 SOL`), crédits eRPC `< 270k / 1M`.
+- **Mise à niveau GitHub Institutionnelle** : Création des schémas vectoriels [`assets/hero-banner.svg`](assets/hero-banner.svg), [`assets/architecture-blueprint.svg`](assets/architecture-blueprint.svg), [`assets/latency-monte-carlo-telemetry.svg`](assets/latency-monte-carlo-telemetry.svg) et refonte de [`README.md`](README.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) et [`docs/INDEX.md`](docs/INDEX.md).
+
+---
+
 ### 🕐 6 novembre 2026 (soir) — **PoC fork COMPLET : routeur OKX mort → CPI directes 5 venues + cycle flash profitable LANDÉ** (`bda165c` / `4c61ae5`)
 
 Découverte majeure : le routeur OKX `6m2CDdhR` (toute la couche `dex_router_cpi`) est **mort sur mainnet** — programdata fermé, 0 activité depuis ~4 mois, 2 derniers swaps réels en échec, et la *vraie* ix mainnet rejouée byte-pour-byte sur le fork produit le même no-op 2 CUs. Ce n'était jamais notre format.

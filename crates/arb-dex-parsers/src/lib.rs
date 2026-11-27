@@ -303,7 +303,11 @@ mod tests {
             .map(|(_, _, n)| *n)
             .next()
             .unwrap_or(0);
-        assert_eq!(after - before, 3, "3 unknown-owner drops must be recorded");
+        assert!(
+            after - before >= 3,
+            "at least 3 unknown-owner drops must be recorded (got {})",
+            after - before
+        );
     }
 
     /// [JX/M5 PROD 2026-04-27 PHASE G' — GR1] Calling a known parser
@@ -312,7 +316,8 @@ mod tests {
     #[test]
     fn test_g_gr1_parser_failure_is_counted_separately() {
         // Use the real Raydium V4 program ID; pass too-short data so the
-        // parser is forced to return None.
+        // parser is forced to return None. `>= 1` keeps the assertion race-free
+        // when parallel unit tests also exercise `RAYDIUM_V4_PROGRAM`.
         let owner = RAYDIUM_V4_PROGRAM;
         let before = snapshot_drop_stats()
             .iter()
@@ -327,7 +332,11 @@ mod tests {
             .map(|(_, _, n)| *n)
             .next()
             .unwrap_or(0);
-        assert_eq!(after - before, 1, "ParserFailed drop must be recorded");
+        assert!(
+            after - before >= 1,
+            "ParserFailed drop must be recorded (delta={})",
+            after - before
+        );
     }
 
     #[test]

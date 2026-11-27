@@ -100,19 +100,33 @@ pub async fn fetch_tip_floor(client: &Client) -> Result<TipFloor, reqwest::Error
     }
 }
 
-/// Calculate optimal tip based on estimated PnL and tip floor.
-/// Strategy: use p75 as base, scale up to p95 for competitive opportunities.
+/// Calculate optimal tip based on estimated **gross** PnL (`pnl_gross_sol`) and tip floor.
+/// Strategy: bid `tip_profit_share_pct`% of gross PnL, floored at Jito p75 and `min_tip_lamports`.
 pub fn calculate_dynamic_tip(
     estimated_pnl_sol: f64,
     tip_profit_share_pct: f64,
     floor: &TipFloor,
     min_tip_lamports: u64,
 ) -> u64 {
-    let share_tip = estimated_pnl_sol * tip_profit_share_pct / 100.0;
-    let floor_tip = floor.p75_sol; // 75th percentile as baseline
+    let pnl = if estimated_pnl_sol.is_finite() {
+        estimated_pnl_sol.max(0.0)
+    } else {
+        0.0
+    };
+    let share_pct = if tip_profit_share_pct.is_finite() {
+        tip_profit_share_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let share_tip = pnl * share_pct / 100.0;
+    let floor_tip = if floor.p75_sol.is_finite() {
+        floor.p75_sol.max(0.0)
+    } else {
+        0.0
+    };
 
     let tip_sol = share_tip.max(floor_tip);
-    let tip_lamports = (tip_sol * 1_000_000_000.0) as u64;
+    let tip_lamports = (tip_sol * 1_000_000_000.0).round() as u64;
     tip_lamports.max(min_tip_lamports)
 }
 
@@ -152,6 +166,11 @@ mod tests {
         let tip = calculate_dynamic_tip(0.1, 50.0, &floor, 0);
         // 50% of 0.1 SOL = 0.05 SOL = 50_000_000 lamports
         assert_eq!(tip, 50_000_000);
+        // 58.03% of 0.1 SOL gross = 58_030_000 lamports (not double-deducted 24.35%)
+        assert_eq!(calculate_dynamic_tip(0.1, 58.03, &floor, 0), 58_030_000);
+        // Negative / NaN PnL clamps safely to floor / min_tip
+        assert_eq!(calculate_dynamic_tip(-0.5, 58.03, &floor, 10_000), 10_000);
+        assert_eq!(calculate_dynamic_tip(f64::NAN, 58.03, &floor, 10_000), 10_000);
     }
 
     // ═══════════════════════════════════════════════════════

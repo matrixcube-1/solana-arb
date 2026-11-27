@@ -39,6 +39,10 @@ pub struct SolverResult {
 pub struct SelectedCycle {
     pub id: usize,
     pub quantity_sol: f64,
+    /// Gross cycle PnL in SOL (`out_last - repay_ceil(q, beta)` after curve
+    /// resizing, or `(alpha - beta) * q` on the linear MILP model), BEFORE
+    /// non-flash TX fees and dynamic Jito/BlockRazor tip.
+    pub pnl_gross_sol: f64,
     pub pnl_net_sol: f64,
     pub path: Vec<u32>,
     /// [DEX-CPI] Per-leg input amounts in raw base units of each leg's
@@ -176,12 +180,14 @@ pub fn solve_mip_with_gap(
                     let remaining = budget - total_allocated;
                     let q_optimal = q_val.min(c.depth).min(remaining).max(0.0);
                     if q_optimal < 1e-6 { continue; }
-                    let pnl = q_optimal * (c.alpha - c.beta) - c.gamma;
+                    let gross = q_optimal * (c.alpha - c.beta);
+                    let pnl = gross - c.gamma;
                     if pnl <= 0.0 { continue; } // Skip if not profitable after rounding
                     total_allocated += q_optimal;
                     cycles.push(SelectedCycle {
                         id: c.id,
                         quantity_sol: q_optimal,
+                        pnl_gross_sol: gross,
                         pnl_net_sol: pnl,
                         path: c.path.clone(),
                         leg_amounts_raw: None, // filled later by plan_attempts_exact
@@ -415,7 +421,7 @@ pub fn tropical_top1_fallback(
         };
     }
 
-    let mut best: Option<(usize, f64, f64)> = None; // (idx, pnl, q)
+    let mut best: Option<(usize, f64, f64, f64)> = None; // (idx, pnl, gross, q)
     for (i, c) in candidates.iter().enumerate() {
         let net_rate = c.alpha - c.beta;
         if net_rate <= 0.0 {
@@ -425,24 +431,26 @@ pub fn tropical_top1_fallback(
         if q <= 0.0 {
             continue;
         }
-        let pnl = net_rate * q - (c.gamma + min_profit);
+        let gross = net_rate * q;
+        let pnl = gross - (c.gamma + min_profit);
         if pnl <= 0.0 {
             continue;
         }
         match best {
-            None => best = Some((i, pnl, q)),
-            Some((_, best_pnl, _)) if pnl > best_pnl => best = Some((i, pnl, q)),
+            None => best = Some((i, pnl, gross, q)),
+            Some((_, best_pnl, _, _)) if pnl > best_pnl => best = Some((i, pnl, gross, q)),
             _ => {}
         }
     }
 
     match best {
-        Some((i, pnl, q)) => {
+        Some((i, pnl, gross, q)) => {
             let c = &candidates[i];
             SolverResult {
                 cycles: vec![SelectedCycle {
                     id: c.id,
                     quantity_sol: q,
+                    pnl_gross_sol: gross,
                     pnl_net_sol: pnl,
                     path: c.path.clone(),
                     leg_amounts_raw: None,
@@ -493,7 +501,19 @@ mod tests {
         assert_eq!(result.status, "optimal");
         assert_eq!(result.cycles.len(), 1);
         assert!(result.cycles[0].quantity_sol > 0.0);
-        assert!(result.cycles[0].pnl_net_sol > 0.0);
+        assert!(result.cycles[0].pnl_gross_sol > result.cycles[0].pnl_net_sol);
+        assert!(
+            (result.cycles[0].pnl_gross_sol - result.cycles[0].quantity_sol * (0.05 - 0.003)).abs()
+                < 1e-9
+        );
+        assert!(
+            (result.cycles[0].pnl_net_sol - (result.cycles[0].pnl_gross_sol - 0.002)).abs() < 1e-9
+        );
+
+        let fb = tropical_top1_fallback(&candidates, 10.0, 0.0001);
+        assert_eq!(fb.cycles.len(), 1);
+        assert!((fb.cycles[0].pnl_gross_sol - 5.0 * (0.05 - 0.003)).abs() < 1e-9);
+        assert!((fb.cycles[0].pnl_net_sol - (fb.cycles[0].pnl_gross_sol - 0.0021)).abs() < 1e-9);
     }
 
     #[test]
