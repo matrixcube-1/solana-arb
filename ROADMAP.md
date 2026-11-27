@@ -670,7 +670,7 @@ AH13 Slipstream cascade, AH14 ShredStream UDP listener ring buffer 8192, AH15 co
 
 ### 🟢 P2.7 Relay Service activation
 
-API key `ak_11312875314092979513`, whitelist IP `18.199.22.32`, auth validée par `POST /v1/sendTx → HTTP 400 tip_missing`.
+API key `<REDACTED_ALLENHARK_API_KEY>`, whitelist IP `18.199.22.32`, auth validée par `POST /v1/sendTx → HTTP 400 tip_missing`.
 
 | Cible | ICMP avg | Jitter | État |
 |---|---|---|---|
@@ -727,7 +727,7 @@ grep -E "TX-PROBE|HEADER-MAGIC|PAYLOAD-LEN" /tmp/decoder_deploy.log | head -50
 
 ```bash
 export RUST_LOG=info,arb_network=debug,arb_solver=debug
-export ALLENHARK_API_KEY=ak_11312875314092979513
+export ALLENHARK_API_KEY="<REDACTED_ALLENHARK_API_KEY>"
 
 ./target/release/solana-arb --config config_mainnet_dryrun.toml 2>&1 | tee /tmp/bot_boot.log &
 sleep 60
@@ -1127,7 +1127,7 @@ P0.1 ──┬─▶ P0.2 wire format ──┐
 | Item | Type | Statut |
 |---|---|---|
 | Whitelist IP `18.199.22.32` | ops | 🟢 |
-| API key Relay | ops | 🟢 `ak_11312875314092979513` |
+| API key Relay | ops | 🟢 `<REDACTED_ALLENHARK_API_KEY>` |
 | Relay QUIC 4433 + HTTPS 443 | prod | 🟢 |
 | gRPC Proxy 10001 | prod | 🟢 2026-04-21 |
 | ShredStream UDP 8001 | prod | 🟢 2026-04-21 (P0.1 à valider) |

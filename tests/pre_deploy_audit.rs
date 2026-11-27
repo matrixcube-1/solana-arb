@@ -276,6 +276,27 @@ fn audit_f1_no_keypair_new_in_codebase() {
             violations.push(p.to_string());
         }
     });
+    // [`SYN-Y01`] Also enforce the no-random-keypair rule on top-level
+    // production orchestrator files (`src/main.rs`, `src/hot_loop.rs`),
+    // while excluding localnet Surfpool PoC binaries under `src/bin/`.
+    for prod_file in ["src/main.rs", "src/hot_loop.rs"] {
+        let content = std::fs::read_to_string(prod_file)
+            .unwrap_or_else(|e| panic!("failed reading {prod_file}: {e}"));
+        let code: String = content
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//")
+                    && !t.starts_with("///")
+                    && !t.contains("forbidden")
+                    && !t.contains("concat")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if code.contains(&forbidden) {
+            violations.push(prod_file.to_string());
+        }
+    }
     assert!(violations.is_empty(), "SECURITY: Found forbidden pattern in: {:?}", violations);
 }
 

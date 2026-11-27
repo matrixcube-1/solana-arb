@@ -55,6 +55,83 @@ pub fn clamp_log_rate(r: f64) -> f64 {
     }
 }
 
+/// [`SYN-H01`] True when `dex` is a non-executable valuation-only venue
+/// (`pumpswap`, `meteora_pools`) that has no Direct-CPI swap builder or exact
+/// quoter and MUST NEVER overwrite a routable pool during `(u, v)` single-edge
+/// compression or form synthetic execution edges.
+#[inline]
+pub fn is_valuation_only_dex(dex: &str) -> bool {
+    matches!(dex, "pumpswap" | "meteora_pools")
+}
+
+/// [`SYN-H01`] True when `dex` is one of the 5 end-to-end executable Direct-CPI
+/// + `arb-quote-exact` venues (including unmasked `"raydium_cpmm"`).
+#[inline]
+pub fn is_routable_dex(dex: &str) -> bool {
+    matches!(
+        dex,
+        "raydium_v4" | "raydium_cpmm" | "raydium_clmm" | "orca_whirlpool" | "meteora_dlmm"
+    )
+}
+
+/// [`SYN-H09`] Cycle-level joint-freshness gate.
+///
+/// Rejects a candidate cycle with `"JOINT_FRESHNESS_STALE"` when `max_lag > 0`
+/// (`max_lag != u64::MAX`) and ANY of the following invariants fails:
+/// 1. **Live Watermark Coherence**: Every leg must have a known `verified_slot`
+///    within `[watermark_slot - max_lag, watermark_slot]`, and the spread across
+///    legs (`max_verified - min_verified`) must be `<= max_lag`.
+/// 2. **Trigger Freshness (Anti-Standing-Phantom)**: At least one leg in the
+///    cycle must have mutated on-chain within `max_lag` slots of
+///    `watermark_slot` (`watermark_slot - max_write_slot <= max_lag`). Quiet
+///    Geyser-subscribed counter-legs pass via invariant (1) as long as a fresh
+///    trigger leg moved, whereas motionless standing phantoms fail closed.
+pub fn check_cycle_joint_freshness(
+    leg_verified_slots: &[Option<u64>],
+    leg_write_slots: &[Option<u64>],
+    watermark_slot: u64,
+    max_lag: u64,
+) -> Result<(), &'static str> {
+    if max_lag == 0 || max_lag == u64::MAX {
+        return Ok(());
+    }
+    if leg_verified_slots.is_empty() || leg_verified_slots.len() != leg_write_slots.len() {
+        return Err("JOINT_FRESHNESS_STALE");
+    }
+    let mut min_ver = u64::MAX;
+    let mut max_ver = 0u64;
+    for &vs in leg_verified_slots {
+        let Some(v) = vs else {
+            return Err("JOINT_FRESHNESS_STALE");
+        };
+        if v > watermark_slot && v.saturating_sub(watermark_slot) > max_lag {
+            return Err("JOINT_FRESHNESS_STALE");
+        }
+        min_ver = min_ver.min(v);
+        max_ver = max_ver.max(v);
+    }
+    if watermark_slot.saturating_sub(min_ver) > max_lag {
+        return Err("JOINT_FRESHNESS_STALE");
+    }
+    if max_ver.saturating_sub(min_ver) > max_lag {
+        return Err("JOINT_FRESHNESS_STALE");
+    }
+    let mut max_write: Option<u64> = None;
+    for &ws in leg_write_slots {
+        let Some(w) = ws else {
+            return Err("JOINT_FRESHNESS_STALE");
+        };
+        max_write = Some(max_write.map_or(w, |cur| cur.max(w)));
+    }
+    let Some(freshest_write) = max_write else {
+        return Err("JOINT_FRESHNESS_STALE");
+    };
+    if watermark_slot.saturating_sub(freshest_write) > max_lag {
+        return Err("JOINT_FRESHNESS_STALE");
+    }
+    Ok(())
+}
+
 // ═══════════════════════════════════════════════════════
 // Types
 // ═══════════════════════════════════════════════════════
@@ -224,6 +301,45 @@ pub fn build_log_matrix_from_pools(
     price_fresh: Option<(&HashMap<String, Instant>, Duration)>,
     min_liquidity_usd: f64,
 ) -> GraphBuildResult {
+    build_log_matrix_from_pools_routable(
+        mints,
+        pools,
+        ref_amount,
+        hub_indices,
+        synth_penalty_log,
+        mlofi_k,
+        price_fresh,
+        min_liquidity_usd,
+        |dex| !is_valuation_only_dex(dex),
+    )
+}
+
+/// [`SYN-H01`] Routable-priority variant of [`build_log_matrix_from_pools`].
+///
+/// Parallel pools on the same directed pair `(ia, ib)` are compressed into a
+/// single edge WITHOUT allowing non-routable valuation-only pools (`!is_routable`,
+/// e.g. `"pumpswap"`) to eclipse executable pools (`is_routable == true`):
+/// * A routable pool replaces any existing non-routable edge unconditionally
+///   (whenever its clamped `log_rate` is live) and competes with other routable
+///   pools by `w_candidate > w_current`.
+/// * A non-routable pool may ONLY populate `(ia, ib)` when no routable pool has
+///   claimed `(ia, ib)` yet (retaining `sol_log_prices` valuation on unrouted
+///   tokens), and NEVER participates in synthetic hub-edge construction (`F8`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_log_matrix_from_pools_routable<F>(
+    mints: &[String],
+    pools: &HashMap<String, Vec<PoolReserves>>,
+    ref_amount: f64,
+    hub_indices: &[usize],
+    synth_penalty_log: f64,
+    mlofi_k: f64,
+    price_fresh: Option<(&HashMap<String, Instant>, Duration)>,
+    min_liquidity_usd: f64,
+    is_routable: F,
+) -> GraphBuildResult
+where
+    F: Fn(&str) -> bool,
+{
     let n = mints.len();
     let mint_to_idx: HashMap<_, _> = mints
         .iter()
@@ -232,9 +348,11 @@ pub fn build_log_matrix_from_pools(
         .collect();
     let mut w = vec![NEG_INF; n * n];
     let mut et = vec![0u8; n * n];
+    let mut edge_routable = vec![false; n * n];
     let mut edge_info: HashMap<(usize, usize), EdgeInfo> = HashMap::new();
 
-    // Direct edges from pools (keep best rate per direction)
+    // Direct edges from pools (keep best routable rate per direction;
+    // valuation-only pools can never eclipse routable pools)
     for pool_list in pools.values() {
         for p in pool_list {
             let Some(&ia) = mint_to_idx.get(&p.token_a_mint) else {
@@ -243,6 +361,7 @@ pub fn build_log_matrix_from_pools(
             let Some(&ib) = mint_to_idx.get(&p.token_b_mint) else {
                 continue;
             };
+            let p_routable = is_routable(&p.dex);
 
             // [AUDIT 2026-11-03] Fail-closed on unresolved decimals:
             // a pool whose reserves are still raw base units has an
@@ -347,9 +466,17 @@ pub fn build_log_matrix_from_pools(
             // [AUDIT #5] MLOFI penalty priced in before clamping — the
             // probe size `ref_a` and reserve `ra` share input-token units.
             let w_ab = clamp_log_rate(w_ab - mlofi_log_penalty(ref_a, ra, mlofi_k));
-            if w_ab > w[ia * n + ib] {
-                w[ia * n + ib] = w_ab;
-                et[ia * n + ib] = 1;
+            let idx_ab = ia * n + ib;
+            let beats_ab = arb_math::is_live_edge(w_ab)
+                && match (p_routable, edge_routable[idx_ab]) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => w_ab > w[idx_ab],
+                };
+            if beats_ab {
+                w[idx_ab] = w_ab;
+                et[idx_ab] = 1;
+                edge_routable[idx_ab] = p_routable;
                 edge_info.insert(
                     (ia, ib),
                     EdgeInfo {
@@ -410,9 +537,17 @@ pub fn build_log_matrix_from_pools(
             // [JX/M5 PROD 2026-04-27 PHASE G' — TR2 fix] Same clamp as A→B.
             // [AUDIT #5] Same per-edge MLOFI penalty on the B→A leg.
             let w_ba = clamp_log_rate(w_ba - mlofi_log_penalty(ref_b, rb, mlofi_k));
-            if w_ba > w[ib * n + ia] {
-                w[ib * n + ia] = w_ba;
-                et[ib * n + ia] = 1;
+            let idx_ba = ib * n + ia;
+            let beats_ba = arb_math::is_live_edge(w_ba)
+                && match (p_routable, edge_routable[idx_ba]) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => w_ba > w[idx_ba],
+                };
+            if beats_ba {
+                w[idx_ba] = w_ba;
+                et[idx_ba] = 1;
+                edge_routable[idx_ba] = p_routable;
                 edge_info.insert(
                     (ib, ia),
                     EdgeInfo {
@@ -431,56 +566,31 @@ pub fn build_log_matrix_from_pools(
 
     // F8: Synthetic edges via hub
     //
-    // [JX/M5 PROD 2026-04-27 PHASE H — H-3 fix] CRITICAL: build synthetics
-    // **only on top of direct edges** (`et == 1`). The previous version
-    // gated on `w[i*n+h] >= NEG_INF + 1.0`, which is also true for synthetics
-    // already created at an earlier hub iteration. As a result, when
-    // `hub_indices = [SOL=0, USDC=1]`, an edge `(i, USDC)` synthetic via SOL
-    // (created at h=SOL) would be re-used at h=USDC to build a synth-of-synth
-    // `(i, j)` whose `pool_ref` was a *triple* concat of pool addresses. That
-    // edge cannot be unfolded into legal direct legs by `expand_synthetic_path`
-    // and was the root cause of the `partial PoolInfo (0/N legs)` flood
-    // observed live on 2026-04-27 12:54 (G' soak).
-    //
-    // By restricting both `(i, h)` and `(h, j)` to direct edges, every synth
-    // edge `(i, j)` we ever insert decomposes cleanly into two direct legs,
-    // and a single pass of `expand_synthetic_path` is sufficient to recover
-    // a fully direct cycle.
+    // [JX/M5 PROD 2026-04-27 PHASE H — H-3 fix + SYN-H01] CRITICAL: build
+    // synthetics **only on top of routable direct edges** (`et == 1 && edge_routable`).
+    // Valuation-only edges (`pumpswap`) cannot be executed and must never be
+    // spliced into synthetic routes or eclipsed by / eclipsing routable legs.
     let sp = synth_penalty_log;
     for &h in hub_indices {
         for i in 0..n {
-            if i == h || et[i * n + h] != 1 {
+            if i == h || et[i * n + h] != 1 || !edge_routable[i * n + h] {
                 continue;
             }
             for j in 0..n {
-                if j == h || j == i || et[h * n + j] != 1 {
+                if j == h || j == i || et[h * n + j] != 1 || !edge_routable[h * n + j] {
                     continue;
                 }
-                // [TR3 FIX 2026-04-28] Clamp synthetic edges through the
-                // SAME ceiling we apply to direct edges. Without this
-                // pass-through, two direct edges sitting at the cap
-                // (`MAX_LOG_RATE = 5.0` each) compose into a synth at
-                // `~10` log-rate. A 6-cycle made of such synths reaches
-                // `6 × ~7 ≈ 42` in log-space, decoded as
-                // `e^42 × 100 ≈ 1.7e20 %` ROI — the exact pattern observed
-                // in the 2026-04-28 dryrun (`+182111157838415331328 %`).
-                //
-                // The TR2 fix (clamp on direct edges only) handled
-                // pathological raw reserves but left the composition
-                // attack open. TR3 closes that gap by re-applying
-                // `clamp_log_rate` after summation.
                 let synth = clamp_log_rate(w[i * n + h] + w[h * n + j] + sp);
-                // [SYNTH-GUARD FIX] Never overwrite a real direct edge.
-                // The production oracle only enumerates direct edges
-                // (edge_type==1): when a winning synth replaced et=1 with
-                // et=2, the direct leg disappeared from edge_pool and
-                // from DFS coverage — for hub SOL structurally forever
-                // (SOL is banned mid-path in simple cycles). Synth edges
-                // may still replace OTHER synths (et==2, better rate) or
-                // fill gaps (et==0) — only direct edges are protected.
-                if et[i * n + j] != 1 && synth > w[i * n + j] {
+                // Never overwrite a routable direct edge; CAN overwrite a
+                // valuation-only direct edge (`et == 1 && !edge_routable`) or
+                // improve an existing synthetic / empty cell.
+                let can_write_synth = arb_math::is_live_edge(synth)
+                    && !(et[i * n + j] == 1 && edge_routable[i * n + j])
+                    && (!edge_routable[i * n + j] || synth > w[i * n + j]);
+                if can_write_synth {
                     w[i * n + j] = synth;
                     et[i * n + j] = 2;
+                    edge_routable[i * n + j] = true;
                     if let (Some(e1), Some(e2)) =
                         (edge_info.get(&(i, h)), edge_info.get(&(h, j)))
                     {
@@ -1748,5 +1858,74 @@ mod tests {
         let expanded = expand_synthetic_path(&[1u32, 2, 1], &result.edge_info);
         // (1,2) synth → splice 0 ; (2,1) is also synth → splice 0.
         assert_eq!(expanded, vec![1u32, 0, 2, 0, 1]);
+    }
+
+    /// [`SYN-H01`] Non-routable valuation-only pools (`pumpswap`) must NEVER
+    /// eclipse executable parallel pools (`raydium_v4`, `raydium_cpmm`, etc.)
+    /// regardless of bucket iteration order, and `"raydium_cpmm"` must be routable.
+    #[test]
+    fn test_pumpswap_never_eclipses_routable_pool_in_either_order() {
+        assert!(is_routable_dex("raydium_cpmm"));
+        assert!(!is_routable_dex("pumpswap"));
+        assert!(is_valuation_only_dex("pumpswap"));
+
+        let mints = vec!["SOL".to_string(), "MEME".to_string()];
+        let mk = |addr: &str, dex: &str, ra: f64, rb: f64| PoolReserves {
+            pool_address: addr.into(),
+            dex: dex.into(),
+            token_a_mint: "SOL".into(),
+            token_b_mint: "MEME".into(),
+            reserve_a: ra,
+            reserve_b: rb,
+            reserves_normalized: true,
+            fee_rate: 0.0025,
+            liquidity_usd: 50_000.0,
+            pool_math: PoolMathType::ConstantProduct,
+            sqrt_price_x64: None,
+            liquidity: None,
+            pool_program: String::new(),
+            vault_a: None,
+            vault_b: None,
+            clmm_tick_data: None,
+            decimals_a: Some(9),
+            decimals_b: Some(6),
+            active_id: None,
+            bin_step: None,
+        };
+
+        // Pumpswap quotes a BETTER spot rate (1 SOL -> 200 MEME) than Raydium CPMM (1 SOL -> 100 MEME).
+        let pump = mk("p_pump", "pumpswap", 1_000.0, 200_000.0);
+        let cpmm = mk("p_cpmm", "raydium_cpmm", 1_000.0, 100_000.0);
+
+        for list in [vec![pump.clone(), cpmm.clone()], vec![cpmm, pump]] {
+            let mut pools = HashMap::new();
+            pools.insert("SOL_MEME".into(), list);
+            let g = build_log_matrix_from_pools(&mints, &pools, 0.1, &[0], -0.00025, 0.0, None, 0.0);
+            let ei = g.edge_info.get(&(0, 1)).expect("SOL->MEME edge");
+            assert_eq!(ei.dex, "raydium_cpmm");
+            assert_eq!(ei.pool_ref, "p_cpmm");
+            let ei_rev = g.edge_info.get(&(1, 0)).expect("MEME->SOL edge");
+            assert_eq!(ei_rev.dex, "raydium_cpmm");
+        }
+    }
+
+    /// [`SYN-H09`] Joint-freshness gate admits watermark-verified quiet counter-legs
+    /// when triggered by a fresh leg, while rejecting unverified lag or motionless phantoms.
+    #[test]
+    fn test_check_cycle_joint_freshness_invariants() {
+        // Leg 0 mutated at 100, Leg 1 quiet since 80 but Geyser-verified at 100 -> OK
+        assert!(check_cycle_joint_freshness(&[Some(100), Some(100)], &[Some(100), Some(80)], 100, 2).is_ok());
+        // Leg 1 unverified stale snapshot at 90 -> REJECT
+        assert_eq!(
+            check_cycle_joint_freshness(&[Some(100), Some(90)], &[Some(100), Some(90)], 100, 2),
+            Err("JOINT_FRESHNESS_STALE")
+        );
+        // Both legs verified at 100, but NEITHER leg mutated since slot 95 -> standing phantom REJECT
+        assert_eq!(
+            check_cycle_joint_freshness(&[Some(100), Some(100)], &[Some(94), Some(95)], 100, 2),
+            Err("JOINT_FRESHNESS_STALE")
+        );
+        // Disabled when max_lag == 0
+        assert!(check_cycle_joint_freshness(&[Some(10), Some(90)], &[Some(10), Some(90)], 100, 0).is_ok());
     }
 }

@@ -385,6 +385,26 @@ pub mod real {
     /// account for the slot we're already in.
     pub const ALT_POST_CREATE_SETTLE_MS: u64 = 450;
 
+    /// [SYN-F06] Minimum settle time after `ExtendLookupTable` confirms on-chain.
+    /// Newly appended ALT addresses only activate at `last_extended_slot + 1`,
+    /// so returning immediately in the same slot causes pre-execution
+    /// `TransactionError::InvalidAddressLookupTableIndex`.
+    pub const ALT_POST_EXTEND_SETTLE_MS: u64 = 450;
+
+    async fn wait_post_extend_slot_settle(rpc: &NonblockingRpcClient) {
+        let base_slot = rpc.get_slot().await.ok();
+        tokio::time::sleep(Duration::from_millis(ALT_POST_EXTEND_SETTLE_MS)).await;
+        if let Some(s0) = base_slot {
+            for _ in 0..5 {
+                match rpc.get_slot().await {
+                    Ok(cur) if cur > s0 => break,
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
     /// J1-E/M1: idempotent ALT provisioning primitive.
     ///
     /// Returns an [`AltRecord`] that the caller can pass to
@@ -434,7 +454,10 @@ pub mod real {
                 if additional_addresses.is_empty() {
                     return Ok(rec.clone());
                 }
-                return extend_alt_on_chain(rpc, authority, rec, additional_addresses).await;
+                let extended =
+                    extend_alt_on_chain(rpc, authority, rec, additional_addresses).await?;
+                wait_post_extend_slot_settle(rpc).await;
+                return Ok(extended);
             }
             // [JX/M5 PROD 2026-04-27] AM2 fix: cached ALT is full. Mark for
             // eviction so concurrent readers don't see a stale full ALT
@@ -467,7 +490,9 @@ pub mod real {
             return Ok(fresh);
         }
 
-        extend_alt_on_chain(rpc, authority, &fresh, additional_addresses).await
+        let extended = extend_alt_on_chain(rpc, authority, &fresh, additional_addresses).await?;
+        wait_post_extend_slot_settle(rpc).await;
+        Ok(extended)
     }
 
     /// Submit a `CreateLookupTable` transaction. Returns a `len=0` record.

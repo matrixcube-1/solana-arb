@@ -21,6 +21,8 @@ const FIXED_TA_LEN: usize = 9988;
 const TICK_LEN: usize = 113;
 /// Max arrays one swap may traverse (swap_v2: 3 + 3 supplemental).
 pub const MAX_ARRAYS: usize = 6;
+/// Max arrays carried by a single Direct-CPI `swap` instruction (`tx_array_budget`).
+pub const MAX_TX_ARRAYS: usize = crate::MAX_TX_ARRAYS;
 
 pub mod off {
     pub const TICK_SPACING: usize = 41;
@@ -49,6 +51,9 @@ pub struct WhirlpoolPool {
     pub arrays: BTreeMap<i32, owc::TickArrayFacade>,
     /// starts proven not to exist on chain (treated as all-uninitialised)
     pub empty_arrays: BTreeSet<i32>,
+    /// Maximum tick arrays a swap may traverse (`MAX_ARRAYS` by default;
+    /// set to `MAX_TX_ARRAYS = 3` via `with_max_arrays` for Direct-CPI sizing).
+    pub max_arrays: usize,
 }
 
 fn tick_from(d: &[u8], o: usize, initialized: bool) -> Option<owc::TickFacade> {
@@ -116,7 +121,13 @@ impl WhirlpoolPool {
             tick_current_index: i32_at(pool, off::TICK_CURRENT).ok_or(e)?,
             arrays,
             empty_arrays: known_empty_starts.iter().copied().collect(),
+            max_arrays: MAX_ARRAYS,
         })
+    }
+
+    pub fn with_max_arrays(mut self, max_arrays: usize) -> Self {
+        self.max_arrays = max_arrays;
+        self
     }
 
     pub fn array_start_index(tick: i32, tick_spacing: u16) -> i32 {
@@ -133,12 +144,21 @@ impl WhirlpoolPool {
         u32::from(self.fee_rate)
     }
 
-    /// Consecutive known arrays from the current one in swap direction.
-    fn sequence(&self, a_to_b: bool) -> [Option<owc::TickArrayFacade>; MAX_ARRAYS] {
+    /// Consecutive known arrays from the current one in swap direction,
+    /// capped at `budget` (`<= MAX_ARRAYS`). Also returns `true` when the
+    /// sequence stopped strictly because `budget` was reached (rather than a
+    /// missing array in the store).
+    fn sequence_bounded(
+        &self,
+        a_to_b: bool,
+        budget: usize,
+    ) -> ([Option<owc::TickArrayFacade>; MAX_ARRAYS], bool) {
+        let cap = budget.min(MAX_ARRAYS);
         let n = TICKS_PER_ARRAY * i32::from(self.tick_spacing);
         let mut start = Self::array_start_index(self.tick_current_index, self.tick_spacing);
         let mut out: [Option<owc::TickArrayFacade>; MAX_ARRAYS] = [None; MAX_ARRAYS];
-        for slot in out.iter_mut() {
+        let mut count = 0usize;
+        for slot in out.iter_mut().take(cap) {
             *slot = if let Some(a) = self.arrays.get(&start) {
                 Some(*a)
             } else if self.empty_arrays.contains(&start) {
@@ -147,11 +167,13 @@ impl WhirlpoolPool {
                     ticks: [owc::TickFacade::default(); 88],
                 })
             } else {
-                break;
+                return (out, false);
             };
+            count += 1;
             start += if a_to_b { -n } else { n };
         }
-        out
+        let capped_by_budget = count == cap && budget < MAX_ARRAYS;
+        (out, capped_by_budget)
     }
 }
 
@@ -159,11 +181,30 @@ impl ExactQuote for WhirlpoolPool {
     /// `a_to_b` = token_a → token_b, amount_specified_is_input,
     /// sqrt_price_limit = MIN/MAX (full fill required).
     fn quote_exact_in(&self, amount_in: u64, a_to_b: bool) -> Result<Quote, QuoteError> {
-        self.quote_exact_in_with_limit(amount_in, a_to_b, 0)
+        self.quote_exact_in_with_limit_and_budget(amount_in, a_to_b, 0, self.max_arrays)
+    }
+
+    fn quote_exact_in_bounded(
+        &self,
+        amount_in: u64,
+        a_to_b: bool,
+        max_arrays: usize,
+    ) -> Result<Quote, QuoteError> {
+        self.quote_exact_in_with_limit_and_budget(amount_in, a_to_b, 0, max_arrays)
     }
 }
 
 impl WhirlpoolPool {
+    /// Exact-in capped to `max_arrays` traversed tick arrays (`tx_array_budget`).
+    pub fn quote_exact_in_bounded(
+        &self,
+        amount_in: u64,
+        a_to_b: bool,
+        max_arrays: usize,
+    ) -> Result<Quote, QuoteError> {
+        self.quote_exact_in_with_limit_and_budget(amount_in, a_to_b, 0, max_arrays)
+    }
+
     /// Exact-in with an explicit `sqrt_price_limit` (0 = MIN/MAX). A
     /// limit inside the known arrays may partially fill: `Quote::amount_in`
     /// is then the input actually consumed.
@@ -173,19 +214,37 @@ impl WhirlpoolPool {
         a_to_b: bool,
         sqrt_price_limit: u128,
     ) -> Result<Quote, QuoteError> {
+        self.quote_exact_in_with_limit_and_budget(
+            amount_in,
+            a_to_b,
+            sqrt_price_limit,
+            self.max_arrays,
+        )
+    }
+
+    pub fn quote_exact_in_with_limit_and_budget(
+        &self,
+        amount_in: u64,
+        a_to_b: bool,
+        sqrt_price_limit: u128,
+        max_arrays: usize,
+    ) -> Result<Quote, QuoteError> {
         if self.is_adaptive_fee() {
             return Err(QuoteError::Unsupported("whirlpool adaptive fee"));
         }
         if amount_in == 0 {
             return Err(QuoteError::ZeroAmount);
         }
-        let seq = self.sequence(a_to_b);
+        if max_arrays == 0 {
+            return Err(QuoteError::InsufficientLiquidity);
+        }
+        let (seq, capped_by_budget) = self.sequence_bounded(a_to_b, max_arrays);
         if seq[0].is_none() {
             return Err(QuoteError::MissingArrays);
         }
         let seq = owc::TickArraySequence::new(seq, self.tick_spacing)
             .map_err(|_| QuoteError::MissingArrays)?;
-        // Stop at the edge of the known arrays: the 1.0.4 core keeps
+        // Stop at the edge of the known/budgeted arrays: the 1.0.4 core keeps
         // returning the sequence edge as next tick (it would spin there),
         // and the program itself errors past the arrays it was given.
         let edge_tick = if a_to_b { seq.start_index() } else { seq.end_index() };
@@ -211,15 +270,23 @@ impl WhirlpoolPool {
         };
         let r = owc::compute_swap(amount_in, limit, facade, seq, a_to_b, true, 0).map_err(|e| {
             if e == owc::TICK_INDEX_OUT_OF_BOUNDS || e == owc::TICK_ARRAY_NOT_EVENLY_SPACED || e == owc::TICK_INDEX_NOT_IN_ARRAY {
-                QuoteError::MissingArrays
+                if capped_by_budget {
+                    QuoteError::InsufficientLiquidity
+                } else {
+                    QuoteError::MissingArrays
+                }
             } else {
                 QuoteError::Math
             }
         })?;
         let (consumed, out) = if a_to_b { (r.token_a, r.token_b) } else { (r.token_b, r.token_a) };
         if consumed != amount_in && !user_limit_binds {
-            // stopped at the known-array edge (or the global price bound)
-            return Err(QuoteError::MissingArrays);
+            // stopped at the known/budgeted array edge (or the global price bound)
+            return Err(if capped_by_budget {
+                QuoteError::InsufficientLiquidity
+            } else {
+                QuoteError::MissingArrays
+            });
         }
         if out == 0 || consumed == 0 {
             return Err(QuoteError::ZeroAmount);

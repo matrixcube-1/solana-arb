@@ -1,9 +1,9 @@
-//! arb-network — Network layer: gRPC stream, HTTP client, TX submission.
+//! arb-network — Network layer: gRPC stream, HTTP client, Pallas client, TX submission.
 //!
-//! Source: Network/network.rs (0 bug, audité)
 //! Architecture:
 //!   grpc_stream     ──▶ mpsc::Sender<PoolUpdate>         (eRPC / Yellowstone gRPC)
 //!   http_client     ──▶ quote OKX / Jupiter               (router aggregation)
+//!   pallas          ──▶ OKX Pallas (:8080 / :9100)        (self-hosted swap-instruction + Rayon X)
 //!   blockrazor      ──▶ BlockRazor sendTransaction        (primary submit path)
 //!   jito_submitter  ──▶ Jito bundle / sendTransaction     (fallback path)
 //!   tip_oracle      ──▶ Jito tip floor + tip selection
@@ -13,6 +13,7 @@ pub mod grpc_stream;
 pub mod http_client;
 pub mod jito_submitter;
 pub mod mint_decimals;
+pub mod pallas;
 pub mod pool_update;
 pub mod tip_oracle;
 pub mod vault_tracker;
@@ -22,8 +23,14 @@ pub use grpc_stream::{run_yellowstone_stream, VaultFeed};
 pub use http_client::{build_router_client, fetch_router_quote};
 pub use jito_submitter::{send_transaction, submit_bundle, JitoSubmitError};
 pub use mint_decimals::{
-    fetch_account_datas, fetch_accounts_with_nulls, fetch_mint_decimals, spl_mint_decimals, spl_mint_decimals_checked,
-    MINTS_PER_RPC_BATCH,
+    fetch_account_datas, fetch_accounts_with_nulls, fetch_mint_decimals, spl_mint_decimals,
+    spl_mint_decimals_checked, MINTS_PER_RPC_BATCH,
+};
+pub use pallas::{
+    bps_to_slippage_percent, compute_fee_diff_bps, validate_slot_coherence, ExecutionMode,
+    PallasAccountMetaJson, PallasClient, PallasEnvelope, PallasError, PallasInstructionJson,
+    PallasStatus, RouterResult, SwapInstructionData, SwapInstructionRequest, SwapTxData,
+    MAX_IN_AMOUNT_STR,
 };
 pub use pool_update::PoolUpdate;
 pub use tip_oracle::{

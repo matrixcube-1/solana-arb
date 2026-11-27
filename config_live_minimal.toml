@@ -64,10 +64,8 @@ kamino_flash_fee_bps = 0.1
 tip_profit_share_pct = 58.03080456145469
 
 [execution]
-# [replay-tape] The tape carries per-block DELTAS: an account exists at
-# its change slot only. Live-fresh lag=2 rejects everything. 200k slots =
-# "latest known state <= eval slot" — future-state reads still refused.
-exact_max_slot_lag = 200000
+# Live slot coherence window: <= 2 slots (~800ms). Use replay CLI override for offline delta tapes.
+exact_max_slot_lag = 2
 max_slippage_bps = 50
 timeout_ms = 2000
 compute_unit_limit = 800000
@@ -155,7 +153,7 @@ api_key_env = "ERPC_API_KEY"
 # 2026-11-03 live: edge key now AUTHORISED (verified getMultipleAccounts)
 # → back on the paid edge tier for HTTP reads (decimals oracle); public
 # mainnet RPC was 429-throttling valid mints into "unresolved".
-rpc_endpoint = ""  # edge key = health-only tier; reads fall back to network.rpc_url (public)
+rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
 # Legacy getMultipleAccounts vault poller. Default false: vault balances
 # stream over Yellowstone (zero RPC credit). Keep true only as a fallback
 # when the Geyser vault feed is unavailable — a full poll of ~700 vaults

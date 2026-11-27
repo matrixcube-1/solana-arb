@@ -48,30 +48,60 @@ impl Venue {
     }
 }
 
+#[derive(Debug, Clone)]
+struct AccountEntry {
+    /// Slot at which the account's on-chain bytes last mutated (or RPC snapshot slot).
+    last_write_slot: u64,
+    /// Highest slot through which the account's held bytes are verified current.
+    /// For `tracked` Geyser-subscribed accounts, [`AccountStore::advance_watermark`]
+    /// advances `verified_slot` with the unbroken stream watermark even when the
+    /// account (e.g. static `AmmConfig` or quiet tick/bin array) has not mutated.
+    verified_slot: u64,
+    data: Vec<u8>,
+}
+
 #[derive(Debug, Default)]
 pub struct AccountStore {
-    accounts: HashMap<Pubkey, (u64, Vec<u8>)>,
+    accounts: HashMap<Pubkey, AccountEntry>,
     absent: HashSet<Pubkey>,
     /// Keys the live feed may write (pools in play + their deps); the
     /// Geyser owner filter streams *every* program account, most of
     /// which we never quote.
     tracked: HashSet<Pubkey>,
     max_slot: u64,
+    watermark_slot: u64,
     pda_cache: HashMap<(Venue, Pubkey, i64), Pubkey>,
-    /// [issue #5] Maximum slot lag tolerated by [`get_at_slot`] /
-    /// [`build_at_slot`]. A key is admissible at slot `s` when its
-    /// stored slot is in `[s.saturating_sub(max_lag), s]`. `0` is the
-    /// strictest (every dep must be at slot `s` exactly — almost never
-    /// achievable in practice, so it effectively disables the store).
-    /// `u64::MAX` disables slot validation (back-compat with old
-    /// `build`). The recommended production value is `2` (≈ 800 ms on
-    /// Solana's 400 ms slots — a coherent half-slot window).
+    /// [issue #5 / SYN-M07] Configured maximum slot lag for [`build`].
+    ///
+    /// Convention reconciliation (`SYN-M07`):
+    /// * On `AccountStore::max_slot_lag` / `ExecutionConfig::exact_max_slot_lag`,
+    ///   `0` means **slot-lag check disabled** (mapped to `u64::MAX` by [`build`]
+    ///   and [`Self::effective_max_lag`], preserving `Default::default()` back-compat).
+    /// * On explicit low-level [`get_at_slot`] / [`build_at_slot`] calls, the
+    ///   `max_lag` parameter is the literal numerical slot tolerance: `0` requires
+    ///   `verified_slot >= requested && last_write_slot <= requested` (strict
+    ///   0-slot lag), while `u64::MAX` disables the check. Callers forwarding a
+    ///   TOML config value (`0 = disabled`) to `build_at_slot` MUST pass
+    ///   `AccountStore::effective_max_lag(cfg_lag)`.
+    /// * Recommended production value: `2` (≈ 800 ms window on 400 ms slots).
     max_slot_lag: u64,
 }
 
 impl AccountStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Map a config-level `exact_max_slot_lag` (`0 = disabled`) into the
+    /// explicit `max_lag` window expected by [`Self::get_at_slot`] and
+    /// [`Self::build_at_slot`] (`u64::MAX = disabled`).
+    #[inline]
+    pub fn effective_max_lag(config_lag: u64) -> u64 {
+        if config_lag == 0 {
+            u64::MAX
+        } else {
+            config_lag
+        }
     }
 
     /// [issue #5] Construct with a specific `max_slot_lag`. See the
@@ -107,9 +137,44 @@ impl AccountStore {
     pub fn is_tracked(&self, key: &Pubkey) -> bool {
         self.tracked.contains(key)
     }
-    /// Highest slot seen in any update (≈ current slot for quoting).
+    /// Highest slot seen in any update or watermark advance (≈ current slot for quoting).
     pub fn max_slot(&self) -> u64 {
         self.max_slot
+    }
+    /// Current Geyser/tape stream watermark slot set via [`Self::advance_watermark`].
+    pub fn watermark_slot(&self) -> u64 {
+        self.watermark_slot
+    }
+
+    /// [`SYN-F04`] Advance the unbroken Geyser stream watermark to `slot`.
+    ///
+    /// Every account in `self.tracked` that is already present in `self.accounts`
+    /// with `last_write_slot <= slot` has its `verified_slot` promoted to at least
+    /// `slot`: because Geyser streams every mutation for tracked accounts, the
+    /// absence of a write through `slot` proves the stored bytes remain current at
+    /// `slot` (preventing static `AmmConfig` and quiet tick/bin arrays or vaults
+    /// from failing `build_at_slot` 800 ms after initial fetch). Untracked accounts
+    /// keep `verified_slot == last_write_slot` and fail closed once stale.
+    pub fn advance_watermark(&mut self, slot: u64) {
+        self.watermark_slot = self.watermark_slot.max(slot);
+        self.max_slot = self.max_slot.max(slot);
+        for key in &self.tracked {
+            if let Some(entry) = self.accounts.get_mut(key) {
+                if entry.last_write_slot <= slot && entry.verified_slot < slot {
+                    entry.verified_slot = slot;
+                }
+            }
+        }
+    }
+
+    /// Reset `verified_slot` back to `last_write_slot` for every held account
+    /// (e.g. across a Geyser stream disconnect/reconnect gap where mutations may
+    /// have been missed while disconnected).
+    pub fn reset_watermark(&mut self) {
+        self.watermark_slot = 0;
+        for entry in self.accounts.values_mut() {
+            entry.verified_slot = entry.last_write_slot;
+        }
     }
 
     /// Live-feed entry point: upsert only tracked keys.
@@ -123,19 +188,27 @@ impl AccountStore {
         }
     }
 
-    /// Insert / replace `key`'s data unless we already hold a newer slot.
+    /// Insert / replace `key`'s data unless we already hold a newer write slot.
     pub fn upsert(&mut self, key: Pubkey, slot: u64, data: &[u8]) {
         self.absent.remove(&key);
         self.max_slot = self.max_slot.max(slot);
         match self.accounts.get_mut(&key) {
-            Some((s, d)) if *s <= slot => {
-                *s = slot;
-                d.clear();
-                d.extend_from_slice(data);
+            Some(entry) if entry.last_write_slot <= slot => {
+                entry.last_write_slot = slot;
+                entry.verified_slot = entry.verified_slot.max(slot);
+                entry.data.clear();
+                entry.data.extend_from_slice(data);
             }
             Some(_) => {}
             None => {
-                self.accounts.insert(key, (slot, data.to_vec()));
+                self.accounts.insert(
+                    key,
+                    AccountEntry {
+                        last_write_slot: slot,
+                        verified_slot: slot,
+                        data: data.to_vec(),
+                    },
+                );
             }
         }
     }
@@ -158,38 +231,58 @@ impl AccountStore {
     }
 
     pub fn get(&self, key: &Pubkey) -> Option<&[u8]> {
-        self.accounts.get(key).map(|(_, d)| d.as_slice())
+        self.accounts.get(key).map(|e| e.data.as_slice())
     }
 
-    /// [issue #5] Slot-pinned read: returns the bytes for `key` ONLY
-    /// when its stored slot is within `[requested.saturating_sub(max_lag),
-    /// requested]`. A key older than `requested - max_lag` is too stale
-    /// (state may have changed silently between slots). A key newer than
-    /// `requested` is from the future relative to the pin (the quote
-    /// would mix a future state with a past one). Both fail closed with
-    /// `None` — callers translate that into [`QuoteError::SlotMismatch`]
-    /// via [`build_at_slot`].
+    /// [issue #5 / SYN-F04] Slot-pinned read: returns the bytes for `key` ONLY
+    /// when:
+    /// 1. `last_write_slot <= requested` (never mix future mutations into a
+    ///    past slot pin), AND
+    /// 2. `verified_slot >= requested.saturating_sub(max_lag)` (either the
+    ///    account mutated recently OR an unbroken Geyser subscription watermark
+    ///    verified it at `>= requested - max_lag`).
     ///
-    /// When `max_lag = u64::MAX` the slot check is disabled and the
-    /// function degenerates to [`get`] (back-compat with the old
-    /// `build` path).
+    /// When `max_lag == u64::MAX` the slot check is disabled (`build()` back-compat).
+    /// When `max_lag == 0` strict zero-lag coherence at `requested` is required.
     pub fn get_at_slot(&self, key: &Pubkey, requested: u64, max_lag: u64) -> Option<&[u8]> {
-        let (stored, d) = self.accounts.get(key)?;
-        if *stored > requested {
+        let entry = self.accounts.get(key)?;
+        if max_lag == u64::MAX {
+            return Some(entry.data.as_slice());
+        }
+        if entry.last_write_slot > requested {
             return None; // future state — pin refused
         }
         let lower = requested.saturating_sub(max_lag);
-        if *stored < lower {
-            return None; // too stale — pin refused
+        if entry.verified_slot < lower {
+            return None; // too stale / unverified — pin refused
         }
-        Some(d.as_slice())
+        Some(entry.data.as_slice())
     }
 
-    /// [issue #5] Slot of the last update for `key` (or `None` if the
-    /// key is not held). Used by `build_at_slot` to surface the
-    /// offending key's stored slot in `QuoteError::SlotMismatch`.
+    /// Slot of the last on-chain write for `key` (`None` if not held).
     pub fn slot_of(&self, key: &Pubkey) -> Option<u64> {
-        self.accounts.get(key).map(|(s, _)| *s)
+        self.accounts.get(key).map(|e| e.last_write_slot)
+    }
+
+    /// Explicit alias for [`Self::slot_of`]: slot of last mutation/snapshot write.
+    pub fn last_write_slot_of(&self, key: &Pubkey) -> Option<u64> {
+        self.accounts.get(key).map(|e| e.last_write_slot)
+    }
+
+    /// Highest slot at which `key`'s held bytes have been verified current
+    /// (via direct write or [`Self::advance_watermark`] on tracked accounts).
+    pub fn verified_slot_of(&self, key: &Pubkey) -> Option<u64> {
+        self.accounts.get(key).map(|e| e.verified_slot)
+    }
+
+    /// Offending slot reported in [`QuoteError::SlotMismatch`] when `get_at_slot`
+    /// rejects `key` at `requested`.
+    fn diagnostic_slot_of(&self, key: &Pubkey, requested: u64) -> u64 {
+        match self.accounts.get(key) {
+            Some(e) if e.last_write_slot > requested => e.last_write_slot,
+            Some(e) => e.verified_slot,
+            None => 0,
+        }
     }
 
     fn array_key(&mut self, venue: Venue, pool: &Pubkey, idx: i64) -> Option<Pubkey> {
@@ -299,7 +392,7 @@ impl AccountStore {
         let bytes = self
             .get_at_slot(&k, requested, max_lag)
             .ok_or_else(|| QuoteError::SlotMismatch {
-                stored: self.slot_of(&k).unwrap_or(0),
+                stored: self.diagnostic_slot_of(&k, requested),
                 requested,
             })?;
         spl_token_amount(bytes).ok_or(QuoteError::BadAccount("vault not in store"))
@@ -309,13 +402,9 @@ impl AccountStore {
     /// `now_slot` approximate the landing block (open-time checks, DLMM
     /// volatility decay).
     ///
-    /// [issue #5] Back-compat entry point: pins to `max_slot()` with the
-    /// store's configured `max_slot_lag`. When `max_slot_lag = 0`
-    /// (the `Default`) the slot check is effectively disabled — every
-    /// key is admissible at any slot. Pre-canary callers SHOULD use
-    /// [`build_at_slot`] with an explicit `max_lag = 2` and the
-    /// estimated landing slot, OR construct the store with
-    /// [`with_max_slot_lag`] and call this method.
+    /// [issue #5 / SYN-M07] Back-compat entry point: pins to `now_slot` with
+    /// [`Self::effective_max_lag`]`(self.max_slot_lag)`. When `max_slot_lag = 0`
+    /// (the `Default`) the slot check is disabled (`u64::MAX`).
     pub fn build(
         &mut self,
         venue: Venue,
@@ -324,33 +413,37 @@ impl AccountStore {
         now_ts: i64,
         now_slot: u64,
     ) -> Result<ExactPool, QuoteError> {
-        // [issue #5] When max_slot_lag = 0 (the Default), skip the slot
-        // check entirely (back-compat). Otherwise pin to now_slot with
-        // the configured lag.
-        let lag = if self.max_slot_lag == 0 {
-            u64::MAX
-        } else {
-            self.max_slot_lag
-        };
+        let lag = Self::effective_max_lag(self.max_slot_lag);
         self.build_at_slot(venue, pool, radius, now_ts, now_slot, lag)
     }
 
-    /// [issue #5] Slot-pinned build: every dependency (pool, vaults,
-    /// AmmConfig, tick/bin arrays) must have a stored slot in
-    /// `[now_slot.saturating_sub(max_lag), now_slot]`. Any key outside
-    /// that window fails closed with [`QuoteError::SlotMismatch`]
-    /// carrying the offending key's stored slot.
+    /// [`SYN-F05`] Slot-pinned build with an explicit `max_arrays` traversal
+    /// budget (`tx_array_budget`, typically [`crate::MAX_TX_ARRAYS`] = `3` for
+    /// Direct-CPI execution so sizing never selects a quantity walking into a
+    /// 4th array not carried by the transaction).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_at_slot_bounded(
+        &mut self,
+        venue: Venue,
+        pool: &Pubkey,
+        radius: i32,
+        now_ts: i64,
+        now_slot: u64,
+        max_lag: u64,
+        max_arrays: usize,
+    ) -> Result<ExactPool, QuoteError> {
+        self.build_at_slot(venue, pool, radius, now_ts, now_slot, max_lag)
+            .map(|p| p.with_max_arrays(max_arrays))
+    }
+
+    /// [issue #5 / SYN-F04] Slot-pinned build: every dependency (pool, vaults,
+    /// AmmConfig, tick/bin arrays) must satisfy `last_write_slot <= now_slot`
+    /// and `verified_slot >= now_slot.saturating_sub(max_lag)`. Any key outside
+    /// that window fails closed with [`QuoteError::SlotMismatch`].
     ///
-    /// Use this in the hot loop to guarantee the quote is computed
-    /// against a coherent state vector — not a mix of Geyser pushes
-    /// (slot = current leader slot, ~400 ms lag) and on-demand RPC
-    /// pulls (slot = whatever the RPC returned) that may never have
-    /// coexisted in any single slot.
-    ///
-    /// `max_lag = u64::MAX` disables the check (degenerates to the old
-    /// `build` behaviour). `max_lag = 0` requires every dep at exactly
-    /// `now_slot` — almost never achievable, effectively disables the
-    /// store. Recommended production value: `2` (≈ 800 ms window).
+    /// Note (`SYN-M07`): here `max_lag` is the literal slot tolerance (`0` =
+    /// exact slot equality, `u64::MAX` = disabled). Use
+    /// [`Self::effective_max_lag`] when converting a TOML `0 = disabled` value.
     #[allow(clippy::too_many_arguments)]
     pub fn build_at_slot(
         &mut self,
@@ -364,7 +457,7 @@ impl AccountStore {
         let d = self
             .get_at_slot(pool, now_slot, max_lag)
             .ok_or_else(|| QuoteError::SlotMismatch {
-                stored: self.slot_of(pool).unwrap_or(0),
+                stored: self.diagnostic_slot_of(pool, now_slot),
                 requested: now_slot,
             })?
             .to_vec();
@@ -384,7 +477,7 @@ impl AccountStore {
                 let cfg = self
                     .get_at_slot(&ck, now_slot, max_lag)
                     .ok_or_else(|| QuoteError::SlotMismatch {
-                        stored: self.slot_of(&ck).unwrap_or(0),
+                        stored: self.diagnostic_slot_of(&ck, now_slot),
                         requested: now_slot,
                     })?;
                 let mut p = cp::CpmmPool::from_accounts(
@@ -401,7 +494,7 @@ impl AccountStore {
                 let cfg = self
                     .get_at_slot(&ck, now_slot, max_lag)
                     .ok_or_else(|| QuoteError::SlotMismatch {
-                        stored: self.slot_of(&ck).unwrap_or(0),
+                        stored: self.diagnostic_slot_of(&ck, now_slot),
                         requested: now_slot,
                     })?
                     .to_vec();
@@ -583,5 +676,37 @@ mod tests {
         assert_eq!(s.max_slot_lag(), 2);
         let s2 = AccountStore::default();
         assert_eq!(s2.max_slot_lag(), 0);
+        assert_eq!(AccountStore::effective_max_lag(0), u64::MAX);
+        assert_eq!(AccountStore::effective_max_lag(2), 2);
+    }
+
+    #[test]
+    fn watermark_keeps_tracked_static_deps_alive_while_untracked_fail_closed() {
+        let mut store = AccountStore::with_max_slot_lag(2);
+        let tracked_cfg = key(10);
+        let untracked_stale = key(11);
+        store.track(tracked_cfg);
+        store.upsert(tracked_cfg, 50, &[7, 8, 9]);
+        store.upsert(untracked_stale, 50, &[1, 2, 3]);
+
+        // Without watermark advance, both fail at slot 100 (50 < 98).
+        assert!(store.get_at_slot(&tracked_cfg, 100, 2).is_none());
+        assert!(store.get_at_slot(&untracked_stale, 100, 2).is_none());
+
+        // Advancing Geyser stream watermark to slot 100 promotes verified_slot
+        // on tracked_cfg ONLY; last_write_slot remains 50 for honest mutation age.
+        store.advance_watermark(100);
+        assert_eq!(store.last_write_slot_of(&tracked_cfg), Some(50));
+        assert_eq!(store.verified_slot_of(&tracked_cfg), Some(100));
+        assert_eq!(store.verified_slot_of(&untracked_stale), Some(50));
+        assert_eq!(store.get_at_slot(&tracked_cfg, 100, 2), Some(&[7, 8, 9][..]));
+        assert!(store.get_at_slot(&untracked_stale, 100, 2).is_none());
+
+        // Future-slot pin (49 < last_write_slot 50) still fails closed!
+        assert!(store.get_at_slot(&tracked_cfg, 49, 2).is_none());
+
+        // Stream reconnect resets watermark back to last_write_slot.
+        store.reset_watermark();
+        assert!(store.get_at_slot(&tracked_cfg, 100, 2).is_none());
     }
 }

@@ -6,11 +6,6 @@
 //! G10: Keypair loader (file/env, never Keypair::new())
 //!
 //! Feature "solana" enables real Solana SDK types. Without it, logic is testable with stubs.
-//!
-//! Phase A modules (I1-I4):
-//!   kamino_flash    — I1: Real Kamino flash_borrow/flash_repay instructions
-//!   dex_router_cpi  — I2: Real DEX Router swap CPI (6m2C... Anchor program)
-//!   tx_compiler     — I4: Keypair, blockhash, V0 message compile, sign, base64
 
 pub mod route_mapper;
 pub mod tx_builder;
@@ -20,6 +15,7 @@ pub mod kamino_flash;
 pub mod solend_flash;
 pub mod dex_router_cpi;
 pub mod dex_cpi;
+pub mod pallas_tob;
 pub mod tx_compiler;
 pub mod account_resolver;
 pub mod alt_manager;
@@ -34,12 +30,19 @@ pub use tx_builder::{
 pub use keypair::load_keypair_path;
 pub use solana_tx::{
     ProductionTxPlan, InstructionDesc, build_production_instructions, estimate_compute_units,
-    estimate_unique_accounts, estimate_ix_data,
+    estimate_unique_accounts, estimate_ix_data, estimate_swap_leg_accounts, estimate_swap_leg_ix_bytes,
     select_relay, RelayChoice, SandwichProtection, VaultAccounts, WsolWrapPlan, AtaCreatePlan,
 };
 pub use kamino_flash::KaminoFlashAccounts;
 pub use solend_flash::{SolendFlashAccounts, SolendError, SOLEND_PROGRAM};
 pub use dex_router_cpi::{DexType, SwapLeg, DexRouterSwapAccounts, dex_name_to_router_type};
+pub use pallas_tob::{
+    SWAP_TOB_V3_DISCRIMINATOR, DEAD_OKX_V1_ROUTER_PROGRAM, FIXED_ACCOUNTS_LEN, MAX_IN_AMOUNT,
+    PallasTobError, PallasAccountMeta, Route as PallasRoute, SwapArgs as PallasSwapArgs,
+    SwapTobV3Data, SwapTobV3InstructionData, SwapTobV3Accounts, SwapTobV3Trailer,
+    encode_swap_tob_v3, decode_swap_tob_v3, inspect_swap_tob_v3_trailer, assert_zero_hidden_fees,
+    validate_router_program_id, validate_swap_tob_v3_accounts,
+};
 pub use tx_compiler::SignedTxResult;
 pub use account_resolver::{
     ResolvedAccounts, PoolInfo, ResolveError, resolve_cycle_accounts,

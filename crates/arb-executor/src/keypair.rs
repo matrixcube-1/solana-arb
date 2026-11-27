@@ -19,6 +19,19 @@ pub enum KeypairError {
     ReadError(String),
 }
 
+/// Expand a leading `~` to the user's home directory when available.
+fn expand_tilde(path: &str) -> String {
+    if path.starts_with('~') {
+        if let Some(home) = home_dir() {
+            path.replacen('~', &home, 1)
+        } else {
+            path.to_string()
+        }
+    } else {
+        path.to_string()
+    }
+}
+
 /// Resolve the keypair path: expand ~ and check existence.
 /// Returns the resolved absolute path.
 pub fn load_keypair_path(config_path: &str) -> Result<String, KeypairError> {
@@ -26,22 +39,15 @@ pub fn load_keypair_path(config_path: &str) -> Result<String, KeypairError> {
     // as `config_path`). [AUDIT H2] It previously returned a decorative
     // "env:SOLANA_KEYPAIR(...)" string that no loader could open → signing
     // silently never worked when the path came from the environment.
+    // [SYN-Y01] Also expand leading `~` on `SOLANA_KEYPAIR`.
     if let Ok(env_key) = std::env::var("SOLANA_KEYPAIR") {
         if !env_key.is_empty() {
-            return Ok(env_key);
+            return Ok(expand_tilde(&env_key));
         }
     }
 
     // Expand ~ in path
-    let expanded = if config_path.starts_with('~') {
-        if let Some(home) = home_dir() {
-            config_path.replacen('~', &home, 1)
-        } else {
-            config_path.to_string()
-        }
-    } else {
-        config_path.to_string()
-    };
+    let expanded = expand_tilde(config_path);
 
     // Check file exists
     if !std::path::Path::new(&expanded).exists() {
@@ -86,6 +92,16 @@ mod tests {
         let result = load_keypair_path("/any/path");
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), "/tmp/fake_keypair_for_test.json");
+        std::env::remove_var("SOLANA_KEYPAIR");
+    }
+
+    #[test]
+    fn test_keypair_env_override_expands_tilde() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let expected_home = home_dir().expect("HOME or USERPROFILE set in test env");
+        std::env::set_var("SOLANA_KEYPAIR", "~/.config/solana/id.json");
+        let result = load_keypair_path("/any/path").unwrap();
+        assert_eq!(result, format!("{expected_home}/.config/solana/id.json"));
         std::env::remove_var("SOLANA_KEYPAIR");
     }
 

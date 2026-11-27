@@ -8,7 +8,7 @@ default = []
 # grpc feature: Yellowstone 6.0.0 (crates.io). Compatible with
 # eRPC Geyser (api-key token mode) and with direct Yellowstone endpoints.
 # Build on Linux Ubuntu RT: cargo build --features grpc
-grpc = ["dep:yellowstone-grpc-client", "dep:yellowstone-grpc-proto", "dep:prost"]
+grpc = ["dep:yellowstone-grpc-client", "dep:yellowstone-grpc-proto", "dep:prost", "dep:solana-sdk"]
 
 [lints.rust]
 unexpected_cfgs = { level = "allow", check-cfg = ['cfg(feature, values("grpc"))'] }
@@ -35,5 +35,6 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 # Yellowstone Geyser 6.0.0 (crates.io). Compatible with Solana SDK 2.x.
 # NOTE: we keep Git option commented out as a safety fallback.
 prost = { workspace = true, optional = true }
+solana-sdk = { workspace = true, optional = true }
 yellowstone-grpc-client = { version = "6.0.0", optional = true }
 yellowstone-grpc-proto  = { version = "6.0.0", optional = true }

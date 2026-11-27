@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified from raydium-io/raydium-clmm (`programs/amm/src/libraries/swap_math.rs`) for
+// standalone off-chain compilation in `arb-quote-exact` (`super::shim` replaces `anchor_lang`). See `mod.rs`.
+
 use super::full_math::MulDiv;
 use super::liquidity_math;
 use super::sqrt_price_math;

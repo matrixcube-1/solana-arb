@@ -33,8 +33,10 @@ use arb_executor::tx_compiler::real::{
 };
 
 const WSOL: &str = "So11111111111111111111111111111111111111112";
+#[allow(dead_code)]
 const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const TIP: &str = "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5";
+const MAINNET_GENESIS_HASH: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
@@ -122,7 +124,25 @@ fn main() {
         s.split(',').map(|v| v.trim().parse().expect("bad leg amount")).collect()
     });
 
+    let allow_mainnet = args.iter().any(|a| a == "--allow-mainnet");
     let rpc = RpcClient::new_with_commitment(rpc_url.clone(), CommitmentConfig::confirmed());
+    match rpc.get_genesis_hash() {
+        Ok(genesis) => {
+            if genesis.to_string() == MAINNET_GENESIS_HASH && !allow_mainnet {
+                eprintln!(
+                    "FATAL [SYN-H16]: Refusing to run poc_fork against Solana mainnet-beta \
+                     (genesis={}). Point --rpc at a local Surfpool/validator fork or pass \
+                     --allow-mainnet explicitly.",
+                    genesis
+                );
+                exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("FATAL [SYN-H16]: getGenesisHash check failed (fail-closed): {e}");
+            exit(1);
+        }
+    }
 
     // ── 0. connectivity + funded payer ─────────────────────────────
     let keypair = match load_keypair(&kp_path) {

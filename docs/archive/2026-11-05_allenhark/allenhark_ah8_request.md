@@ -8,7 +8,7 @@
 
 ## Pré-requis côté client (à vérifier avant envoi)
 
-- [ ] Compte AllenHark actif avec API key existante `ak_11312875314092979513`
+- [ ] Compte AllenHark actif avec API key existante `<REDACTED_ALLENHARK_API_KEY>`
 - [ ] Paiement de l'abonnement RPC (~$49) effectué
 - [ ] IP publique Frankfurt confirmée : `18.199.22.32` (AWS eu-central-1, instance `i-0ecf43c3ededd255e`)
 - [ ] Security Group AWS `sg-0685bf2fd34a92b44` autorise sortie TCP vers `0.0.0.0/0` (déjà OK pour HTTPS/HTTP)
@@ -26,7 +26,7 @@ per the documentation at https://allenhark.com/docs/solana/rpc.
 Context:
 - We are already active customers using your Relay (QUIC + HTTPS fallback)
   and gRPC Geyser stream from our Frankfurt co-located instance.
-- API key: ak_11312875314092979513
+- API key: <REDACTED_ALLENHARK_API_KEY>
 - Whitelisted IP (already registered with you): 18.199.22.32
   (AWS eu-central-1b, r7i.xlarge, PREEMPT_RT kernel 6.8.1-1047)
 - Use case: pre-flight simulateTransaction calls on flash-loan

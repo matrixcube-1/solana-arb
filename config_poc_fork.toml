@@ -64,10 +64,11 @@ kamino_flash_fee_bps = 0.1
 tip_profit_share_pct = 58.03080456145469
 
 [execution]
+exact_max_slot_lag = 2
 max_slippage_bps = 50
 timeout_ms = 2000
 compute_unit_limit = 800000
-dry_run = false
+dry_run = true
 kill_switch_path = "kill.txt"
 # F6: fail-closed RPC simulation before every real submit — a guaranteed
 # revert costs 5k lamports landed, skipping costs nothing.

@@ -149,8 +149,10 @@ pub mod real {
     use super::*;
     use crate::kamino_flash::{self, KaminoFlashAccounts};
     use crate::solend_flash::{self, SolendFlashAccounts};
-    use crate::dex_router_cpi::{self, SwapLeg, DexRouterSwapAccounts};
+    use crate::dex_router_cpi::{SwapLeg, DexRouterSwapAccounts};
     use crate::tx_builder::TxInstruction;
+    #[allow(deprecated)]
+    use solana_sdk::system_instruction;
     use solana_sdk::{
         address_lookup_table::AddressLookupTableAccount,
         compute_budget::ComputeBudgetInstruction,
@@ -159,7 +161,6 @@ pub mod real {
         message::{v0, VersionedMessage},
         pubkey::Pubkey,
         signature::{Keypair, Signer},
-        system_instruction,
         transaction::VersionedTransaction,
     };
     use solana_client::rpc_client::RpcClient;
@@ -169,7 +170,9 @@ pub mod real {
     /// Load a Solana Keypair from a JSON file (array of 64 bytes).
     pub fn load_keypair(path: &str) -> Result<Keypair, TxCompileError> {
         let expanded = if path.starts_with('~') {
-            let home = std::env::var("HOME").unwrap_or_default();
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_default();
             path.replacen('~', &home, 1)
         } else {
             path.to_string()
@@ -187,7 +190,7 @@ pub mod real {
             ));
         }
 
-        Keypair::from_bytes(&bytes)
+        Keypair::try_from(bytes.as_slice())
             .map_err(|e| TxCompileError::KeypairLoad(format!("Invalid keypair: {}", e)))
     }
 
@@ -367,7 +370,9 @@ pub mod real {
                 TxInstruction::JitoTip { lamports, .. } => {
                     let tip_pk = Pubkey::from_str(jito_tip_account)
                         .map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
-                    ixs.push(system_instruction::transfer(payer, &tip_pk, *lamports));
+                    #[allow(deprecated)]
+                    let transfer_ix = system_instruction::transfer(payer, &tip_pk, *lamports);
+                    ixs.push(transfer_ix);
                 }
             }
         }
@@ -482,6 +487,19 @@ pub mod real {
             num_instructions,
             num_accounts,
         })
+    }
+
+    /// [SYN-H04] Explicit pre-cached blockhash variant alongside
+    /// [`compile_sign_encode_with_alts`] so async hot-loop callers can supply
+    /// a background-refreshed `Hash` (and reuse one blockhash across primary
+    /// and fallback transactions) with zero synchronous RPC calls.
+    pub fn compile_sign_encode_with_blockhash_and_alts(
+        instructions: Vec<Instruction>,
+        keypair: &Keypair,
+        recent_blockhash: Hash,
+        lookup_tables: &[AddressLookupTableAccount],
+    ) -> Result<SignedTxResult, TxCompileError> {
+        compile_sign_encode_with_alts(instructions, keypair, recent_blockhash, lookup_tables)
     }
 
     /// Compile instructions into a V0 VersionedTransaction, sign, and encode as base64.
@@ -647,6 +665,27 @@ pub mod real {
 
         compile_sign_encode_with_alts(ixs, keypair, blockhash, ctx.alts)
     }
+
+    /// [SYN-H04] Full `TxPlan` → signed base64 V0 TX orchestrator accepting a
+    /// caller-supplied `recent_blockhash` (zero blocking RPC on the Tokio worker).
+    pub fn compile_and_sign_real_with_blockhash(
+        plan: &TxPlan,
+        keypair: &Keypair,
+        recent_blockhash: Hash,
+        ctx: &SignContext,
+    ) -> Result<SignedTxResult, TxCompileError> {
+        let payer = keypair.pubkey();
+        let ixs = plan_to_instructions(
+            plan,
+            ctx.kamino_accounts,
+            ctx.solend_accounts,
+            ctx.swap_legs,
+            ctx.swap_accts,
+            ctx.jito_tip_account,
+            &payer,
+        )?;
+        compile_sign_encode_with_blockhash_and_alts(ixs, keypair, recent_blockhash, ctx.alts)
+    }
 }
 
 // ════════════════════════════════════════════════════════════
@@ -738,6 +777,7 @@ mod tests {
     }
 
     #[cfg(feature = "solana")]
+    #[allow(deprecated)]
     fn j1e_test_ixs(payer: &solana_sdk::pubkey::Pubkey, n_recipients: usize)
         -> (Vec<solana_sdk::instruction::Instruction>, Vec<solana_sdk::pubkey::Pubkey>)
     {

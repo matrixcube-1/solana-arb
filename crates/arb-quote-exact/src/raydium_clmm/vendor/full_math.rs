@@ -2,6 +2,9 @@
 //! multiply-divide operations. This library uses U128 in place of u128 for u64 operations,
 //! and supports U128 operations.
 //!
+// SPDX-License-Identifier: Apache-2.0
+// Modified from raydium-io/raydium-clmm (`programs/amm/src/libraries/full_math.rs`) for
+// standalone off-chain compilation in `arb-quote-exact` (`super::big_num` imports). See `mod.rs`.
 
 use super::big_num::{U128, U256, U512};
 

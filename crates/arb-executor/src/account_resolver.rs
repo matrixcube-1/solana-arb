@@ -160,21 +160,25 @@ pub fn resolve_cycle_accounts(
             return Err(ResolveError::VaultNotFound(format!("leg {} missing pool info", i)));
         }
         let pi = &pool_infos[i];
-        // [AUDIT-FIX D] Orient vaults by swap direction. Parser convention
-        // is vault_a ↔ token_a_mint and vault_b ↔ token_b_mint; a B→A leg
-        // must therefore present vault_b as the SOURCE and vault_a as the
-        // DESTINATION (previously always vault_a→vault_b, mis-wiring every
-        // reverse-direction leg).
-        let (src_vault, dst_vault) = if input_mint == &pi.token_a_mint {
-            (&pi.vault_a, &pi.vault_b)
-        } else if input_mint == &pi.token_b_mint {
-            (&pi.vault_b, &pi.vault_a)
-        } else {
+        if input_mint == output_mint {
             return Err(ResolveError::VaultNotFound(format!(
-                "leg {} input mint '{}' is neither token_a '{}' nor token_b '{}' of pool {}",
-                i, input_mint, pi.token_a_mint, pi.token_b_mint, pi.pool_address,
+                "leg {} degenerate swap: input_mint '{}' == output_mint on pool {}",
+                i, input_mint, pi.pool_address,
             )));
-        };
+        }
+        // [SYN-F01] Orient vaults by swap direction AND verify BOTH input_mint
+        // and output_mint match the pool's two mints fail-closed.
+        let (src_vault, dst_vault) =
+            if input_mint == &pi.token_a_mint && output_mint == &pi.token_b_mint {
+                (&pi.vault_a, &pi.vault_b)
+            } else if input_mint == &pi.token_b_mint && output_mint == &pi.token_a_mint {
+                (&pi.vault_b, &pi.vault_a)
+            } else {
+                return Err(ResolveError::VaultNotFound(format!(
+                    "leg {} mint pair ('{}' -> '{}') does not match pool {} mints ('{}', '{}')",
+                    i, input_mint, output_mint, pi.pool_address, pi.token_a_mint, pi.token_b_mint,
+                )));
+            };
         let mut accts = resolve_swap_accounts(
             wallet, input_mint, output_mint,
             &pi.pool_address, &pi.pool_program,
@@ -631,6 +635,45 @@ mod tests {
             }
             other => panic!("expected VaultNotFound, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_resolve_cycle_rejects_same_input_and_output_mint() {
+        let pool_infos = vec![PoolInfo {
+            pool_address: "p1".into(),
+            pool_program: "ray".into(),
+            vault_a: "va1".into(),
+            vault_b: "vb1".into(),
+            pool_authority: "auth1".into(),
+            token_a_mint: "SOL".into(),
+            token_b_mint: "WIF".into(),
+            fee_account: None,
+            ..Default::default()
+        }];
+        let mints = vec![("SOL".into(), "SOL".into())];
+        let err = resolve_cycle_accounts("w", WSOL_MINT, "r", "sv", "fv", &mints, &pool_infos, "tip")
+            .expect_err("input_mint == output_mint must fail closed");
+        assert!(matches!(err, ResolveError::VaultNotFound(_)));
+    }
+
+    #[test]
+    fn test_resolve_cycle_rejects_mismatched_output_mint() {
+        let pool_infos = vec![PoolInfo {
+            pool_address: "p1".into(),
+            pool_program: "ray".into(),
+            vault_a: "va1".into(),
+            vault_b: "vb1".into(),
+            pool_authority: "auth1".into(),
+            token_a_mint: "SOL".into(),
+            token_b_mint: "WIF".into(),
+            fee_account: None,
+            ..Default::default()
+        }];
+        // input_mint ("SOL") is in pool, but output_mint ("BONK") is NOT ("WIF").
+        let mints = vec![("SOL".into(), "BONK".into())];
+        let err = resolve_cycle_accounts("w", WSOL_MINT, "r", "sv", "fv", &mints, &pool_infos, "tip")
+            .expect_err("wrong output_mint must fail closed (SYN-F01)");
+        assert!(matches!(err, ResolveError::VaultNotFound(_)));
     }
 
     /// [AUDIT-FIX D] Per-DEX pool authority table — verified against

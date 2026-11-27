@@ -110,6 +110,69 @@ pub struct VaultFeed {
     pub exact_owners: Vec<String>,
 }
 
+/// Hard cap on dynamically watched SPL vault accounts subscribed mid-stream (`SYN-H05`).
+pub const MAX_VAULT_WATCH_ACCOUNTS: usize = 8_192;
+
+/// Hard cap on cached Orca Whirlpool `pool -> tick_spacing` entries (`SYN-H05`).
+pub const MAX_ORCA_TICK_SPACING_CACHE: usize = 16_384;
+
+/// Insert newly discovered vault pubkeys into `watch` up to `max_cap`.
+/// Returns `(changed, hit_cap)`.
+#[cfg(any(feature = "grpc", test))]
+fn insert_vault_batch_bounded(
+    watch: &mut std::collections::HashSet<String>,
+    batch: impl IntoIterator<Item = String>,
+    max_cap: usize,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut hit_cap = false;
+    for addr in batch {
+        if watch.len() >= max_cap {
+            if !watch.contains(&addr) {
+                hit_cap = true;
+            }
+            continue;
+        }
+        changed |= watch.insert(addr);
+    }
+    (changed, hit_cap)
+}
+
+/// Derive deterministic CLMM/DLMM/Whirlpool auxiliary PDAs for an allowlisted pool
+/// so `pool_accounts` exact-match mode never starves bitmap-extension, observation,
+/// or oracle accounts (`SYN-H05`).
+#[cfg(feature = "grpc")]
+fn derive_auxiliary_pool_pdas(pool_str: &str) -> Vec<String> {
+    use solana_sdk::pubkey::Pubkey;
+    use std::str::FromStr;
+
+    let Ok(pool_pk) = Pubkey::from_str(pool_str) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(5);
+    if let Ok(clmm_prog) = Pubkey::from_str(arb_dex_parsers::RAYDIUM_CLMM_PROGRAM) {
+        let (bmp_ext, _) = Pubkey::find_program_address(
+            &[b"pool_tick_array_bitmap_extension", pool_pk.as_ref()],
+            &clmm_prog,
+        );
+        let (obs, _) =
+            Pubkey::find_program_address(&[b"observation", pool_pk.as_ref()], &clmm_prog);
+        out.push(bmp_ext.to_string());
+        out.push(obs.to_string());
+    }
+    if let Ok(dlmm_prog) = Pubkey::from_str(arb_dex_parsers::METEORA_DLMM_PROGRAM) {
+        let (bmp, _) = Pubkey::find_program_address(&[b"bitmap", pool_pk.as_ref()], &dlmm_prog);
+        let (oracle, _) = Pubkey::find_program_address(&[b"oracle", pool_pk.as_ref()], &dlmm_prog);
+        out.push(bmp.to_string());
+        out.push(oracle.to_string());
+    }
+    if let Ok(orca_prog) = Pubkey::from_str(arb_dex_parsers::ORCA_WHIRLPOOL_PROGRAM) {
+        let (oracle, _) = Pubkey::find_program_address(&[b"oracle", pool_pk.as_ref()], &orca_prog);
+        out.push(oracle.to_string());
+    }
+    out
+}
+
 /// Build the subscribe `accounts` filter map: DEX program owners plus an
 /// exact-account vault filter. Extracted for testability.
 #[cfg(feature = "grpc")]
@@ -127,11 +190,26 @@ fn build_accounts_filter(
     // filter to exact account matching — the owner filter delivers
     // every update of every pool on the venue (~7k events/slot on
     // eRPC), which burns paid-provider credits; exact-match delivers
-    // only the listed pools.
+    // only the listed pools plus deterministic CLMM/DLMM/Whirlpool
+    // auxiliary PDAs (`SYN-H05`).
     let (account, owner) = if pool_accounts.is_empty() {
         (vec![], program_ids.to_vec())
     } else {
-        (pool_accounts.to_vec(), vec![])
+        let mut seen = std::collections::HashSet::with_capacity(pool_accounts.len() * 6);
+        let mut expanded = Vec::with_capacity(pool_accounts.len() * 6);
+        for pool in pool_accounts {
+            if seen.insert(pool.clone()) {
+                expanded.push(pool.clone());
+            }
+        }
+        for pool in pool_accounts {
+            for aux in derive_auxiliary_pool_pdas(pool) {
+                if seen.insert(aux.clone()) {
+                    expanded.push(aux);
+                }
+            }
+        }
+        (expanded, vec![])
     };
     m.insert(
         "dex_pools".to_string(),
@@ -325,6 +403,8 @@ async fn connect_and_stream(
     // tick arrays resolve real tick indices (`start + i*spacing`)
     // instead of slot positions. Filled from pool account updates.
     let mut orca_tick_spacing = std::collections::HashMap::<String, i32>::new();
+    let mut orca_cache_cap_warned = false;
+    let mut vault_watch_cap_warned = false;
     // One-shot: if the provider rejects mid-stream request updates the
     // first resubscribe fails — warn once, then stop trying (the legacy
     // RPC poller remains the documented fallback via
@@ -340,8 +420,15 @@ async fn connect_and_stream(
                 let mut changed = false;
                 while let Ok(batch) = feed.new_vaults_rx.try_recv() {
                     if let Ok(mut w) = feed.watch.write() {
-                        for addr in batch {
-                            changed |= w.insert(addr);
+                        let (batch_changed, hit_cap) =
+                            insert_vault_batch_bounded(&mut w, batch, MAX_VAULT_WATCH_ACCOUNTS);
+                        changed |= batch_changed;
+                        if hit_cap && !vault_watch_cap_warned {
+                            warn!(
+                                "[GRPC] vault watch set reached cap ({}) — ignoring excess vault subscriptions",
+                                MAX_VAULT_WATCH_ACCOUNTS
+                            );
+                            vault_watch_cap_warned = true;
                         }
                     }
                 }
@@ -449,7 +536,17 @@ async fn connect_and_stream(
                         if let Some(ts) = arb_dex_parsers::tick_array::whirlpool_tick_spacing(
                             &account_info.data,
                         ) {
-                            orca_tick_spacing.insert(pubkey.clone(), ts);
+                            if orca_tick_spacing.len() < MAX_ORCA_TICK_SPACING_CACHE
+                                || orca_tick_spacing.contains_key(&pubkey)
+                            {
+                                orca_tick_spacing.insert(pubkey.clone(), ts);
+                            } else if !orca_cache_cap_warned {
+                                warn!(
+                                    "[GRPC] orca_tick_spacing cache reached cap ({}) — skipping new entries",
+                                    MAX_ORCA_TICK_SPACING_CACHE
+                                );
+                                orca_cache_cap_warned = true;
+                            }
                         }
                     }
                     let tick_spacing = if owner == arb_dex_parsers::ORCA_WHIRLPOOL_PROGRAM {
@@ -649,10 +746,28 @@ mod tests {
         assert!(reset < Duration::from_millis(1000));
     }
 
+    #[test]
+    fn test_insert_vault_batch_bounded_caps_growth() {
+        let mut watch = std::collections::HashSet::new();
+        let (changed, hit_cap) = insert_vault_batch_bounded(
+            &mut watch,
+            (0..5).map(|i| format!("vault_{i}")),
+            3,
+        );
+        assert!(changed);
+        assert!(hit_cap);
+        assert_eq!(watch.len(), 3);
+        // Existing entries do not trigger false changes or grow past cap.
+        let (changed2, hit_cap2) =
+            insert_vault_batch_bounded(&mut watch, vec!["vault_0".to_string()], 3);
+        assert!(!changed2);
+        assert!(!hit_cap2);
+        assert_eq!(watch.len(), 3);
+    }
+
     #[cfg(feature = "grpc")]
     #[test]
     fn build_accounts_filter_includes_vault_accounts() {
-        use yellowstone_grpc_proto::prelude::*;
         let programs = vec!["progA".to_string(), "progB".to_string()];
         let vaults: std::collections::HashSet<String> =
             ["v1".to_string(), "v2".to_string()].into_iter().collect();
@@ -695,6 +810,48 @@ mod tests {
         let f = build_accounts_filter(&["prog".to_string()], &Default::default(), &pools);
         assert!(f["dex_pools"].owner.is_empty());
         assert_eq!(f["dex_pools"].account, pools);
+    }
+
+    #[cfg(feature = "grpc")]
+    #[test]
+    fn build_accounts_filter_allowlist_derives_clmm_dlmm_auxiliary_pdas() {
+        use solana_sdk::pubkey::Pubkey;
+        use std::str::FromStr;
+
+        let pool = "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2".to_string();
+        let pool_pk = Pubkey::from_str(&pool).unwrap();
+        let f = build_accounts_filter(&["prog".to_string()], &Default::default(), &[pool.clone()]);
+        let accts = &f["dex_pools"].account;
+        assert_eq!(accts[0], pool);
+
+        let clmm_prog = Pubkey::from_str(arb_dex_parsers::RAYDIUM_CLMM_PROGRAM).unwrap();
+        let dlmm_prog = Pubkey::from_str(arb_dex_parsers::METEORA_DLMM_PROGRAM).unwrap();
+        let orca_prog = Pubkey::from_str(arb_dex_parsers::ORCA_WHIRLPOOL_PROGRAM).unwrap();
+
+        let expected = [
+            Pubkey::find_program_address(
+                &[b"pool_tick_array_bitmap_extension", pool_pk.as_ref()],
+                &clmm_prog,
+            )
+            .0
+            .to_string(),
+            Pubkey::find_program_address(&[b"observation", pool_pk.as_ref()], &clmm_prog)
+                .0
+                .to_string(),
+            Pubkey::find_program_address(&[b"bitmap", pool_pk.as_ref()], &dlmm_prog)
+                .0
+                .to_string(),
+            Pubkey::find_program_address(&[b"oracle", pool_pk.as_ref()], &dlmm_prog)
+                .0
+                .to_string(),
+            Pubkey::find_program_address(&[b"oracle", pool_pk.as_ref()], &orca_prog)
+                .0
+                .to_string(),
+        ];
+        for exp in &expected {
+            assert!(accts.contains(exp), "missing auxiliary PDA {exp}");
+        }
+        assert_eq!(accts.len(), 1 + expected.len());
     }
 
     // ─── live diagnostic probe (run manually) ─────────────

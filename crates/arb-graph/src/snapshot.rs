@@ -95,6 +95,16 @@ pub struct SnapshotService {
     /// `sqrt_price`/`liquidity`/ticks on `ConcentratedLiq`). Drives the
     /// stale-pool TTL filter at graph-build time.
     price_updated_at: HashMap<String, Instant>,
+    /// [`SYN-H09`] pool_address → latest on-chain `slot` observed on `apply_update`
+    /// (or vault materialization). Kept alongside `price_updated_at` so callers
+    /// can enforce cycle-level slot-vintage coherence without breaking
+    /// `PoolReserves` struct-literal initializers in downstream crates/tests.
+    last_updated_slot: HashMap<String, u64>,
+    /// [`SYN-M06`] Optional USD-liquidity pre-filter for RPC decimals lookups
+    /// (`0.0` = disabled by default for unit-test back-compat). When `> 0.0`,
+    /// unknown mints on pools below the measurable anchor-side USD floor are
+    /// not queued for RPC `getMultipleAccounts`.
+    decimals_min_liquidity_usd: f64,
     /// [AUDIT-FIX DEC-PERSIST 2026-11-06] On-disk decimals store path.
     /// Mint decimals are immutable, so RPC-resolved values are persisted
     /// and reloaded on boot — eliminates the per-restart re-fetch storm
@@ -128,6 +138,8 @@ impl SnapshotService {
             confirmed_at: HashMap::with_capacity(1024),
             preblock_touched: HashMap::with_capacity(1024),
             price_updated_at: HashMap::with_capacity(1024),
+            last_updated_slot: HashMap::with_capacity(1024),
+            decimals_min_liquidity_usd: 0.0,
             decimals_store_path: None,
             decimals_store_dirty: false,
         };
@@ -243,8 +255,37 @@ impl SnapshotService {
         let dec_a = self.resolve_decimals(&update.token_a_mint);
         let dec_b = self.resolve_decimals(&update.token_b_mint);
         let normalized = matches!(dec_a, Some(_)) && matches!(dec_b, Some(_));
-        if dec_a.is_none() { self.queue_decimals(&update.token_a_mint); }
-        if dec_b.is_none() { self.queue_decimals(&update.token_b_mint); }
+        // [`SYN-M06`] C1 Decimals Fetch Scoping:
+        // 1. Never enqueue RPC decimals lookups for non-routable valuation-only
+        //    venues (`pumpswap`, `meteora_pools`) — memecoin launch churn on
+        //    PumpSwap would burn RPC credits on un-executable pools.
+        // 2. When `decimals_min_liquidity_usd > 0.0` (configured at runtime),
+        //    evaluate anchor-side USD liquidity using already-known hub decimals
+        //    (`SOL`=9, `USDC`=6) and skip sub-floor / un-anchored dust pools.
+        let should_queue_decimals = !crate::is_valuation_only_dex(&update.dex) && {
+            if self.decimals_min_liquidity_usd <= 0.0 {
+                true
+            } else {
+                let prelim_ra = dec_a.map_or(0.0, |d| update.reserve_a as f64 / 10f64.powi(d as i32));
+                let prelim_rb = dec_b.map_or(0.0, |d| update.reserve_b as f64 / 10f64.powi(d as i32));
+                let prelim_usd = pool_liquidity_usd(
+                    &update.token_a_mint,
+                    &update.token_b_mint,
+                    prelim_ra,
+                    prelim_rb,
+                    self.sol_price_usd,
+                );
+                prelim_usd >= self.decimals_min_liquidity_usd
+            }
+        };
+        if should_queue_decimals {
+            if dec_a.is_none() {
+                self.queue_decimals(&update.token_a_mint);
+            }
+            if dec_b.is_none() {
+                self.queue_decimals(&update.token_b_mint);
+            }
+        }
         let (reserve_a, reserve_b) = if normalized {
             (
                 update.reserve_a as f64 / 10f64.powi(dec_a.unwrap() as i32),
@@ -304,6 +345,10 @@ impl SnapshotService {
         // price-relevant regardless of pool_math.
         self.price_updated_at
             .insert(update.pool_address.clone(), Instant::now());
+        self.last_updated_slot
+            .entry(update.pool_address.clone())
+            .and_modify(|s| *s = (*s).max(update.slot))
+            .or_insert(update.slot);
 
         // [AUDIT #2] Tick ranges that arrived before this pool's own
         // update can now be flattened in (they sit in `tick_arrays`).
@@ -499,6 +544,12 @@ impl SnapshotService {
                 );
                 self.confirmed_at.insert(pool_addr.clone(), Instant::now());
                 if reserve_priced {
+                    if self.last_slot > 0 {
+                        self.last_updated_slot
+                            .entry(pool_addr.clone())
+                            .and_modify(|s| *s = (*s).max(self.last_slot))
+                            .or_insert(self.last_slot);
+                    }
                     // [AUDIT-FIX VAULT-FRESHNESS] The pool's freshness is
                     // the OLDER of its two vault timestamps — a single
                     // vault update must not mark stale paired liquidity
@@ -689,9 +740,16 @@ impl SnapshotService {
         self.decimals_cache.len()
     }
 
+    /// [`SYN-M06`] Configure minimum measurable USD liquidity required before
+    /// `apply_update` enqueues unknown mints for RPC decimals lookup (`0.0` = disabled).
+    pub fn set_decimals_min_liquidity_usd(&mut self, min_usd: f64) {
+        self.decimals_min_liquidity_usd = min_usd.max(0.0);
+    }
+
     /// Persist resolved decimals when anything changed since last flush.
-    /// Atomic write (tmp + rename): a crash mid-write can't corrupt the
-    /// previous store.
+    /// Atomic write (tmp + rename, removing existing destination on Windows first
+    /// per [`SYN-M05`]): a crash mid-write can't corrupt the previous store, and
+    /// filesystem failures re-arm `decimals_store_dirty` instead of being swallowed.
     pub fn flush_decimals_store(&mut self) {
         if !self.decimals_store_dirty {
             return;
@@ -709,8 +767,34 @@ impl SnapshotService {
             body.push('\n');
         }
         let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, &body).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        if let Err(e) = std::fs::write(&tmp, &body) {
+            eprintln!("[DECIMALS] failed to write {}: {}", tmp.display(), e);
+            self.decimals_store_dirty = true;
+            return;
+        }
+        // [`SYN-M05`] Windows `MoveFileExW` (`std::fs::rename` prior to POSIX-replace
+        // semantics on older volumes / OneDrive-locked targets) fails when `path`
+        // already exists — remove existing target first, matching `RiskManager::save_state`.
+        #[cfg(windows)]
+        if path.exists() {
+            if let Err(e) = std::fs::remove_file(&path) {
+                eprintln!(
+                    "[DECIMALS] failed to remove existing {} before rename: {}",
+                    path.display(),
+                    e
+                );
+                self.decimals_store_dirty = true;
+                return;
+            }
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            eprintln!(
+                "[DECIMALS] failed to rename {} -> {}: {}",
+                tmp.display(),
+                path.display(),
+                e
+            );
+            self.decimals_store_dirty = true;
         }
     }
 
@@ -818,6 +902,16 @@ impl SnapshotService {
 
     pub fn last_slot(&self) -> u64 {
         self.last_slot
+    }
+
+    /// [`SYN-H09`] Latest on-chain slot recorded for `pool_address`.
+    pub fn pool_last_updated_slot(&self, pool_address: &str) -> Option<u64> {
+        self.last_updated_slot.get(pool_address).copied()
+    }
+
+    /// Borrow the full `pool_address -> last_updated_slot` map.
+    pub fn last_updated_slot_ref(&self) -> &HashMap<String, u64> {
+        &self.last_updated_slot
     }
 
     /// JX/M2c-hot-loop: lookup a `PoolReserves` entry by `pool_address`.
@@ -1669,6 +1763,49 @@ mod tests {
         // Vault refills → materialises.
         ss.apply_vault_account("v4Coin", &spl_vault_account(1_000_000_000_000));
         assert!(pool_reserves(&ss, "p_v4").is_some());
+    }
+
+    #[test]
+    fn c1_scoping_skips_pumpswap_and_sub_floor_pools_and_tracks_slot() {
+        let mut ss = SnapshotService::new(100);
+        ss.set_sol_price(150.0);
+        ss.set_decimals_min_liquidity_usd(1_000.0);
+
+        // 1. PumpSwap pool with huge SOL reserve still skips RPC decimals queue (valuation-only).
+        let mut u_pump = make_update("p_pump", "pumpswap", arb_config::SOL_MINT, "PUMP_MINT", 50_000_000_000, 1_000_000);
+        u_pump.slot = 420;
+        ss.apply_update(&u_pump);
+        assert!(ss.take_pending_decimals().is_empty());
+        assert_eq!(ss.pool_last_updated_slot("p_pump"), Some(420));
+
+        // 2. Routable V4 pool with tiny 0.1 SOL ($30 < $1,000 floor) skips RPC decimals queue.
+        let mut u_dust = make_update("p_dust", "raydium_v4", arb_config::SOL_MINT, "DUST_MINT", 100_000_000, 1_000_000);
+        u_dust.slot = 421;
+        ss.apply_update(&u_dust);
+        assert!(ss.take_pending_decimals().is_empty());
+
+        // 3. Routable V4 pool with 10 SOL ($3,000 >= $1,000 floor) queues unknown counter-mint!
+        let mut u_good = make_update("p_good", "raydium_v4", arb_config::SOL_MINT, "GOOD_MINT", 10_000_000_000, 1_000_000);
+        u_good.slot = 425;
+        ss.apply_update(&u_good);
+        assert_eq!(ss.take_pending_decimals(), vec!["GOOD_MINT".to_string()]);
+        assert_eq!(ss.pool_last_updated_slot("p_good"), Some(425));
+    }
+
+    #[test]
+    fn decimals_store_atomic_overwrite_succeeds_repeatedly_on_windows() {
+        let path = tmp_store("win_overwrite");
+        let mut ss = SnapshotService::new(100);
+        ss.attach_decimals_store(&path);
+        ss.set_decimals("M1", 6);
+        ss.flush_decimals_store();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("R M1 6"));
+        // Second flush overwrites existing file on Windows (`SYN-M05` regression).
+        ss.set_decimals("M2", 9);
+        ss.flush_decimals_store();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("R M1 6") && contents.contains("R M2 9"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
 }

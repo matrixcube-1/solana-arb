@@ -1,11 +1,24 @@
-//! Vendored from raydium-io/raydium-clmm @ 6d7a0f8
-//! (`programs/amm/src/libraries/*`, Apache-2.0 — see LICENSE-raydium-clmm).
-//! Changes: anchor `Result`/`ErrorCode`/`require*!` replaced by the local
-//! shim below; `#[cfg(test)]` modules dropped; `U1024` built with stock
-//! `uint::construct_uint!`. Arithmetic is byte-for-byte upstream.
+//! Vendored from `raydium-io/raydium-clmm` @ `6d7a0f8`
+//! (`programs/amm/src/libraries/*`, licensed under the Apache License,
+//! Version 2.0 — see `./LICENSE-raydium-clmm`).
+//!
+//! Apache-2.0 §4(b) Prominent Modification Notice (2026):
+//! Modified from upstream `raydium-io/raydium-clmm` for standalone off-chain
+//! deterministic quote evaluation in `arb-quote-exact`:
+//! 1. `mod.rs`: Replaced Anchor `Result` / `ErrorCode` / `require*!` / `err!`
+//!    macros and `TickArrayState` / `TickState` helpers with a self-contained
+//!    pure-Rust `shim` module (`solana-sdk` / `anchor-lang` dependencies removed).
+//! 2. `big_num.rs`: Constructed `U128` / `U256` / `U512` / `U1024` via stock
+//!    `uint::construct_uint!` without Anchor serialization derives; removed
+//!    upstream `#[cfg(test)]` modules.
+//! 3. `tick_array_bit_map.rs`: Replaced three ambiguous `.try_into()` shift
+//!    coercions with `usize::try_from(..)` for `uint` `Shl`/`Shr` resolution;
+//!    removed upstream `#[cfg(test)]` modules.
+//! 4. `{fixed_point_64, full_math, liquidity_math, sqrt_price_math, swap_math,
+//!    tick_math, unsafe_math}.rs`: Re-pointed `anchor_lang` / crate-local imports
+//!    to `super::shim::*` and removed upstream `#[cfg(test)]` modules; core Q64.64
+//!    swap and tick arithmetic is preserved bit-for-bit with upstream.
 #![allow(dead_code, unused_imports, unused_macros, clippy::all, unused_doc_comments)]
-// Also: three `.try_into()` shift amounts in tick_array_bit_map.rs are
-// spelled `usize::try_from(..)` (stock `uint` has several Shl impls).
 
 macro_rules! require {
     ($c:expr, $e:expr $(,)?) => {

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified from raydium-io/raydium-clmm (`programs/amm/src/libraries/liquidity_math.rs`) for
+// standalone off-chain compilation in `arb-quote-exact` (`super::shim` replaces `anchor_lang`). See `mod.rs`.
+
 use super::big_num::U128;
 use super::big_num::U256;
 use super::fixed_point_64;

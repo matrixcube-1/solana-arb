@@ -104,7 +104,10 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             *g = f;
                         }
                     }
-                    Err(e) => warn!("[TIP] refresh failed (keeping last floor): {}", e),
+                    Err(e) => warn!(
+                        "[TIP] refresh failed (keeping last floor): {}",
+                        redact_rpc_str(&e.to_string())
+                    ),
                 }
             }
         });
@@ -157,6 +160,107 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     // bundles, releases the QUIC sockets, and leaves CPU 1 free. Designed
     // for production fire drills (PnL goes negative, oracle stale, etc.).
     let kill_switch_path = std::path::PathBuf::from(&config.execution.kill_switch_path);
+    if !config.execution.kill_switch_path.is_empty() && kill_switch_path.exists() {
+        info!(
+            "[KILL_SWITCH] {} already present before hot-loop start — exiting cleanly",
+            kill_switch_path.display()
+        );
+        snapshot_svc.flush_decimals_store();
+        save_risk_state(risk, &config.risk.state_path);
+        return Ok(());
+    }
+
+    // [`SYN-M11`] Graceful SIGINT / Ctrl+C (and SIGTERM on Unix) listener so
+    // `pkill` / Ctrl+C exits the loop cleanly and drains in-flight `pending_txs`.
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    {
+        let tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            #[cfg(unix)]
+            {
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        info!("[SHUTDOWN] SIGINT / Ctrl+C received — initiating graceful drain");
+                    }
+                    _ = async {
+                        match sigterm.as_mut() {
+                            Some(s) => { s.recv().await; }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        info!("[SHUTDOWN] SIGTERM received — initiating graceful drain");
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    info!("[SHUTDOWN] Ctrl+C received — initiating graceful drain");
+                }
+            }
+            let _ = tx.send(true);
+        });
+    }
+
+    // [`SYN-H04`] Background async blockhash cache refreshed every 2 s via
+    // `nonblocking::RpcClient::get_latest_blockhash` — eliminates per-cycle
+    // blocking `RpcClient` creation and HTTP calls on Tokio worker threads.
+    #[cfg(feature = "solana")]
+    let blockhash_cache: std::sync::Arc<
+        std::sync::RwLock<Option<(solana_sdk::hash::Hash, Instant)>>,
+    > = std::sync::Arc::new(std::sync::RwLock::new(None));
+    #[cfg(feature = "solana")]
+    {
+        let bh_cell = std::sync::Arc::clone(&blockhash_cache);
+        let rpc_bg = std::sync::Arc::clone(rpc_client_arc);
+        let mut shutdown_bg = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_secs(2));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = shutdown_bg.changed() => {
+                        if *shutdown_bg.borrow() {
+                            break;
+                        }
+                    }
+                    _ = iv.tick() => {
+                        match rpc_bg.get_latest_blockhash().await {
+                            Ok(h) => {
+                                if let Ok(mut g) = bh_cell.write() {
+                                    *g = Some((h, Instant::now()));
+                                }
+                            }
+                            Err(e) => {
+                                tracing::debug!(
+                                    "[BLOCKHASH] background refresh failed: {}",
+                                    redact_rpc_str(&e.to_string())
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // [`SYN-H02`] Runtime mint classification caches for Direct-CPI Token-2022 /
+    // transfer-fee fail-closed gating. Classic 82-byte `Tokenkeg` SPL mints are
+    // cached positive; Token-2022 or extension mints are cached rejected.
+    #[cfg(feature = "solana")]
+    let mut verified_classic_spl_mints: std::collections::HashSet<String> = [
+        arb_config::SOL_MINT.to_string(),
+        arb_config::USDC_MINT.to_string(),
+        "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB".to_string(), // USDT
+    ]
+    .into_iter()
+    .collect();
+    #[cfg(feature = "solana")]
+    let mut rejected_token2022_mints: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
 
     // [AUDIT] Decimals oracle worker: `apply_update` queues mints whose
     // decimals are unknown (non-registry); this background task batches
@@ -246,10 +350,13 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         // [JX/M4 KILL_SWITCH] Check operator stop flag at every tick boundary.
         // Cheap (one stat()) — runs only every poll_interval_ms (200 ms by
         // default) so it costs ~5 stat()/s on the housekeeping core.
-        if kill_switch_path.exists() {
+        if (!config.execution.kill_switch_path.is_empty() && kill_switch_path.exists())
+            || *shutdown_rx.borrow()
+        {
             info!(
-                "[KILL_SWITCH] {} detected — graceful shutdown after tick {}",
-                kill_switch_path.display(),
+                "[SHUTDOWN] Graceful stop triggered (kill_switch={}, sig={}) after tick {}",
+                kill_switch_path.exists(),
+                *shutdown_rx.borrow(),
                 tick_count
             );
             snapshot_svc.flush_decimals_store();
@@ -261,95 +368,37 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             last_rpc_meter = Instant::now();
         }
 
-        // [AUDIT-FIX E] Settle submitted txs against the cluster. For each
-        // pending sig: still in-flight → keep (until CONFIRM_TIMEOUT);
-        // landed → read realized hub delta from the tx meta and record
-        // THAT as the cycle result (a reverted tx yields exactly -fee);
-        // expired with no status → never landed → zero cost, just warn.
+        // [AUDIT-FIX E] Settle submitted txs against the cluster.
         #[cfg(feature = "solana")]
         if !pending_txs.is_empty() && !config.execution.dry_run {
             let payer_pk = keypair_arc.as_ref().map(|k| k.pubkey());
-            let mut still_open: Vec<arb_executor::confirmation::real::PendingTx> =
-                Vec::with_capacity(pending_txs.len());
-            for tx in pending_txs.drain(..) {
-                use arb_executor::confirmation::real::{
-                    fetch_realized_delta_sol, probe_status, SigVerdict,
-                };
-                let verdict = probe_status(&rpc_client_arc, &tx.sig).await;
-                match verdict {
-                    SigVerdict::Pending if !tx.expired() => still_open.push(tx),
-                    SigVerdict::Pending => {
-                        warn!(
-                            "[CONFIRM] tx {} expired with no status — never landed, \
-                             zero cost (expected_pnl={:+.6} was NOT credited)",
-                            tx.sig_str, tx.expected_pnl
-                        );
-                    }
-                    v @ (SigVerdict::ConfirmedOk | SigVerdict::ConfirmedErr(_)) => {
-                        let failed = matches!(v, SigVerdict::ConfirmedErr(_));
-                        // [F6] Feed the rolling revert-rate window on every
-                        // landed outcome (meta readability is irrelevant —
-                        // the revert was paid for on-chain either way).
-                        revert_window.push_back(failed);
-                        if revert_window.len() > 20 {
-                            revert_window.pop_front();
-                        }
-                        let realized = match payer_pk {
-                            Some(pk) => {
-                                fetch_realized_delta_sol(
-                                    &rpc_client_arc,
-                                    &tx.sig,
-                                    &pk,
-                                    arb_config::SOL_MINT,
-                                )
-                                .await
-                            }
-                            None => Err("no keypair — cannot attribute delta".into()),
-                        };
-                        match realized {
-                            Ok(delta) => {
-                                info!(
-                                    "[CONFIRM] tx {} settled: realized={:+.6} SOL \
-                                     (expected={:+.6})",
-                                    tx.sig_str, delta, tx.expected_pnl
-                                );
-                                risk.record_cycle(delta, risk.balance() + delta);
-                                save_risk_state(risk, &config.risk.state_path);
-                            }
-                            Err(e) if failed => {
-                                // Meta unreadable but the tx provably landed
-                                // and reverted → fee definitely charged.
-                                let loss = -config.fees.base_tx_fee_sol;
-                                warn!(
-                                    "[CONFIRM] tx {} reverted, meta unread ({}); \
-                                     recording -base_fee {} SOL",
-                                    tx.sig_str, e, config.fees.base_tx_fee_sol
-                                );
-                                risk.record_cycle(loss, risk.balance() + loss);
-                                save_risk_state(risk, &config.risk.state_path);
-                            }
-                            Err(e) => {
-                                warn!(
-                                    "[CONFIRM] tx {} confirmed but meta unread: {} — \
-                                     realized PnL unknown, nothing recorded",
-                                    tx.sig_str, e
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            pending_txs = still_open;
+            settle_pending_txs_once(
+                &mut pending_txs,
+                &rpc_client_arc,
+                payer_pk.as_ref(),
+                &mut revert_window,
+                risk,
+                config.fees.base_tx_fee_sol,
+                &config.risk.state_path,
+            )
+            .await;
         }
 
         // 5a. Drain Yellowstone updates (non-blocking)
-        // [JX/M5 PROD 2026-04-27] M4 fix: stamp last_grpc_event_ms on every
-        // PoolUpdate consumed so the watchdog observer can detect a stalled
-        // (but still-spawned) stream.
         let mut updates_this_tick = 0u32;
         while let Ok(update) = ys_rx.try_recv() {
             snapshot_svc.apply_update(&update);
             updates_this_tick += 1;
+        }
+        // [`SYN-F04` / `SYN-H09`] Advance `AccountStore` stream watermark on
+        // Geyser slot progression so tracked `AmmConfig` & quiet arrays/vaults
+        // remain verified at the live stream head.
+        if updates_this_tick > 0 && snapshot_svc.last_slot() > 0 {
+            if let Some(store) = exact_store.as_ref() {
+                if let Ok(mut st) = store.write() {
+                    st.advance_watermark(snapshot_svc.last_slot());
+                }
+            }
         }
         // Decimals oracle: hand newly-seen mints to the fetch worker and
         // apply results that landed since last tick (non-blocking both
@@ -496,7 +545,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
 
         // 5b. Check snapshot size (M6 FIX: use ref accessors, no clone)
         if snapshot_svc.mints_ref().len() < config.brain.l_min + 1 {
-            sleep_remaining(t0, interval).await;
+            sleep_remaining(t0, interval, &mut shutdown_rx).await;
             continue;
         }
 
@@ -546,7 +595,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 .map(|(a, _)| a.as_str())
                 .collect();
             if hot_addrs.is_empty() {
-                sleep_remaining(t0, interval).await;
+                sleep_remaining(t0, interval, &mut shutdown_rx).await;
                 continue;
             }
             let mut hot_mints: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -570,10 +619,15 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 }
             }
             let mut seen = std::collections::HashSet::new();
+            let usdc_mint = if config.hub.usdc_mint.is_empty() {
+                arb_config::USDC_MINT
+            } else {
+                config.hub.usdc_mint.as_str()
+            };
             scoped_mints.push(config.hub.sol_mint.clone());
-            scoped_mints.push(arb_config::USDC_MINT.to_string());
+            scoped_mints.push(usdc_mint.to_string());
             seen.insert(config.hub.sol_mint.clone());
-            seen.insert(arb_config::USDC_MINT.to_string());
+            seen.insert(usdc_mint.to_string());
             for p in scoped_pools.values().flatten() {
                 if seen.insert(p.token_a_mint.clone()) {
                     scoped_mints.push(p.token_a_mint.clone());
@@ -585,7 +639,16 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             (&scoped_mints, &scoped_pools)
         };
 
-        let graph = arb_graph::build_log_matrix_from_pools(
+        // [`SYN-H01` + W4] Build W matrix with routable-priority compression so
+        // valuation-only venues (`pumpswap`) never eclipse executable pools,
+        // unmask `"raydium_cpmm"` end-to-end, and honor `scanner.dexes` allowlist
+        // when configured (still gated by `is_routable_dex` fail-closed).
+        let is_routable = |dex: &str| {
+            arb_graph::is_routable_dex(dex)
+                && (config.scanner.dexes.is_empty()
+                    || config.scanner.dexes.iter().any(|d| d == dex))
+        };
+        let graph = arb_graph::build_log_matrix_from_pools_routable(
             mints_view,
             pools_view,
             config.brain.reference_trade_sol,
@@ -594,30 +657,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             config.brain.mlofi_k,
             price_fresh,
             config.scanner.min_pool_liquidity_usd,
+            is_routable,
         );
 
-        // 5d. Exact simple-cycle oracle (replaces the dense W^L walk
-        // scan): DFS from each hub with distinct intermediate nodes and
-        // distinct pools, pruned by admissible walk bounds b̄_r(v).
-        // One pass covers all lengths l_min..l_max — no rotation needed.
-        // Pool identity = `pool_ref` (the on-chain pool address), shared
-        // between the (u,v) and (v,u) entries of the same physical pool,
-        // so the oracle's distinct-pool constraint cannot be bypassed by
-        // traversing a pool in both directions.
-        //
-        // Routable mask (PDF A22): only DEXes whose swap instructions are
-        // verified end-to-end by the executor may carry an oracle leg.
-        // Non-routable pools stay in `w` — they still feed the admissible
-        // bounds b̄_r(v) — but can never be selected as an executable leg.
-        // `raydium_cpmm` is excluded until its RaydiumSwap mapping is
-        // verified against the OKX router IDL; `pumpswap` has no router
-        // DexType at all (dex_name_to_router_type → None).
-        let is_routable = |dex: &str| {
-            matches!(
-                dex,
-                "raydium_v4" | "raydium_clmm" | "orca_whirlpool" | "meteora_dlmm"
-            )
-        };
         let mut edge_pool: std::collections::HashMap<(u32, u32), u32> =
             std::collections::HashMap::with_capacity(graph.edge_info.len());
         let mut pool_ids: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
@@ -633,7 +675,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         // oracle rather than anchoring DFS on an unrelated mint.
         let Some(hub_idx) = mints_view.iter().position(|m| m == &config.hub.sol_mint) else {
             arb_metrics::record_latency(t0.elapsed().as_secs_f64() * 1000.0);
-            sleep_remaining(t0, interval).await;
+            sleep_remaining(t0, interval, &mut shutdown_rx).await;
             continue;
         };
         let mut candidates: Vec<arb_tropical::CycleCandidate> = Vec::new();
@@ -654,6 +696,14 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 config.brain.l_min
             );
         }
+        let oracle_top_k = {
+            let k = config.brain.top_k_for_solver.max(16);
+            if config.brain.max_candidates > 0 {
+                k.min(config.brain.max_candidates)
+            } else {
+                k
+            }
+        };
         for hub in [hub_idx as u32] {
             let res = arb_tropical::oracle::find_simple_cycles(
                 &graph.w,
@@ -662,7 +712,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 hub as usize,
                 config.brain.l_min,
                 l_max_eff,
-                config.brain.top_k_for_solver.max(16),
+                oracle_top_k,
                 config.profit_threshold_log(),
                 oracle_budget,
             );
@@ -704,12 +754,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         }
 
         if candidates.is_empty() {
-            // P5.4: still capture tick latency for empty-result ticks so
-            // the dashboard's `arb_tick_latency_ms_avg` reflects every
-            // active scan, not only the (slower) ticks that go all the
-            // way through the solver. Bias-free latency tracking.
             arb_metrics::record_latency(t0.elapsed().as_secs_f64() * 1000.0);
-            sleep_remaining(t0, interval).await;
+            sleep_remaining(t0, interval, &mut shutdown_rx).await;
             continue;
         }
 
@@ -785,7 +831,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         );
 
         if solver_inputs.is_empty() {
-            sleep_remaining(t0, interval).await;
+            sleep_remaining(t0, interval, &mut shutdown_rx).await;
             continue;
         }
 
@@ -803,17 +849,18 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             );
         }
 
-        // 5g. MILP solve — P3.7-bis wired: enforce absolute deadline from config.
-        // `config.solver.mip_time_limit` is in seconds (HiGHS native); convert to ms
-        // for `solve_mip_with_timeout`. On timeout → tropical top-1 fallback so we
-        // never miss a slot. See ROADMAP §P3.7 and crates/arb-solver/src/lib.rs:171.
-        let result = arb_solver::solve_mip_with_timeout(
+        // 5g. MILP solve — P3.7-bis + W4 wired: enforce absolute deadline and
+        // HiGHS `mip_rel_gap` from config. `config.solver.mip_time_limit` is in
+        // seconds (HiGHS native); convert to ms for `solve_mip_with_timeout_and_gap`.
+        // On timeout → tropical top-1 fallback so we never miss a slot.
+        let result = arb_solver::solve_mip_with_timeout_and_gap(
             &solver_inputs,
             config.brain.budget_sol,
             config.brain.max_simultaneous_cycles,
             config.solver.min_profit_threshold_solver,
             config.solver.latency_budget_ms,
             config.solver.mip_time_limit * 1000.0,
+            config.solver.mip_rel_gap,
         );
 
         // [JX/M4-DBG] Trace MILP outcome. status="optimal" means HiGHS converged,
@@ -861,7 +908,11 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         // selected within a single tick (snapshot doesn't mutate during
         // brain processing). Building one mapper per tick instead of one
         // per cycle saves 320 kB/cycle alloc churn on 200 mints.
-        let route_mapper = arb_executor::RouteMapper::new(snapshot_svc.mints_ref().to_vec());
+        // [`SYN-F01` FIX] Build `RouteMapper` from `mints_view` (NOT global
+        // `snapshot_svc.mints_ref()`): on 149/150 scoped hot-window ticks,
+        // `expanded_path` indices address `scoped_mints`. Using global `mints_ref`
+        // previously resolved every intermediate token (`idx >= 2`) to the wrong mint!
+        let route_mapper = arb_executor::RouteMapper::new(mints_view.to_vec());
 
         // 5g-bis. [B1+B2 FIX] Post-selection resize + runner-up list.
         // The MILP objective is linear in q, so it always proposes
@@ -938,7 +989,10 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 }
                             }
                             None => {
-                                warn!("[EXACT] getMultipleAccounts failed ({} keys) — retry next tick", chunk.len());
+                                warn!(
+                                    "[EXACT] getMultipleAccounts failed ({} keys) — retry next tick",
+                                    chunk.len()
+                                );
                                 break;
                             }
                         }
@@ -973,10 +1027,23 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 // fail-closed chain rather than a mixed-vintage quote.
                 // max_lag = 0 disables the check (back-compat); the
                 // recommended production value is 2 (≈ 800 ms window).
-                let max_lag = config.execution.exact_max_slot_lag;
-                st.build_at_slot(venue, &key, exact_radius, now_ts, slot, max_lag)
-                    .ok()
-                    .map(std::sync::Arc::new)
+                let max_lag = arb_quote_exact::store::AccountStore::effective_max_lag(
+                    config.execution.exact_max_slot_lag,
+                );
+                // [`SYN-F05`] Cap exact sizing traversal to `MAX_TX_ARRAYS = 3` so
+                // `plan_attempts_exact` never selects a size `q*` walking into a 4th
+                // tick/bin array omitted by Direct-CPI swap instructions.
+                st.build_at_slot_bounded(
+                    venue,
+                    &key,
+                    exact_radius,
+                    now_ts,
+                    slot,
+                    max_lag,
+                    arb_quote_exact::MAX_TX_ARRAYS,
+                )
+                .ok()
+                .map(std::sync::Arc::new)
             })();
             exact_cache.borrow_mut().insert(p.pool_address.clone(), built.clone());
             built
@@ -1140,7 +1207,10 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 );
                 continue;
             }
-            gate_passed_this_tick += 1;
+            // [`SYN-M04`] `gate_passed_this_tick` and `pool_tracker.mark_many_used`
+            // are intentionally deferred until AFTER downstream staleness, Token-2022,
+            // account-limit, TX compile, and pre-send simulation checks succeed, so
+            // a cycle dropped post-gate never starves B2 runner-ups or poisons hub pools.
 
             // F5 FIX: Rate limit — max 1 bundle/sec for Jito
             let now_ms = std::time::SystemTime::now()
@@ -1290,9 +1360,58 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 }
             }
 
-            // Route mapping — reuse the per-tick mapper hoisted at line 776
-            // (audit #3: the inner re-declaration shadowed it, recreating a
-            // ~320 kB mint-map for every candidate cycle).
+            // [`SYN-H09`] Cycle-Level Joint-Freshness Gate (`JOINT_FRESHNESS_STALE`):
+            // Enforce watermark coherence across all cycle legs AND require at least
+            // one leg to have mutated within `exact_max_slot_lag` slots of the live
+            // Geyser watermark (preventing mixed-vintage and motionless standing phantoms).
+            if config.execution.exact_max_slot_lag > 0 {
+                let mut leg_ver_slots: Vec<Option<u64>> = Vec::with_capacity(cycle_pools.len());
+                let mut leg_write_slots: Vec<Option<u64>> = Vec::with_capacity(cycle_pools.len());
+                let wm_slot = if let Some(store) = exact_store.as_ref() {
+                    if let Ok(st) = store.read() {
+                        let wm = st.max_slot().max(snapshot_svc.last_slot());
+                        for p_addr in &cycle_pools {
+                            let snap_slot = snapshot_svc.pool_last_updated_slot(p_addr);
+                            let pk = arb_quote_exact::pda::from_b58(p_addr);
+                            let ver = pk.and_then(|k| st.verified_slot_of(&k)).or(snap_slot);
+                            let wr = match (pk.and_then(|k| st.last_write_slot_of(&k)), snap_slot) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            };
+                            leg_ver_slots.push(ver);
+                            leg_write_slots.push(wr);
+                        }
+                        wm
+                    } else {
+                        snapshot_svc.last_slot()
+                    }
+                } else {
+                    for p_addr in &cycle_pools {
+                        let s = snapshot_svc.pool_last_updated_slot(p_addr);
+                        leg_ver_slots.push(s);
+                        leg_write_slots.push(s);
+                    }
+                    snapshot_svc.last_slot()
+                };
+                if wm_slot > 0 {
+                    if let Err(code) = arb_graph::check_cycle_joint_freshness(
+                        &leg_ver_slots,
+                        &leg_write_slots,
+                        wm_slot,
+                        config.execution.exact_max_slot_lag,
+                    ) {
+                        warn!(
+                            "[FRESHNESS] NOGO: {} (cycle {} wm_slot={}) — trying runner-up",
+                            code, selected.id, wm_slot
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            // Route mapping — reuse the per-tick mapper built from `mints_view`
             let swap_pairs = match route_mapper.swap_pairs(&expanded_path) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1300,6 +1419,76 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     continue;
                 }
             };
+
+            // [`SYN-H02`] Fail-closed Token-2022 / transfer-fee mint gate on Direct-CPI legs:
+            // `derive_ata_real` and Direct-CPI builders assume classic 82-byte `Tokenkeg` SPL
+            // mints with 0 transfer fee. Reject known Token-2022 / transfer-fee mints before
+            // building or submitting any TX.
+            if let Some(bad_mint) = swap_pairs
+                .iter()
+                .flat_map(|(a, b)| [a.as_str(), b.as_str()])
+                .find(|m| is_known_token2022_or_transfer_fee_mint(m))
+            {
+                warn!(
+                    "[TOKEN-2022] skip cycle {}: mint {} is Token-2022 / transfer-fee enabled (unsupported on Direct-CPI)",
+                    selected.id, bad_mint
+                );
+                continue;
+            }
+            #[cfg(feature = "solana")]
+            if !config.execution.dry_run {
+                let mut has_unsupported_t22 = false;
+                for (in_m, out_m) in &swap_pairs {
+                    for m in [in_m.as_str(), out_m.as_str()] {
+                        if verified_classic_spl_mints.contains(m) {
+                            continue;
+                        }
+                        if rejected_token2022_mints.contains(m) {
+                            has_unsupported_t22 = true;
+                            break;
+                        }
+                        match m.parse::<solana_sdk::pubkey::Pubkey>() {
+                            Ok(pk) => match rpc_client_arc.get_account(&pk).await {
+                                Ok(acct) => {
+                                    if acct.owner.to_string()
+                                        == arb_dex_parsers::SPL_TOKEN_PROGRAM
+                                        && acct.data.len() == 82
+                                    {
+                                        verified_classic_spl_mints.insert(m.to_string());
+                                    } else {
+                                        warn!(
+                                            "[TOKEN-2022] rejecting non-classic SPL mint {} (owner={}, len={}B)",
+                                            m, acct.owner, acct.data.len()
+                                        );
+                                        rejected_token2022_mints.insert(m.to_string());
+                                        has_unsupported_t22 = true;
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "[TOKEN-2022] failed to verify mint {} ({}) — skipping cycle fail-closed",
+                                        m,
+                                        redact_rpc_str(&e.to_string())
+                                    );
+                                    has_unsupported_t22 = true;
+                                    break;
+                                }
+                            },
+                            Err(_) => {
+                                has_unsupported_t22 = true;
+                                break;
+                            }
+                        }
+                    }
+                    if has_unsupported_t22 {
+                        break;
+                    }
+                }
+                if has_unsupported_t22 {
+                    continue;
+                }
+            }
 
             // [AUDIT-FIX C] Per-leg DEX from graph edges — the plan must
             // encode each leg with its real router DexType, not the legacy
@@ -1481,20 +1670,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // solana feature (and a fake stub tx without it).
             // [H8] All pre-compile gates passed — reserve this cycle's
             // pools for the rest of the tick and for ~30 s cross-tick.
-            for p in &cycle_pools {
-                claimed_pools.insert(p.clone());
-            }
-            pool_tracker.mark_many_used(cycle_pools.clone());
-
             #[allow(unused_mut)]
             let mut real_signed: Option<arb_executor::SignedTxResult> = None;
-            // [F1 FALLBACK-TIP FIX] A TX signed with the primary relay's
-            // tip account scores tip≈0 for Jito on fallback — its 8 tip
-            // accounts don't match — so the bundle is deprioritised in
-            // exactly the degraded case the fallback exists for. When the
-            // primary relay isn't Jito we pre-sign a Jito-tipped variant
-            // while all resolver context is still in scope; the fallback
-            // submit below uses these bytes instead.
             #[allow(unused_mut)]
             let mut real_signed_fallback: Option<arb_executor::SignedTxResult> = None;
 
@@ -1574,7 +1751,19 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 exact_store.as_ref()?.read().ok()?.get(&k).map(|d| d.to_vec())
                             });
                             match raw {
-                                Some(d) => pi.pool_data = d,
+                                Some(d) => {
+                                    // [`SYN-H02`] Reject CPMM pools whose raw PoolState marks
+                                    // either token_0_program (@232) or token_1_program (@264) as Token-2022.
+                                    if pool_data_uses_token_2022(&pr.dex, &d) {
+                                        warn!(
+                                            "[TOKEN-2022] skip cycle {}: pool {} uses Token-2022 program in PoolState",
+                                            selected.id, pool_ref
+                                        );
+                                        all_resolved = false;
+                                        break;
+                                    }
+                                    pi.pool_data = d;
+                                }
                                 None => {
                                     warn!(
                                         "[DEX-CPI] no raw pool data: cycle_id={} leg_idx={} pool_ref='{}' — leg unresolved",
@@ -1705,9 +1894,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 use solana_sdk::pubkey::Pubkey;
                                 use std::collections::HashSet;
 
-                                // 1. Read-only candidates: pool_program,
-                                //    pool_authority of each leg + Kamino LMA
-                                //    + lending_market + liquidity_mint.
+                                // 1. Non-signer ALT candidates: per-leg pool/vault/ext/fee
+                                //    accounts + all 6 non-signer Kamino reserve/market accounts.
                                 let mut seen = HashSet::new();
                                 let mut candidates: Vec<Pubkey> = Vec::new();
                                 let push =
@@ -1718,9 +1906,18 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                             }
                                         }
                                     };
-                                for a in resolved.swap_legs.iter() {
+                                for a in swap_accts.iter() {
                                     push(&a.pool_program, &mut seen, &mut candidates);
                                     push(&a.pool_authority, &mut seen, &mut candidates);
+                                    push(&a.pool_account, &mut seen, &mut candidates);
+                                    push(&a.pool_source_vault, &mut seen, &mut candidates);
+                                    push(&a.pool_destination_vault, &mut seen, &mut candidates);
+                                    if let Some(ref ext) = a.dlmm_bitmap_ext {
+                                        push(ext, &mut seen, &mut candidates);
+                                    }
+                                    if let Some(ref fee_acct) = a.pool_fee_account {
+                                        push(fee_acct, &mut seen, &mut candidates);
+                                    }
                                 }
                                 push(
                                     &resolved.kamino.lending_market_authority,
@@ -1728,8 +1925,19 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     &mut candidates,
                                 );
                                 push(&resolved.kamino.lending_market, &mut seen, &mut candidates);
+                                push(&resolved.kamino.reserve, &mut seen, &mut candidates);
                                 push(
                                     &resolved.kamino.reserve_liquidity_mint,
+                                    &mut seen,
+                                    &mut candidates,
+                                );
+                                push(
+                                    &resolved.kamino.reserve_source_liquidity,
+                                    &mut seen,
+                                    &mut candidates,
+                                );
+                                push(
+                                    &resolved.kamino.reserve_liquidity_fee_receiver,
                                     &mut seen,
                                     &mut candidates,
                                 );
@@ -1755,16 +1963,15 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 //    (no per-cycle disk read).
                                 match keypair_arc.as_ref() {
                                     Some(kp_arc) => {
-                                        let mgr_read = alt_manager.read().await;
+                                        let mgr_snapshot = { alt_manager.read().await.clone() };
                                         let provision =
                                             arb_executor::alt_manager::real::ensure_alt_or_create(
                                                 &rpc_client_arc,
-                                                &*mgr_read,
+                                                &mgr_snapshot,
                                                 kp_arc.as_ref(),
                                                 &to_extend,
                                             )
                                             .await;
-                                        drop(mgr_read);
                                         match provision {
                                             Ok(updated) => {
                                                 {
@@ -1815,14 +2022,17 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                                     Err(e) => {
                                                         warn!(
                                                             "[JX/M3] to_lookup_account failed: {}",
-                                                            e
+                                                            redact_rpc_str(&e.to_string())
                                                         );
                                                         Vec::new()
                                                     }
                                                 }
                                             }
                                             Err(e) => {
-                                                warn!("[JX/M3] ensure_alt_or_create failed: {}", e);
+                                                warn!(
+                                                    "[JX/M3] ensure_alt_or_create failed: {}",
+                                                    redact_rpc_str(&e.to_string())
+                                                );
                                                 Vec::new()
                                             }
                                         }
@@ -1886,10 +2096,24 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     for leg in swap_accts.iter() {
                                         used.insert(leg.pool_program.as_str());
                                         used.insert(leg.pool_authority.as_str());
+                                        used.insert(leg.pool_account.as_str());
+                                        used.insert(leg.pool_source_vault.as_str());
+                                        used.insert(leg.pool_destination_vault.as_str());
+                                        if let Some(ref ext) = leg.dlmm_bitmap_ext {
+                                            used.insert(ext.as_str());
+                                        }
+                                        if let Some(ref fee_acct) = leg.pool_fee_account {
+                                            used.insert(fee_acct.as_str());
+                                        }
                                     }
                                     used.insert(resolved.kamino.lending_market_authority.as_str());
                                     used.insert(resolved.kamino.lending_market.as_str());
+                                    used.insert(resolved.kamino.reserve.as_str());
                                     used.insert(resolved.kamino.reserve_liquidity_mint.as_str());
+                                    used.insert(resolved.kamino.reserve_source_liquidity.as_str());
+                                    used.insert(
+                                        resolved.kamino.reserve_liquidity_fee_receiver.as_str(),
+                                    );
                                     used.iter()
                                         .filter(|s| {
                                             s.parse::<Pubkey>()
@@ -1949,78 +2173,107 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 jito_tip_account: tip_account,
                                 alts: &alts_vec,
                             };
-                            let rpc_url = config.effective_rpc_url();
-                            // JX/M3 cleanup: use the keypair-aware variant so
-                            // we avoid a second disk read of the JSON file.
-                            let compile_result = match keypair_arc.as_ref() {
-                                Some(kp_arc) => {
-                                    arb_executor::tx_compiler::real::compile_and_sign_real_with_keypair(
-                                        &tx_plan, kp_arc.as_ref(), &rpc_url, &ctx,
-                                    )
-                                }
-                                None => arb_executor::tx_compiler::real::compile_and_sign_real(
-                                    &tx_plan, kp_path, &rpc_url, &ctx,
-                                ),
+                            // [`SYN-H04`] Compile & sign using the boot-loaded Keypair and
+                            // async cached recent blockhash (zero blocking RPC on Tokio workers).
+                            let fallback_kp_owned = if keypair_arc.is_none() {
+                                solana_sdk::signer::keypair::read_keypair_file(kp_path)
+                                    .map_err(|e| format!("keypair load: {e}"))
+                                    .ok()
+                            } else {
+                                None
                             };
-                            match compile_result {
-                                Ok(r) => {
-                                    info!(
-                                        "[JX/M2c-DRY] real TX compiled: \
-                                         {} bytes, {} ixs, sig={} (alts={})",
-                                        r.tx_size_bytes,
-                                        r.num_instructions,
-                                        &r.signature[..r.signature.len().min(16)],
-                                        alts_vec.len(),
+                            let kp_opt = keypair_arc
+                                .as_deref()
+                                .or(fallback_kp_owned.as_ref());
+                            let bh_opt = match get_cached_or_fresh_blockhash(
+                                &blockhash_cache,
+                                rpc_client_arc,
+                            )
+                            .await
+                            {
+                                Ok(h) => Some(h),
+                                Err(e) => {
+                                    warn!(
+                                        "[JX/M2c-DRY] blockhash fetch failed: {}",
+                                        redact_rpc_str(&e)
                                     );
-                                    // [AUDIT-FIX A] Keep the real signed tx —
-                                    // the live branch submits THESE bytes.
-                                    real_signed = Some(r);
-                                    // [F1] Pre-sign the Jito-tipped variant
-                                    // when the primary relay is BlockRazor
-                                    // (tip_account_owned set).
-                                    if tip_account_owned.is_some()
-                                        && !config.network.jito_tip_accounts.is_empty()
-                                    {
-                                        let fb_tip = &config.network.jito_tip_accounts[tick_count
-                                            as usize
-                                            % config.network.jito_tip_accounts.len()];
-                                        let ctx_fb = arb_executor::tx_compiler::real::SignContext {
-                                            kamino_accounts: &resolved.kamino,
-                                            solend_accounts: None,
-                                            swap_legs: &swap_legs,
-                                            swap_accts: &swap_accts,
-                                            jito_tip_account: fb_tip,
-                                            alts: &alts_vec,
-                                        };
-                                        let fb_res = match keypair_arc.as_ref() {
-                                            Some(kp_arc) => {
-                                                arb_executor::tx_compiler::real::compile_and_sign_real_with_keypair(
-                                                    &tx_plan, kp_arc.as_ref(), &rpc_url, &ctx_fb,
-                                                )
+                                    None
+                                }
+                            };
+                            if let (Some(kp_ref), Some(recent_blockhash)) = (kp_opt, bh_opt) {
+                                let compile_result =
+                                    arb_executor::tx_compiler::real::compile_and_sign_real_with_blockhash(
+                                        &tx_plan,
+                                        kp_ref,
+                                        recent_blockhash,
+                                        &ctx,
+                                    );
+                                match compile_result {
+                                    Ok(r) => {
+                                        info!(
+                                            "[JX/M2c-DRY] real TX compiled: \
+                                             {} bytes, {} ixs, sig={} (alts={})",
+                                            r.tx_size_bytes,
+                                            r.num_instructions,
+                                            &r.signature[..r.signature.len().min(16)],
+                                            alts_vec.len(),
+                                        );
+                                        // [AUDIT-FIX A] Keep the real signed tx —
+                                        // the live branch submits THESE bytes.
+                                        real_signed = Some(r);
+                                        // [F1] Pre-sign the Jito-tipped variant
+                                        // when the primary relay is BlockRazor
+                                        // (tip_account_owned set), reusing the
+                                        // same async-cached `recent_blockhash`.
+                                        if tip_account_owned.is_some()
+                                            && !config.network.jito_tip_accounts.is_empty()
+                                        {
+                                            let fb_tip = &config.network.jito_tip_accounts[tick_count
+                                                as usize
+                                                % config.network.jito_tip_accounts.len()];
+                                            let ctx_fb = arb_executor::tx_compiler::real::SignContext {
+                                                kamino_accounts: &resolved.kamino,
+                                                solend_accounts: None,
+                                                swap_legs: &swap_legs,
+                                                swap_accts: &swap_accts,
+                                                jito_tip_account: fb_tip,
+                                                alts: &alts_vec,
+                                            };
+                                            match arb_executor::tx_compiler::real::compile_and_sign_real_with_blockhash(
+                                                &tx_plan,
+                                                kp_ref,
+                                                recent_blockhash,
+                                                &ctx_fb,
+                                            ) {
+                                                Ok(rfb) => real_signed_fallback = Some(rfb),
+                                                Err(e) => warn!(
+                                                    "[F1] fallback-tip compile failed ({}): \
+                                                     Jito fallback will use primary-tipped TX",
+                                                    redact_rpc_str(&e.to_string())
+                                                ),
                                             }
-                                            None => arb_executor::tx_compiler::real::compile_and_sign_real(
-                                                &tx_plan, kp_path, &rpc_url, &ctx_fb,
-                                            ),
-                                        };
-                                        match fb_res {
-                                            Ok(rfb) => real_signed_fallback = Some(rfb),
-                                            Err(e) => warn!(
-                                                "[F1] fallback-tip compile failed ({}): \
-                                                 Jito fallback will use primary-tipped TX",
-                                                e
-                                            ),
                                         }
                                     }
+                                    Err(e) => warn!(
+                                        "[JX/M2c-DRY] compile_and_sign_real failed: {}",
+                                        redact_rpc_str(&e.to_string())
+                                    ),
                                 }
-                                Err(e) => warn!("[JX/M2c-DRY] compile_and_sign_real failed: {}", e),
+                            } else if kp_opt.is_none() {
+                                warn!(
+                                    "[JX/M2c-DRY] compile skipped: no valid keypair loaded"
+                                );
                             }
                         }
-                        Err(e) => warn!("[JX/M2c-DRY] resolve/extract failed: {}", e),
+                        Err(e) => warn!(
+                            "[JX/M2c-DRY] resolve/extract failed: {}",
+                            redact_rpc_str(&e.to_string())
+                        ),
                     }
                 } else {
                     warn!(
                         "[JX/M2c-DRY] partial PoolInfo resolution ({}/{} legs); \
-                         skipping real compile, falling back to stub façade",
+                         skipping real compile",
                         pool_infos.len(),
                         swap_pairs.len(),
                     );
@@ -2028,19 +2281,6 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             }
 
             if config.execution.dry_run {
-                // [JX/M4 2026-04-26] Enriched DRY log with tx_size predictions.
-                // Pre-fix the log only carried `ixs` count, which masked the
-                // critical fact that L≥3 cycles already overflow the 1232-byte
-                // Solana TX limit (observed live: L=3 → 1397 B, L=6 → 2081 B).
-                // We now report:
-                //   • accounts        : unique writable+readonly accounts
-                //   • tx_size_no_alt  : estimated bytes if compiled without ALT
-                //   • tx_size_with_alt: estimated bytes if compiled with an ALT
-                //                        covering all but ~4 must-be-explicit
-                //                        signers/writables
-                //   • fits_no_alt / fits_with_alt: bool gates against MAX_TX_SIZE
-                // This lets ops verify ALT is necessary BEFORE we wire the
-                // real-compile path (which is gated on PoolInfo resolution).
                 let dry_no_alt = arb_executor::estimate_tx_size_no_alt(ix_accounts, ix_data_bytes);
                 let alt_coverable = ix_accounts.saturating_sub(4);
                 let dry_with_alt = arb_executor::estimate_tx_size_with_alt(
@@ -2065,90 +2305,121 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     dry_no_alt <= arb_executor::MAX_TX_SIZE,
                     dry_with_alt <= arb_executor::MAX_TX_SIZE,
                 );
-                // [AUDIT #19] Dry-run cycles go to the paper ledger — a
-                // real `record_cycle` here used to compound a fictional
-                // balance (bypassing min_hub_balance once live), pollute
-                // win-rate, and arm a real cooldown on simulated losses.
+                // [`SYN-M04`] Claim pools and count gate acceptance ONLY once the
+                // candidate actually completes its execution / dry-run pipeline.
+                gate_passed_this_tick += 1;
+                for p in &cycle_pools {
+                    claimed_pools.insert(p.clone());
+                }
+                pool_tracker.mark_many_used(cycle_pools.clone());
                 risk.record_simulated(selected.pnl_net_sol);
                 last_bundle_sent_ms = now_ms;
             } else {
-                // [AUDIT-FIX A] Submit the REAL signed tx produced above by
-                // `compile_and_sign_real_with_keypair` — never the deprecated
-                // `compile_and_sign` facade (Err under `--features solana`,
-                // a fake stub signature otherwise, which would have been
-                // pushed to BlockRazor and scored as a rejected cycle).
                 match real_signed {
                     Some(result) => {
                         info!(
                             "[TX] Compiled: {} bytes, {} ixs, sig={}",
                             result.tx_size_bytes,
                             result.num_instructions,
-                            &result.signature[..16]
+                            &result.signature[..result.signature.len().min(16)]
                         );
-                        // [F6 SIMULATE GATE] `simulate_before_send` was in
-                        // every deployment TOML but serde dropped it — no
-                        // pre-check ever ran. Now: simulate the signed TX
-                        // once before the primary submit. A guaranteed
-                        // revert costs ~5k lamports landed; a failed
-                        // simulation costs nothing — skipping is strictly
-                        // cheaper. RPC errors also skip fail-closed.
                         #[cfg(feature = "solana")]
                         if config.execution.simulate_before_send {
-                            use base64::Engine as _;
-                            let sim: Result<(), String> = async {
-                                let raw = base64::engine::general_purpose::STANDARD
-                                    .decode(&result.base64_tx)
-                                    .map_err(|e| format!("b64 decode: {e}"))?;
-                                let vtx: solana_sdk::transaction::VersionedTransaction =
-                                    bincode::deserialize(&raw)
-                                        .map_err(|e| format!("bincode: {e}"))?;
-                                match rpc_client_arc.simulate_transaction(&vtx).await {
-                                    Ok(res) => match res.value.err {
-                                        Some(err) => Err(format!("simulated revert: {err:?}")),
-                                        None => Ok(()),
-                                    },
-                                    Err(e) => Err(format!("simulate rpc: {e}")),
-                                }
-                            }
-                            .await;
-                            if let Err(e) = sim {
+                            if let Err(e) =
+                                simulate_signed_b64(&rpc_client_arc, &result.base64_tx).await
+                            {
                                 warn!(
-                                    "[SIM] pre-send check failed ({e}) — cycle skipped, zero cost"
+                                    "[SIM] pre-send check failed ({}) — cycle skipped, trying runner-up",
+                                    redact_rpc_str(&e)
                                 );
                                 continue;
                             }
                         }
-                        // Submission: BlockRazor is the configured executor
-                        // when [blockrazor].enabled — `POST /sendTransaction`
-                        // carries the fully-signed base64 TX. A submission
-                        // error falls back to the legacy Jito
-                        // `sendTransaction` path so a provider outage never
-                        // silently drops a selected cycle.
-                        let (submit_outcome, via): (Result<String, String>, &str) =
+
+                        // [`SYN-M04`] Compile + pre-send simulation succeeded — NOW claim
+                        // pools and increment `gate_passed_this_tick` immediately before dispatch.
+                        gate_passed_this_tick += 1;
+                        for p in &cycle_pools {
+                            claimed_pools.insert(p.clone());
+                        }
+                        pool_tracker.mark_many_used(cycle_pools.clone());
+
+                        let (submit_outcome, via, submitted_sig): (Result<String, String>, &str, String) =
                             if let Some(br) = blockrazor.as_ref() {
                                 match br.send_transaction(&result.base64_tx).await {
-                                    Ok(sig) => (Ok(sig), "blockrazor"),
-                                    Err(e) => {
+                                    Ok(sig) => (Ok(sig), "blockrazor", result.signature.clone()),
+                                    Err(e) if !is_blockrazor_definitely_not_accepted(&e) => {
                                         warn!(
-                                        "[BLOCKRAZOR] submit failed ({}) — falling back to Jito",
-                                        e
-                                    );
-                                        // [F1] Submit the Jito-tipped variant
-                                        // when available: the primary TX's tip
-                                        // is invisible to Jito.
-                                        let fb_bytes = real_signed_fallback
-                                            .as_ref()
-                                            .map(|r| r.base64_tx.as_str())
-                                            .unwrap_or(result.base64_tx.as_str());
+                                            "[BLOCKRAZOR] ambiguous submit outcome ({}) — NOT falling back to Jito \
+                                             (prevents double-execution); tracking primary signature {} for settlement",
+                                            redact_rpc_str(&e.to_string()),
+                                            result.signature
+                                        );
                                         (
-                                            submit_via_legacy(
-                                                http_client,
-                                                &config.network.jito_block_engine_url,
-                                                fb_bytes,
-                                            )
-                                            .await,
-                                            "jito",
+                                            Ok(result.signature.clone()),
+                                            "blockrazor-ambiguous",
+                                            result.signature.clone(),
                                         )
+                                    }
+                                    Err(e) => {
+                                        // Primary TX was provably NOT accepted by BlockRazor;
+                                        // only fall back to Jito when a distinct Jito-tipped TX
+                                        // (`real_signed_fallback`) was compiled and passes simulation.
+                                        match real_signed_fallback.as_ref() {
+                                            Some(rfb) => {
+                                                warn!(
+                                                    "[BLOCKRAZOR] submit rejected ({}) — falling back to Jito-tipped TX",
+                                                    redact_rpc_str(&e.to_string())
+                                                );
+                                                #[cfg(feature = "solana")]
+                                                let fb_sim_ok = if config.execution.simulate_before_send {
+                                                    match simulate_signed_b64(
+                                                        &rpc_client_arc,
+                                                        &rfb.base64_tx,
+                                                    )
+                                                    .await
+                                                    {
+                                                        Ok(()) => true,
+                                                        Err(sim_e) => {
+                                                            warn!(
+                                                                "[SIM] Jito fallback TX failed simulation ({}) — aborting fallback send",
+                                                                redact_rpc_str(&sim_e)
+                                                            );
+                                                            false
+                                                        }
+                                                    }
+                                                } else {
+                                                    true
+                                                };
+                                                #[cfg(not(feature = "solana"))]
+                                                let fb_sim_ok = true;
+
+                                                if !fb_sim_ok {
+                                                    continue;
+                                                }
+                                                (
+                                                    submit_via_legacy(
+                                                        http_client,
+                                                        &config.network.jito_block_engine_url,
+                                                        &rfb.base64_tx,
+                                                    )
+                                                    .await,
+                                                    "jito",
+                                                    rfb.signature.clone(),
+                                                )
+                                            }
+                                            None => {
+                                                warn!(
+                                                    "[BLOCKRAZOR] submit rejected ({}) and no Jito-tipped fallback TX compiled — aborting fallback",
+                                                    redact_rpc_str(&e.to_string())
+                                                );
+                                                (
+                                                    Err("no Jito-tipped fallback TX compiled".into()),
+                                                    "jito",
+                                                    result.signature.clone(),
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             } else {
@@ -2160,29 +2431,25 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     )
                                     .await,
                                     "jito",
+                                    result.signature.clone(),
                                 )
                             };
 
                         match submit_outcome {
                             Ok(sig) => {
+                                let relay_type = if via.starts_with("blockrazor") {
+                                    arb_metrics::RelayType::Blockrazor
+                                } else {
+                                    arb_metrics::RelayType::Jito
+                                };
+                                arb_metrics::record_tx(relay_type, false, false);
                                 info!(
                                     "[EXEC] ✓ TX submitted via {}: {} — awaiting confirmation \
                                      (expected_pnl={:+.6} NOT credited yet)",
                                     via, sig, selected.pnl_net_sol
                                 );
-                                // [AUDIT-FIX E] Queue for confirmation —
-                                // realized PnL is read from the tx meta at
-                                // settle time. A submit-reject costs nothing
-                                // (tx never landed) → no cycle recorded.
                                 #[cfg(feature = "solana")]
                                 {
-                                    // [AUDIT-FIX AH-SIG] Some relays return a
-                                    // request_id (UUID), not the TX signature —
-                                    // PendingTx::new would then drop the cycle
-                                    // silently: no settle, no revert_window
-                                    // feed. Key confirmation on the signature
-                                    // we actually signed — it is identical
-                                    // whichever relay lands the TX.
                                     let track_sig = if sig
                                         .parse::<solana_sdk::signature::Signature>()
                                         .is_ok()
@@ -2192,9 +2459,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                         warn!(
                                             "[CONFIRM] relay returned non-signature id '{}' — \
                                              tracking real signature {} instead",
-                                            sig, result.signature
+                                            sig, submitted_sig
                                         );
-                                        result.signature.clone()
+                                        submitted_sig
                                     };
                                     match arb_executor::confirmation::real::PendingTx::new(
                                         &track_sig,
@@ -2211,25 +2478,20 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 last_bundle_sent_ms = now_ms;
                             }
                             Err(e) => {
-                                // Submission rejected at API level → tx never
-                                // landed → zero cost. Previously a -base_fee
-                                // loss was invented here.
                                 warn!(
                                     "[EXEC] ✗ TX submission rejected (no cost, no record): {}",
-                                    e
+                                    redact_rpc_str(&e)
                                 );
                             }
                         }
                     }
                     None => {
-                        // Either the solana feature is off (no signer), the
-                        // pool-info resolution failed above, or the real
-                        // compile already logged its error.
                         warn!(
                             "[TX] cycle {} not submitted: no real signed TX available \
-                             (solana feature off, unresolved pools, or compile failed)",
+                             (unresolved pools or compile failed) — trying runner-up",
                             selected.id
                         );
+                        continue;
                     }
                 }
             }
@@ -2259,12 +2521,318 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         // the empty-candidate early return so the dashboard sees every
         // active tick, regardless of whether it reached the solver.
         arb_metrics::record_latency(t0.elapsed().as_secs_f64() * 1000.0);
-        sleep_remaining(t0, interval).await;
+        sleep_remaining(t0, interval, &mut shutdown_rx).await;
     }
-    // Final persist on shutdown so a kill-switch stop doesn't lose the
-    // last cycles' risk accounting.
+
+    // [`SYN-M11`] Drain in-flight `pending_txs` on graceful shutdown (kill-switch
+    // or SIGINT/SIGTERM) before persisting final `RiskManager` state so landed
+    // PnL / revert fees from the final ticks are never orphaned.
+    #[cfg(feature = "solana")]
+    if !pending_txs.is_empty() && !config.execution.dry_run {
+        info!(
+            "[SHUTDOWN] Draining {} in-flight transaction(s) before exit...",
+            pending_txs.len()
+        );
+        let payer_pk = keypair_arc.as_ref().map(|k| k.pubkey());
+        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        while !pending_txs.is_empty() && Instant::now() < drain_deadline {
+            settle_pending_txs_once(
+                &mut pending_txs,
+                &rpc_client_arc,
+                payer_pk.as_ref(),
+                &mut revert_window,
+                risk,
+                config.fees.base_tx_fee_sol,
+                &config.risk.state_path,
+            )
+            .await;
+            if pending_txs.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if !pending_txs.is_empty() {
+            warn!(
+                "[SHUTDOWN] {} pending tx(s) still unsettled after 5s drain window",
+                pending_txs.len()
+            );
+        }
+    }
+
+    snapshot_svc.flush_decimals_store();
     save_risk_state(risk, &config.risk.state_path);
     Ok(())
+}
+
+/// [`SYN-F08`] Self-contained secret scrubber for RPC URLs and `reqwest` /
+/// `solana_client` error strings. Masks query/header credentials (`api-key=`,
+/// `api_key=`, `apikey=`, `token=`, `x-token=`, `access_token=`, `key=`,
+/// `secret=`, `password=`), URL basic-auth userinfo (`scheme://user:pass@`),
+/// and `ak_...` / `server_...` bearer prefixes to `<REDACTED>`.
+pub(crate) fn redact_rpc_str(input: &str) -> String {
+    const KEYS: &[&str] = &[
+        "api-key=",
+        "api_key=",
+        "apikey=",
+        "x-token=",
+        "access_token=",
+        "token=",
+        "secret=",
+        "password=",
+        "key=",
+    ];
+    let is_delim = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '&' | '#' | '\'' | '"' | ')' | ']' | '}' | '>' | ',' | ';'
+            )
+    };
+
+    // Pass 1: scrub `scheme://user:pass@host`
+    let mut s = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("://") {
+        let after_scheme = pos + 3;
+        s.push_str(&rest[..after_scheme]);
+        let tail = &rest[after_scheme..];
+        let authority_end = tail
+            .find(|c: char| c == '/' || c == '?' || c == '#' || is_delim(c))
+            .unwrap_or(tail.len());
+        let authority = &tail[..authority_end];
+        if let Some(at_idx) = authority.rfind('@') {
+            s.push_str("<REDACTED>@");
+            s.push_str(&authority[at_idx + 1..]);
+            rest = &tail[authority_end..];
+        } else {
+            rest = tail;
+        }
+    }
+    s.push_str(rest);
+
+    // Pass 2: case-insensitive query/param value scrubbing
+    let mut current = s;
+    for &pat in KEYS {
+        let mut out = String::with_capacity(current.len());
+        let lower = current.to_ascii_lowercase();
+        let mut cursor = 0usize;
+        while let Some(rel) = lower[cursor..].find(pat) {
+            let match_start = cursor + rel;
+            // Ensure boundary before `key=` / `token=` so words like `monkey=` or `api-key=` don't false-match
+            let boundary_ok = match_start == 0 || {
+                let prev = current[..match_start].chars().next_back().unwrap_or(' ');
+                !prev.is_ascii_alphanumeric() && prev != '-' && prev != '_'
+            };
+            let val_start = match_start + pat.len();
+            if !boundary_ok || current[val_start..].starts_with("<REDACTED>") {
+                out.push_str(&current[cursor..val_start]);
+                cursor = val_start;
+                continue;
+            }
+            out.push_str(&current[cursor..val_start]);
+            let val_tail = &current[val_start..];
+            let val_len = val_tail.find(is_delim).unwrap_or(val_tail.len());
+            out.push_str("<REDACTED>");
+            cursor = val_start + val_len;
+        }
+        out.push_str(&current[cursor..]);
+        current = out;
+    }
+
+    // Pass 3: scrub standalone `ak_<token>` / `server_<token>` prefixes
+    for prefix in ["ak_", "server_"] {
+        let mut out = String::with_capacity(current.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = current[cursor..].find(prefix) {
+            let start = cursor + rel;
+            let boundary_ok = start == 0 || {
+                let prev = current[..start].chars().next_back().unwrap_or(' ');
+                !prev.is_ascii_alphanumeric() && prev != '_'
+            };
+            let after = start + prefix.len();
+            let tok_len = current[after..]
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                .unwrap_or(current.len() - after);
+            if boundary_ok && tok_len >= 8 {
+                out.push_str(&current[cursor..start]);
+                out.push_str("<REDACTED>");
+                cursor = after + tok_len;
+            } else {
+                out.push_str(&current[cursor..after]);
+                cursor = after;
+            }
+        }
+        out.push_str(&current[cursor..]);
+        current = out;
+    }
+
+    current
+}
+
+/// [`SYN-H02`] Static denylist of known Token-2022 / transfer-fee / transfer-hook
+/// mints that must fail closed on classic SPL Direct-CPI routes until Token-2022
+/// ATA derivation + `TransferFeeConfig` netting are wired end-to-end.
+pub(crate) fn is_known_token2022_or_transfer_fee_mint(mint: &str) -> bool {
+    matches!(
+        mint,
+        "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo" // PYUSD (Token-2022 + TransferFeeConfig)
+            | "2zMMhcVQEXDtdE6vsFS7S7D5oUodfJHE8vd1gnBouauv" // PENGU (Token-2022)
+            | "CKfatsPMUf8SkiURsDXs7eK6GWb4Jsd6UDbs7twMCWxo" // BERN (Token-2022 transfer fee)
+            | "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH" // USDG (Token-2022)
+            | "HeLp6NuQkmYB4pYWo2zYs22mESHXPQYzXbB8n4V98jwC" // AI16Z (Token-2022)
+    )
+}
+
+/// [`SYN-H02`] Inspect raw pool bytes for embedded Token-2022 token-program IDs
+/// (e.g. Raydium CPMM `token_0_program` @232 and `token_1_program` @264).
+#[cfg_attr(not(feature = "solana"), allow(dead_code))]
+pub(crate) fn pool_data_uses_token_2022(dex: &str, pool_data: &[u8]) -> bool {
+    const TOKEN_2022_BYTES: [u8; 32] = [
+        6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26, 252,
+        77, 131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139, 252,
+    ];
+    if dex == "raydium_cpmm" && pool_data.len() >= 296 {
+        return pool_data[232..264] == TOKEN_2022_BYTES
+            || pool_data[264..296] == TOKEN_2022_BYTES;
+    }
+    false
+}
+
+/// [`SYN-H04`] Return a cached recent blockhash (< 10 s old) without blocking
+/// the Tokio worker, falling back to an async `get_latest_blockhash` fetch
+/// when the cache is cold or stale (never holding a lock across `.await`).
+#[cfg(feature = "solana")]
+async fn get_cached_or_fresh_blockhash(
+    cache: &std::sync::RwLock<Option<(solana_sdk::hash::Hash, Instant)>>,
+    rpc: &solana_client::nonblocking::rpc_client::RpcClient,
+) -> Result<solana_sdk::hash::Hash, String> {
+    {
+        if let Ok(guard) = cache.read() {
+            if let Some((hash, fetched_at)) = *guard {
+                if fetched_at.elapsed() < Duration::from_secs(10) {
+                    return Ok(hash);
+                }
+            }
+        }
+    }
+    let fresh = rpc
+        .get_latest_blockhash()
+        .await
+        .map_err(|e| format!("get_latest_blockhash: {}", redact_rpc_str(&e.to_string())))?;
+    if let Ok(mut guard) = cache.write() {
+        *guard = Some((fresh, Instant::now()));
+    }
+    Ok(fresh)
+}
+
+/// [`SYN-H07`] Pre-send transaction simulator using `Processed` commitment and
+/// cryptographic signature verification (`sig_verify: true`), shared across
+/// primary and Jito fallback signed transactions.
+#[cfg(feature = "solana")]
+async fn simulate_signed_b64(
+    rpc: &solana_client::nonblocking::rpc_client::RpcClient,
+    base64_tx: &str,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(base64_tx)
+        .map_err(|e| format!("b64 decode: {e}"))?;
+    let vtx: solana_sdk::transaction::VersionedTransaction =
+        bincode::deserialize(&raw).map_err(|e| format!("bincode: {e}"))?;
+    let sim_cfg = solana_client::rpc_config::RpcSimulateTransactionConfig {
+        sig_verify: true,
+        replace_recent_blockhash: false,
+        commitment: Some(solana_sdk::commitment_config::CommitmentConfig::processed()),
+        ..Default::default()
+    };
+    match rpc.simulate_transaction_with_config(&vtx, sim_cfg).await {
+        Ok(res) => match res.value.err {
+            Some(err) => Err(format!("simulated revert: {err:?}")),
+            None => Ok(()),
+        },
+        Err(e) => Err(format!("simulate rpc: {}", redact_rpc_str(&e.to_string()))),
+    }
+}
+
+/// [`SYN-M11`] Single non-blocking settlement sweep over `pending_txs`, shared
+/// between the per-tick housekeeping loop and graceful shutdown drain.
+#[cfg(feature = "solana")]
+async fn settle_pending_txs_once(
+    pending_txs: &mut Vec<arb_executor::confirmation::real::PendingTx>,
+    rpc_client_arc: &solana_client::nonblocking::rpc_client::RpcClient,
+    payer_pk: Option<&solana_sdk::pubkey::Pubkey>,
+    revert_window: &mut std::collections::VecDeque<bool>,
+    risk: &mut arb_gate::RiskManager,
+    base_tx_fee_sol: f64,
+    risk_state_path: &str,
+) {
+    use arb_executor::confirmation::real::{fetch_realized_delta_sol, probe_status, SigVerdict};
+    let mut still_open: Vec<arb_executor::confirmation::real::PendingTx> =
+        Vec::with_capacity(pending_txs.len());
+    for tx in pending_txs.drain(..) {
+        let verdict = probe_status(rpc_client_arc, &tx.sig).await;
+        match verdict {
+            SigVerdict::Pending if !tx.expired() => still_open.push(tx),
+            SigVerdict::Pending => {
+                warn!(
+                    "[CONFIRM] tx {} expired with no status — never landed, \
+                     zero cost (expected_pnl={:+.6} was NOT credited)",
+                    tx.sig_str, tx.expected_pnl
+                );
+            }
+            v @ (SigVerdict::ConfirmedOk | SigVerdict::ConfirmedErr(_)) => {
+                let failed = matches!(v, SigVerdict::ConfirmedErr(_));
+                arb_metrics::METRICS.record_tx_confirmed(failed);
+                revert_window.push_back(failed);
+                if revert_window.len() > 20 {
+                    revert_window.pop_front();
+                }
+                let realized = match payer_pk {
+                    Some(pk) => {
+                        fetch_realized_delta_sol(
+                            rpc_client_arc,
+                            &tx.sig,
+                            pk,
+                            arb_config::SOL_MINT,
+                        )
+                        .await
+                    }
+                    None => Err("no keypair — cannot attribute delta".into()),
+                };
+                match realized {
+                    Ok(delta) => {
+                        info!(
+                            "[CONFIRM] tx {} settled: realized={:+.6} SOL (expected={:+.6})",
+                            tx.sig_str, delta, tx.expected_pnl
+                        );
+                        arb_metrics::record_profit((delta * 1_000_000_000.0).round() as i64);
+                        risk.record_cycle(delta, risk.balance() + delta);
+                        save_risk_state(risk, risk_state_path);
+                    }
+                    Err(e) if failed => {
+                        let loss = -base_tx_fee_sol;
+                        warn!(
+                            "[CONFIRM] tx {} reverted, meta unread ({}); recording -base_fee {} SOL",
+                            tx.sig_str,
+                            redact_rpc_str(&e),
+                            base_tx_fee_sol
+                        );
+                        arb_metrics::record_profit((loss * 1_000_000_000.0).round() as i64);
+                        risk.record_cycle(loss, risk.balance() + loss);
+                        save_risk_state(risk, risk_state_path);
+                    }
+                    Err(e) => {
+                        warn!(
+                            "[CONFIRM] tx {} confirmed but meta unread: {} — realized PnL unknown",
+                            tx.sig_str,
+                            redact_rpc_str(&e)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    *pending_txs = still_open;
 }
 
 /// Best-effort risk-state persist — a write failure must never abort
@@ -2278,11 +2846,25 @@ fn save_risk_state(risk: &arb_gate::RiskManager, path: &str) {
     }
 }
 
-async fn sleep_remaining(t0: Instant, interval: std::time::Duration) {
+async fn sleep_remaining(
+    t0: Instant,
+    interval: std::time::Duration,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) {
     let elapsed = t0.elapsed();
-    if elapsed < interval {
-        tokio::time::sleep(interval - elapsed).await;
+    if elapsed < interval && !*shutdown_rx.borrow() {
+        tokio::select! {
+            _ = tokio::time::sleep(interval - elapsed) => {}
+            _ = shutdown_rx.changed() => {}
+        }
     }
+}
+
+/// Returns `true` ONLY when `BlockrazorError` proves the transaction was NOT
+/// accepted or broadcast by BlockRazor, making Jito fallback safe against
+/// double-execution. Delegates to [`arb_network::BlockrazorError::is_definitely_not_accepted`].
+fn is_blockrazor_definitely_not_accepted(err: &arb_network::BlockrazorError) -> bool {
+    err.is_definitely_not_accepted()
 }
 
 /// Legacy submission path: direct Jito `sendTransaction` with bundleOnly
@@ -2295,5 +2877,81 @@ async fn submit_via_legacy(
 ) -> Result<String, String> {
     arb_network::send_transaction(http_client, jito_url, base64_tx, true)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| redact_rpc_str(&e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_rpc_str_masks_query_keys_userinfo_and_tokens() {
+        let s = "https://rpc.example.invalid/?api-key=DEMO_KEY_01&commitment=processed";
+        let r = redact_rpc_str(s);
+        assert_eq!(
+            r,
+            "https://rpc.example.invalid/?api-key=<REDACTED>&commitment=processed"
+        );
+        assert!(!r.contains("DEMO_KEY_01"));
+
+        let err = "error sending request for url (https://rpc.example.invalid?apikey=DEMO_KEY_99): connection timed out";
+        let r2 = redact_rpc_str(err);
+        assert!(r2.contains("?apikey=<REDACTED>): connection timed out"), "{r2}");
+        assert!(!r2.contains("DEMO_KEY_99"));
+
+        let basic = "rest:https://backup_user:DEMO_PASS@s3.example.invalid/repo";
+        let r3 = redact_rpc_str(basic);
+        assert!(!r3.contains("DEMO_PASS"), "{r3}");
+        assert!(r3.contains("<REDACTED>@s3.example.invalid/repo"), "{r3}");
+    }
+
+    #[test]
+    fn token2022_pool_and_mint_guards_reject_t22() {
+        assert!(is_known_token2022_or_transfer_fee_mint(
+            "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo"
+        ));
+        assert!(!is_known_token2022_or_transfer_fee_mint(arb_config::SOL_MINT));
+
+        let mut cpmm_bytes = vec![0u8; 637];
+        assert!(!pool_data_uses_token_2022("raydium_cpmm", &cpmm_bytes));
+        cpmm_bytes[232..264].copy_from_slice(&[
+            6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26,
+            252, 77, 131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139, 252,
+        ]);
+        assert!(pool_data_uses_token_2022("raydium_cpmm", &cpmm_bytes));
+    }
+
+    #[test]
+    fn blockrazor_definite_vs_ambiguous_rejection_classification() {
+        assert!(is_blockrazor_definitely_not_accepted(
+            &arb_network::BlockrazorError::Config("bad".into())
+        ));
+        assert!(is_blockrazor_definitely_not_accepted(
+            &arb_network::BlockrazorError::NoTipAccounts
+        ));
+        assert!(is_blockrazor_definitely_not_accepted(
+            &arb_network::BlockrazorError::BadResponse {
+                status: 400,
+                body: "bad request".into()
+            }
+        ));
+        assert!(is_blockrazor_definitely_not_accepted(
+            &arb_network::BlockrazorError::BadResponse {
+                status: 429,
+                body: "rate limited".into()
+            }
+        ));
+        // Ambiguous HTTP statuses & malformed responses MUST return false (no double-send!):
+        for status in [408u16, 502, 503, 504] {
+            assert!(!is_blockrazor_definitely_not_accepted(
+                &arb_network::BlockrazorError::BadResponse {
+                    status,
+                    body: "gateway timeout".into()
+                }
+            ));
+        }
+        assert!(!is_blockrazor_definitely_not_accepted(
+            &arb_network::BlockrazorError::Malformed("eof".into())
+        ));
+    }
 }

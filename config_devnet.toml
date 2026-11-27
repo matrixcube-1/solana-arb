@@ -36,6 +36,7 @@ usdc_mint = "Gh9ZwEmdLJ8DscKNTkTqPbNwLNNBjuSzaG9Vp2KGtKJr"  # devnet USDC
 [scanner]
 # Devnet has thin liquidity — relax pool size requirement, scan fewer mints.
 min_pool_liquidity_usd = 100.0
+sol_usd_price = 150.0
 max_tokens = 200
 poll_interval_ms = 500  # devnet RPC is slower
 dexes = ["raydium_v4", "raydium_clmm", "orca_whirlpool"]
@@ -63,12 +64,11 @@ kamino_flash_fee_bps = 0.1
 tip_profit_share_pct = 0.0  # no tipping on devnet
 
 [execution]
-# CRITICAL: set dry_run = false for the actual on-chain validation.
-# This config tells the bot to actually sign & submit TXs.
+# Safe default: dry_run = true. Flip to false only during an active supervised devnet test.
 max_slippage_bps = 100  # wider for devnet (thin liquidity)
 timeout_ms = 5000
 compute_unit_limit = 800000
-dry_run = false
+dry_run = true
 simulate_before_send = true
 max_accounts_per_tx = 30
 kill_switch_path = "kill.txt"
@@ -112,3 +112,19 @@ execution_cpu = 0
 brain_priority = 0
 mlockall = false
 prefault_stack_bytes = 0
+
+[erpc]
+enabled = false
+grpc_endpoint = ""
+api_key_env = "ERPC_API_KEY"
+rpc_endpoint = ""
+vault_rpc_poller = false
+shredstream_endpoint = ""
+
+[blockrazor]
+enabled = false
+endpoint = ""
+api_key_env = "BLOCKRAZOR_API_KEY"
+mode = "fast"
+safe_window = 3
+revert_protection = false

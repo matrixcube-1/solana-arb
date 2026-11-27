@@ -10,6 +10,8 @@
 //! Uso:
 //!   poc_cpmm_swap --pool 3pb9vkSk... [--amount-in 1000000000] [--rpc URL]
 
+#![allow(deprecated)]
+
 use arb_executor::dex_cpi::raydium_cpmm::real as cpmm;
 use arb_executor::tx_compiler::real::load_keypair;
 use solana_client::rpc_client::RpcClient;
@@ -23,6 +25,7 @@ use std::process::exit;
 
 const WSOL: &str = "So11111111111111111111111111111111111111112";
 const ATA_PROGRAM: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+const MAINNET_GENESIS_HASH: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
@@ -78,7 +81,25 @@ fn main() {
         "dlmm" => (88, 120, 152, 184),
         other => { eprintln!("venue desconhecida: {other}"); exit(2); }
     };
+    let allow_mainnet = args.iter().any(|a| a == "--allow-mainnet");
     let rpc = RpcClient::new(rpc_url);
+    match rpc.get_genesis_hash() {
+        Ok(genesis) => {
+            if genesis.to_string() == MAINNET_GENESIS_HASH && !allow_mainnet {
+                eprintln!(
+                    "FATAL [SYN-H16]: Refusing to run poc_cpmm_swap against Solana mainnet-beta \
+                     (genesis={}). Point --rpc at a local Surfpool/validator fork or pass \
+                     --allow-mainnet explicitly.",
+                    genesis
+                );
+                exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("FATAL [SYN-H16]: getGenesisHash check failed (fail-closed): {e}");
+            exit(1);
+        }
+    }
 
     // ── 0. payer ────────────────────────────────────────────────
     let keypair = load_keypair("/home/ubuntu/poc_kp.json").unwrap_or_else(|_| {

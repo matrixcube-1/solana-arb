@@ -30,6 +30,24 @@ pub enum BlockrazorError {
     NoTipAccounts,
 }
 
+impl BlockrazorError {
+    /// Returns `true` only when the relay provably did NOT accept the
+    /// transaction, making it safe to submit an alternate-signature fallback
+    /// transaction without double-execution risk.
+    ///
+    /// Returns `false` on ambiguous outcomes (read timeouts, HTTP `408`,
+    /// `502..=504`, or malformed `200` response body) where the primary TX
+    /// may already be in flight on-chain.
+    pub fn is_definitely_not_accepted(&self) -> bool {
+        match self {
+            Self::Config(_) | Self::NoTipAccounts => true,
+            Self::BadResponse { status, .. } => !matches!(*status, 408 | 502 | 503 | 504),
+            Self::Http(e) => e.is_connect(),
+            Self::Malformed(_) => false,
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 struct SendRequest<'a> {
     transaction: &'a str,
@@ -69,9 +87,21 @@ impl BlockrazorClient {
     /// (e.g. `https://frankfurt.solana.blockrazor.io`); a trailing slash is
     /// tolerated. `mode` must be `fast` or `sandwichMitigation`.
     pub fn new(client: &Client, cfg: &BlockrazorConfig) -> Result<Self, BlockrazorError> {
-        let endpoint = cfg.endpoint.trim_end_matches('/').to_string();
+        let expanded = arb_config::expand_env_placeholders(&cfg.endpoint);
+        let endpoint = expanded.trim_end_matches('/').to_string();
         if endpoint.is_empty() {
             return Err(BlockrazorError::Config("empty endpoint".into()));
+        }
+        if endpoint.contains('{') && endpoint.contains('}') {
+            return Err(BlockrazorError::Config(
+                "unexpanded environment placeholder in endpoint".into(),
+            ));
+        }
+        let api_key = cfg.resolve_api_key();
+        if api_key.trim().is_empty() {
+            return Err(BlockrazorError::Config(
+                "empty BlockRazor api_key (set blockrazor.api_key or blockrazor.api_key_env)".into(),
+            ));
         }
         match cfg.mode.as_str() {
             "fast" | "sandwichMitigation" => {}
@@ -92,7 +122,7 @@ impl BlockrazorClient {
         Ok(Self {
             client: client.clone(),
             endpoint,
-            api_key: cfg.resolve_api_key(),
+            api_key,
             mode: cfg.mode.clone(),
             safe_window,
             revert_protection: cfg.revert_protection,
@@ -233,6 +263,15 @@ mod tests {
     fn client_rejects_empty_endpoint() {
         let c = Client::new();
         let err = BlockrazorClient::new(&c, &cfg("", "fast")).unwrap_err();
+        assert!(matches!(err, BlockrazorError::Config(_)));
+    }
+
+    #[test]
+    fn client_rejects_empty_api_key() {
+        let c = Client::new();
+        let mut cc = cfg("https://x.example", "fast");
+        cc.api_key.clear();
+        let err = BlockrazorClient::new(&c, &cc).unwrap_err();
         assert!(matches!(err, BlockrazorError::Config(_)));
     }
 
@@ -535,5 +574,59 @@ mod tests {
         let br = BlockrazorClient::new(&Client::new(), &cfg(&mock.base, "fast"))
             .unwrap();
         assert!(br.health().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn is_definitely_not_accepted_classifies_ambiguous_vs_definite() {
+        assert!(BlockrazorError::Config("bad".into()).is_definitely_not_accepted());
+        assert!(BlockrazorError::NoTipAccounts.is_definitely_not_accepted());
+        assert!(!BlockrazorError::Malformed("bad json".into()).is_definitely_not_accepted());
+
+        for definite_status in [400u16, 401, 403, 404, 405, 422, 429, 500] {
+            let err = BlockrazorError::BadResponse {
+                status: definite_status,
+                body: String::new(),
+            };
+            assert!(
+                err.is_definitely_not_accepted(),
+                "status {definite_status} should be definitely not accepted"
+            );
+        }
+        for ambiguous_status in [408u16, 502, 503, 504] {
+            let err = BlockrazorError::BadResponse {
+                status: ambiguous_status,
+                body: String::new(),
+            };
+            assert!(
+                !err.is_definitely_not_accepted(),
+                "status {ambiguous_status} must be treated as ambiguous"
+            );
+        }
+
+        // Definite transport failure: closed local port (TCP connect refused).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let closed_cfg = cfg(&format!("http://{closed_addr}"), "fast");
+        let br_closed = BlockrazorClient::new(&Client::new(), &closed_cfg).unwrap();
+        let conn_err = br_closed.send_transaction("eA==").await.unwrap_err();
+        assert!(conn_err.is_definitely_not_accepted());
+
+        // Ambiguous transport failure: accepted socket that stalls past read timeout.
+        let stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall_listener.local_addr().unwrap();
+        let _stall_task = tokio::spawn(async move {
+            if let Ok((_sock, _)) = stall_listener.accept().await {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+        let timeout_client = Client::builder()
+            .timeout(Duration::from_millis(40))
+            .build()
+            .unwrap();
+        let stall_cfg = cfg(&format!("http://{stall_addr}"), "fast");
+        let br_stall = BlockrazorClient::new(&timeout_client, &stall_cfg).unwrap();
+        let timeout_err = br_stall.send_transaction("eA==").await.unwrap_err();
+        assert!(!timeout_err.is_definitely_not_accepted());
     }
 }

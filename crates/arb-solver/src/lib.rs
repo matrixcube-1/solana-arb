@@ -64,6 +64,21 @@ pub fn solve_mip(
     min_profit: f64,
     latency_budget: f64,
 ) -> SolverResult {
+    solve_mip_with_gap(candidates, budget, max_simul, min_profit, latency_budget, 0.0)
+}
+
+/// [`solve_mip`] with an explicit HiGHS relative MIP optimality gap (`mip_rel_gap`).
+///
+/// Finite values `> 0.0` are forwarded to HiGHS via `set_option("mip_rel_gap", gap)`;
+/// `<= 0.0` or non-finite values keep HiGHS's default tolerance.
+pub fn solve_mip_with_gap(
+    candidates: &[CycleInput],
+    budget: f64,
+    max_simul: usize,
+    min_profit: f64,
+    latency_budget: f64,
+    mip_rel_gap: f64,
+) -> SolverResult {
     if candidates.is_empty() {
         return SolverResult {
             cycles: vec![],
@@ -108,7 +123,7 @@ pub fn solve_mip(
     }
 
     // Build model
-    let solution = vars
+    let mut problem = vars
         .maximise(&obj)
         // Explicit `highs` (not `default_solver`): when the minilp/microlp
         // feature is also enabled, good_lp's default_solver resolves to
@@ -135,8 +150,13 @@ pub fn solve_mip(
         } else {
             // Dummy always-true constraint
             constraint!(Expression::from(0.0) <= budget)
-        })
-        .solve();
+        });
+
+    if mip_rel_gap.is_finite() && mip_rel_gap > 0.0 {
+        problem = problem.set_option("mip_rel_gap", mip_rel_gap);
+    }
+
+    let solution = problem.solve();
 
     let time_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -230,6 +250,27 @@ pub fn solve_mip_with_timeout(
     latency_budget: f64,
     time_limit_ms: f64,
 ) -> SolverResult {
+    solve_mip_with_timeout_and_gap(
+        candidates,
+        budget,
+        max_simul,
+        min_profit,
+        latency_budget,
+        time_limit_ms,
+        0.0,
+    )
+}
+
+/// [`solve_mip_with_timeout`] forwarding `config.solver.mip_rel_gap` to HiGHS.
+pub fn solve_mip_with_timeout_and_gap(
+    candidates: &[CycleInput],
+    budget: f64,
+    max_simul: usize,
+    min_profit: f64,
+    latency_budget: f64,
+    time_limit_ms: f64,
+    mip_rel_gap: f64,
+) -> SolverResult {
     solve_mip_with_timeout_inner(
         candidates,
         budget,
@@ -237,10 +278,12 @@ pub fn solve_mip_with_timeout(
         min_profit,
         latency_budget,
         time_limit_ms,
+        mip_rel_gap,
         &INFLIGHT_MILP,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_mip_with_timeout_inner(
     candidates: &[CycleInput],
     budget: f64,
@@ -248,13 +291,21 @@ fn solve_mip_with_timeout_inner(
     min_profit: f64,
     latency_budget: f64,
     time_limit_ms: f64,
+    mip_rel_gap: f64,
     // 'static: the worker thread captures the reference for its full
     // (possibly past-timeout) lifetime.
     inflight: &'static AtomicUsize,
 ) -> SolverResult {
     // Degenerate / disabled — skip the thread overhead entirely.
     if time_limit_ms <= 0.0 || time_limit_ms >= 1_000_000.0 {
-        return solve_mip(candidates, budget, max_simul, min_profit, latency_budget);
+        return solve_mip_with_gap(
+            candidates,
+            budget,
+            max_simul,
+            min_profit,
+            latency_budget,
+            mip_rel_gap,
+        );
     }
     if candidates.is_empty() {
         return SolverResult {
@@ -296,12 +347,13 @@ fn solve_mip_with_timeout_inner(
         .name("arb-solver-milp".into())
         .spawn(move || {
             let guard = InflightGuard(inflight);
-            let result = solve_mip(
+            let result = solve_mip_with_gap(
                 &candidates_owned,
                 budget,
                 max_simul,
                 min_profit,
                 latency_budget,
+                mip_rel_gap,
             );
             // Release the slot before signalling completion so a caller
             // woken by `rx` already observes the freed slot. On panic the
@@ -673,7 +725,7 @@ mod tests {
             make_candidate(1, 0.05, 5.0),
         ];
         let r = solve_mip_with_timeout_inner(
-            &candidates, 10.0, 3, 0.0001, 10.0, 50.0, &BUSY,
+            &candidates, 10.0, 3, 0.0001, 10.0, 50.0, 0.0, &BUSY,
         );
         assert_eq!(r.status, "timeout_fallback_busy");
         // Counter untouched — no worker was spawned on top.
@@ -691,7 +743,7 @@ mod tests {
         static FREE: AtomicUsize = AtomicUsize::new(0);
         let candidates = vec![make_candidate(0, 0.05, 5.0)];
         let r = solve_mip_with_timeout_inner(
-            &candidates, 10.0, 3, 0.0001, 10.0, 5_000.0, &FREE,
+            &candidates, 10.0, 3, 0.0001, 10.0, 5_000.0, 0.0, &FREE,
         );
         assert_eq!(r.status, "optimal");
         assert_eq!(
@@ -701,7 +753,7 @@ mod tests {
         );
         // And a second call works normally.
         let r2 = solve_mip_with_timeout_inner(
-            &candidates, 10.0, 3, 0.0001, 10.0, 5_000.0, &FREE,
+            &candidates, 10.0, 3, 0.0001, 10.0, 5_000.0, 0.0, &FREE,
         );
         assert_eq!(r2.status, "optimal");
     }
@@ -724,7 +776,7 @@ mod tests {
         // tests and would make this race on another test's worker.
         static GEN: AtomicUsize = AtomicUsize::new(0);
         let result = solve_mip_with_timeout_inner(
-            &candidates, 10.0, 3, 0.0001, 10.0, 2000.0, &GEN,
+            &candidates, 10.0, 3, 0.0001, 10.0, 2000.0, 0.0, &GEN,
         );
         assert_eq!(result.status, "optimal");
         assert!(!result.cycles.is_empty());
@@ -740,7 +792,7 @@ mod tests {
         ];
         static TIGHT: AtomicUsize = AtomicUsize::new(0);
         let result = solve_mip_with_timeout_inner(
-            &candidates, 10.0, 3, 0.0001, 10.0, 0.001, &TIGHT,
+            &candidates, 10.0, 3, 0.0001, 10.0, 0.001, 0.0, &TIGHT,
         );
         // Accept either "timeout_fallback" (expected) OR "optimal" if the
         // race is extremely unlucky on a very fast host; both are valid.
@@ -756,5 +808,26 @@ mod tests {
             "fallback took {} ms, expected <10",
             result.time_ms
         );
+    }
+
+    #[test]
+    fn test_solve_mip_with_gap_valid_and_non_positive_ignored() {
+        let candidates = vec![
+            make_candidate(0, 0.02, 5.0),
+            make_candidate(1, 0.08, 5.0),
+        ];
+        for gap in [0.01_f64, 0.0, -0.05, f64::NAN, f64::INFINITY] {
+            let res = solve_mip_with_gap(&candidates, 5.0, 1, 0.0001, 10.0, gap);
+            assert_eq!(res.status, "optimal", "gap={gap:?}");
+            assert_eq!(res.cycles.len(), 1, "gap={gap:?}");
+            assert_eq!(res.cycles[0].id, 1, "gap={gap:?}");
+        }
+        static GAP_TEST: AtomicUsize = AtomicUsize::new(0);
+        let timed = solve_mip_with_timeout_inner(
+            &candidates, 5.0, 1, 0.0001, 10.0, 2000.0, 0.01, &GAP_TEST,
+        );
+        assert_eq!(timed.status, "optimal");
+        assert_eq!(timed.cycles.len(), 1);
+        assert_eq!(timed.cycles[0].id, 1);
     }
 }

@@ -13,6 +13,9 @@ __pycache__/
 
 # ── Logs ──────────────────────────────────────────────────────
 *.log
+live*.log
+smoke_live*.log
+soak_live*.log
 frankfurt_build.log
 install.log
 
@@ -27,8 +30,15 @@ id.json
 keypair.json
 wallet.json
 *.keypair.json
+*kp*.json
 .env
 .env.*
+*.env
+!*.env.example
+!.env.example
+kill.txt
+stop.txt
+decimals_store.tsv
 
 # ── Large backups & binary artifacts ──────────────────────────
 # These are handled by the backup workflow, not git.

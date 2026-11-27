@@ -12,6 +12,8 @@
 //!
 //! Loops 10 × (flash_borrow 0.01 SOL + flash_repay 0.01 SOL + 0.1bp fee) and logs CSV.
 
+#![allow(deprecated)]
+
 use std::str::FromStr;
 use std::time::Instant;
 

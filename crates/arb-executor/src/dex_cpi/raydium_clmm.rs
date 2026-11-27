@@ -1,4 +1,4 @@
-//! Raydium CLMM — `swap` (9 contas fixas + tick arrays como remaining).
+//! Raydium CLMM — `swap` (9 contas fixas + bitmap_ext + 3 tick arrays = 13 contas).
 //!
 //! Offsets espelham `arb_quote_exact::raydium_clmm::off` (provados a
 //! 0 lamport contra swaps reais). PDAs conforme o programa CLMM:
@@ -9,15 +9,13 @@
 //! Direction: `zero_for_one` (input = token_0) empurra o preço para
 //! baixo → tick arrays em start_indexes decrescentes.
 
-use super::DexCpiError;
-
 pub const CLMM_PROGRAM: &str = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK";
-/// SPL Memo program — exigido na lista de contas do swap CLMM.
+/// SPL Memo program — exigido na lista de contas do swap_v2 CLMM.
 pub const MEMO_PROGRAM: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 pub const TOKEN_2022_PROGRAM: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 
 /// sha256("global:swap")[0..8].
-const SWAP_DISC: [u8; 8] = [0xf8, 0xc6, 0x9e, 0x91, 0xe1, 0x75, 0x87, 0xc8];
+pub const SWAP_DISC: [u8; 8] = [0xf8, 0xc6, 0x9e, 0x91, 0xe1, 0x75, 0x87, 0xc8];
 
 /// Limites Q64.64 do CLMM ("sem limite" por direção).
 pub const MIN_SQRT_PRICE_X64: u128 = 4_295_048_017;
@@ -25,6 +23,9 @@ pub const MAX_SQRT_PRICE_X64: u128 = 79_226_673_515_401_279_992_447_579_054;
 
 /// Ticks por tick-array CLMM.
 pub const TICKS_PER_ARRAY: i32 = 60;
+
+/// Metade do range do bitmap interno CLMM (`[-512, +511]` = 1024 bits).
+pub const TICK_ARRAY_BITMAP_SIZE: i32 = 512;
 
 /// Offsets PoolState (1544 bytes) — espelha `arb_quote_exact::raydium_clmm::off`.
 pub mod off {
@@ -35,6 +36,7 @@ pub mod off {
     pub const VAULT_1: usize = 169;
     pub const TICK_SPACING: usize = 235;
     pub const TICK_CURRENT: usize = 269;
+    pub const TICK_ARRAY_BITMAP: usize = 904;
     pub const POOL_LEN: usize = 1544;
 }
 
@@ -57,23 +59,110 @@ pub fn swap_data(
 }
 
 /// Start_index do tick array que contém `tick` (múltiplos de 60*spacing).
+/// Retorna `0` sem pânico caso `tick_spacing <= 0` (`swap_ix` rejeita com `Err`).
 pub fn array_start_index(tick: i32, tick_spacing: i32) -> i32 {
+    if tick_spacing <= 0 {
+        return 0;
+    }
     let stride = TICKS_PER_ARRAY * tick_spacing;
     tick.div_euclid(stride) * stride
 }
 
-/// Os 3 start_indexes na direção do swap (zero_for_one desce o preço).
-pub fn traversed_array_starts(tick_current: i32, tick_spacing: i32, zero_for_one: bool) -> [i32; 3] {
+/// Os 3 start_indexes contíguos na direção do swap (fallback quando bitmap vazio).
+pub fn traversed_array_starts(
+    tick_current: i32,
+    tick_spacing: i32,
+    zero_for_one: bool,
+) -> [i32; 3] {
+    if tick_spacing <= 0 {
+        return [0, 0, 0];
+    }
     let stride = TICKS_PER_ARRAY * tick_spacing;
     let first = array_start_index(tick_current, tick_spacing);
     let step = if zero_for_one { -stride } else { stride };
     [first, first + step, first + 2 * step]
 }
 
+/// Resolve até 3 `start_index` inicializados a partir do `tick_array_bitmap` interno
+/// do `PoolState` (`off::TICK_ARRAY_BITMAP @ 904`, 16 × u64 LE = 1024 bits cobrindo
+/// `compressed` em `0..1024`, onde `start_index = (compressed - 512) * 60 * tick_spacing`).
+/// Preenche slots restantes com offsets contíguos caso menos de 3 bits estejam ativos.
+pub fn resolve_array_starts_from_bitmap(
+    pool_data: &[u8],
+    tick_current: i32,
+    tick_spacing: i32,
+    zero_for_one: bool,
+) -> [i32; 3] {
+    if tick_spacing <= 0 {
+        return [0, 0, 0];
+    }
+    let stride = TICKS_PER_ARRAY * tick_spacing;
+    let step = if zero_for_one { -stride } else { stride };
+
+    let Some(bm_bytes) = pool_data.get(off::TICK_ARRAY_BITMAP..off::TICK_ARRAY_BITMAP + 128) else {
+        return traversed_array_starts(tick_current, tick_spacing, zero_for_one);
+    };
+
+    let mut bitmap = [0u64; 16];
+    for (i, word) in bitmap.iter_mut().enumerate() {
+        let o = i * 8;
+        *word = u64::from_le_bytes([
+            bm_bytes[o],
+            bm_bytes[o + 1],
+            bm_bytes[o + 2],
+            bm_bytes[o + 3],
+            bm_bytes[o + 4],
+            bm_bytes[o + 5],
+            bm_bytes[o + 6],
+            bm_bytes[o + 7],
+        ]);
+    }
+
+    let is_set = |compressed: i32| -> bool {
+        if !(0..1024).contains(&compressed) {
+            return false;
+        }
+        let bit_pos = compressed as usize;
+        ((bitmap[bit_pos / 64] >> (bit_pos % 64)) & 1) != 0
+    };
+
+    let start_compressed = tick_current.div_euclid(stride) + TICK_ARRAY_BITMAP_SIZE;
+    let mut resolved = Vec::with_capacity(3);
+
+    if (0..1024).contains(&start_compressed) {
+        if zero_for_one {
+            let mut c = start_compressed;
+            while c >= 0 && resolved.len() < 3 {
+                if is_set(c) {
+                    resolved.push((c - TICK_ARRAY_BITMAP_SIZE) * stride);
+                }
+                c -= 1;
+            }
+        } else {
+            let mut c = start_compressed;
+            while c < 1024 && resolved.len() < 3 {
+                if is_set(c) {
+                    resolved.push((c - TICK_ARRAY_BITMAP_SIZE) * stride);
+                }
+                c += 1;
+            }
+        }
+    }
+
+    if resolved.is_empty() {
+        return traversed_array_starts(tick_current, tick_spacing, zero_for_one);
+    }
+    while resolved.len() < 3 {
+        let next = resolved[resolved.len() - 1] + step;
+        resolved.push(next);
+    }
+    [resolved[0], resolved[1], resolved[2]]
+}
+
 #[cfg(feature = "solana")]
 pub mod real {
     use super::*;
-    use crate::dex_cpi::read_pubkey_bytes;
+    use crate::dex_cpi::{read_pubkey_bytes, DexCpiError};
     use solana_sdk::instruction::{AccountMeta, Instruction};
     use solana_sdk::pubkey::Pubkey;
     use std::str::FromStr;
@@ -116,53 +205,89 @@ pub mod real {
         Pubkey::find_program_address(&[b"observation", pool.as_ref()], &program).0
     }
 
-    /// PDA `["pool_tick_array_bitmap_extension", pool]` (necessária apenas
-    /// quando a travessia sai do bitmap interno).
+    /// PDA `["pool_tick_array_bitmap_extension", pool]`.
     pub fn bitmap_extension_pda(pool: &Pubkey) -> Pubkey {
         let program = parse_pk(CLMM_PROGRAM).expect("clmm const");
-        Pubkey::find_program_address(&[b"pool_tick_array_bitmap_extension", pool.as_ref()], &program).0
+        Pubkey::find_program_address(
+            &[b"pool_tick_array_bitmap_extension", pool.as_ref()],
+            &program,
+        )
+        .0
     }
 
     /// Monta a `Instruction` de `swap` CLMM.
-    ///
-    /// `zero_for_one = (input_mint == mint_0@73)`. ATAs do pagador para
-    /// in/out devem existir. Os 3 tick arrays são derivados na direção do
-    /// swap a partir de `tick_current@269` + `tick_spacing@235` e passados
-    /// como remaining accounts (o programa consome só o que atravessa).
     pub fn swap_ix(
         pool: &Pubkey,
         pool_data: &[u8],
         payer: &Pubkey,
         input_mint: &Pubkey,
-        _output_mint: &Pubkey,
+        output_mint: &Pubkey,
         input_ata: &Pubkey,
         output_ata: &Pubkey,
         amount_in: u64,
         minimum_amount_out: u64,
     ) -> Result<Instruction, DexCpiError> {
-        if pool_data.len() < off::POOL_LEN {
+        if amount_in == 0 {
             return Err(DexCpiError::InvalidPoolData(format!(
-                "clmm PoolState len {} < {}", pool_data.len(), off::POOL_LEN
+                "clmm swap amount_in=0 on pool {pool}"
             )));
         }
-        let zero_for_one = input_mint == &pk_at(pool_data, off::MINT_0)?;
-        if !zero_for_one && input_mint != &pk_at(pool_data, off::MINT_1)? {
-            return Err(DexCpiError::MintMismatch(input_mint.to_string(), pool.to_string()));
+        if pool_data.len() < off::POOL_LEN {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "clmm PoolState len {} < {}",
+                pool_data.len(),
+                off::POOL_LEN
+            )));
         }
+        if input_mint == output_mint {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        }
+
+        let mint_0 = pk_at(pool_data, off::MINT_0)?;
+        let mint_1 = pk_at(pool_data, off::MINT_1)?;
+        let zero_for_one = if input_mint == &mint_0 && output_mint == &mint_1 {
+            true
+        } else if input_mint == &mint_1 && output_mint == &mint_0 {
+            false
+        } else if input_mint != &mint_0 && input_mint != &mint_1 {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        } else {
+            return Err(DexCpiError::MintMismatch(
+                output_mint.to_string(),
+                pool.to_string(),
+            ));
+        };
+
+        let tick_spacing_u16 = u16_at(pool_data, off::TICK_SPACING)?;
+        if tick_spacing_u16 == 0 {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "clmm tick_spacing == 0 on pool {pool}"
+            )));
+        }
+        let tick_spacing = i32::from(tick_spacing_u16);
+        let tick_current = i32_at(pool_data, off::TICK_CURRENT)?;
+
         let (in_vault, out_vault) = if zero_for_one {
             (pk_at(pool_data, off::VAULT_0)?, pk_at(pool_data, off::VAULT_1)?)
         } else {
             (pk_at(pool_data, off::VAULT_1)?, pk_at(pool_data, off::VAULT_0)?)
         };
-        let tick_current = i32_at(pool_data, off::TICK_CURRENT)?;
-        let tick_spacing = i32::from(u16_at(pool_data, off::TICK_SPACING)?);
-        let starts = traversed_array_starts(tick_current, tick_spacing, zero_for_one);
-        let sqrt_price_limit = if zero_for_one { MIN_SQRT_PRICE_X64 } else { MAX_SQRT_PRICE_X64 };
+
+        let starts =
+            resolve_array_starts_from_bitmap(pool_data, tick_current, tick_spacing, zero_for_one);
+        let sqrt_price_limit = if zero_for_one {
+            MIN_SQRT_PRICE_X64
+        } else {
+            MAX_SQRT_PRICE_X64
+        };
         let token_program = parse_pk("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")?;
 
-        // Layout `swap` confirmado contra ix real em mainnet (slot
-        // 466110083): 9 contas fixas + remaining. Token-2022/memo/mints
-        // pertencem à `swap_v2`, não à `swap`.
         let mut accounts = vec![
             AccountMeta::new_readonly(*payer, true),
             AccountMeta::new_readonly(pk_at(pool_data, off::AMM_CONFIG)?, false),
@@ -174,10 +299,6 @@ pub mod real {
             AccountMeta::new(observation_pda(pool), false),
             AccountMeta::new_readonly(token_program, false),
         ];
-        // Remaining accounts observadas on-chain: [tick_array_atual,
-        // bitmap_extension, tick_array_1, tick_array_2]. A extensão é
-        // necessária quando a travessia sai do bitmap interno
-        // (|tick| > ~16k×spacing); o programa a reconhece pela PDA.
         let mut remaining = vec![
             AccountMeta::new(tick_array_pda(pool, starts[0]), false),
             AccountMeta::new(bitmap_extension_pda(pool), false),
@@ -204,14 +325,42 @@ mod tests {
         let d = swap_data(1_000, 999, MAX_SQRT_PRICE_X64, true);
         assert_eq!(d.len(), 41);
         assert_eq!(&d[..8], &[0xf8, 0xc6, 0x9e, 0x91, 0xe1, 0x75, 0x87, 0xc8]);
-        assert_eq!(d[40], 1); // is_base_input
+        assert_eq!(d[40], 1);
     }
 
     #[test]
     fn array_starts_direction() {
-        // spacing 60 → stride 3600; tick -24025 → first = -25200
         assert_eq!(array_start_index(-24025, 60), -25200);
-        assert_eq!(traversed_array_starts(-24025, 60, true), [-25200, -28800, -32400]);
-        assert_eq!(traversed_array_starts(-24025, 60, false), [-25200, -21600, -18000]);
+        assert_eq!(
+            traversed_array_starts(-24025, 60, true),
+            [-25200, -28800, -32400]
+        );
+        assert_eq!(
+            traversed_array_starts(-24025, 60, false),
+            [-25200, -21600, -18000]
+        );
+        // Zero spacing must never panic
+        assert_eq!(array_start_index(100, 0), 0);
+        assert_eq!(traversed_array_starts(100, 0, true), [0, 0, 0]);
+    }
+
+    #[test]
+    fn clmm_bitmap_skips_uninitialized_arrays() {
+        let mut pool_data = vec![0u8; off::POOL_LEN];
+        let set_bit = |buf: &mut [u8], start_idx: i32, spacing: i32| {
+            let stride = TICKS_PER_ARRAY * spacing;
+            let c = (start_idx / stride + TICK_ARRAY_BITMAP_SIZE) as usize;
+            let word_off = off::TICK_ARRAY_BITMAP + (c / 64) * 8;
+            let mut w = u64::from_le_bytes(buf[word_off..word_off + 8].try_into().unwrap());
+            w |= 1u64 << (c % 64);
+            buf[word_off..word_off + 8].copy_from_slice(&w.to_le_bytes());
+        };
+        set_bit(&mut pool_data, -25200, 60);
+        set_bit(&mut pool_data, -32400, 60); // skips -28800
+        set_bit(&mut pool_data, -39600, 60); // skips -36000
+        assert_eq!(
+            resolve_array_starts_from_bitmap(&pool_data, -24025, 60, true),
+            [-25200, -32400, -39600]
+        );
     }
 }

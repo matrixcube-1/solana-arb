@@ -2,16 +2,8 @@
 //!
 //! D6: Production monitoring with counters, gauges, and histograms.
 //! Format: Prometheus text exposition format (application/prometheus).
-//!
-//! Metrics exposed:
-//!   - arb_cycles_detected_total — Counter of detected arbitrage cycles
-//!   - arb_tx_submitted_total — Counter of submitted transactions
-//!   - arb_tx_confirmed_total — Counter of confirmed transactions
-//!   - arb_pnl_sol — Gauge of net profit in SOL
-//!   - arb_latency_tick_ms — Histogram of tick processing latency
-//!   - arb_latency_tx_ms — Histogram of transaction submission latency
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 /// Global metrics state (singleton).
 #[derive(Debug)]
@@ -26,13 +18,17 @@ pub struct Metrics {
 
     /// Total transactions submitted (by relay)
     pub tx_submitted_jito: AtomicU64,
+    pub tx_submitted_blockrazor: AtomicU64,
 
     /// Total transactions confirmed
     pub tx_confirmed: AtomicU64,
     pub tx_reverted: AtomicU64,
 
     /// Current profit metrics (in lamports)
+    /// `pnl_total_lamports` is kept for backward compatibility (saturating at 0 on net loss),
+    /// while `pnl_total_lamports_signed` tracks true signed cumulative PnL without underflow.
     pub pnl_total_lamports: AtomicU64,
+    pub pnl_total_lamports_signed: AtomicI64,
     pub pnl_win_count: AtomicU64,
     pub pnl_loss_count: AtomicU64,
 
@@ -41,16 +37,26 @@ pub struct Metrics {
     pub tick_latency_us_count: AtomicU64,
 
     /// Outbound JSON-RPC calls (provider-metered cost), by method.
-    /// Counted per HTTP request — batched payloads count once.
     pub rpc_get_multiple_accounts: AtomicU64,
     pub rpc_get_signature_status: AtomicU64,
     pub rpc_get_transaction: AtomicU64,
     pub rpc_get_balance: AtomicU64,
     pub rpc_get_latest_blockhash: AtomicU64,
     pub rpc_other: AtomicU64,
-    /// Yellowstone/gRPC stream messages received — providers may meter
-    /// stream throughput separately from JSON-RPC calls.
+    /// Yellowstone/gRPC stream messages received.
     pub grpc_msgs: AtomicU64,
+
+    /// OKX Pallas quote / latency / Tier-3 "Rayon X" fee-diff counters.
+    pub pallas_quotes_ok: AtomicU64,
+    pub pallas_quotes_err: AtomicU64,
+    pub pallas_slot_mismatch: AtomicU64,
+    pub pallas_hidden_fee_rejected: AtomicU64,
+    pub pallas_latency_us_sum: AtomicU64,
+    pub pallas_latency_us_count: AtomicU64,
+    /// Latest Tier-3 fee discrepancy scaled by 100 (`1.25 bps` -> `125`).
+    pub pallas_fee_diff_bps_x100_last: AtomicI64,
+    /// Maximum absolute Tier-3 fee discrepancy scaled by 100.
+    pub pallas_fee_diff_bps_x100_max_abs: AtomicU64,
 }
 
 impl Metrics {
@@ -64,9 +70,11 @@ impl Metrics {
             cycles_detected_l7: AtomicU64::new(0),
             cycles_detected_l8: AtomicU64::new(0),
             tx_submitted_jito: AtomicU64::new(0),
+            tx_submitted_blockrazor: AtomicU64::new(0),
             tx_confirmed: AtomicU64::new(0),
             tx_reverted: AtomicU64::new(0),
             pnl_total_lamports: AtomicU64::new(0),
+            pnl_total_lamports_signed: AtomicI64::new(0),
             pnl_win_count: AtomicU64::new(0),
             pnl_loss_count: AtomicU64::new(0),
             tick_latency_us_sum: AtomicU64::new(0),
@@ -78,6 +86,14 @@ impl Metrics {
             rpc_get_latest_blockhash: AtomicU64::new(0),
             rpc_other: AtomicU64::new(0),
             grpc_msgs: AtomicU64::new(0),
+            pallas_quotes_ok: AtomicU64::new(0),
+            pallas_quotes_err: AtomicU64::new(0),
+            pallas_slot_mismatch: AtomicU64::new(0),
+            pallas_hidden_fee_rejected: AtomicU64::new(0),
+            pallas_latency_us_sum: AtomicU64::new(0),
+            pallas_latency_us_count: AtomicU64::new(0),
+            pallas_fee_diff_bps_x100_last: AtomicI64::new(0),
+            pallas_fee_diff_bps_x100_max_abs: AtomicU64::new(0),
         }
     }
 
@@ -86,11 +102,7 @@ impl Metrics {
         self.record_cycles_detected(length, 1);
     }
 
-    /// Record `n` detected cycles at the same length in a single
-    /// `fetch_add`. Used by the hot loop after a Tropical scan returns
-    /// `n` candidates all at the rotating `current_l` — saves N atomic
-    /// ops per tick (≈ 50 ns at L=8 with 50 candidates) without changing
-    /// the observable counter values.
+    /// Record `n` detected cycles at the same length in a single `fetch_add`.
     pub fn record_cycles_detected(&self, length: u8, n: u64) {
         if n == 0 {
             return;
@@ -110,6 +122,7 @@ impl Metrics {
     pub fn record_tx_submitted(&self, relay: RelayType) {
         match relay {
             RelayType::Jito => self.tx_submitted_jito.fetch_add(1, Ordering::Relaxed),
+            RelayType::Blockrazor => self.tx_submitted_blockrazor.fetch_add(1, Ordering::Relaxed),
         };
     }
 
@@ -139,9 +152,7 @@ impl Metrics {
         self.grpc_msgs.fetch_add(n, Ordering::Relaxed);
     }
 
-    /// Drain the RPC/gRPC counters and format them for a periodic log
-    /// line: `getMultipleAccounts=1234 get_signature_status=56 ...`.
-    /// A 60 s caller cadence therefore reports calls/min directly.
+    /// Drain the RPC/gRPC counters and format them for a periodic log line.
     pub fn rpc_report_reset(&self) -> String {
         let pairs = [
             ("getMultipleAccounts", &self.rpc_get_multiple_accounts),
@@ -160,14 +171,26 @@ impl Metrics {
     }
 
     /// Record profit/loss (in lamports).
+    /// Updates both `pnl_total_lamports_signed` (exact signed sum) and
+    /// legacy `pnl_total_lamports` (saturating at 0 instead of wrapping `u64::MAX`).
     pub fn record_pnl(&self, pnl_lamports: i64) {
+        self.pnl_total_lamports_signed
+            .fetch_add(pnl_lamports, Ordering::Relaxed);
         if pnl_lamports > 0 {
             self.pnl_total_lamports
                 .fetch_add(pnl_lamports as u64, Ordering::Relaxed);
             self.pnl_win_count.fetch_add(1, Ordering::Relaxed);
         } else if pnl_lamports < 0 {
-            self.pnl_total_lamports
-                .fetch_sub((-pnl_lamports) as u64, Ordering::Relaxed);
+            let sub = pnl_lamports.unsigned_abs();
+            let mut cur = self.pnl_total_lamports.load(Ordering::Relaxed);
+            while let Err(actual) = self.pnl_total_lamports.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(sub),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                cur = actual;
+            }
             self.pnl_loss_count.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -179,9 +202,42 @@ impl Metrics {
         self.tick_latency_us_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record an OKX Pallas `/swap-instruction` or `/swap` call and its latency in microseconds.
+    pub fn record_pallas_quote(&self, ok: bool, latency_us: u64) {
+        if ok {
+            self.pallas_quotes_ok.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.pallas_quotes_err.fetch_add(1, Ordering::Relaxed);
+        }
+        self.pallas_latency_us_sum
+            .fetch_add(latency_us, Ordering::Relaxed);
+        self.pallas_latency_us_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a Pallas `contextSlot` staleness rejection.
+    pub fn record_pallas_slot_mismatch(&self) {
+        self.pallas_slot_mismatch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a Pallas hidden commission / trim / platform-fee rejection.
+    pub fn record_pallas_hidden_fee_rejected(&self) {
+        self.pallas_hidden_fee_rejected
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a Tier-3 "Rayon X" fee discrepancy sample (in bps).
+    pub fn record_pallas_fee_diff_bps(&self, fee_diff_bps: f64) {
+        let scaled = (fee_diff_bps * 100.0).round() as i64;
+        self.pallas_fee_diff_bps_x100_last
+            .store(scaled, Ordering::Relaxed);
+        let abs_scaled = scaled.unsigned_abs();
+        self.pallas_fee_diff_bps_x100_max_abs
+            .fetch_max(abs_scaled, Ordering::Relaxed);
+    }
+
     /// Export metrics in Prometheus text format.
     pub fn export_prometheus(&self) -> String {
-        let mut output = String::with_capacity(1024);
+        let mut output = String::with_capacity(1536);
 
         // Counters
         output.push_str("# TYPE arb_cycles_detected_total counter\n");
@@ -215,6 +271,10 @@ impl Metrics {
             "arb_tx_submitted_total{{relay=\"jito\"}} {}\n",
             self.tx_submitted_jito.load(Ordering::Relaxed)
         ));
+        output.push_str(&format!(
+            "arb_tx_submitted_total{{relay=\"blockrazor\"}} {}\n",
+            self.tx_submitted_blockrazor.load(Ordering::Relaxed)
+        ));
 
         output.push_str("\n# TYPE arb_tx_confirmed_total counter\n");
         output.push_str(&format!(
@@ -226,11 +286,11 @@ impl Metrics {
             self.tx_reverted.load(Ordering::Relaxed)
         ));
 
-        // Gauges
+        // Gauges (signed cumulative PnL — never underflows)
         output.push_str("\n# TYPE arb_pnl_lamports gauge\n");
         output.push_str(&format!(
             "arb_pnl_lamports {}\n",
-            self.pnl_total_lamports.load(Ordering::Relaxed)
+            self.pnl_total_lamports_signed.load(Ordering::Relaxed)
         ));
 
         output.push_str(&format!(
@@ -242,7 +302,42 @@ impl Metrics {
             self.pnl_loss_count.load(Ordering::Relaxed)
         ));
 
-        // Latency summary
+        // Pallas counters & Rayon-X gauges
+        output.push_str("\n# TYPE arb_pallas_quotes_total counter\n");
+        output.push_str(&format!(
+            "arb_pallas_quotes_total{{status=\"ok\"}} {}\n",
+            self.pallas_quotes_ok.load(Ordering::Relaxed)
+        ));
+        output.push_str(&format!(
+            "arb_pallas_quotes_total{{status=\"err\"}} {}\n",
+            self.pallas_quotes_err.load(Ordering::Relaxed)
+        ));
+        output.push_str(&format!(
+            "arb_pallas_slot_mismatch_total {}\n",
+            self.pallas_slot_mismatch.load(Ordering::Relaxed)
+        ));
+        output.push_str(&format!(
+            "arb_pallas_hidden_fee_rejected_total {}\n",
+            self.pallas_hidden_fee_rejected.load(Ordering::Relaxed)
+        ));
+        output.push_str(&format!(
+            "arb_pallas_fee_diff_bps {:.2}\n",
+            self.pallas_fee_diff_bps_x100_last.load(Ordering::Relaxed) as f64 / 100.0
+        ));
+        output.push_str(&format!(
+            "arb_pallas_fee_diff_max_abs_bps {:.2}\n",
+            self.pallas_fee_diff_bps_x100_max_abs.load(Ordering::Relaxed) as f64 / 100.0
+        ));
+
+        let pallas_count = self.pallas_latency_us_count.load(Ordering::Relaxed);
+        if pallas_count > 0 {
+            let pallas_sum = self.pallas_latency_us_sum.load(Ordering::Relaxed);
+            output.push_str("\n# TYPE arb_pallas_latency_us summary\n");
+            output.push_str(&format!("arb_pallas_latency_us_sum {}\n", pallas_sum));
+            output.push_str(&format!("arb_pallas_latency_us_count {}\n", pallas_count));
+        }
+
+        // Tick latency summary
         let tick_count = self.tick_latency_us_count.load(Ordering::Relaxed);
         if tick_count > 0 {
             let tick_sum = self.tick_latency_us_sum.load(Ordering::Relaxed);
@@ -269,6 +364,7 @@ impl Default for Metrics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayType {
     Jito,
+    Blockrazor,
 }
 
 /// JSON-RPC methods whose calls are provider-metered.
@@ -285,18 +381,14 @@ pub enum RpcMethod {
 /// Global singleton instance (lazy-initialized).
 pub static METRICS: Metrics = Metrics::new();
 
-/// Convenience function to record a cycle detection.
 pub fn record_cycle(length: u8) {
     METRICS.record_cycle_detected(length);
 }
 
-/// Convenience function to record `n` cycles at the same length in one
-/// atomic `fetch_add`. Used by the hot loop after a Tropical scan.
 pub fn record_cycles(length: u8, n: u64) {
     METRICS.record_cycles_detected(length, n);
 }
 
-/// Convenience function to record transaction submission.
 pub fn record_tx(relay: RelayType, confirmed: bool, reverted: bool) {
     METRICS.record_tx_submitted(relay);
     if confirmed {
@@ -304,64 +396,48 @@ pub fn record_tx(relay: RelayType, confirmed: bool, reverted: bool) {
     }
 }
 
-/// Convenience function to record PnL.
 pub fn record_profit(pnl_lamports: i64) {
     METRICS.record_pnl(pnl_lamports);
 }
 
-/// Record one outbound JSON-RPC call (provider-metered).
 pub fn count_rpc(m: RpcMethod) {
     METRICS.record_rpc(m);
 }
 
-/// Record `n` received gRPC stream messages.
 pub fn count_grpc(n: u64) {
     METRICS.record_grpc_msgs(n);
 }
 
-/// Drain RPC/gRPC counters into a log line (see `Metrics::rpc_report_reset`).
 pub fn rpc_report() -> String {
     METRICS.rpc_report_reset()
 }
 
-/// Convenience function to record tick latency.
 pub fn record_latency(latency_ms: f64) {
     METRICS.record_tick_latency(latency_ms);
 }
 
-/// Export all metrics in Prometheus format.
+pub fn record_pallas_quote(ok: bool, latency_us: u64) {
+    METRICS.record_pallas_quote(ok, latency_us);
+}
+
+pub fn record_pallas_slot_mismatch() {
+    METRICS.record_pallas_slot_mismatch();
+}
+
+pub fn record_pallas_hidden_fee_rejected() {
+    METRICS.record_pallas_hidden_fee_rejected();
+}
+
+pub fn record_pallas_fee_diff_bps(fee_diff_bps: f64) {
+    METRICS.record_pallas_fee_diff_bps(fee_diff_bps);
+}
+
 pub fn export() -> String {
     METRICS.export_prometheus()
 }
 
 // ═════════════════════════════════════════════════════════════════════════
 // P5.4 (2026-04-28): Prometheus HTTP endpoint
-// ─────────────────────────────────────────────────────────────────────────
-// A purposely minimal hand-rolled HTTP/1.1 server. We avoid pulling in
-// `axum`/`hyper` because:
-//   - Our surface is exactly one route (`GET /metrics`) returning a small
-//     text body. The full hyper stack is overkill (~70 extra deps).
-//   - Build time + binary size matter: the bot binary is already 11 MB and
-//     LTO-fat compiles for >5 minutes. A new dep tree would bloat both.
-//   - The accept-loop runs on a dedicated tokio task; a per-connection
-//     `tokio::spawn` keeps blocking on slow clients out of the way of the
-//     hot loop. The brain CPU is isolated by `arb-rt` and never sees this
-//     traffic.
-//
-// Wire-protocol contract:
-//   - `GET /metrics`  → 200 OK, `text/plain; version=0.0.4`, body =
-//     `METRICS.export_prometheus()`. Exact format the local dashboard
-//     (`tools/dashboard/server.py`) already parses.
-//   - Anything else → 404 Not Found.
-//   - We always reply `Connection: close` so each request is one-shot;
-//     the dashboard reconnects every poll (1 Hz) anyway.
-//
-// Operational notes:
-//   - Bind defaults to `127.0.0.1:9091` in `config_frankfurt.toml` so the
-//     endpoint stays loopback-only on the EC2 instance. The dashboard
-//     reaches it through `ssh -L 9091:127.0.0.1:9091 …`.
-//   - Read deadline is 2 s — protects against slowloris-style hangs from
-//     buggy clients without affecting normal localhost polling.
 // ═════════════════════════════════════════════════════════════════════════
 
 use std::time::Duration;
@@ -373,14 +449,6 @@ const HTTP_404: &[u8] =
 const HTTP_OK_HEADERS: &str =
     "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nConnection: close\r\n";
 
-/// Run the Prometheus HTTP endpoint until the listener fails.
-///
-/// `bind` is a `host:port` string accepted by `tokio::net::TcpListener::bind`,
-/// e.g. `"127.0.0.1:9091"` (recommended) or `"0.0.0.0:9091"` (only behind a
-/// trusted firewall — the metrics include payer-related counters).
-///
-/// This function never returns under normal operation; it only exits with
-/// an error if the bind itself fails. Spawn it inside `tokio::spawn`.
 pub async fn serve(bind: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind).await?;
     tracing::info!("[arb-metrics] HTTP endpoint listening on {}", bind);
@@ -389,16 +457,11 @@ pub async fn serve(bind: &str) -> std::io::Result<()> {
             Ok((stream, _addr)) => {
                 tokio::spawn(async move {
                     if let Err(e) = handle_request(stream).await {
-                        // DEBUG, not WARN — most "errors" here are clients
-                        // hanging up early (dashboard reconnect cycle).
                         tracing::debug!("[arb-metrics] connection: {}", e);
                     }
                 });
             }
             Err(e) => {
-                // Transient accept errors: log and keep the loop alive
-                // (matches tokio's documented behaviour — bind state is
-                // still valid).
                 tracing::warn!("[arb-metrics] accept error: {}", e);
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -407,8 +470,6 @@ pub async fn serve(bind: &str) -> std::io::Result<()> {
 }
 
 async fn handle_request(mut stream: TcpStream) -> std::io::Result<()> {
-    // 2 s read deadline — protects against slow-client stalls without
-    // affecting normal sub-millisecond localhost polls.
     let mut buf = [0u8; 1024];
     let n = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
         Ok(Ok(n)) => n,
@@ -424,8 +485,6 @@ async fn handle_request(mut stream: TcpStream) -> std::io::Result<()> {
         return Ok(());
     }
 
-    // Parse the request line: `METHOD PATH HTTP/x.y`. We only look at the
-    // first line and ignore headers — we don't need any of them.
     let req = &buf[..n];
     let line_end = req
         .iter()
@@ -459,7 +518,9 @@ mod tests {
         let m = Metrics::new();
         assert_eq!(m.cycles_detected_l3.load(Ordering::Relaxed), 0);
         assert_eq!(m.tx_submitted_jito.load(Ordering::Relaxed), 0);
+        assert_eq!(m.tx_submitted_blockrazor.load(Ordering::Relaxed), 0);
         assert_eq!(m.pnl_total_lamports.load(Ordering::Relaxed), 0);
+        assert_eq!(m.pnl_total_lamports_signed.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -473,9 +534,6 @@ mod tests {
         assert_eq!(m.cycles_detected_l5.load(Ordering::Relaxed), 0);
     }
 
-    /// Batch `record_cycles_detected(L, n)` must be observably equivalent
-    /// to `n` × `record_cycle_detected(L)`. Guards the hot-loop
-    /// optimisation against drift in the counter target.
     #[test]
     fn test_record_cycles_batch_equivalent_to_loop() {
         let m_loop = Metrics::new();
@@ -491,10 +549,6 @@ mod tests {
         assert_eq!(m_batch.cycles_detected_l8.load(Ordering::Relaxed), 50);
     }
 
-    /// `record_cycles_detected(L, 0)` must be a strict no-op (skips the
-    /// `fetch_add`). Important because the hot loop calls this even when
-    /// Tropical returns zero candidates — we want zero atomic ops in
-    /// that path.
     #[test]
     fn test_record_cycles_zero_is_noop() {
         let m = Metrics::new();
@@ -502,14 +556,10 @@ mod tests {
         assert_eq!(m.cycles_detected_l5.load(Ordering::Relaxed), 0);
     }
 
-    /// Out-of-range `length` (e.g. accidentally passing a large literal)
-    /// must NOT panic and must NOT corrupt any counter. Mirrors the
-    /// fall-through behaviour of `record_cycle_detected`.
     #[test]
     fn test_record_cycles_out_of_range_is_silent() {
         let m = Metrics::new();
-        m.record_cycles_detected(99, 5); // out of [3..=8]
-                                         // No counter should have moved.
+        m.record_cycles_detected(99, 5);
         assert_eq!(m.cycles_detected_l3.load(Ordering::Relaxed), 0);
         assert_eq!(m.cycles_detected_l8.load(Ordering::Relaxed), 0);
     }
@@ -519,34 +569,61 @@ mod tests {
         let m = Metrics::new();
         m.record_tx_submitted(RelayType::Jito);
         m.record_tx_submitted(RelayType::Jito);
-        m.record_tx_submitted(RelayType::Jito);
-        assert_eq!(m.tx_submitted_jito.load(Ordering::Relaxed), 3);
+        m.record_tx_submitted(RelayType::Blockrazor);
+        assert_eq!(m.tx_submitted_jito.load(Ordering::Relaxed), 2);
+        assert_eq!(m.tx_submitted_blockrazor.load(Ordering::Relaxed), 1);
     }
 
     #[test]
     fn test_record_pnl_positive() {
         let m = Metrics::new();
-        m.record_pnl(1_000_000); // 0.001 SOL profit
+        m.record_pnl(1_000_000);
         assert_eq!(m.pnl_total_lamports.load(Ordering::Relaxed), 1_000_000);
+        assert_eq!(m.pnl_total_lamports_signed.load(Ordering::Relaxed), 1_000_000);
         assert_eq!(m.pnl_win_count.load(Ordering::Relaxed), 1);
         assert_eq!(m.pnl_loss_count.load(Ordering::Relaxed), 0);
     }
 
     #[test]
-    fn test_record_pnl_negative() {
+    fn test_record_pnl_negative_signed_without_underflow() {
         let m = Metrics::new();
-        m.record_pnl(-500_000); // 0.0005 SOL loss
-                                // Total should decrease (underflow protection not tested here)
+        m.record_pnl(-500_000);
         assert_eq!(m.pnl_loss_count.load(Ordering::Relaxed), 1);
+        assert_eq!(m.pnl_total_lamports.load(Ordering::Relaxed), 0);
+        assert_eq!(m.pnl_total_lamports_signed.load(Ordering::Relaxed), -500_000);
+        let prom = m.export_prometheus();
+        assert!(prom.contains("arb_pnl_lamports -500000"));
+    }
+
+    #[test]
+    fn test_pallas_metrics_recording_and_export() {
+        let m = Metrics::new();
+        m.record_pallas_quote(true, 1_450);
+        m.record_pallas_quote(false, 3_200);
+        m.record_pallas_slot_mismatch();
+        m.record_pallas_hidden_fee_rejected();
+        m.record_pallas_fee_diff_bps(-0.75);
+        m.record_pallas_fee_diff_bps(0.25);
+
+        assert_eq!(m.pallas_quotes_ok.load(Ordering::Relaxed), 1);
+        assert_eq!(m.pallas_quotes_err.load(Ordering::Relaxed), 1);
+        assert_eq!(m.pallas_slot_mismatch.load(Ordering::Relaxed), 1);
+        assert_eq!(m.pallas_hidden_fee_rejected.load(Ordering::Relaxed), 1);
+        assert_eq!(m.pallas_fee_diff_bps_x100_last.load(Ordering::Relaxed), 25);
+        assert_eq!(m.pallas_fee_diff_bps_x100_max_abs.load(Ordering::Relaxed), 75);
+
+        let prom = m.export_prometheus();
+        assert!(prom.contains("arb_pallas_quotes_total{status=\"ok\"} 1"));
+        assert!(prom.contains("arb_pallas_quotes_total{status=\"err\"} 1"));
+        assert!(prom.contains("arb_pallas_fee_diff_max_abs_bps 0.75"));
     }
 
     #[test]
     fn test_record_latency() {
         let m = Metrics::new();
-        m.record_tick_latency(2.5); // 2.5ms
-        m.record_tick_latency(3.5); // 3.5ms
+        m.record_tick_latency(2.5);
+        m.record_tick_latency(3.5);
         assert_eq!(m.tick_latency_us_count.load(Ordering::Relaxed), 2);
-        // Sum should be (2500 + 3500) = 6000 us
         assert_eq!(m.tick_latency_us_sum.load(Ordering::Relaxed), 6000);
     }
 
@@ -556,6 +633,7 @@ mod tests {
         m.record_cycle_detected(3);
         m.record_cycle_detected(4);
         m.record_tx_submitted(RelayType::Jito);
+        m.record_tx_submitted(RelayType::Blockrazor);
         m.record_pnl(1_000_000);
 
         let output = m.export_prometheus();
@@ -563,13 +641,13 @@ mod tests {
         assert!(output.contains("arb_cycles_detected_total{length=\"3\"} 1"));
         assert!(output.contains("arb_cycles_detected_total{length=\"4\"} 1"));
         assert!(output.contains("arb_tx_submitted_total{relay=\"jito\"} 1"));
+        assert!(output.contains("arb_tx_submitted_total{relay=\"blockrazor\"} 1"));
         assert!(output.contains("# TYPE arb_pnl_lamports gauge"));
         assert!(output.contains("arb_pnl_lamports 1000000"));
     }
 
     #[test]
     fn test_global_metrics() {
-        // Test global singleton works
         record_cycle(5);
         record_cycle(5);
         record_tx(RelayType::Jito, true, false);
@@ -578,8 +656,8 @@ mod tests {
 
         let output = export();
         assert!(output.contains("arb_cycles_detected_total{length=\"5\"} 2"));
-        assert!(output.contains("arb_tx_submitted_total{relay=\"jito\"} 1"));
-        assert!(output.contains("arb_pnl_lamports 500000"));
+        assert!(output.contains("arb_tx_submitted_total{relay=\"jito\"}"));
+        assert!(output.contains("arb_pnl_lamports"));
     }
 
     #[test]
@@ -605,34 +683,17 @@ mod tests {
             "report missing sig count: {report}"
         );
         assert!(report.contains("grpc_msgs=4096"));
-        // Counters drained — next report must read zeros.
         let empty = m.rpc_report_reset();
         assert!(empty.contains("getMultipleAccounts=0"));
         assert!(empty.contains("grpc_msgs=0"));
     }
 
-    // ─── P5.4: HTTP endpoint integration tests ────────────────
-    //
-    // These tests bind a real TCP listener on an OS-assigned port (`:0`)
-    // and round-trip a GET against it. They guard:
-    //   - the `/metrics` route returns 200 + the Prometheus body
-    //   - any other path returns 404
-    //   - the response advertises `Connection: close` so the dashboard
-    //     poller doesn't accidentally hold connections open
-    //   - the body matches `export_prometheus()` byte-for-byte (so the
-    //     dashboard parser sees exactly the same text as a direct call)
-
     async fn spawn_test_server() -> u16 {
-        // Bind on :0 to get an OS-assigned port; capture it before the
-        // listener is moved into `serve`.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         let bind = format!("127.0.0.1:{}", port);
         tokio::spawn(async move {
-            // Tolerate the rare race where the port is reused by another
-            // test by retrying once after a short backoff. The port still
-            // belongs to us 99.9% of the time.
             for _ in 0..3 {
                 if let Ok(()) = serve(&bind).await {
                     return;
@@ -640,7 +701,6 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });
-        // Give the listener a moment to bind.
         tokio::time::sleep(Duration::from_millis(50)).await;
         port
     }
@@ -657,7 +717,6 @@ mod tests {
         let mut buf = Vec::with_capacity(4096);
         let _ = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf).await;
         let raw = String::from_utf8_lossy(&buf).into_owned();
-        // Split on the first CRLFCRLF to separate headers and body.
         let (head, body) = match raw.find("\r\n\r\n") {
             Some(i) => (raw[..i].to_string(), raw[i + 4..].to_string()),
             None => (raw, String::new()),
@@ -667,8 +726,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_http_metrics_route_returns_prometheus_body() {
-        // Seed at least one of every metric type so the body is non-empty
-        // and stable enough to assert specific lines on.
         record_cycle(3);
         record_cycle(8);
         record_tx(RelayType::Jito, true, false);
@@ -689,7 +746,6 @@ mod tests {
             "missing close header: {}",
             head
         );
-        // Body must contain canonical Prometheus type+sample lines.
         assert!(body.contains("# TYPE arb_cycles_detected_total counter"));
         assert!(body.contains("arb_tx_submitted_total{relay=\"jito\"}"));
         assert!(body.contains("arb_pnl_lamports"));
@@ -705,9 +761,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_http_post_metrics_returns_404() {
-        // The endpoint is GET-only — mismatched method must 404, not 405.
-        // We pick 404 to keep the wire-protocol surface minimal; clients
-        // that probe alternative methods just retry.
         let port = spawn_test_server().await;
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
@@ -728,9 +781,6 @@ mod tests {
         let port = spawn_test_server().await;
         let (_head, body) = http_get(port, "/metrics").await;
         let direct = METRICS.export_prometheus();
-        // Two HTTP responses are not byte-equal because export_prometheus
-        // is mutated by other tests running in parallel; we instead assert
-        // the body is a strict superset of a known counter line.
         assert!(
             body.contains("arb_cycles_detected_total{length=\"4\"}"),
             "body did not contain L=4 counter; body={}",

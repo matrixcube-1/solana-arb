@@ -23,6 +23,8 @@ const BIN_ARRAY_DISC: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
 pub const LB_PAIR_LEN: usize = 904;
 pub const BIN_ARRAY_LEN: usize = 10136;
 pub const MAX_BIN_PER_ARRAY: i32 = 70;
+/// Max bin arrays carried by a single Direct-CPI `swap2` instruction (`tx_array_budget`).
+pub const MAX_TX_ARRAYS: usize = crate::MAX_TX_ARRAYS;
 const BIN_LEN: usize = 144;
 const BASIS_POINT_MAX: u64 = 10_000;
 const MAX_FEE_RATE: u128 = 100_000_000;
@@ -107,6 +109,9 @@ pub struct DlmmPool {
     /// Clock of the slot the swap lands in (fees decay with time).
     pub now_ts: i64,
     pub now_slot: u64,
+    /// Maximum bin arrays a swap may traverse (`usize::MAX` by default;
+    /// set to `MAX_TX_ARRAYS = 3` via `with_max_arrays` for Direct-CPI sizing).
+    pub max_arrays: usize,
 }
 
 pub fn parse_bin_array(d: &[u8]) -> Result<(i64, Vec<Bin>), QuoteError> {
@@ -299,7 +304,13 @@ impl DlmmPool {
             has_bitmap_extension,
             now_ts,
             now_slot,
+            max_arrays: usize::MAX,
         })
+    }
+
+    pub fn with_max_arrays(mut self, max_arrays: usize) -> Self {
+        self.max_arrays = max_arrays;
+        self
     }
 
     fn support_limit_order(&self) -> bool {
@@ -391,8 +402,32 @@ impl DlmmPool {
 impl ExactQuote for DlmmPool {
     /// `a_to_b` = X → Y (`swap_for_y`), exact in.
     fn quote_exact_in(&self, amount_in: u64, swap_for_y: bool) -> Result<Quote, QuoteError> {
+        self.quote_exact_in_bounded(amount_in, swap_for_y, self.max_arrays)
+    }
+
+    fn quote_exact_in_bounded(
+        &self,
+        amount_in: u64,
+        swap_for_y: bool,
+        max_arrays: usize,
+    ) -> Result<Quote, QuoteError> {
+        DlmmPool::quote_exact_in_bounded(self, amount_in, swap_for_y, max_arrays)
+    }
+}
+
+impl DlmmPool {
+    /// Exact-in swap capped to `max_arrays` traversed bin arrays (`tx_array_budget`).
+    pub fn quote_exact_in_bounded(
+        &self,
+        amount_in: u64,
+        swap_for_y: bool,
+        max_arrays: usize,
+    ) -> Result<Quote, QuoteError> {
         if amount_in == 0 {
             return Err(QuoteError::ZeroAmount);
+        }
+        if max_arrays == 0 {
+            return Err(QuoteError::InsufficientLiquidity);
         }
         // validate_swap_activation
         if self.status != 0 {
@@ -423,9 +458,18 @@ impl ExactQuote for DlmmPool {
         let mut left = amount_in;
         let mut total_out: u64 = 0;
         let mut total_fee: u64 = 0;
+        let mut arrays_used: usize = 0;
+        let mut last_arr_idx: Option<i32> = None;
 
         while left > 0 {
             let arr_idx = self.next_array_with_liquidity(active_id, swap_for_y)?;
+            if last_arr_idx != Some(arr_idx) {
+                arrays_used = arrays_used.saturating_add(1);
+                if arrays_used > max_arrays {
+                    return Err(QuoteError::InsufficientLiquidity);
+                }
+                last_arr_idx = Some(arr_idx);
+            }
             let bins = self.bin_arrays.get(&i64::from(arr_idx)).ok_or(QuoteError::MissingArrays)?;
             let lower = arr_idx * MAX_BIN_PER_ARRAY;
             let upper = lower + MAX_BIN_PER_ARRAY - 1;
@@ -551,6 +595,7 @@ mod tests {
             has_bitmap_extension: false,
             now_ts: 0,
             now_slot: 0,
+            max_arrays: usize::MAX,
         };
         // base = 10000·10·10·10^1 = 10_000_000 / 1e9 = 1 %
         assert_eq!(p.base_fee(), 10_000_000);
@@ -558,5 +603,63 @@ mod tests {
         assert_eq!(p.variable_fee(10_000), 750);
         p.base_fee_power_factor = 0;
         assert_eq!(p.total_fee(10_000), 1_000_000 + 750);
+    }
+
+    #[test]
+    fn quote_exact_in_bounded_enforces_tx_array_budget() {
+        let mut bin_arrays = BTreeMap::new();
+        let mut bitmap = [0u64; 16];
+        // Initialize 4 consecutive bin arrays at indices 0, 1, 2, 3 (offset 512..515 in bitmap)
+        for arr_idx in 0..4i32 {
+            let bit = (arr_idx + BIN_ARRAY_BITMAP_SIZE) as usize;
+            bitmap[bit / 64] |= 1u64 << (bit % 64);
+            let mut bins = vec![Bin::default(); MAX_BIN_PER_ARRAY as usize];
+            let bin_id = arr_idx * MAX_BIN_PER_ARRAY;
+            bins[0] = Bin {
+                amount_x: 1_000,
+                amount_y: 1_000,
+                price: get_price_from_id(bin_id, 10).unwrap(),
+                ..Default::default()
+            };
+            bin_arrays.insert(i64::from(arr_idx), bins);
+        }
+        let p = DlmmPool {
+            base_factor: 1_000,
+            filter_period: 30,
+            decay_period: 600,
+            reduction_factor: 5000,
+            variable_fee_control: 0,
+            max_volatility_accumulator: 150_000,
+            protocol_share: 0,
+            base_fee_power_factor: 0,
+            function_type: 1,
+            collect_fee_mode: 0,
+            volatility_accumulator: 0,
+            volatility_reference: 0,
+            index_reference: 0,
+            last_update_timestamp: 0,
+            pair_type: 0,
+            active_id: 0,
+            bin_step: 10,
+            status: 0,
+            activation_type: 0,
+            activation_point: 0,
+            rewards_unset: true,
+            bin_array_bitmap: bitmap,
+            bin_arrays,
+            has_bitmap_extension: false,
+            now_ts: 0,
+            now_slot: 0,
+            max_arrays: usize::MAX,
+        };
+        // Swapping Y -> X (`swap_for_y = false`) across 4 arrays (~3_500 Y in):
+        // unbounded succeeds across all 4 arrays; budget=3 fails closed!
+        assert!(p.quote_exact_in(3_500, false).is_ok());
+        assert_eq!(
+            p.quote_exact_in_bounded(3_500, false, MAX_TX_ARRAYS),
+            Err(QuoteError::InsufficientLiquidity)
+        );
+        // Smaller trade staying within 3 arrays succeeds under budget=3:
+        assert!(p.quote_exact_in_bounded(2_500, false, MAX_TX_ARRAYS).is_ok());
     }
 }

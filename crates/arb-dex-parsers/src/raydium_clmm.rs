@@ -8,8 +8,12 @@ use crate::{ParsedPool, PoolType};
 /// without this gate a tick array could be parsed as a pool.
 const POOL_STATE_DISC: [u8; 8] = [0xf7, 0xed, 0xe3, 0xf5, 0xd7, 0xc3, 0xde, 0x46];
 
+/// `PoolState.status` (@389): bit 4 (`PoolStatusBitIndex::Swap`) = 1 means swaps disabled.
+const STATUS_SWAP_DISABLED_BIT: u8 = 1 << 4;
+
 pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
-    if data.len() < 375 || data[..8] != POOL_STATE_DISC { return None; }
+    if data.len() < 390 || data[..8] != POOL_STATE_DISC { return None; }
+    if data[389] & STATUS_SWAP_DISABLED_BIT != 0 { return None; }
 
     let mint_a = read_pubkey_bs58(data, 73)?;
     let mint_b = read_pubkey_bs58(data, 105)?;
@@ -70,5 +74,24 @@ mod tests {
         data[..8].copy_from_slice(&POOL_STATE_DISC);
         data[237..253].copy_from_slice(&0u128.to_le_bytes()); // liquidity = 0
         assert!(parse("p", &data, 0).is_none());
+    }
+
+    #[test]
+    fn test_rejects_swap_disabled_status_bit() {
+        let mut data = vec![0u8; 400];
+        data[..8].copy_from_slice(&POOL_STATE_DISC);
+        data[73..105].copy_from_slice(&[2u8; 32]);
+        data[105..137].copy_from_slice(&[3u8; 32]);
+        data[137..169].copy_from_slice(&[4u8; 32]);
+        data[169..201].copy_from_slice(&[5u8; 32]);
+        data[235..237].copy_from_slice(&60u16.to_le_bytes());
+        data[237..253].copy_from_slice(&1_000_000u128.to_le_bytes());
+        data[253..269].copy_from_slice(&(1u128 << 64).to_le_bytes());
+        // Bit 0..3 set (position ops disabled) but Swap bit 4 == 0 -> still swappable!
+        data[389] = 0b0000_1111;
+        assert!(parse("p", &data, 1).is_some());
+        // Bit 4 set -> swaps disabled -> rejected!
+        data[389] = 1 << 4;
+        assert!(parse("p", &data, 1).is_none());
     }
 }

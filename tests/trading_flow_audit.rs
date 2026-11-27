@@ -135,8 +135,17 @@ fn t2_flash_loan_repay_always_exceeds_borrow() {
                     assert!(saw_repay, "Tip must come after Repay");
                 }
                 arb_executor::tx_builder::TxInstruction::DexRouterSwap { ref program_id, .. } => {
-                    assert_eq!(program_id, arb_executor::tx_builder::DEX_ROUTER_PROGRAM,
-                        "C1: Swap must use DEX Router program");
+                    assert!(
+                        program_id.is_empty(),
+                        "1adc8de [TST-01]: DexRouterSwap is a venue-resolved Direct-CPI carrier \
+                         (program_id must be empty, got '{}')",
+                        program_id
+                    );
+                    assert_ne!(
+                        program_id,
+                        "6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma",
+                        "Must never reference dead OKX router program"
+                    );
                 }
                 _ => {}
             }

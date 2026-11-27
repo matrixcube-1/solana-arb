@@ -125,15 +125,28 @@ pub mod real {
         payer: &Pubkey,
         wsol_mint: &str,
     ) -> Result<f64, String> {
+        use solana_rpc_client_api::config::RpcTransactionConfig;
+        use solana_sdk::commitment_config::CommitmentConfig;
         use solana_transaction_status::{
             EncodedTransaction, UiMessage, UiTransactionEncoding,
         };
 
         arb_metrics::count_rpc(arb_metrics::RpcMethod::GetTransaction);
+        let tx_cfg = RpcTransactionConfig {
+            encoding: Some(UiTransactionEncoding::Json),
+            commitment: Some(CommitmentConfig::confirmed()),
+            max_supported_transaction_version: Some(0),
+        };
         let tx = rpc
-            .get_transaction(sig, UiTransactionEncoding::Json)
+            .get_transaction_with_config(sig, tx_cfg)
             .await
-            .map_err(|e| format!("getTransaction {}: {}", sig, e))?;
+            .map_err(|e| {
+                format!(
+                    "getTransaction {}: {}",
+                    sig,
+                    arb_config::redact_url(&e.to_string())
+                )
+            })?;
         let meta = tx
             .transaction
             .meta

@@ -1,6 +1,6 @@
 #!/bin/bash
 exec > /tmp/relay_auth.log 2>&1
-KEY="ak_11312875314092979513"
+KEY="${ALLENHARK_API_KEY:?set ALLENHARK_API_KEY}"
 URL="https://relay.allenhark.com/v1/sendTx"
 
 echo "=== POST $URL with valid api-key, invalid tx body ==="

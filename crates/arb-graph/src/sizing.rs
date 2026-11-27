@@ -599,7 +599,7 @@ mod tests {
         let q = (s.q * 1e9).round() as u64;
         let o1 = e1.quote_exact_in(q, true).unwrap().amount_out;
         let o2 = e2.quote_exact_in(o1, true).unwrap().amount_out;
-        let g = o2 as i128 - (q as f64 * 1.0009).ceil() as i128;
+        let g = o2 as i128 - arb_solver::sizing::repay_ceil_u128(q, 0.0009);
         assert_eq!(g as f64 / 1e9, s.gross);
     }
 

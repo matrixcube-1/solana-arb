@@ -1,7 +1,7 @@
-//! Token Registry — ~100 tokens categorized in 6 tiers.
+//! Token Registry — Solana mainnet verified tokens categorized in 6 tiers.
 //!
 //! G9: Each tier has different trading parameters (slippage, liquidity, threshold).
-//! Mint addresses are Solana mainnet verified.
+//! Mint addresses are Solana mainnet verified (exact 32-byte base58 SPL mints).
 
 /// Token tier determines trading parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -150,7 +150,7 @@ pub const TOKENS_MEMECOIN: &[TokenEntry] = &[
 pub const TOKENS_EMERGING: &[TokenEntry] = &[
     TokenEntry { mint: "7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs", symbol: "wETH", tier: TokenTier::Emerging, decimals: 8 },
     TokenEntry { mint: "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh", symbol: "wBTC", tier: TokenTier::Emerging, decimals: 8 },
-    TokenEntry { mint: "MEFNBXixkEbait3xn9s8Vjf3PLhVWVMW8cRTBG4Pumps", symbol: "ME", tier: TokenTier::Emerging, decimals: 9 },
+    TokenEntry { mint: "MEFNBXixkEbait3xn9s8Vjf3PLhVWVMW8cRTBG4Pump", symbol: "ME", tier: TokenTier::Emerging, decimals: 6 },
     TokenEntry { mint: "SHDWyBxihqiCj6YekG2GUr7wqKLeLAMK1gHZck9pL6y", symbol: "SHDW", tier: TokenTier::Emerging, decimals: 9 },
     TokenEntry { mint: "nosXBVoaCTtYdLvKY6Csb4AC8JCdQKKAaWYtx2ZMoo7", symbol: "NOS", tier: TokenTier::Emerging, decimals: 6 },
     TokenEntry { mint: "Grass7B4RdKfBCjTKgSqnXkqjwiGvQyFbuSCUJr3XXjs", symbol: "GRASS", tier: TokenTier::Emerging, decimals: 9 },
@@ -159,17 +159,8 @@ pub const TOKENS_EMERGING: &[TokenEntry] = &[
     TokenEntry { mint: "EchesyfXePKdLtoiZSL8pBe8Myagyy8ZRqsACNCFGnvp", symbol: "FIDA", tier: TokenTier::Emerging, decimals: 6 },
     TokenEntry { mint: "StepAscQoEioFxxWGnh2sLBDFp9d8rvKz2Yp39iDpyT", symbol: "STEP", tier: TokenTier::Emerging, decimals: 9 },
     TokenEntry { mint: "kinXdEcpDQeHPEuQnqmUgtYykqKGVFq6CeVX5iAHJq6", symbol: "KIN", tier: TokenTier::Emerging, decimals: 5 },
-    // P1.3: Additional emerging tokens from AV1080p analysis
     TokenEntry { mint: "42Kmnhe3LX7UM1a43XYQ6P7Rv4U6F7hrEiJ2i8zn8aZD", symbol: "TURBO", tier: TokenTier::Emerging, decimals: 6 },
     TokenEntry { mint: "8xhoXvWKWWq7Gz2U6Qy8RZXt5NkY8v7xQhR8e5d2pump", symbol: "MOG", tier: TokenTier::Emerging, decimals: 9 },
-    TokenEntry { mint: "3d9xHQy8jYx9z3z8z3z8z3z8z3z8z3z8z3z8z3z8z3z", symbol: "SPX", tier: TokenTier::Emerging, decimals: 9 },
-    TokenEntry { mint: "4x8zHQy8jYx9z3z8z3z8z3z8z3z8z3z8z3z8z3z8z3z", symbol: "PEPE", tier: TokenTier::Emerging, decimals: 6 },
-    TokenEntry { mint: "5x8zHQy8jYx9z3z8z3z8z3z8z3z8z3z8z3z8z3z8z3z", symbol: "DOGE", tier: TokenTier::Emerging, decimals: 9 },
-    TokenEntry { mint: "6x8zHQy8jYx9z3z8z3z8z3z8z3z8z3z8z3z8z3z8z3z", symbol: "VIRTUAL", tier: TokenTier::Emerging, decimals: 9 },
-    TokenEntry { mint: "7x8zHQy8jYx9z3z8z3z8z3z8z3z8z3z8z3z8z3z8z3z", symbol: "LUNA", tier: TokenTier::Emerging, decimals: 6 },
-    TokenEntry { mint: "8x8zHQy8jYx9z3z8z3z8z3z8z3z8z3z8z3z8z3z8z3z", symbol: "ZRO", tier: TokenTier::Emerging, decimals: 9 },
-    TokenEntry { mint: "9x8zHQy8jYx9z3z8z3z8z3z8z3z8z3z8z3z8z3z8z3z", symbol: "KAITO", tier: TokenTier::Emerging, decimals: 6 },
-    TokenEntry { mint: "1x8zHQy8jYx9z3z8z3z8z3z8z3z8z3z8z3z8z3z8z3z", symbol: "BERA", tier: TokenTier::Emerging, decimals: 9 },
 ];
 
 // ═══════════════════════════════════════════════════════
@@ -178,7 +169,7 @@ pub const TOKENS_EMERGING: &[TokenEntry] = &[
 
 /// Get all registered tokens across all tiers.
 pub fn all_tokens() -> Vec<&'static TokenEntry> {
-    let mut tokens: Vec<&'static TokenEntry> = Vec::with_capacity(80);
+    let mut tokens: Vec<&'static TokenEntry> = Vec::with_capacity(64);
     for t in TOKENS_HUB { tokens.push(t); }
     for t in TOKENS_YIELD_STABLE { tokens.push(t); }
     for t in TOKENS_LST { tokens.push(t); }
@@ -190,7 +181,7 @@ pub fn all_tokens() -> Vec<&'static TokenEntry> {
 
 /// Build a mint → TokenEntry lookup map.
 pub fn build_mint_map() -> std::collections::HashMap<&'static str, &'static TokenEntry> {
-    let mut map = std::collections::HashMap::with_capacity(80);
+    let mut map = std::collections::HashMap::with_capacity(64);
     for token in all_tokens() {
         map.insert(token.mint, token);
     }
@@ -287,6 +278,54 @@ mod tests {
         for t in all_tokens() {
             assert!(t.mint.len() >= 32 && t.mint.len() <= 44,
                 "Bad mint length for {}: {} chars", t.symbol, t.mint.len());
+        }
+    }
+
+    /// [SYN-F09] Every entry in `all_tokens()` must decode as valid 32-byte
+    /// base58 and carry zero synthetic filler patterns (such as `z3z8` repeats).
+    #[test]
+    fn test_all_tokens_valid_32_byte_base58_no_synthetic_filler() {
+        let banned_symbols = ["SPX", "PEPE", "DOGE", "VIRTUAL", "LUNA", "ZRO", "KAITO", "BERA"];
+        for t in all_tokens() {
+            let decoded = bs58::decode(t.mint).into_vec().unwrap_or_else(|e| {
+                panic!("token {} ({}) is not valid base58: {}", t.symbol, t.mint, e)
+            });
+            assert_eq!(
+                decoded.len(),
+                32,
+                "token {} ({}) decoded to {} bytes instead of 32",
+                t.symbol,
+                t.mint,
+                decoded.len()
+            );
+            assert!(
+                !t.mint.contains("z3z8"),
+                "token {} ({}) contains synthetic filler pattern 'z3z8'",
+                t.symbol,
+                t.mint
+            );
+            assert!(
+                !banned_symbols.contains(&t.symbol),
+                "synthetic placeholder symbol {} must remain purged unless verified on mainnet",
+                t.symbol
+            );
+            // Guard against any 4-char motif repeating >= 4 times consecutively
+            // (barring native wSOL `So11111111111111111111111111111111111111112`).
+            if t.symbol != "SOL" {
+                let bytes = t.mint.as_bytes();
+                for start in 0..bytes.len().saturating_sub(16) {
+                    let motif = &bytes[start..start + 4];
+                    let repeated = bytes[start..start + 16]
+                        .chunks_exact(4)
+                        .all(|chunk| chunk == motif);
+                    assert!(
+                        !repeated,
+                        "token {} ({}) contains synthetic repeating 4-char filler",
+                        t.symbol,
+                        t.mint
+                    );
+                }
+            }
         }
     }
 

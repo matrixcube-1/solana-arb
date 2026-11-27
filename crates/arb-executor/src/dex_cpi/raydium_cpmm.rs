@@ -4,15 +4,10 @@
 //! `arb_dex_parsers::raydium_cpmm`; discriminador da instrução verificado:
 //! `sha256("global:swap_base_input")[0..8]`.
 
-use super::DexCpiError;
-
 pub const CPMM_PROGRAM: &str = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
 
 /// sha256("global:swap_base_input")[0..8].
-const SWAP_BASE_INPUT_DISC: [u8; 8] = [0x8f, 0xbe, 0x5a, 0xda, 0xc4, 0x1e, 0x33, 0xde];
-
-/// Seed da authority PDA do CPMM (`["vault_and_lp_mint_auth_seed"]`).
-const AUTH_SEED: &[u8] = b"vault_and_lp_mint_auth_seed";
+pub const SWAP_BASE_INPUT_DISC: [u8; 8] = [0x8f, 0xbe, 0x5a, 0xda, 0xc4, 0x1e, 0x33, 0xde];
 
 /// Offsets PoolState (Anchor, 637 bytes) — espelha `arb_dex_parsers::raydium_cpmm`.
 pub mod off {
@@ -39,11 +34,12 @@ pub fn swap_base_input_data(amount_in: u64, minimum_amount_out: u64) -> Vec<u8> 
 #[cfg(feature = "solana")]
 pub mod real {
     use super::*;
-    use crate::dex_cpi::read_pubkey_bytes;
+    use crate::dex_cpi::{read_pubkey_bytes, DexCpiError};
     use solana_sdk::instruction::{AccountMeta, Instruction};
     use solana_sdk::pubkey::Pubkey;
     use std::str::FromStr;
 
+    const AUTH_SEED: &[u8] = b"vault_and_lp_mint_auth_seed";
     const ATA_PROGRAM: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
     const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 
@@ -55,9 +51,7 @@ pub mod real {
         Pubkey::from_str(s).map_err(|_| DexCpiError::InvalidPubkey(s.into()))
     }
 
-    /// ATA de `owner` para `mint` (token program clássico — os campos
-    /// token_*_program do pool definem o programa de cada vault; as ATAs de
-    /// usuário seguem o mesmo programa do mint correspondente).
+    /// ATA de `owner` para `mint` sob `token_program`.
     pub fn derive_user_ata(owner: &Pubkey, mint: &Pubkey, token_program: &Pubkey) -> Pubkey {
         Pubkey::find_program_address(
             &[owner.as_ref(), token_program.as_ref(), mint.as_ref()],
@@ -72,11 +66,6 @@ pub mod real {
     }
 
     /// Monta a `Instruction` de `swap_base_input`.
-    ///
-    /// - `pool_data`: bytes crus do PoolState (637B) do pool CPMM.
-    /// - `input_mint`/`output_mint`: orientam vaults/programs/mints (a_to_b
-    ///   quando `input_mint == token_0_mint@168`).
-    /// - `input_ata`/`output_ata`: ATAs do pagador (já existentes).
     pub fn swap_base_input_ix(
         pool: &Pubkey,
         pool_data: &[u8],
@@ -88,15 +77,43 @@ pub mod real {
         amount_in: u64,
         minimum_amount_out: u64,
     ) -> Result<Instruction, DexCpiError> {
-        if pool_data.len() < off::POOL_LEN {
+        if amount_in == 0 {
             return Err(DexCpiError::InvalidPoolData(format!(
-                "cpmm PoolState len {} < {}", pool_data.len(), off::POOL_LEN
+                "cpmm swap_base_input amount_in=0 on pool {pool}"
             )));
         }
-        let a_to_b = input_mint == &pk_at(pool_data, off::TOKEN_0_MINT)?;
-        if !a_to_b && input_mint != &pk_at(pool_data, off::TOKEN_1_MINT)? {
-            return Err(DexCpiError::MintMismatch(input_mint.to_string(), pool.to_string()));
+        if pool_data.len() < off::POOL_LEN {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "cpmm PoolState len {} < {}",
+                pool_data.len(),
+                off::POOL_LEN
+            )));
         }
+        if input_mint == output_mint {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        }
+
+        let mint_0 = pk_at(pool_data, off::TOKEN_0_MINT)?;
+        let mint_1 = pk_at(pool_data, off::TOKEN_1_MINT)?;
+        let a_to_b = if input_mint == &mint_0 && output_mint == &mint_1 {
+            true
+        } else if input_mint == &mint_1 && output_mint == &mint_0 {
+            false
+        } else if input_mint != &mint_0 && input_mint != &mint_1 {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        } else {
+            return Err(DexCpiError::MintMismatch(
+                output_mint.to_string(),
+                pool.to_string(),
+            ));
+        };
+
         let (in_vault, out_vault, in_prog, out_prog) = if a_to_b {
             (
                 pk_at(pool_data, off::TOKEN_0_VAULT)?,
@@ -134,8 +151,7 @@ pub mod real {
         })
     }
 
-    /// Programa SPL Token padrão (`Tokenkeg`) — atalho quando o pool usa o
-    /// token program clássico para ambos os lados.
+    /// Programa SPL Token padrão (`Tokenkeg`).
     pub fn spl_token_program() -> Pubkey {
         parse_pk(TOKEN_PROGRAM).expect("token const")
     }

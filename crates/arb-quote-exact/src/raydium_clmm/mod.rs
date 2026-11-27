@@ -24,6 +24,8 @@ const TICK_ARRAY_DISC: [u8; 8] = [192, 155, 85, 205, 49, 249, 129, 42];
 pub const POOL_LEN: usize = 1544;
 pub const TICK_ARRAY_LEN: usize = 10240;
 pub const TICK_ARRAY_SIZE: i32 = 60;
+/// Max tick arrays carried by a single Direct-CPI `swap_v2` instruction (`tx_array_budget`).
+pub const MAX_TX_ARRAYS: usize = crate::MAX_TX_ARRAYS;
 const TICK_STRIDE: usize = 168;
 const TICKS_OFFSET: usize = 44;
 
@@ -83,6 +85,9 @@ pub struct ClmmPool {
     /// start_tick_index → 60 ticks
     pub tick_arrays: BTreeMap<i32, Vec<TickLite>>,
     pub now: Option<u64>,
+    /// Maximum tick arrays a swap may traverse (`usize::MAX` by default;
+    /// set to `MAX_TX_ARRAYS = 3` via `with_max_arrays` for Direct-CPI sizing).
+    pub max_arrays: usize,
 }
 
 pub fn parse_tick_array(data: &[u8]) -> Result<(i32, Vec<TickLite>), QuoteError> {
@@ -144,7 +149,13 @@ impl ClmmPool {
             fund_fee_rate: u32_at(config, off::CFG_FUND_FEE_RATE).ok_or(e)?,
             tick_arrays: arrays,
             now: None,
+            max_arrays: usize::MAX,
         })
+    }
+
+    pub fn with_max_arrays(mut self, max_arrays: usize) -> Self {
+        self.max_arrays = max_arrays;
+        self
     }
 
     pub fn array_start_index(tick: i32, tick_spacing: u16) -> i32 {
@@ -230,11 +241,31 @@ impl ExactQuote for ClmmPool {
     /// `a_to_b` = token_0 → token_1 (`zero_for_one`), base input,
     /// `sqrt_price_limit_x64 = 0` (MIN+1 / MAX−1, no partial fill).
     fn quote_exact_in(&self, amount_in: u64, zero_for_one: bool) -> Result<Quote, QuoteError> {
-        self.quote_exact_in_with_limit(amount_in, zero_for_one, 0)
+        self.quote_exact_in_with_limit_and_budget(amount_in, zero_for_one, 0, self.max_arrays)
+    }
+
+    fn quote_exact_in_bounded(
+        &self,
+        amount_in: u64,
+        zero_for_one: bool,
+        max_arrays: usize,
+    ) -> Result<Quote, QuoteError> {
+        self.quote_exact_in_with_limit_and_budget(amount_in, zero_for_one, 0, max_arrays)
     }
 }
 
 impl ClmmPool {
+    /// Base-input swap capped to `max_arrays` traversed initialized tick arrays
+    /// (`tx_array_budget`, default `MAX_TX_ARRAYS = 3` for Direct-CPI).
+    pub fn quote_exact_in_bounded(
+        &self,
+        amount_in: u64,
+        zero_for_one: bool,
+        max_arrays: usize,
+    ) -> Result<Quote, QuoteError> {
+        self.quote_exact_in_with_limit_and_budget(amount_in, zero_for_one, 0, max_arrays)
+    }
+
     /// Base-input swap with an explicit `sqrt_price_limit_x64` (0 = none).
     /// With a limit the program allows a partial fill: `Quote::amount_in`
     /// is then the input actually consumed.
@@ -244,8 +275,26 @@ impl ClmmPool {
         zero_for_one: bool,
         sqrt_price_limit_x64: u128,
     ) -> Result<Quote, QuoteError> {
+        self.quote_exact_in_with_limit_and_budget(
+            amount_in,
+            zero_for_one,
+            sqrt_price_limit_x64,
+            self.max_arrays,
+        )
+    }
+
+    pub fn quote_exact_in_with_limit_and_budget(
+        &self,
+        amount_in: u64,
+        zero_for_one: bool,
+        sqrt_price_limit_x64: u128,
+        max_arrays: usize,
+    ) -> Result<Quote, QuoteError> {
         if amount_in == 0 {
             return Err(QuoteError::ZeroAmount);
+        }
+        if max_arrays == 0 {
+            return Err(QuoteError::InsufficientLiquidity);
         }
         if self.status & (1 << 4) != 0 {
             // PoolStatusBitIndex::Swap = 4 (OpenPositionOrIncreaseLiquidity,
@@ -294,6 +343,7 @@ impl ClmmPool {
             }
         };
         self.array(cur_start)?;
+        let mut arrays_used: usize = 1;
 
         let is_fee_on_input = self.is_fee_on_input(zero_for_one);
         let fee_rate = self.trade_fee_rate;
@@ -315,6 +365,10 @@ impl ClmmPool {
                     Some(s) => s,
                     None => return Err(QuoteError::InsufficientLiquidity),
                 };
+                arrays_used = arrays_used.saturating_add(1);
+                if arrays_used > max_arrays {
+                    return Err(QuoteError::InsufficientLiquidity);
+                }
                 cur_start = nxt;
                 self.first_initialized_in_array(cur_start, zero_for_one)?
             };

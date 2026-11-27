@@ -1,0 +1,777 @@
+{
+  "metadata": {
+    "schema_version": "1.0.0",
+    "tool": "tools/offline_forensics_and_phantom_eval.py",
+    "python_version": "3.13.15",
+    "elapsed_sec": 17.128,
+    "mode": "strict_read_only_offline",
+    "secret_and_url_audit": {
+      "passed": true,
+      "leaked_urls": 0,
+      "leaked_keys": 0,
+      "patterns_checked": [
+        "url_scheme",
+        "allenhark_key",
+        "substreams_server_token",
+        "query_api_key",
+        "env_secret_names_with_val"
+      ]
+    }
+  },
+  "log_forensics": {
+    "summary": {
+      "log_files_analyzed": 21,
+      "total_lines": 1943674,
+      "total_bytes": 186211562,
+      "real_go_onchain_submissions": 0,
+      "dry_run_executions": 397,
+      "dry_run_unresized_pnl_sum_sol": 231.40212,
+      "milp_invocations_total": 1205,
+      "milp_selected_nonzero_ticks": 911,
+      "milp_status_breakdown": {
+        "timeout_fallback": 640,
+        "timeout_fallback_busy": 96,
+        "optimal": 460,
+        "timeout_fallback_nothing_profitable": 9
+      }
+    },
+    "nogo_and_rejection_breakdown": {
+      "true_gate_nogo_count": 0,
+      "true_gate_nogo_by_code": {},
+      "base58_mint_substring_false_positive_nogo_count": 9,
+      "false_positive_explanation": "All 9 case-insensitive 'nogo' hits across the logs occur inside base58 mint pubkey suffix '...SCmcNoGoti' on [DECIMALS] warnings; zero [GATE] NOGO lines fired.",
+      "downstream_skips_and_blocks": {
+        "g1_synthetic_path_expanded": 750,
+        "h5_tx_size_or_account_cap": 220,
+        "preblock_staleness_window": 218,
+        "risk_insufficient_balance": 45,
+        "syn_f01_route_mapper_mint_mismatch": 19
+      },
+      "stream_and_rpc_degradation": {
+        "c1_decimals_unresolved_warns": 34914,
+        "grpc_vault_channel_saturated": 2392,
+        "grpc_stream_reconnect_errors": 131,
+        "erpc_stream_guard_penalties": 26,
+        "watchdog_no_pool_update_stalls": 84,
+        "grpc_pool_channel_drops": 768599,
+        "grpc_tick_array_channel_drops": 144214
+      }
+    },
+    "candidate_persistence_and_bang_bang_forensics": {
+      "dbg_cycle0_samples": 1205,
+      "clamped_alpha_0_20_count": 838,
+      "clamped_alpha_0_20_fraction": 0.6954,
+      "distinct_persistence_runs": 1111,
+      "median_run_ticks": 1,
+      "p90_run_ticks": 1,
+      "max_run_ticks": 3,
+      "max_persistence_duration_sec": 822.559,
+      "max_persistence_solana_slots_400ms": 2056.4,
+      "runs_persisting_gt_2_slots_800ms": 22,
+      "runs_persisting_gt_2_slots_fraction": 0.0198,
+      "dry_bang_bang_at_10_sol_budget_count": 163,
+      "dry_bang_bang_at_10_sol_budget_fraction": 0.4106,
+      "dry_repeated_identical_cycle_count": 299,
+      "dry_repeated_identical_cycle_fraction": 0.7531
+    },
+    "per_log_summary": [
+      {
+        "file": "live.log",
+        "lines": 13587,
+        "bytes": 1351515,
+        "duration_sec": 127.58,
+        "milp_selected_ticks": 33,
+        "dry_runs": 25,
+        "true_gate_nogo": 0,
+        "h5_skips": 0,
+        "preblock_skips": 0,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "live10.log",
+        "lines": 4065,
+        "bytes": 636283,
+        "duration_sec": 664.74,
+        "milp_selected_ticks": 3,
+        "dry_runs": 0,
+        "true_gate_nogo": 0,
+        "h5_skips": 2,
+        "preblock_skips": 1,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "live11.log",
+        "lines": 2102,
+        "bytes": 276717,
+        "duration_sec": 262.51,
+        "milp_selected_ticks": 0,
+        "dry_runs": 0,
+        "true_gate_nogo": 0,
+        "h5_skips": 0,
+        "preblock_skips": 0,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "live12.log",
+        "lines": 2377,
+        "bytes": 271798,
+        "duration_sec": 226.82,
+        "milp_selected_ticks": 0,
+        "dry_runs": 0,
+        "true_gate_nogo": 0,
+        "h5_skips": 0,
+        "preblock_skips": 0,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "live13.log",
+        "lines": 2726,
+        "bytes": 311190,
+        "duration_sec": 2006.39,
+        "milp_selected_ticks": 0,
+        "dry_runs": 0,
+        "true_gate_nogo": 0,
+        "h5_skips": 0,
+        "preblock_skips": 0,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "live14.log",
+        "lines": 6263,
+        "bytes": 718527,
+        "duration_sec": 1851.97,
+        "milp_selected_ticks": 3,
+        "dry_runs": 0,
+        "true_gate_nogo": 0,
+        "h5_skips": 0,
+        "preblock_skips": 0,
+        "risk_blocks": 3,
+        "grpc_drops": 0
+      },
+      {
+        "file": "live15.log",
+        "lines": 3438,
+        "bytes": 419230,
+        "duration_sec": 321.35,
+        "milp_selected_ticks": 42,
+        "dry_runs": 0,
+        "true_gate_nogo": 0,
+        "h5_skips": 0,
+        "preblock_skips": 0,
+        "risk_blocks": 42,
+        "grpc_drops": 0
+      },
+      {
+        "file": "live16.log",
+        "lines": 4488,
+        "bytes": 723045,
+        "duration_sec": 322.4,
+        "milp_selected_ticks": 0,
+        "dry_runs": 0,
+        "true_gate_nogo": 0,
+        "h5_skips": 0,
+        "preblock_skips": 0,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "live17.log",
+        "lines": 11310,
+        "bytes": 1641514,
+        "duration_sec": 2776.59,
+        "milp_selected_ticks": 19,
+        "dry_runs": 19,
+        "true_gate_nogo": 0,
+        "h5_skips": 0,
+        "preblock_skips": 0,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "live2.log",
+        "lines": 98851,
+        "bytes": 9682601,
+        "duration_sec": 651.25,
+        "milp_selected_ticks": 103,
+        "dry_runs": 89,
+        "true_gate_nogo": 0,
+        "h5_skips": 0,
+        "preblock_skips": 0,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "live3.log",
+        "lines": 20944,
+        "bytes": 2134675,
+        "duration_sec": 125.81,
+        "milp_selected_ticks": 160,
+        "dry_runs": 109,
+        "true_gate_nogo": 0,
+        "h5_skips": 0,
+        "preblock_skips": 0,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "live4.log",
+        "lines": 1053339,
+        "bytes": 96128659,
+        "duration_sec": 4239.95,
+        "milp_selected_ticks": 135,
+        "dry_runs": 72,
+        "true_gate_nogo": 0,
+        "h5_skips": 0,
+        "preblock_skips": 31,
+        "risk_blocks": 0,
+        "grpc_drops": 865827
+      },
+      {
+        "file": "live5.log",
+        "lines": 583058,
+        "bytes": 56843167,
+        "duration_sec": 13415.98,
+        "milp_selected_ticks": 107,
+        "dry_runs": 0,
+        "true_gate_nogo": 0,
+        "h5_skips": 102,
+        "preblock_skips": 19,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "live6.log",
+        "lines": 8866,
+        "bytes": 1370177,
+        "duration_sec": 3534.51,
+        "milp_selected_ticks": 93,
+        "dry_runs": 0,
+        "true_gate_nogo": 0,
+        "h5_skips": 75,
+        "preblock_skips": 23,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "live7.log",
+        "lines": 4238,
+        "bytes": 622554,
+        "duration_sec": 439.42,
+        "milp_selected_ticks": 109,
+        "dry_runs": 0,
+        "true_gate_nogo": 0,
+        "h5_skips": 39,
+        "preblock_skips": 142,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "live8.log",
+        "lines": 5044,
+        "bytes": 763962,
+        "duration_sec": 1071.29,
+        "milp_selected_ticks": 1,
+        "dry_runs": 0,
+        "true_gate_nogo": 0,
+        "h5_skips": 1,
+        "preblock_skips": 0,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "live9.log",
+        "lines": 6108,
+        "bytes": 917435,
+        "duration_sec": 1812.57,
+        "milp_selected_ticks": 3,
+        "dry_runs": 0,
+        "true_gate_nogo": 0,
+        "h5_skips": 1,
+        "preblock_skips": 2,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "smoke_live.log",
+        "lines": 1246,
+        "bytes": 243970,
+        "duration_sec": 79.17,
+        "milp_selected_ticks": 32,
+        "dry_runs": 24,
+        "true_gate_nogo": 0,
+        "h5_skips": 0,
+        "preblock_skips": 0,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "smoke_live2.log",
+        "lines": 77216,
+        "bytes": 7114183,
+        "duration_sec": 439.81,
+        "milp_selected_ticks": 28,
+        "dry_runs": 22,
+        "true_gate_nogo": 0,
+        "h5_skips": 0,
+        "preblock_skips": 0,
+        "risk_blocks": 0,
+        "grpc_drops": 46986
+      },
+      {
+        "file": "smoke_live3.log",
+        "lines": 17149,
+        "bytes": 1714637,
+        "duration_sec": 118.78,
+        "milp_selected_ticks": 24,
+        "dry_runs": 21,
+        "true_gate_nogo": 0,
+        "h5_skips": 0,
+        "preblock_skips": 0,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      },
+      {
+        "file": "soak_live18.log",
+        "lines": 17259,
+        "bytes": 2325723,
+        "duration_sec": 18603.47,
+        "milp_selected_ticks": 16,
+        "dry_runs": 16,
+        "true_gate_nogo": 0,
+        "h5_skips": 0,
+        "preblock_skips": 0,
+        "risk_blocks": 0,
+        "grpc_drops": 0
+      }
+    ]
+  },
+  "soak_stability": {
+    "soak_live18_5h10m": {
+      "duration_sec": 18603.47,
+      "duration_hours": 5.17,
+      "lines": 17259,
+      "status_checkpoints_count": 1,
+      "max_tick_observed": 2400,
+      "max_tokens_tracked": 2323,
+      "max_pools_tracked": 4138,
+      "max_vaults_registered": 11152,
+      "final_candidates_cumulative": 2393,
+      "dry_cycles_executed": 16,
+      "final_sim_pnl_sol": 0.456208,
+      "grpc_stream_reconnects": 75,
+      "watchdog_stalls": 28,
+      "channel_drops": 0,
+      "panics_or_crashes": 0
+    },
+    "soak_6h_gprime_metrics_csv": {
+      "samples": 36,
+      "duration_hours": 5.83,
+      "rss_kb_min": 102468,
+      "rss_kb_median": 133772,
+      "rss_kb_max": 198344,
+      "rss_kb_final": 117944,
+      "rss_linear_slope_kb_per_hour": 5377.38,
+      "monotonic_memory_leak_detected": false,
+      "pcpu_min": 99.2,
+      "pcpu_max": 102.0,
+      "dry_count_start": 264,
+      "dry_count_end": 3500,
+      "mean_dry_cycles_per_min": 9.25,
+      "soak_6h_gprime_log_gz_corrupted": true,
+      "soak_6h_gprime_log_gz_magic_hex": "fffe1f00ef000800"
+    }
+  },
+  "exact_quote_and_phantom_resize_eval": {
+    "fixture_replay_validation": {
+      "total_fixture_files": 64,
+      "exact_in_fixtures_tested": 63,
+      "by_venue": {
+        "meteora_dlmm": {
+          "tested": 12,
+          "exact_0_err": 12,
+          "within_2_atoms": 12,
+          "max_abs_err": 0,
+          "skipped_exact_out": 0
+        },
+        "orca_whirlpool": {
+          "tested": 12,
+          "exact_0_err": 12,
+          "within_2_atoms": 12,
+          "max_abs_err": 0,
+          "skipped_exact_out": 0
+        },
+        "raydium_clmm": {
+          "tested": 11,
+          "exact_0_err": 11,
+          "within_2_atoms": 11,
+          "max_abs_err": 0,
+          "skipped_exact_out": 1
+        },
+        "raydium_cpmm": {
+          "tested": 15,
+          "exact_0_err": 15,
+          "within_2_atoms": 15,
+          "max_abs_err": 0,
+          "skipped_exact_out": 0
+        },
+        "raydium_v4": {
+          "tested": 13,
+          "exact_0_err": 13,
+          "within_2_atoms": 13,
+          "max_abs_err": 0,
+          "skipped_exact_out": 0
+        }
+      }
+    },
+    "single_pool_concavity_impact_bps": {
+      "meteora_dlmm": {
+        "snapshots_measured": 12,
+        "median_impact_bps_at_1_sol_equiv": 0.0,
+        "median_impact_bps_at_10_sol_equiv": 0.0,
+        "median_impact_bps_at_28p48_sol_equiv": 1.55
+      },
+      "orca_whirlpool": {
+        "snapshots_measured": 12,
+        "median_impact_bps_at_1_sol_equiv": 0.0,
+        "median_impact_bps_at_10_sol_equiv": 0.05,
+        "median_impact_bps_at_28p48_sol_equiv": 0.16
+      },
+      "raydium_clmm": {
+        "snapshots_measured": 6,
+        "median_impact_bps_at_1_sol_equiv": 0.02,
+        "median_impact_bps_at_10_sol_equiv": 0.24,
+        "median_impact_bps_at_28p48_sol_equiv": 0.69
+      },
+      "raydium_cpmm": {
+        "snapshots_measured": 15,
+        "median_impact_bps_at_1_sol_equiv": 1121.68,
+        "median_impact_bps_at_10_sol_equiv": 5604.16,
+        "median_impact_bps_at_28p48_sol_equiv": 7841.67
+      },
+      "raydium_v4": {
+        "snapshots_measured": 13,
+        "median_impact_bps_at_1_sol_equiv": 0.1,
+        "median_impact_bps_at_10_sol_equiv": 1.02,
+        "median_impact_bps_at_28p48_sol_equiv": 2.9
+      }
+    },
+    "coeval_sol_usdc_2leg_cycles_lag_le_2": {
+      "sol_usdc_snapshots": 46,
+      "coeval_ordered_pairs_evaluated": 22,
+      "probe_spot_gt_1_plus_beta_count": 0,
+      "bang_bang_10_sol_net_profitable_count": 0,
+      "bang_bang_28p48_sol_net_profitable_count": 0,
+      "concave_q_star_positive_gross_count": 0,
+      "concave_q_star_net_profitable_count": 0,
+      "median_bang_bang_10_sol_net_pnl_sol": -0.00939,
+      "median_loss_avoided_by_q_star_vs_10_sol": 0.009375,
+      "sample_coeval_pairs": [
+        {
+          "slot_leg1": 466109772,
+          "slot_leg2": 466109772,
+          "leg1_venue": "orca_whirlpool",
+          "leg2_venue": "raydium_clmm",
+          "leg1_pool_prefix": "Czfq3xZZ",
+          "leg2_pool_prefix": "3ucNos4N",
+          "probe_0p01_sol_ratio": 0.999205,
+          "pnl_at_q_10_sol": -0.008356,
+          "q_star_sol": 0.0,
+          "pnl_at_q_star_sol": 0.0
+        },
+        {
+          "slot_leg1": 466109772,
+          "slot_leg2": 466109772,
+          "leg1_venue": "orca_whirlpool",
+          "leg2_venue": "raydium_v4",
+          "leg1_pool_prefix": "Czfq3xZZ",
+          "leg2_pool_prefix": "58oQChx4",
+          "probe_0p01_sol_ratio": 0.999181,
+          "pnl_at_q_10_sol": -0.009376,
+          "q_star_sol": 0.0,
+          "pnl_at_q_star_sol": 0.0
+        },
+        {
+          "slot_leg1": 466110004,
+          "slot_leg2": 466110004,
+          "leg1_venue": "orca_whirlpool",
+          "leg2_venue": "raydium_clmm",
+          "leg1_pool_prefix": "Czfq3xZZ",
+          "leg2_pool_prefix": "3ucNos4N",
+          "probe_0p01_sol_ratio": 0.999191,
+          "pnl_at_q_10_sol": -0.008501,
+          "q_star_sol": 0.0,
+          "pnl_at_q_star_sol": 0.0
+        },
+        {
+          "slot_leg1": 466110031,
+          "slot_leg2": 466110033,
+          "leg1_venue": "orca_whirlpool",
+          "leg2_venue": "raydium_v4",
+          "leg1_pool_prefix": "Czfq3xZZ",
+          "leg2_pool_prefix": "58oQChx4",
+          "probe_0p01_sol_ratio": 0.999196,
+          "pnl_at_q_10_sol": -0.009212,
+          "q_star_sol": 0.0,
+          "pnl_at_q_star_sol": 0.0
+        },
+        {
+          "slot_leg1": 466110180,
+          "slot_leg2": 466110181,
+          "leg1_venue": "orca_whirlpool",
+          "leg2_venue": "raydium_v4",
+          "leg1_pool_prefix": "Czfq3xZZ",
+          "leg2_pool_prefix": "58oQChx4",
+          "probe_0p01_sol_ratio": 0.999177,
+          "pnl_at_q_10_sol": -0.009405,
+          "q_star_sol": 0.0,
+          "pnl_at_q_star_sol": 0.0
+        },
+        {
+          "slot_leg1": 466109772,
+          "slot_leg2": 466109772,
+          "leg1_venue": "raydium_clmm",
+          "leg2_venue": "orca_whirlpool",
+          "leg1_pool_prefix": "3ucNos4N",
+          "leg2_pool_prefix": "Czfq3xZZ",
+          "probe_0p01_sol_ratio": 0.999193,
+          "pnl_at_q_10_sol": -0.008469,
+          "q_star_sol": 0.0,
+          "pnl_at_q_star_sol": 0.0
+        }
+      ]
+    },
+    "mixed_vintage_phantom_disambiguation_lag_gt_2": {
+      "mixed_vintage_ordered_pairs_evaluated": 1746,
+      "apparent_positive_gross_at_q_star_count": 52,
+      "apparent_net_profitable_at_q_star_count": 24,
+      "apparent_net_profitable_fraction": 0.0137,
+      "total_mixed_vintage_phantom_pnl_sol": 0.0001,
+      "coeval_revalidated_still_profitable_count": 0,
+      "finding": "Pairing asynchronous snapshots across >2 slots manufactures abundant positive PnL_exact(q*) phantoms even UNDER bit-exact integer quoting, proving that concave sizing (B1) alone is insufficient without the 2-slot Cycle-Level Joint-Freshness Gate (A3/SYN-H09)."
+    },
+    "controlled_dislocation_rescue_sweep": {
+      "cases_evaluated": 20,
+      "rescued_from_bang_bang_loss_count": 8,
+      "rows": [
+        {
+          "dislocation_bps": 60,
+          "venue": "raydium_cpmm",
+          "pool_prefix": "3pb9vkSk",
+          "q_bang_min_depth_budget_sol": 7.8128,
+          "bang_bang_net_pnl_sol": -3.895305,
+          "optimal_q_star_sol": 0.014063,
+          "optimal_q_star_net_pnl_sol": 1e-05,
+          "rescued_by_concave_sizing": true
+        },
+        {
+          "dislocation_bps": 100,
+          "venue": "raydium_cpmm",
+          "pool_prefix": "3pb9vkSk",
+          "q_bang_min_depth_budget_sol": 7.8128,
+          "bang_bang_net_pnl_sol": -3.879729,
+          "optimal_q_star_sol": 0.029255,
+          "optimal_q_star_net_pnl_sol": 9.7e-05,
+          "rescued_by_concave_sizing": true
+        },
+        {
+          "dislocation_bps": 150,
+          "venue": "raydium_cpmm",
+          "pool_prefix": "3pb9vkSk",
+          "q_bang_min_depth_budget_sol": 7.8128,
+          "bang_bang_net_pnl_sol": -3.860257,
+          "optimal_q_star_sol": 0.039359,
+          "optimal_q_star_net_pnl_sol": 0.00028,
+          "rescued_by_concave_sizing": true
+        },
+        {
+          "dislocation_bps": 250,
+          "venue": "raydium_cpmm",
+          "pool_prefix": "3pb9vkSk",
+          "q_bang_min_depth_budget_sol": 7.8128,
+          "bang_bang_net_pnl_sol": -3.821315,
+          "optimal_q_star_sol": 0.087491,
+          "optimal_q_star_net_pnl_sol": 0.000966,
+          "rescued_by_concave_sizing": true
+        },
+        {
+          "dislocation_bps": 60,
+          "venue": "raydium_cpmm",
+          "pool_prefix": "AeSoKt2A",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": -10.315054,
+          "optimal_q_star_sol": 0.086656,
+          "optimal_q_star_net_pnl_sol": 0.000136,
+          "rescued_by_concave_sizing": true
+        },
+        {
+          "dislocation_bps": 100,
+          "venue": "raydium_cpmm",
+          "pool_prefix": "AeSoKt2A",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": -10.242839,
+          "optimal_q_star_sol": 0.185396,
+          "optimal_q_star_net_pnl_sol": 0.000678,
+          "rescued_by_concave_sizing": true
+        },
+        {
+          "dislocation_bps": 150,
+          "venue": "raydium_cpmm",
+          "pool_prefix": "AeSoKt2A",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": -10.152569,
+          "optimal_q_star_sol": 0.308778,
+          "optimal_q_star_net_pnl_sol": 0.001905,
+          "rescued_by_concave_sizing": true
+        },
+        {
+          "dislocation_bps": 250,
+          "venue": "raydium_cpmm",
+          "pool_prefix": "AeSoKt2A",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": -9.97203,
+          "optimal_q_star_sol": 0.551599,
+          "optimal_q_star_net_pnl_sol": 0.006172,
+          "rescued_by_concave_sizing": true
+        },
+        {
+          "dislocation_bps": 60,
+          "venue": "raydium_v4",
+          "pool_prefix": "AVs9TA4n",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": 0.067151,
+          "optimal_q_star_sol": 28.476994,
+          "optimal_q_star_net_pnl_sol": 0.067151,
+          "rescued_by_concave_sizing": false
+        },
+        {
+          "dislocation_bps": 100,
+          "venue": "raydium_v4",
+          "pool_prefix": "AVs9TA4n",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": 0.180648,
+          "optimal_q_star_sol": 28.476998,
+          "optimal_q_star_net_pnl_sol": 0.180648,
+          "rescued_by_concave_sizing": false
+        },
+        {
+          "dislocation_bps": 150,
+          "venue": "raydium_v4",
+          "pool_prefix": "AVs9TA4n",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": 0.322519,
+          "optimal_q_star_sol": 28.476999,
+          "optimal_q_star_net_pnl_sol": 0.322519,
+          "rescued_by_concave_sizing": false
+        },
+        {
+          "dislocation_bps": 250,
+          "venue": "raydium_v4",
+          "pool_prefix": "AVs9TA4n",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": 0.606261,
+          "optimal_q_star_sol": 28.476999,
+          "optimal_q_star_net_pnl_sol": 0.606261,
+          "rescued_by_concave_sizing": false
+        },
+        {
+          "dislocation_bps": 60,
+          "venue": "orca_whirlpool",
+          "pool_prefix": "HJPjoWUr",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": 0.005822,
+          "optimal_q_star_sol": 15.041889,
+          "optimal_q_star_net_pnl_sol": 0.026176,
+          "rescued_by_concave_sizing": false
+        },
+        {
+          "dislocation_bps": 100,
+          "venue": "orca_whirlpool",
+          "pool_prefix": "HJPjoWUr",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": 0.119075,
+          "optimal_q_star_sol": 28.477,
+          "optimal_q_star_net_pnl_sol": 0.119075,
+          "rescued_by_concave_sizing": false
+        },
+        {
+          "dislocation_bps": 150,
+          "venue": "orca_whirlpool",
+          "pool_prefix": "HJPjoWUr",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": 0.260641,
+          "optimal_q_star_sol": 28.477,
+          "optimal_q_star_net_pnl_sol": 0.260641,
+          "rescued_by_concave_sizing": false
+        },
+        {
+          "dislocation_bps": 250,
+          "venue": "orca_whirlpool",
+          "pool_prefix": "HJPjoWUr",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": 0.543774,
+          "optimal_q_star_sol": 28.477,
+          "optimal_q_star_net_pnl_sol": 0.543774,
+          "rescued_by_concave_sizing": false
+        },
+        {
+          "dislocation_bps": 60,
+          "venue": "meteora_dlmm",
+          "pool_prefix": "BGm1tav5",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": 0.070681,
+          "optimal_q_star_sol": 28.476998,
+          "optimal_q_star_net_pnl_sol": 0.070681,
+          "rescued_by_concave_sizing": false
+        },
+        {
+          "dislocation_bps": 100,
+          "venue": "meteora_dlmm",
+          "pool_prefix": "BGm1tav5",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": 0.184192,
+          "optimal_q_star_sol": 28.477,
+          "optimal_q_star_net_pnl_sol": 0.184192,
+          "rescued_by_concave_sizing": false
+        },
+        {
+          "dislocation_bps": 150,
+          "venue": "meteora_dlmm",
+          "pool_prefix": "BGm1tav5",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": 0.32608,
+          "optimal_q_star_sol": 28.477,
+          "optimal_q_star_net_pnl_sol": 0.32608,
+          "rescued_by_concave_sizing": false
+        },
+        {
+          "dislocation_bps": 250,
+          "venue": "meteora_dlmm",
+          "pool_prefix": "BGm1tav5",
+          "q_bang_min_depth_budget_sol": 28.477,
+          "bang_bang_net_pnl_sol": 0.609858,
+          "optimal_q_star_sol": 28.477,
+          "optimal_q_star_net_pnl_sol": 0.609858,
+          "rescued_by_concave_sizing": false
+        }
+      ]
+    }
+  },
+  "verdict": {
+    "live_submissions_observed": 0,
+    "type_1_bang_bang_phantom_confirmed": true,
+    "type_2_mixed_vintage_phantom_confirmed": true,
+    "runtime_rss_leak_detected": false,
+    "primary_live_blockers_evidenced_in_logs": [
+      "SYN-F01: 19 live [JX/M2c-DRY] mint-mismatch failures in live17.log prove scoped RouteMapper index corruption.",
+      "SYN-H05: 912,813 gRPC pool/tick-array channel drops under unthrottled owner-filter floods.",
+      "SYN-M06: 34,914 [DECIMALS] unresolved mint warnings prove unscoped C1 decimals RPC churn.",
+      "B1/Type-I: 100% of pre-Nov-6 [DRY] trades sized at linear MILP vertices (41.1% at q=10 SOL budget cap, 58.9% at pool depth, 75.3% repeated signatures); on moderate/thin mainnet pools q=min(depth,budget) suffers catastrophic slippage or array exhaustion while concave q* rescues positive net PnL.",
+      "A3/Type-II: Mixed-vintage SOL/USDC pairs (|slot_1 - slot_2| > 2) manufacture phantom positive PnL_exact(q*) that disappears on coeval snapshots, proving both AccountStore watermark coherence (SYN-F04) and the 2-slot Cycle-Level Joint-Freshness Gate (SYN-H09) are mandatory."
+    ]
+  }
+}

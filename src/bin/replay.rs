@@ -36,6 +36,11 @@ const SLOT_MS: u64 = 400;
 const TOUCH_MS: u64 = 200;
 const EVAL_MS: u64 = 300;
 const CONFIRM_MS: u64 = 500;
+/// [`SYN-H10`] Default Unix epoch anchor (seconds) for historical Substreams
+/// tapes (`2025-11 / 2026` epoch baseline), replacing the broken virtual-ms
+/// `block * 400 + 500` (~year 7877) value that erased 100% of Meteora DLMM
+/// dynamic surge fees.
+const DEFAULT_ANCHOR_UNIX_TS: i64 = 1_762_000_000;
 const SPL_TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const SPL_TOKEN_2022: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 
@@ -84,22 +89,64 @@ struct Stats {
     resize_gate_rejects: u64,
     resize_accepted: u64,
     resize_accepted_runner_up: u64,
+    resize_rescued: u64,
     resize_pnl_sum: f64,
+    dedup_unmutated_skips: u64,
     scan_ms_sum: f64,
     scan_ms_max: f64,
-    // [issue #1] Bit-exact path: same resize + gate walk, but the gate
-    // judges `pnl_net_sol` from bit-exact on-chain quotes instead of
-    // the f64 √ proxy. Populated only when `--exact` is passed (the
-    // AccountStore is fed raw account bytes from the tape alongside the
-    // detection snapshot). 0 across the board when `--exact` is absent
-    // — the legacy `resize_*` counters above are the only signal then.
     exact_attempts: u64,
     exact_unsizable: u64,
     exact_unprofitable: u64,
     exact_gate_rejects: u64,
     exact_accepted: u64,
+    exact_rescued: u64,
     exact_pnl_sum: f64,
     exact_slot_mismatches: u64,
+    exact_dedup_unmutated_skips: u64,
+    /// [`SYN-H11`] Consecutive eval-slot persistence histogram buckets:
+    /// `[len_1, len_2, len_3_4, len_5_9, len_10_plus]`.
+    persistence_buckets: [u64; 5],
+}
+
+#[derive(Clone, Copy)]
+struct EvalModelOpts {
+    first_slot: u64,
+    anchor_unix_ts: i64,
+    survival_discount: f64,
+    landing_rate: f64,
+    revert_cost_lamports: u64,
+    mutation_dedup: bool,
+}
+
+impl EvalModelOpts {
+    /// [`SYN-H10`] Unix timestamp at `block` (`anchor + (block - first_block) * 400 / 1000`).
+    #[inline]
+    fn unix_ts_at_block(&self, block: u64) -> i64 {
+        self.anchor_unix_ts
+            + ((block.saturating_sub(self.first_slot) * SLOT_MS) / 1000) as i64
+    }
+
+    /// [`SYN-H12`] Contest / landing / revert-cost expectation discount:
+    /// `E[PnL] = p_land * (p_survive * raw_pnl - (1 - p_survive) * revert_cost_sol)`.
+    /// With default `(1.0, 1.0, 0)`, equals `raw_pnl` bit-for-bit.
+    #[inline]
+    fn expected_pnl(&self, raw_pnl_sol: f64) -> f64 {
+        let p_land = self.landing_rate.clamp(0.0, 1.0);
+        let p_surv = self.survival_discount.clamp(0.0, 1.0);
+        let rev_sol = self.revert_cost_lamports as f64 / 1_000_000_000.0;
+        p_land * (p_surv * raw_pnl_sol - (1.0 - p_surv) * rev_sol)
+    }
+}
+
+fn record_persistence_streak(buckets: &mut [u64; 5], streak: u64) {
+    match streak {
+        0 => {}
+        1 => buckets[0] += 1,
+        2 => buckets[1] += 1,
+        3..=4 => buckets[2] += 1,
+        5..=9 => buckets[3] += 1,
+        _ => buckets[4] += 1,
+    }
 }
 
 fn parse_args() -> Result<HashMap<String, String>> {
@@ -179,6 +226,33 @@ fn overlay(cfg: &mut AppConfig, p: &serde_json::Value) {
     }
     if let Some(v) = f(p, "mip_time_limit") {
         cfg.solver.mip_time_limit = v;
+    }
+    if let Some(v) = f(p, "mip_rel_gap") {
+        cfg.solver.mip_rel_gap = v;
+    }
+    if let Some(v) = f(p, "max_candidates") {
+        cfg.brain.max_candidates = v as usize;
+    }
+    if let Some(v) = f(p, "synth_penalty_bps") {
+        cfg.brain.synth_penalty_bps = v;
+    }
+    if let Some(v) = f(p, "max_slippage_bps") {
+        cfg.execution.max_slippage_bps = v as u16;
+    }
+    if let Some(v) = f(p, "hot_window_ms") {
+        cfg.execution.hot_window_ms = v as u64;
+    }
+    if let Some(v) = f(p, "hot_pool_cap") {
+        cfg.execution.hot_pool_cap = v as usize;
+    }
+    if let Some(v) = f(p, "full_scan_every") {
+        cfg.execution.full_scan_every = v as u64;
+    }
+    if let Some(v) = f(p, "exact_max_slot_lag") {
+        cfg.execution.exact_max_slot_lag = v as u64;
+    }
+    if let Some(v) = f(p, "exact_array_radius") {
+        cfg.execution.exact_array_radius = v as i32;
     }
     if let Some(v) = f(p, "min_pool_liquidity_usd") {
         cfg.scanner.min_pool_liquidity_usd = v;
@@ -270,13 +344,18 @@ struct DriveState {
     /// accounts on the tape so Orca tick indices are real
     /// (`start + i*spacing`), not slot positions.
     orca_tick_spacing: HashMap<String, i32>,
+    /// [`SYN-H12`] Latest block at which a pool (or its vaults / tick arrays)
+    /// mutated on the tape.
+    last_pool_mutation_block: HashMap<String, u64>,
+    /// [`SYN-H12`] Cross-block deduplication: maps canonical directed cycle
+    /// `legs_pools` to the `max(last_pool_mutation_block)` epoch at which the
+    /// cycle was already accepted, preventing re-execution of resting pools.
+    resize_executed_epoch: HashMap<Vec<String>, u64>,
+    exact_executed_epoch: HashMap<Vec<String>, u64>,
+    /// [`SYN-H11`] Active consecutive-eval streak counts keyed by canonical
+    /// cycle signature for `slot_persistence_histogram`.
+    active_streaks: HashMap<Vec<String>, u64>,
     stats: Stats,
-    /// [issue #1] Optional bit-exact account store, fed from the same
-    /// tape bytes as the detection snapshot. When `Some`, `eval_block`
-    /// runs the `plan_attempts_exact` + `gate.check_exact` path ALONGSIDE
-    /// the legacy f64 path and reports both in the JSONL output. This is
-    /// the only way to answer question #7 ("are the edges real?") at
-    /// ~0 cost — the tape already carries the raw account bytes.
     exact_store: Option<Arc<RwLock<arb_quote_exact::store::AccountStore>>>,
 }
 
@@ -307,10 +386,10 @@ impl DriveState {
             // Geyser feed would have produced at that slot.
             if let Some(store) = exact_store.as_ref() {
                 if let Ok(mut st) = store.write() {
-                    // upsert_b58 returns bool but we don't need it here —
-                    // a parse failure on the b58 decode is logged by the
-                    // store itself via the parse_drops counter below.
-                    let _ = st.upsert_b58(&a.address, block, &raw);
+                    if let Some(pk) = arb_quote_exact::pda::from_b58(&a.address) {
+                        st.track(pk);
+                        st.upsert(pk, block, &raw);
+                    }
                 }
             }
             if a.owner == SPL_TOKEN_PROGRAM || a.owner == SPL_TOKEN_2022 {
@@ -319,22 +398,13 @@ impl DriveState {
                     if let Some(ps) = self.vault_pools.get(&a.address) {
                         for p in ps.clone() {
                             self.confirmed_ms.insert(p.clone(), confirm_t);
-                            self.last_price_ms.insert(p, confirm_t);
+                            self.last_price_ms.insert(p.clone(), confirm_t);
+                            self.last_pool_mutation_block.insert(p, block);
                         }
                     }
                 }
                 continue;
             }
-            // DEX program account: tick-array envelope first (same order
-            // as grpc_stream.rs — they share the DEX owner filter).
-            //
-            // [issue #4] Orca tick indices require the parent pool's
-            // tick_spacing, which the tick-array account itself does not
-            // carry — the Whirlpool pool account does (u16 @ 41), so we
-            // cache it per pool and resolve `start + i*spacing` here.
-            // Arrays replayed before their pool block fall back to slot
-            // indices (ordering still correct). The exact quote path
-            // (`arb_quote_exact::whirlpool`) has its own correct parser.
             if a.owner == arb_dex_parsers::ORCA_WHIRLPOOL_PROGRAM {
                 if let Some(ts) =
                     arb_dex_parsers::tick_array::whirlpool_tick_spacing(&raw)
@@ -351,6 +421,7 @@ impl DriveState {
             if let Some((pool, start, ticks)) =
                 arb_dex_parsers::tick_array::try_parse_tick_array(&a.owner, &raw, tick_spacing)
             {
+                self.last_pool_mutation_block.insert(pool.clone(), block);
                 let u = tick_envelope(pool, start, ticks, &a.owner, block, confirm_t);
                 self.svc.apply_update(&u);
                 self.stats.tick_updates += 1;
@@ -374,9 +445,17 @@ impl DriveState {
                 self.svc.apply_update(&u);
                 self.stats.pool_updates += 1;
                 self.confirmed_ms.insert(pool_addr.clone(), confirm_t);
-                self.last_price_ms.insert(pool_addr, confirm_t);
+                self.last_price_ms.insert(pool_addr.clone(), confirm_t);
+                self.last_pool_mutation_block.insert(pool_addr, block);
             } else {
                 self.stats.parse_drops += 1;
+            }
+        }
+        // [`SYN-F04`] Advance watchset watermark so static `AmmConfig` and quiet
+        // tick/bin arrays on the tape remain verified at `block` without `SlotMismatch`.
+        if let Some(store) = exact_store.as_ref() {
+            if let Ok(mut st) = store.write() {
+                st.advance_watermark(block);
             }
         }
         self.stats.blocks += 1;
@@ -439,10 +518,7 @@ fn main() -> Result<()> {
     let warmup_slots: u64 = arg_u64(&args, "warmup_slots", 0)?;
     let eval_start_arg: u64 = arg_u64(&args, "eval_start", 0)?;
     let eval_end_arg: u64 = arg_u64(&args, "eval_end", u64::MAX)?;
-    let eval_every: u64 = arg_u64(&args, "eval_every", 1)?;
-    let hot_window_ms: u64 = arg_u64(&args, "hot_window_ms", 2000)?;
-    let hot_pool_cap: usize = arg_u64(&args, "hot_pool_cap", 200)? as usize;
-    let full_scan_every: u64 = arg_u64(&args, "full_scan_every", 150)?;
+    let eval_every: u64 = arg_u64(&args, "eval_every", 1)?.max(1);
     let oracle_budget_full: u64 = arg_u64(&args, "oracle_budget_full", 20_000_000)?;
     let oracle_budget_scoped: u64 = arg_u64(&args, "oracle_budget_scoped", 4_000_000)?;
 
@@ -451,19 +527,37 @@ fn main() -> Result<()> {
         let p: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(pp)?)?;
         overlay(&mut cfg, &p);
     }
+    // [W4 FIX] Respect TOML / `--params` hot-window settings unless explicitly
+    // overridden on the CLI, and clamp `full_scan_every` to >= 1 (avoids `% 0`).
+    let hot_window_ms: u64 = arg_u64(&args, "hot_window_ms", cfg.execution.hot_window_ms)?;
+    let hot_pool_cap: usize =
+        arg_u64(&args, "hot_pool_cap", cfg.execution.hot_pool_cap as u64)? as usize;
+    let full_scan_every: u64 =
+        arg_u64(&args, "full_scan_every", cfg.execution.full_scan_every)?.max(1);
 
     let first_slot = cfg_genesis(&tape_path)?;
+    let anchor_unix_ts: i64 = arg_i64_any(&args, &["anchor-unix-ts", "anchor_unix_ts"], DEFAULT_ANCHOR_UNIX_TS)?;
+    let survival_discount: f64 = arg_f64_any(&args, &["survival-discount", "survival_discount"], 1.0)?;
+    let landing_rate: f64 = arg_f64_any(&args, &["landing-rate", "landing_rate"], 1.0)?;
+    let revert_cost_lamports: u64 =
+        arg_u64_any(&args, &["revert-cost-lamports", "revert_cost_lamports"], 0)?;
+    let mutation_dedup =
+        !args.contains_key("no-mutation-dedup") && !args.contains_key("no_mutation_dedup");
+    let model_opts = EvalModelOpts {
+        first_slot,
+        anchor_unix_ts,
+        survival_discount,
+        landing_rate,
+        revert_cost_lamports,
+        mutation_dedup,
+    };
+
     let eval_start = if eval_start_arg > 0 {
         eval_start_arg
     } else {
         first_slot + warmup_slots
     };
     let eval_end = eval_end_arg;
-    // [issue #1] --exact enables the bit-exact account store: the tape's
-    // raw account bytes are upserted into an AccountStore (alongside the
-    // detection snapshot) and eval_block runs the plan_attempts_exact +
-    // gate.check_exact path. Without --exact the replay behaves exactly
-    // as before (legacy f64 path only).
     let exact_enabled = args.contains_key("exact");
     let exact_store: Option<Arc<RwLock<arb_quote_exact::store::AccountStore>>> = if exact_enabled {
         Some(Arc::new(RwLock::new(
@@ -474,8 +568,9 @@ fn main() -> Result<()> {
     };
     if exact_enabled {
         eprintln!(
-            "[replay] --exact enabled: bit-exact store active (max_slot_lag = {})",
-            cfg.execution.exact_max_slot_lag
+            "[replay] --exact enabled: bit-exact store active (max_slot_lag = {}, max_tx_arrays = {})",
+            cfg.execution.exact_max_slot_lag,
+            arb_quote_exact::MAX_TX_ARRAYS
         );
     }
     let mut ds = DriveState {
@@ -485,6 +580,10 @@ fn main() -> Result<()> {
         last_price_ms: HashMap::new(),
         vault_pools: HashMap::new(),
         orca_tick_spacing: HashMap::new(),
+        last_pool_mutation_block: HashMap::new(),
+        resize_executed_epoch: HashMap::new(),
+        exact_executed_epoch: HashMap::new(),
+        active_streaks: HashMap::new(),
         stats: Stats::default(),
         exact_store,
     };
@@ -539,15 +638,9 @@ fn main() -> Result<()> {
                     full_scan_every,
                     oracle_budget_full,
                     oracle_budget_scoped,
+                    &model_opts,
                 )?;
                 ds.apply_block(b, &mut pending);
-                // [PERF] Nothing past eval_end affects the summary — the
-                // block just evaluated was the last one that can fire an
-                // eval (guards inside eval_block skip b > eval_end, and
-                // evals only trigger on block transitions). Reading the
-                // rest of the tape was ~33% wasted parse on train windows
-                // and ~75% on smoke windows. eval_end = u64::MAX keeps the
-                // old read-to-EOF behaviour for full-tape runs.
                 if b >= eval_end {
                     break;
                 }
@@ -572,25 +665,61 @@ fn main() -> Result<()> {
             full_scan_every,
             oracle_budget_full,
             oracle_budget_scoped,
+            &model_opts,
         )?;
         ds.apply_block(b, &mut pending);
     }
 
+    // Flush any still-active cycle persistence streaks at end of eval window.
+    for (_, streak) in ds.active_streaks.drain() {
+        record_persistence_streak(&mut ds.stats.persistence_buckets, streak);
+    }
+
     let s = &ds.stats;
     let summary = serde_json::json!({
-        "type": "summary", "blocks": s.blocks, "evals": s.evals,
-        "pool_updates": s.pool_updates, "vault_updates": s.vault_updates,
-        "tick_updates": s.tick_updates, "parse_drops": s.parse_drops,
-        "candidates": s.candidates, "solver_inputs": s.solver_inputs,
-        "selected": s.selected, "gated_stale": s.gated_stale,
-        "gated_synth": s.gated_synth, "executed_model": s.executed_model,
+        "type": "summary",
+        "blocks": s.blocks,
+        "evals": s.evals,
+        "pool_updates": s.pool_updates,
+        "vault_updates": s.vault_updates,
+        "tick_updates": s.tick_updates,
+        "parse_drops": s.parse_drops,
+        "candidates": s.candidates,
+        "solver_inputs": s.solver_inputs,
+        "selected": s.selected,
+        "gated_stale": s.gated_stale,
+        "gated_synth": s.gated_synth,
+        "executed_model": s.executed_model,
         "pnl_sum": s.pnl_sum,
-        "resize_attempts": s.resize_attempts, "resize_unsizable": s.resize_unsizable,
+        "resize_attempts": s.resize_attempts,
+        "resize_unsizable": s.resize_unsizable,
         "resize_unprofitable": s.resize_unprofitable,
-        "resize_gate_rejects": s.resize_gate_rejects, "resize_accepted": s.resize_accepted,
+        "resize_gate_rejects": s.resize_gate_rejects,
+        "resize_accepted": s.resize_accepted,
         "resize_accepted_runner_up": s.resize_accepted_runner_up,
+        "resize_rescued": s.resize_rescued,
         "resize_pnl_sum": s.resize_pnl_sum,
-        "scan_ms_avg": if s.evals>0 {s.scan_ms_sum/s.evals as f64} else {0.0},
+        "dedup_unmutated_skips": s.dedup_unmutated_skips,
+        "exact_attempts": s.exact_attempts,
+        "exact_unsizable": s.exact_unsizable,
+        "exact_unprofitable": s.exact_unprofitable,
+        "exact_gate_rejects": s.exact_gate_rejects,
+        "exact_accepted": s.exact_accepted,
+        "exact_rescued": s.exact_rescued,
+        "exact_pnl_sum": s.exact_pnl_sum,
+        "exact_slot_mismatches": s.exact_slot_mismatches,
+        "exact_dedup_unmutated_skips": s.exact_dedup_unmutated_skips,
+        "slot_persistence_histogram": {
+            "1": s.persistence_buckets[0],
+            "2": s.persistence_buckets[1],
+            "3_4": s.persistence_buckets[2],
+            "5_9": s.persistence_buckets[3],
+            "10_plus": s.persistence_buckets[4],
+        },
+        "survival_discount": model_opts.survival_discount,
+        "landing_rate": model_opts.landing_rate,
+        "revert_cost_lamports": model_opts.revert_cost_lamports,
+        "scan_ms_avg": if s.evals > 0 { s.scan_ms_sum / s.evals as f64 } else { 0.0 },
         "scan_ms_max": s.scan_ms_max,
     });
     writeln!(w, "{}", summary)?;
@@ -603,6 +732,33 @@ fn arg_u64(args: &HashMap<String, String>, k: &str, dflt: u64) -> Result<u64> {
     args.get(k)
         .map(|s| s.parse().with_context(|| format!("--{} parse", k)))
         .unwrap_or(Ok(dflt))
+}
+
+fn arg_u64_any(args: &HashMap<String, String>, keys: &[&str], dflt: u64) -> Result<u64> {
+    for &k in keys {
+        if let Some(s) = args.get(k) {
+            return s.parse().with_context(|| format!("--{} parse", k));
+        }
+    }
+    Ok(dflt)
+}
+
+fn arg_i64_any(args: &HashMap<String, String>, keys: &[&str], dflt: i64) -> Result<i64> {
+    for &k in keys {
+        if let Some(s) = args.get(k) {
+            return s.parse().with_context(|| format!("--{} parse", k));
+        }
+    }
+    Ok(dflt)
+}
+
+fn arg_f64_any(args: &HashMap<String, String>, keys: &[&str], dflt: f64) -> Result<f64> {
+    for &k in keys {
+        if let Some(s) = args.get(k) {
+            return s.parse().with_context(|| format!("--{} parse", k));
+        }
+    }
+    Ok(dflt)
 }
 
 #[cfg(test)]
@@ -658,8 +814,53 @@ mod tests {
         let (t, c) = maps(&[("p", 10_000)], &[]);
         assert!(!stale("p", 10_000, 0, &t, &c));
     }
+
+    #[test]
+    fn unix_ts_anchor_and_contest_discount_math() {
+        let opts = EvalModelOpts {
+            first_slot: 463_000_000,
+            anchor_unix_ts: DEFAULT_ANCHOR_UNIX_TS,
+            survival_discount: 0.5,
+            landing_rate: 0.8,
+            revert_cost_lamports: 100_000, // 0.0001 SOL
+            mutation_dedup: true,
+        };
+        assert_eq!(opts.unix_ts_at_block(463_000_000), 1_762_000_000);
+        // 10 slots later = +4 seconds
+        assert_eq!(opts.unix_ts_at_block(463_000_010), 1_762_000_004);
+        // Expected PnL: 0.8 * (0.5 * 0.01 - 0.5 * 0.0001) = 0.8 * 0.00495 = 0.00396
+        let ep = opts.expected_pnl(0.01);
+        assert!((ep - 0.00396).abs() < 1e-12, "ep={ep}");
+    }
+
+    #[test]
+    fn overlay_applies_hot_window_and_mip_rel_gap() {
+        let mut cfg: AppConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
+        let p = serde_json::json!({
+            "mip_rel_gap": 0.025,
+            "max_candidates": 90,
+            "synth_penalty_bps": 4.0,
+            "max_slippage_bps": 75,
+            "hot_window_ms": 1524,
+            "hot_pool_cap": 398,
+            "full_scan_every": 133,
+            "exact_max_slot_lag": 3,
+            "exact_array_radius": 2
+        });
+        overlay(&mut cfg, &p);
+        assert!((cfg.solver.mip_rel_gap - 0.025).abs() < 1e-12);
+        assert_eq!(cfg.brain.max_candidates, 90);
+        assert!((cfg.brain.synth_penalty_bps - 4.0).abs() < 1e-12);
+        assert_eq!(cfg.execution.max_slippage_bps, 75);
+        assert_eq!(cfg.execution.hot_window_ms, 1524);
+        assert_eq!(cfg.execution.hot_pool_cap, 398);
+        assert_eq!(cfg.execution.full_scan_every, 133);
+        assert_eq!(cfg.execution.exact_max_slot_lag, 3);
+        assert_eq!(cfg.execution.exact_array_radius, 2);
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_block(
     block: u64,
     ds: &mut DriveState,
@@ -673,6 +874,7 @@ fn eval_block(
     full_scan_every: u64,
     oracle_budget_full: u64,
     oracle_budget_scoped: u64,
+    model_opts: &EvalModelOpts,
 ) -> Result<()> {
     if block < eval_start || block > eval_end || block % eval_every != 0 {
         return Ok(());
@@ -748,8 +950,13 @@ fn eval_block(
                     scoped_pools.insert(key.clone(), sel);
                 }
             }
+            let usdc_mint = if cfg.hub.usdc_mint.is_empty() {
+                arb_config::USDC_MINT
+            } else {
+                cfg.hub.usdc_mint.as_str()
+            };
             scoped_mints.push(cfg.hub.sol_mint.clone());
-            scoped_mints.push(arb_config::USDC_MINT.to_string());
+            scoped_mints.push(usdc_mint.to_string());
             let mut seen: HashSet<String> = scoped_mints.iter().cloned().collect();
             for p in scoped_pools.values().flatten() {
                 if seen.insert(p.token_a_mint.clone()) {
@@ -763,7 +970,13 @@ fn eval_block(
         };
 
     let hub_indices = vec![0usize, 1];
-    let graph = arb_graph::build_log_matrix_from_pools(
+    // [`SYN-H01` + W4] Non-eclipsing routable graph compression, unmasked
+    // `"raydium_cpmm"`, and `scanner.dexes` allowlist parity with `hot_loop.rs`.
+    let is_routable = |dex: &str| {
+        arb_graph::is_routable_dex(dex)
+            && (cfg.scanner.dexes.is_empty() || cfg.scanner.dexes.iter().any(|d| d == dex))
+    };
+    let graph = arb_graph::build_log_matrix_from_pools_routable(
         mints_view,
         pools_view,
         cfg.brain.reference_trade_sol,
@@ -772,14 +985,9 @@ fn eval_block(
         cfg.brain.mlofi_k,
         price_fresh,
         cfg.scanner.min_pool_liquidity_usd,
+        is_routable,
     );
 
-    let is_routable = |dex: &str| {
-        matches!(
-            dex,
-            "raydium_v4" | "raydium_clmm" | "orca_whirlpool" | "meteora_dlmm"
-        )
-    };
     let mut edge_pool: HashMap<(u32, u32), u32> = HashMap::new();
     let mut pool_ids: HashMap<&str, u32> = HashMap::new();
     for (&(u, v), ei) in &graph.edge_info {
@@ -811,6 +1019,14 @@ fn eval_block(
             cfg.brain.l_min
         );
     }
+    let oracle_top_k = {
+        let k = cfg.brain.top_k_for_solver.max(16);
+        if cfg.brain.max_candidates > 0 {
+            k.min(cfg.brain.max_candidates)
+        } else {
+            k
+        }
+    };
     let res = arb_tropical::oracle::find_simple_cycles(
         &graph.w,
         &edge_pool,
@@ -818,7 +1034,7 @@ fn eval_block(
         hub_idx,
         cfg.brain.l_min,
         l_max_eff,
-        cfg.brain.top_k_for_solver.max(16),
+        oracle_top_k,
         cfg.profit_threshold_log(),
         oracle_budget,
     );
@@ -862,13 +1078,14 @@ fn eval_block(
         return Ok(());
     }
 
-    let result = arb_solver::solve_mip_with_timeout(
+    let result = arb_solver::solve_mip_with_timeout_and_gap(
         &solver_inputs,
         cfg.brain.budget_sol,
         cfg.brain.max_simultaneous_cycles,
         cfg.solver.min_profit_threshold_solver,
         cfg.solver.latency_budget_ms,
         cfg.solver.mip_time_limit * 1000.0,
+        cfg.solver.mip_rel_gap,
     );
     ds.stats.selected += result.cycles.len() as u64;
 
@@ -956,17 +1173,32 @@ fn eval_block(
             arb_solver::sizing::DEFAULT_MAX_ATTEMPTS_PER_TICK,
         )
     };
-    let gate = arb_gate::PreTradeChecker {
+    // Non-exact f64 comparison gate explicitly evaluates the √ slippage proxy
+    // (`skip_cold_start_cycles = false`), whereas `--exact` below mirrors live
+    // `src/main.rs` (`amm_gate`) with `cfg.execution.{legacy_sqrt_slippage_gate,
+    // skip_cold_start_cycles}`.
+    let f64_gate = arb_gate::PreTradeChecker {
         min_levels: 0,
         min_wall_usd: 0.0,
         max_slippage_bps: cfg.execution.max_slippage_bps as f64,
         flashloan_mode: true,
+        skip_cold_start_cycles: false,
+        ..arb_gate::PreTradeChecker::default()
+    };
+    let exact_gate = arb_gate::PreTradeChecker {
+        min_levels: 0,
+        min_wall_usd: 0.0,
+        max_slippage_bps: cfg.execution.max_slippage_bps as f64,
+        flashloan_mode: true,
+        legacy_sqrt_slippage_gate: cfg.execution.legacy_sqrt_slippage_gate,
+        skip_cold_start_cycles: cfg.execution.skip_cold_start_cycles,
         ..arb_gate::PreTradeChecker::default()
     };
     ds.stats.resize_attempts += plan.attempts.len() as u64;
     ds.stats.resize_unsizable += plan.unsizable.len() as u64;
     ds.stats.resize_unprofitable += plan.unprofitable as u64;
     let mut resized_rows: Vec<serde_json::Value> = Vec::new();
+    let mut seen_this_eval: HashSet<Vec<String>> = HashSet::new();
     let mut claimed: HashSet<String> = HashSet::new();
     let mut passed = 0usize;
     for (rank, cand) in plan.attempts.iter().enumerate() {
@@ -982,20 +1214,36 @@ fn eval_block(
                     .map(|ei| ei.pool_ref.clone())
             })
             .collect();
+        let depth = solver_inputs
+            .iter()
+            .find(|c| c.id == cand.id)
+            .map(|c| c.depth)
+            .unwrap_or(0.0);
+        let cur_mut_epoch = legs_pools
+            .iter()
+            .filter_map(|p| ds.last_pool_mutation_block.get(p).copied())
+            .max()
+            .unwrap_or(0);
+        let g = f64_gate.check(cand.quantity_sol, 1.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, depth);
+        let stale_leg = legs_pools
+            .iter()
+            .any(|p| stale(p, t_eval, preblock_win, &ds.touched_ms, &ds.confirmed_ms));
+        if g.passed && !stale_leg && !legs_pools.is_empty() {
+            seen_this_eval.insert(legs_pools.clone());
+        }
         let verdict: &str = if legs_pools.iter().any(|p| claimed.contains(p)) {
             "POOL_CLAIMED"
-        } else if legs_pools.iter().any(|p| {
-            stale(p, t_eval, preblock_win, &ds.touched_ms, &ds.confirmed_ms)
-        }) {
+        } else if stale_leg {
             "PREBLOCK_STALE"
+        } else if !g.passed {
+            g.reject_code
+        } else if model_opts.mutation_dedup
+            && ds.resize_executed_epoch.get(&legs_pools) == Some(&cur_mut_epoch)
+        {
+            ds.stats.dedup_unmutated_skips += 1;
+            "DUPLICATE_UNMUTATED"
         } else {
-            let depth = solver_inputs
-                .iter()
-                .find(|c| c.id == cand.id)
-                .map(|c| c.depth)
-                .unwrap_or(0.0);
-            let g = gate.check(cand.quantity_sol, 1.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, depth);
-            if g.passed { "PASSED" } else { g.reject_code }
+            "PASSED"
         };
         resized_rows.push(serde_json::json!({
             "rank": rank, "id": cand.id, "q": cand.quantity_sol,
@@ -1007,36 +1255,36 @@ fn eval_block(
             continue;
         }
         passed += 1;
+        ds.resize_executed_epoch.insert(legs_pools.clone(), cur_mut_epoch);
         claimed.extend(legs_pools);
         ds.stats.resize_accepted += 1;
         if rank > 0 {
             ds.stats.resize_accepted_runner_up += 1;
         }
-        ds.stats.resize_pnl_sum += cand.pnl_net_sol;
+        // [`SYN-H11`] Count cycles rescued by B1 concave resize / B2 runner-up
+        // (either not picked by MILP, or un-resized vertex `q_milp` fails gate).
+        let q_milp = cost.budget.min(depth);
+        let milp_vertex_passes = plan.milp_ids.contains(&cand.id)
+            && f64_gate.check(q_milp, 1.0, 0.0, 0.0, 1.0, 1.0, Some(&[]), 0, depth).passed;
+        if !milp_vertex_passes {
+            ds.stats.resize_rescued += 1;
+        }
+        ds.stats.resize_pnl_sum += model_opts.expected_pnl(cand.pnl_net_sol);
     }
 
     let scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
     ds.stats.scan_ms_sum += scan_ms;
     ds.stats.scan_ms_max = ds.stats.scan_ms_max.max(scan_ms);
 
-    // ── [issue #1] Bit-exact path (optional). When `--exact` was passed
-    // at boot, the AccountStore has been fed the same tape bytes as the
-    // detection snapshot. Run plan_attempts_exact + gate.check_exact
-    // ALONGSIDE the legacy f64 path and emit the results under
-    // `exact_*` keys in the JSONL row. The legacy `resized_*` fields
-    // stay populated for direct A/B comparison on the same tape.
     let mut exact_rows: Vec<serde_json::Value> = Vec::new();
     if let Some(store) = ds.exact_store.clone() {
         let exact_radius = cfg.execution.exact_array_radius.max(1);
-        let max_lag = cfg.execution.exact_max_slot_lag;
-        let now_ts = (block as i64) * SLOT_MS as i64 + CONFIRM_MS as i64;
-        // The tape's `block` IS the slot Solana assigned to that block —
-        // pin the quote to it. With max_lag = 0 the slot check is disabled
-        // (back-compat); with max_lag = 2 the store accepts deps within
-        // ±800 ms of the pin (the previous block's slot is admissible).
+        let max_lag = arb_quote_exact::store::AccountStore::effective_max_lag(
+            cfg.execution.exact_max_slot_lag,
+        );
+        // [`SYN-H10`] Real Unix epoch seconds (`1_762_000_000 + (block - first_block) * 400 / 1000`).
+        let now_ts = model_opts.unix_ts_at_block(block);
         let pin_slot = block;
-        // exact_of: same closure shape as hot_loop.rs:947. Builds the
-        // bit-exact quoter for a pool from the store, pinned to pin_slot.
         let exact_cache: std::cell::RefCell<
             HashMap<String, Option<std::sync::Arc<arb_quote_exact::ExactPool>>>,
         > = Default::default();
@@ -1048,9 +1296,18 @@ fn eval_block(
                 let venue = arb_quote_exact::store::Venue::from_dex(&p.dex)?;
                 let key = arb_quote_exact::pda::from_b58(&p.pool_address)?;
                 let mut st = store.write().ok()?;
-                st.build_at_slot(venue, &key, exact_radius, now_ts, pin_slot, max_lag)
-                    .ok()
-                    .map(std::sync::Arc::new)
+                let _ = st.wanted_keys(venue, &key, exact_radius);
+                st.build_at_slot_bounded(
+                    venue,
+                    &key,
+                    exact_radius,
+                    now_ts,
+                    pin_slot,
+                    max_lag,
+                    arb_quote_exact::MAX_TX_ARRAYS,
+                )
+                .ok()
+                .map(std::sync::Arc::new)
             })();
             exact_cache.borrow_mut().insert(p.pool_address.clone(), built.clone());
             built
@@ -1069,8 +1326,7 @@ fn eval_block(
         ds.stats.exact_attempts += exact_plan.attempts.len() as u64;
         ds.stats.exact_unsizable += exact_plan.unsizable.len() as u64;
         ds.stats.exact_unprofitable += exact_plan.unprofitable as u64;
-        // Reuse the same gate (50 bps) but enable check_exact with the
-        // exact PnL when the cycle is in exact_plan.exact_ids.
+        seen_this_eval.clear();
         let mut exact_claimed: HashSet<String> = HashSet::new();
         let mut exact_passed = 0usize;
         for (rank, cand) in exact_plan.attempts.iter().enumerate() {
@@ -1086,47 +1342,54 @@ fn eval_block(
                         .map(|ei| ei.pool_ref.clone())
                 })
                 .collect();
+            let depth = solver_inputs
+                .iter()
+                .find(|c| c.id == cand.id)
+                .map(|c| c.depth)
+                .unwrap_or(0.0);
+            let cur_mut_epoch = legs_pools
+                .iter()
+                .filter_map(|p| ds.last_pool_mutation_block.get(p).copied())
+                .max()
+                .unwrap_or(0);
+            let exact_pnl = exact_plan
+                .exact_ids
+                .contains(&cand.id)
+                .then(|| arb_gate::ExactPnl {
+                    pnl_net_sol: cand.pnl_net_sol,
+                    min_profit_sol: cost.min_profit,
+                });
+            let g = exact_gate.check_exact(
+                cand.quantity_sol,
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                Some(&[]),
+                0,
+                depth,
+                exact_pnl,
+            );
+            let stale_leg = legs_pools
+                .iter()
+                .any(|p| stale(p, t_eval, preblock_win, &ds.touched_ms, &ds.confirmed_ms));
+            if g.passed && !stale_leg && !legs_pools.is_empty() {
+                seen_this_eval.insert(legs_pools.clone());
+            }
             let verdict: &str = if legs_pools.iter().any(|p| exact_claimed.contains(p)) {
                 "POOL_CLAIMED"
-            } else if legs_pools.iter().any(|p| {
-                stale(p, t_eval, preblock_win, &ds.touched_ms, &ds.confirmed_ms)
-            }) {
+            } else if stale_leg {
                 "PREBLOCK_STALE"
+            } else if !g.passed {
+                g.reject_code
+            } else if model_opts.mutation_dedup
+                && ds.exact_executed_epoch.get(&legs_pools) == Some(&cur_mut_epoch)
+            {
+                ds.stats.exact_dedup_unmutated_skips += 1;
+                "DUPLICATE_UNMUTATED"
             } else {
-                let depth = solver_inputs
-                    .iter()
-                    .find(|c| c.id == cand.id)
-                    .map(|c| c.depth)
-                    .unwrap_or(0.0);
-                let exact_pnl = exact_plan
-                    .exact_ids
-                    .contains(&cand.id)
-                    .then(|| arb_gate::ExactPnl {
-                        pnl_net_sol: cand.pnl_net_sol,
-                        min_profit_sol: cost.min_profit,
-                    });
-                // [issue #3 + #5] When the exact quote is unavailable
-                // (cold-start or slot mismatch), exact_pnl = None and
-                // the gate rejects with COLD_START_NO_EXACT_QUOTE (the
-                // production default). This is the same fail-closed
-                // chain as the live hot loop.
-                let g = gate.check_exact(
-                    cand.quantity_sol,
-                    1.0,
-                    0.0,
-                    0.0,
-                    1.0,
-                    1.0,
-                    Some(&[]),
-                    0,
-                    depth,
-                    exact_pnl,
-                );
-                if g.passed {
-                    "PASSED"
-                } else {
-                    g.reject_code
-                }
+                "PASSED"
             };
             exact_rows.push(serde_json::json!({
                 "rank": rank, "id": cand.id, "q": cand.quantity_sol,
@@ -1142,10 +1405,27 @@ fn eval_block(
                 continue;
             }
             exact_passed += 1;
+            ds.exact_executed_epoch.insert(legs_pools.clone(), cur_mut_epoch);
             exact_claimed.extend(legs_pools);
             ds.stats.exact_accepted += 1;
-            ds.stats.exact_pnl_sum += cand.pnl_net_sol;
+            if !exact_plan.milp_ids.contains(&cand.id) || cand.quantity_sol < cost.budget.min(depth) * 0.95 {
+                ds.stats.exact_rescued += 1;
+            }
+            ds.stats.exact_pnl_sum += model_opts.expected_pnl(cand.pnl_net_sol);
         }
+    }
+
+    // Update consecutive eval-slot persistence streaks (`SYN-H11`).
+    let prev_keys: Vec<Vec<String>> = ds.active_streaks.keys().cloned().collect();
+    for k in prev_keys {
+        if !seen_this_eval.contains(&k) {
+            if let Some(streak) = ds.active_streaks.remove(&k) {
+                record_persistence_streak(&mut ds.stats.persistence_buckets, streak);
+            }
+        }
+    }
+    for k in seen_this_eval {
+        *ds.active_streaks.entry(k).or_insert(0) += 1;
     }
 
     let row = serde_json::json!({

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified from raydium-io/raydium-clmm (`programs/amm/src/libraries/big_num.rs`) for
+// off-chain `arb-quote-exact` compilation (`U1024` via `uint::construct_uint!`). See `mod.rs`.
+
 ///! 128 and 256 bit numbers
 ///! U128 is more efficient that u128
 ///! https://github.com/solana-labs/solana/issues/19549

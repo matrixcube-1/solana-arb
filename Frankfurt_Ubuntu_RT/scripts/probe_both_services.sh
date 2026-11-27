@@ -17,11 +17,11 @@ done
 echo "--- HTTPS endpoint (TLS handshake + HEAD) ---"
 curl -sS -o /dev/null -w "http_code=%{http_code}  connect=%{time_connect}s  tls=%{time_appconnect}s  total=%{time_total}s\n" \
   --max-time 5 \
-  -H "Authorization: Bearer ak_11312875314092979513" \
+  -H "Authorization: Bearer ${ALLENHARK_API_KEY:?set ALLENHARK_API_KEY}" \
   -I https://relay.allenhark.com/
 curl -sS -o /tmp/ah_root.html -w "GET /  http_code=%{http_code}\n" \
   --max-time 5 \
-  -H "Authorization: Bearer ak_11312875314092979513" \
+  -H "Authorization: Bearer ${ALLENHARK_API_KEY:?set ALLENHARK_API_KEY}" \
   https://relay.allenhark.com/ | head -5
 echo "--- first 200 bytes of body ---"
 head -c 200 /tmp/ah_root.html

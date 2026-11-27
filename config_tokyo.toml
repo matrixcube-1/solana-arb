@@ -26,6 +26,7 @@ usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 
 [scanner]
 min_pool_liquidity_usd = 1000.0
+sol_usd_price = 150.0
 max_tokens = 5000
 poll_interval_ms = 200
 dexes = ["raydium_v4", "raydium_clmm", "raydium_cpmm", "orca_whirlpool", "meteora_dlmm", "meteora_pools"]
@@ -96,3 +97,19 @@ execution_cpu = 4
 brain_priority = 90
 mlockall = true
 prefault_stack_bytes = 8388608
+
+[erpc]
+enabled = false
+grpc_endpoint = ""
+api_key_env = "ERPC_API_KEY"
+rpc_endpoint = ""
+vault_rpc_poller = false
+shredstream_endpoint = ""
+
+[blockrazor]
+enabled = false
+endpoint = "https://tokyo.solana.blockrazor.io"
+api_key_env = "BLOCKRAZOR_API_KEY"
+mode = "fast"
+safe_window = 3
+revert_protection = false

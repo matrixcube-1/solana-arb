@@ -23,6 +23,27 @@ merged into `tape_merged.jsonl.gz` covering [463000000, 463060000).
 - `extract*.sh` — extraction drivers. `SUBSTREAMS_API_KEY` must be in env
   (see `~/secrets.env` on server — never committed).
 
+## Reinstall on a fresh host (2026-11-14)
+
+Local copies (no server needed): `chunks/chunk_{0..4}.yaml` — regenerated from
+`watchset.json` (9 308 addrs, via `make_chunks.py`) — and `spkg/arb_replay_chunk_{0..4}.spkg`.
+
+```bash
+mkdir -p ~/bin ~/substreams
+curl -sL https://github.com/streamingfast/substreams/releases/download/v1.27.0/substreams_linux_x86_64.tar.gz \
+  | tar xz -C /tmp substreams && mv /tmp/substreams ~/bin/ && chmod +x ~/bin/substreams
+# scp chunks/*.yaml spkg/*.spkg -> ~/substreams/
+umask 077; echo 'export SUBSTREAMS_API_KEY=server_...' > ~/secrets.env
+
+# verify (needs key):
+cd ~/substreams && . ~/secrets.env
+~/bin/substreams run -e accounts.mainnet.sol.streamingfast.io:443 \
+  arb_replay_chunk_0.spkg filtered_accounts -s 463000000 -t 463000100 -o jsonl | head -3
+```
+
+Re-pack if watchset changes: `~/bin/substreams pack chunk_$i.yaml` →
+`mv arb-replay-v0.1.0.spkg arb_replay_chunk_$i.spkg`.
+
 ## Replay invocation (holdout, Convention A)
 
 ```

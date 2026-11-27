@@ -1,4 +1,4 @@
-//! Meteora DLMM — `swap2` (16 contas fixas + bin arrays como remaining).
+//! Meteora DLMM — `swap2` (16 contas fixas + 3 bin arrays como remaining = 19 contas).
 //!
 //! Layout confirmado contra ix real em mainnet (inner ix, disc
 //! `414b3f4ceb5b5b88` = sha256("global:swap2")[0..8], 19 contas):
@@ -8,35 +8,36 @@
 //!  event_authority, program] + bin arrays na ordem de travessia.
 //!
 //! Convenções observadas on-chain:
-//! - `host_fee_in` sem host fee = o próprio program id DLMM (placeholder).
-//! - `bin_array_bitmap_extension` inexistente = mesmo placeholder.
-//! - `event_authority` = PDA `["__event_authority"]` (constante).
-//!
-//! Args swap2 = amount_in u64 + min_amount_out u64 +
-//! remaining_accounts_info (Vec vazio = u32 0).
-//!
-//! Direction: input = token_x (`swap_for_y`) desce o active_id → bin
-//! arrays em índices decrescentes a partir de active_id/70.
-
-use super::DexCpiError;
+//! - `host_fee_in` sem host fee = o próprio program id DLMM (readonly placeholder).
+//! - `bin_array_bitmap_extension`: `Some(ext)` = writable `AccountMeta::new(ext, false)`;
+//!   `None` = readonly `AccountMeta::new_readonly(dlmm_pk, false)` (nunca marcar programa
+//!   executável como writable!).
+//! - `token_x_mint` (conta 6) e `token_y_mint` (conta 7) são FIXAS em `(MINT_X@88, MINT_Y@120)`
+//!   independentemente da direção do swap (`swap_for_y`), alinhadas com `token_x_program` e
+//!   `token_y_program`.
+//! - `bitmap_extension_pda` usa seed `b"bitmap"` (verificado contra `lb_clmm` on-chain).
 
 pub const DLMM_PROGRAM: &str = "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo";
-/// SPL Memo program — conta opcional na lista `swap2`.
+/// SPL Memo program — conta na lista `swap2`.
 pub const MEMO_PROGRAM: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 
 /// sha256("global:swap2")[0..8].
-const SWAP2_DISC: [u8; 8] = [0x41, 0x4b, 0x3f, 0x4c, 0xeb, 0x5b, 0x5b, 0x88];
+pub const SWAP2_DISC: [u8; 8] = [0x41, 0x4b, 0x3f, 0x4c, 0xeb, 0x5b, 0x5b, 0x88];
 
 /// Bins por BinArray DLMM.
 pub const BINS_PER_ARRAY: i32 = 70;
 
-/// Offsets LbPair (904 bytes) — espelha `arb_dex_parsers::meteora_dlmm`.
+/// Metade do range do bitmap interno DLMM (`[-512, +511]` = 1024 bits).
+pub const BIN_ARRAY_BITMAP_SIZE: i32 = 512;
+
+/// Offsets LbPair (904 bytes) — espelha `arb_quote_exact::dlmm::off`.
 pub mod off {
     pub const ACTIVE_ID: usize = 76;
     pub const MINT_X: usize = 88;
     pub const MINT_Y: usize = 120;
     pub const RESERVE_X: usize = 152;
     pub const RESERVE_Y: usize = 184;
+    pub const BIN_ARRAY_BITMAP: usize = 584;
     pub const POOL_LEN: usize = 904;
 }
 
@@ -56,18 +57,88 @@ pub fn bin_array_index(active_id: i32) -> i32 {
     active_id.div_euclid(BINS_PER_ARRAY)
 }
 
-/// Os 3 bin array índices na direção do swap. `swap_for_y` (input=token_x)
-/// desce o active_id; o inverso sobe.
+/// Os 3 bin array índices contíguos na direção do swap (fallback quando o
+/// bitmap não tem bits setados no range padrão).
 pub fn traversed_bin_indexes(active_id: i32, swap_for_y: bool) -> [i32; 3] {
     let idx = bin_array_index(active_id);
     let step = if swap_for_y { -1 } else { 1 };
     [idx, idx + step, idx + 2 * step]
 }
 
+/// Resolve até 3 índices de `BinArray` inicializados a partir do bitmap interno
+/// do `LbPair` (`off::BIN_ARRAY_BITMAP @ 584`, 16 × u64 LE = 1024 bits cobrindo
+/// `[-512, +511]`). Se menos de 3 arrays inicializados forem encontrados no bitmap,
+/// preenche os slots restantes com offsets contíguos na direção do swap.
+pub fn resolve_bin_indexes_from_bitmap(
+    pool_data: &[u8],
+    active_id: i32,
+    swap_for_y: bool,
+) -> [i32; 3] {
+    let start = bin_array_index(active_id);
+    let step = if swap_for_y { -1 } else { 1 };
+
+    let Some(bm_bytes) = pool_data.get(off::BIN_ARRAY_BITMAP..off::BIN_ARRAY_BITMAP + 128) else {
+        return traversed_bin_indexes(active_id, swap_for_y);
+    };
+
+    let mut bitmap = [0u64; 16];
+    for (i, word) in bitmap.iter_mut().enumerate() {
+        let o = i * 8;
+        *word = u64::from_le_bytes([
+            bm_bytes[o],
+            bm_bytes[o + 1],
+            bm_bytes[o + 2],
+            bm_bytes[o + 3],
+            bm_bytes[o + 4],
+            bm_bytes[o + 5],
+            bm_bytes[o + 6],
+            bm_bytes[o + 7],
+        ]);
+    }
+
+    let is_set = |idx: i32| -> bool {
+        if !(-BIN_ARRAY_BITMAP_SIZE..BIN_ARRAY_BITMAP_SIZE).contains(&idx) {
+            return false;
+        }
+        let bit_pos = (idx + BIN_ARRAY_BITMAP_SIZE) as usize;
+        ((bitmap[bit_pos / 64] >> (bit_pos % 64)) & 1) != 0
+    };
+
+    let mut resolved = Vec::with_capacity(3);
+    if (-BIN_ARRAY_BITMAP_SIZE..BIN_ARRAY_BITMAP_SIZE).contains(&start) {
+        if swap_for_y {
+            let mut idx = start;
+            while idx >= -BIN_ARRAY_BITMAP_SIZE && resolved.len() < 3 {
+                if is_set(idx) {
+                    resolved.push(idx);
+                }
+                idx -= 1;
+            }
+        } else {
+            let mut idx = start;
+            while idx < BIN_ARRAY_BITMAP_SIZE && resolved.len() < 3 {
+                if is_set(idx) {
+                    resolved.push(idx);
+                }
+                idx += 1;
+            }
+        }
+    }
+
+    if resolved.is_empty() {
+        return traversed_bin_indexes(active_id, swap_for_y);
+    }
+    while resolved.len() < 3 {
+        let next = resolved[resolved.len() - 1] + step;
+        resolved.push(next);
+    }
+    [resolved[0], resolved[1], resolved[2]]
+}
+
 #[cfg(feature = "solana")]
 pub mod real {
     use super::*;
-    use crate::dex_cpi::read_pubkey_bytes;
+    use crate::dex_cpi::{read_pubkey_bytes, DexCpiError};
     use solana_sdk::instruction::{AccountMeta, Instruction};
     use solana_sdk::pubkey::Pubkey;
     use std::str::FromStr;
@@ -103,15 +174,11 @@ pub mod real {
         Pubkey::find_program_address(&[b"oracle", pool.as_ref()], &program).0
     }
 
-    /// PDA `["bin_array_bitmap_extension", lb_pair]` (opcional — pode não
-    /// existir; nesse caso o program id é passado como placeholder).
+    /// [SYN-F03] PDA `["bitmap", lb_pair]` — matches Meteora `lb_clmm` on-chain
+    /// and `arb_quote_exact::pda::dlmm_bitmap_extension`.
     pub fn bitmap_extension_pda(pool: &Pubkey) -> Pubkey {
         let program = parse_pk(DLMM_PROGRAM).expect("dlmm const");
-        Pubkey::find_program_address(
-            &[b"bin_array_bitmap_extension", pool.as_ref()],
-            &program,
-        )
-        .0
+        Pubkey::find_program_address(&[b"bitmap", pool.as_ref()], &program).0
     }
 
     /// PDA `["__event_authority"]` — constante do programa DLMM.
@@ -121,14 +188,6 @@ pub mod real {
     }
 
     /// Monta a `Instruction` de `swap2` DLMM.
-    ///
-    /// `swap_for_y = (input_mint == token_x_mint@88)`. ATAs do pagador
-    /// para in/out devem existir. Os 3 bin arrays são derivados na
-    /// direção do swap a partir de `active_id@76`.
-    ///
-    /// `bitmap_ext`/`host_fee_in`: passar `Some(pda)` quando a conta
-    /// existir on-chain; `None` → placeholder = program id DLMM
-    /// (convenção OptionalAccount observada on-chain).
     pub fn swap2_ix(
         pool: &Pubkey,
         pool_data: &[u8],
@@ -143,29 +202,67 @@ pub mod real {
         token_x_program: &Pubkey,
         token_y_program: &Pubkey,
     ) -> Result<Instruction, DexCpiError> {
-        if pool_data.len() < off::POOL_LEN {
+        if amount_in == 0 {
             return Err(DexCpiError::InvalidPoolData(format!(
-                "dlmm LbPair len {} < {}", pool_data.len(), off::POOL_LEN
+                "dlmm swap2 amount_in=0 on pool {pool}"
             )));
         }
-        let program = parse_pk(DLMM_PROGRAM)?;
-        let swap_for_y = input_mint == &pk_at(pool_data, off::MINT_X)?;
-        if !swap_for_y && input_mint != &pk_at(pool_data, off::MINT_Y)? {
-            return Err(DexCpiError::MintMismatch(input_mint.to_string(), pool.to_string()));
+        if pool_data.len() < off::POOL_LEN {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "dlmm LbPair len {} < {}",
+                pool_data.len(),
+                off::POOL_LEN
+            )));
         }
-        let active_id = i32_at(pool_data, off::ACTIVE_ID)?;
-        let indexes = traversed_bin_indexes(active_id, swap_for_y);
-        let dlmm_pk: Pubkey = DLMM_PROGRAM.parse().map_err(|_| DexCpiError::InvalidPubkey(DLMM_PROGRAM.into()))?;
+        if input_mint == output_mint {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        }
 
-        let accounts = vec![
+        let program = parse_pk(DLMM_PROGRAM)?;
+        let mint_x = pk_at(pool_data, off::MINT_X)?;
+        let mint_y = pk_at(pool_data, off::MINT_Y)?;
+
+        let swap_for_y = if input_mint == &mint_x && output_mint == &mint_y {
+            true
+        } else if input_mint == &mint_y && output_mint == &mint_x {
+            false
+        } else if input_mint != &mint_x && input_mint != &mint_y {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        } else {
+            return Err(DexCpiError::MintMismatch(
+                output_mint.to_string(),
+                pool.to_string(),
+            ));
+        };
+
+        let active_id = i32_at(pool_data, off::ACTIVE_ID)?;
+        let indexes = resolve_bin_indexes_from_bitmap(pool_data, active_id, swap_for_y);
+        let dlmm_pk: Pubkey = DLMM_PROGRAM
+            .parse()
+            .map_err(|_| DexCpiError::InvalidPubkey(DLMM_PROGRAM.into()))?;
+
+        // [SYN-F02] Account 1: readonly program placeholder when None, writable PDA when Some(ext).
+        let bitmap_ext_meta = match bitmap_ext {
+            Some(ext) => AccountMeta::new(ext, false),
+            None => AccountMeta::new_readonly(dlmm_pk, false),
+        };
+
+        // [SYN-F02] Accounts 6 & 7: fixed `(mint_x, mint_y)` + aligned `(token_x_program, token_y_program)`.
+        let mut accounts = vec![
             AccountMeta::new(*pool, false),
-            AccountMeta::new(bitmap_ext.unwrap_or(dlmm_pk), false),
+            bitmap_ext_meta,
             AccountMeta::new(pk_at(pool_data, off::RESERVE_X)?, false),
             AccountMeta::new(pk_at(pool_data, off::RESERVE_Y)?, false),
             AccountMeta::new(*input_ata, false),
             AccountMeta::new(*output_ata, false),
-            AccountMeta::new_readonly(*input_mint, false),
-            AccountMeta::new_readonly(*output_mint, false),
+            AccountMeta::new_readonly(mint_x, false),
+            AccountMeta::new_readonly(mint_y, false),
             AccountMeta::new(oracle_pda(pool), false),
             AccountMeta::new_readonly(dlmm_pk, false), // host_fee_in: no host fee
             AccountMeta::new(*payer, true),
@@ -175,7 +272,6 @@ pub mod real {
             AccountMeta::new_readonly(event_authority_pda(), false),
             AccountMeta::new_readonly(dlmm_pk, false), // program
         ];
-        let mut accounts = accounts;
         for i in indexes {
             accounts.push(AccountMeta::new(bin_array_pda(pool, i), false));
         }
@@ -197,14 +293,33 @@ mod tests {
         let d = swap2_data(1_000, 999);
         assert_eq!(d.len(), 28);
         assert_eq!(&d[..8], &SWAP2_DISC);
-        assert_eq!(&d[24..], &[0u8; 4]); // remaining_accounts_info vazio
+        assert_eq!(&d[24..], &[0u8; 4]);
     }
 
     #[test]
     fn bin_indexes_direction() {
-        // active_id -2406 → idx -35; X→Y desce
         assert_eq!(bin_array_index(-2406), -35);
         assert_eq!(traversed_bin_indexes(-2406, true), [-35, -36, -37]);
         assert_eq!(traversed_bin_indexes(-2406, false), [-35, -34, -33]);
+    }
+
+    #[test]
+    fn bitmap_skips_uninitialized_bin_arrays() {
+        let mut pool_data = vec![0u8; off::POOL_LEN];
+        let set_bit = |buf: &mut [u8], idx: i32| {
+            let bit_pos = (idx + BIN_ARRAY_BITMAP_SIZE) as usize;
+            let word_off = off::BIN_ARRAY_BITMAP + (bit_pos / 64) * 8;
+            let mut w = u64::from_le_bytes(buf[word_off..word_off + 8].try_into().unwrap());
+            w |= 1u64 << (bit_pos % 64);
+            buf[word_off..word_off + 8].copy_from_slice(&w.to_le_bytes());
+        };
+        // Set bits at -35, -38, -41 (skipping -36, -37, -39, -40)
+        set_bit(&mut pool_data, -35);
+        set_bit(&mut pool_data, -38);
+        set_bit(&mut pool_data, -41);
+        assert_eq!(
+            resolve_bin_indexes_from_bitmap(&pool_data, -2406, true),
+            [-35, -38, -41]
+        );
     }
 }

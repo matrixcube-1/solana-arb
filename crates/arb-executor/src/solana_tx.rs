@@ -384,6 +384,38 @@ impl ProductionTxPlan {
 /// For a 2-leg cycle: 2 + 8 + 6 + 6 + 2 + 2 = **26** (below ALT).
 /// For a 3-leg cycle: 2 + 8 + 6 * 3 + 2 + 2 = **32** (borderline).
 /// For a 4-leg cycle: 2 + 8 + 6 * 4 + 2 + 2 = **38** (needs ALT).
+/// [SYN-H06] Per-venue conservative upper bound on unique accounts added by a
+/// single swap leg under `dex_cpi` (excluding payer and shared base accounts).
+///
+/// Calibrated against on-chain `dex_cpi` account layouts:
+/// - `MeteoraDlmm` (`swap2`, 19 metas): ~16 unique per-leg accounts
+/// - `RaydiumClmmSwap` (`swap`, 13 metas): ~11 unique per-leg accounts
+/// - `RaydiumCPMM` (`swap_base_input`, 13 metas): ~10 unique per-leg accounts
+/// - `Whirlpool` (`swap`, 11 metas): ~9 unique per-leg accounts
+/// - `RaydiumSwap` / `RaydiumV4` (`swap_base_in_v2`, 8 metas): ~8 unique per-leg accounts
+pub fn estimate_swap_leg_accounts(dex_type: &str) -> usize {
+    match dex_type {
+        "MeteoraDlmm" | "MeteoraDLMM" | "meteora_dlmm" => 16,
+        "RaydiumClmmSwap" | "RaydiumCLMM" | "raydium_clmm" => 11,
+        "RaydiumCPMM" | "raydium_cpmm" => 10,
+        "Whirlpool" | "Orca" | "orca_whirlpool" => 9,
+        "RaydiumSwap" | "RaydiumV4" | "raydium_v4" => 7,
+        _ => 8,
+    }
+}
+
+/// [SYN-H06] Per-venue serialized instruction data byte length under `dex_cpi`.
+pub fn estimate_swap_leg_ix_bytes(dex_type: &str) -> usize {
+    match dex_type {
+        "MeteoraDlmm" | "MeteoraDLMM" | "meteora_dlmm" => 28,
+        "RaydiumClmmSwap" | "RaydiumCLMM" | "raydium_clmm" => 41,
+        "Whirlpool" | "Orca" | "orca_whirlpool" => 42,
+        "RaydiumCPMM" | "raydium_cpmm" => 24,
+        "RaydiumSwap" | "RaydiumV4" | "raydium_v4" => 17,
+        _ => 24,
+    }
+}
+
 pub fn estimate_unique_accounts(plan: &TxPlan) -> usize {
     // Base: payer + ComputeBudget program are always present.
     let mut count: usize = 2;
@@ -392,7 +424,7 @@ pub fn estimate_unique_accounts(plan: &TxPlan) -> usize {
         count += match ix {
             TxInstruction::ComputeUnitLimit(_) | TxInstruction::ComputeUnitPrice(_) => 0,
             TxInstruction::FlashBorrow { .. } => 8,
-            TxInstruction::DexRouterSwap { .. } => 6,
+            TxInstruction::DexRouterSwap { dex_type, .. } => estimate_swap_leg_accounts(dex_type),
             TxInstruction::FlashRepay { .. } => 2,
             TxInstruction::JitoTip { .. } => 2,
         };
@@ -401,19 +433,9 @@ pub fn estimate_unique_accounts(plan: &TxPlan) -> usize {
     count
 }
 
-/// J1-M: conservative upper bound on total serialized instruction data
-/// bytes a `TxPlan` will emit (discriminators + packed args, excluding
-/// account metas which are accounted for separately by ALT sizing).
-///
-/// Per-instruction sizes:
-/// - `ComputeUnitLimit(u32)`: 1-byte discriminator + 4-byte u32 = 5.
-/// - `ComputeUnitPrice(u64)`: 1-byte discriminator + 8-byte u64 = 9.
-/// - `FlashBorrow`: 8-byte Anchor discriminator + 8-byte u64 = 16.
-/// - `DexRouterSwap`: 8-byte Anchor discriminator + ~16 bytes of
-///   (amount_in + min_return + flags) = 24.
-/// - `FlashRepay`: 16 (same layout as `FlashBorrow`).
-/// - `JitoTip`: `system_instruction::transfer` = 4-byte discriminator
-///   + 8-byte u64 = 12.
+/// Conservative upper bound on total serialized instruction data bytes a
+/// `TxPlan` will emit across `ComputeBudget`, flashloan borrow/repay,
+/// venue-specific `dex_cpi` swap payloads, and tip transfer.
 pub fn estimate_ix_data(plan: &TxPlan) -> usize {
     plan.instructions
         .iter()
@@ -421,8 +443,8 @@ pub fn estimate_ix_data(plan: &TxPlan) -> usize {
             TxInstruction::ComputeUnitLimit(_) => 5,
             TxInstruction::ComputeUnitPrice(_) => 9,
             TxInstruction::FlashBorrow { .. } => 16,
-            TxInstruction::DexRouterSwap { .. } => 24,
-            TxInstruction::FlashRepay { .. } => 16,
+            TxInstruction::DexRouterSwap { dex_type, .. } => estimate_swap_leg_ix_bytes(dex_type),
+            TxInstruction::FlashRepay { .. } => 17,
             TxInstruction::JitoTip { .. } => 12,
         })
         .sum()
@@ -583,9 +605,6 @@ mod tests {
         assert_eq!(repay_s.as_deref(), Some("solend"));
     }
 
-    /// J1-M: for a classic 2-leg cycle the account estimate stays under
-    /// the `ALT_USEFUL_THRESHOLD` (32), so the ALT warning must **not**
-    /// fire. This anchors the calibration described in the function doc.
     #[test]
     fn test_estimate_unique_accounts_two_leg_below_alt_threshold() {
         let pairs = vec![("A".into(), "B".into()), ("B".into(), "A".into())];
@@ -594,22 +613,19 @@ mod tests {
         let accounts = estimate_unique_accounts(&plan);
         let ix_data = estimate_ix_data(&plan);
 
-        // 2 leg cycle: 2 (base) + 8 (borrow) + 6*2 (swaps) + 2 (repay) + 2 (tip) = 26
+        // 2 leg default RaydiumSwap (V4) cycle: 2 (base) + 8 (borrow) + 7*2 (swaps) + 2 (repay) + 2 (tip) = 28
         assert_eq!(
-            accounts, 26,
-            "2-leg cycle should estimate 26 unique accounts"
+            accounts, 28,
+            "2-leg default RaydiumSwap cycle should estimate 28 unique accounts"
         );
         assert!(
             !crate::alt_manager::should_use_alt(accounts, ix_data),
-            "2-leg cycle must not trigger ALT warning (accounts={}, ix_data={})",
+            "2-leg RaydiumSwap cycle stays under ALT threshold (accounts={}, ix_data={})",
             accounts,
             ix_data,
         );
     }
 
-    /// J1-M: a 4-leg cycle crosses the `ALT_USEFUL_THRESHOLD`, so the
-    /// ALT warning must fire. This guards against future refactors that
-    /// might accidentally flatten the per-swap account cost to zero.
     #[test]
     fn test_estimate_unique_accounts_four_leg_triggers_alt() {
         let pairs = vec![
@@ -623,10 +639,10 @@ mod tests {
         let accounts = estimate_unique_accounts(&plan);
         let ix_data = estimate_ix_data(&plan);
 
-        // 4-leg: 2 (base) + 8 (borrow) + 6*4 (swaps) + 2 (repay) + 2 (tip) = 38
+        // 4-leg: 2 (base) + 8 (borrow) + 7*4 (swaps) + 2 (repay) + 2 (tip) = 42
         assert_eq!(
-            accounts, 38,
-            "4-leg cycle should estimate 38 unique accounts"
+            accounts, 42,
+            "4-leg cycle should estimate 42 unique accounts"
         );
         assert!(
             crate::alt_manager::should_use_alt(accounts, ix_data),
@@ -634,5 +650,37 @@ mod tests {
             accounts,
             ix_data,
         );
+    }
+
+    /// [SYN-H06] Concentrated-liquidity legs (Meteora DLMM + Raydium CLMM)
+    /// carry 16 and 11 unique accounts per leg and 28 / 41 B ix payloads,
+    /// so even a 2-leg DLMM+CLMM flashloan cycle crosses `ALT_USEFUL_THRESHOLD`.
+    #[test]
+    fn test_per_venue_account_and_ix_data_estimates_syn_h06() {
+        let pairs = vec![("SOL".into(), "USDC".into()), ("USDC".into(), "SOL".into())];
+        let dexes = vec!["MeteoraDlmm".to_string(), "RaydiumClmmSwap".to_string()];
+        let plan = tx_builder::build_tx_plan_for_provider_with_dex(
+            &pairs,
+            &dexes,
+            1_000_000_000,
+            10_000,
+            "TIP",
+            800_000,
+            "kamino",
+            0.1,
+            "SOL",
+            0,
+            0,
+            Some(&[1_000_000_000, 150_000_000]),
+        )
+        .unwrap();
+
+        let accounts = estimate_unique_accounts(&plan);
+        let ix_data = estimate_ix_data(&plan);
+        // 2 + 8 + 16 (DLMM) + 11 (CLMM) + 2 + 2 = 41
+        assert_eq!(accounts, 41);
+        // 5 + 9 + 16 + 28 + 41 + 17 + 12 = 128
+        assert_eq!(ix_data, 128);
+        assert!(crate::alt_manager::should_use_alt(accounts, ix_data));
     }
 }

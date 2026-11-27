@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified from raydium-io/raydium-clmm (`programs/amm/src/libraries/unsafe_math.rs`) for
+// standalone off-chain compilation in `arb-quote-exact` (`super::big_num` imports). See `mod.rs`.
+
 use super::{big_num::U128, U256};
 
 pub trait UnsafeMathTrait {

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified from raydium-io/raydium-clmm @ 6d7a0f8 (Apache-2.0, see LICENSE-raydium-clmm):
+// re-pointed imports to local `super::shim`, spelled shift casts via `usize::try_from`,
+// and stripped `#[cfg(test)]` module (Apache-2.0 §4(b) notice).
 ///! Helper functions to get most and least significant non-zero bits
 use super::big_num::U1024;
 use super::shim::{TickArrayState, TickState, TICK_ARRAY_SIZE};

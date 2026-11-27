@@ -216,6 +216,18 @@ pub fn parse_account(owner: &str, pubkey: &str, data: &[u8], slot: u64) -> Optio
     parsed
 }
 
+/// Convenience pool-first entry point `(pubkey, owner, data, slot)` delegating
+/// to [`parse_account`].
+#[inline]
+pub fn parse_pool_account(
+    pubkey: &str,
+    owner: &str,
+    data: &[u8],
+    slot: u64,
+) -> Option<ParsedPool> {
+    parse_account(owner, pubkey, data, slot)
+}
+
 /// All program IDs we subscribe to via Yellowstone.
 pub fn all_program_ids() -> Vec<&'static str> {
     vec![

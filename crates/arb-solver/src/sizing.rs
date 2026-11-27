@@ -313,6 +313,21 @@ pub fn argmax_unimodal_int<F: FnMut(u64) -> Option<i128>>(
     best.map(|(x, v)| (x, v, evals))
 }
 
+/// [`SYN-M08`] Exact `u128` ceiling repayment `q + ceil(q * linear_cost_rate)`
+/// without IEEE-754 `1.0_f64 + rate` mantissa inflation (which previously
+/// overcharged 1 SOL @ 0.1 bps by 1 lamport: `1_000_010_001` vs `1_000_010_000`)
+/// or `u64 -> f64` precision loss above `2^53`.
+#[inline]
+pub fn repay_ceil_u128(q: u64, linear_cost_rate: f64) -> i128 {
+    const FEE_SCALE: u128 = 1_000_000_000_000; // 1e12 => 1e-8 bps resolution
+    if !(linear_cost_rate > 0.0) || !linear_cost_rate.is_finite() {
+        return q as i128;
+    }
+    let fee_num = (linear_cost_rate * (FEE_SCALE as f64)).round() as u128;
+    let fee = (q as u128).saturating_mul(fee_num).div_ceil(FEE_SCALE);
+    (q as u128).saturating_add(fee) as i128
+}
+
 /// Size a cycle on an **integer** chained output `out(q)` (base units of
 /// the cycle mint, e.g. lamports): maximise `out(q) − ⌈(1+β)·q⌉` on
 /// `[1, q_max]`. `scale` converts base units to the f64 unit of
@@ -327,7 +342,7 @@ pub fn size_on_int_curve<F: FnMut(u64) -> Option<u64>>(
     if q_max == 0 || !(scale > 0.0) {
         return none(0);
     }
-    let cost = |q: u64| -> i128 { (q as f64 * (1.0 + linear_cost_rate)).ceil() as i128 };
+    let cost = |q: u64| -> i128 { repay_ceil_u128(q, linear_cost_rate) };
     let res = argmax_unimodal_int(|q| out(q).map(|o| o as i128 - cost(q)), 1, q_max, 200);
     match res {
         Some((q, g, evals)) if g > 0 => {
@@ -631,5 +646,18 @@ mod tests {
     fn integer_sizing_unprofitable_is_none() {
         let s = size_on_int_curve(|q| Some(q * 99 / 100), 0.0, 1_000_000, 1.0);
         assert_eq!(s.method, SizingMethod::NoProfitableSize);
+    }
+
+    #[test]
+    fn repay_ceil_u128_avoids_f64_mantissa_overcharge_and_large_u64_drift() {
+        // 1 SOL @ 0.1 bps (1e-5): exact fee is 10_000 lamports -> repay = 1_000_010_000
+        // (whereas `(1e9_f64 * (1.0 + 1e-5)).ceil()` evaluated to `1_000_010_001`!).
+        assert_eq!(repay_ceil_u128(1_000_000_000, 1e-5), 1_000_010_000);
+        assert_eq!(repay_ceil_u128(1_000, 1e-5), 1_001);
+        assert_eq!(repay_ceil_u128(500_000_000_000, 1e-5), 500_005_000_000);
+        // Above 2^53 (~9e15): u128 ceiling remains exact to the single base unit.
+        let big_q: u64 = 10_000_000_000_000_001;
+        assert_eq!(repay_ceil_u128(big_q, 0.0), big_q as i128);
+        assert_eq!(repay_ceil_u128(big_q, 1e-5), (big_q as i128) + 100_000_000_001);
     }
 }

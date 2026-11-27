@@ -35,15 +35,16 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
     let vault_a = read_pubkey_bs58(data, 152)?;
     let vault_b = read_pubkey_bs58(data, 184)?;
 
-    // [FEE-AUDIT 2026-11-04 — D2 FIX] Exact Meteora base fee:
-    // base_fee_bps = base_factor * bin_step / 10_000. Verified on-chain
-    // (LbPair BN7C…Gakf): base_factor@8=10000, bin_step@80=80 → 80 bps.
-    // The old `bin_step` approximation coincides only when
-    // base_factor==10000; a 20000-factor pool was undercharged 2×.
-    // Variable fee (volatility-dependent) is NOT included — residual
-    // undercharge on high-vol pools documented in FEE_AUDIT_MAPPING §5.
+    // [FEE-AUDIT 2026-11-04 — D2 FIX + SYN-M09] Exact Meteora base fee:
+    // on-chain `base_fee` (precision 1e9) = base_factor * bin_step * 10 * 10^base_fee_power_factor,
+    // so in basis points (precision 1e4): `ceil(base_factor * bin_step * 10^power_factor / 10_000)`
+    // capped at MAX_FEE_RATE = 10% (1_000 bps). Including `base_fee_power_factor` (u8 @ 34)
+    // prevents 10×–100× fee undercharging on high-tier launch pools.
     let base_factor = read_u16_le(data, 8)?;
-    let fee_bps = ((base_factor as u32 * bin_step as u32) / 10_000).clamp(1, 1000) as u16;
+    let power_factor = *data.get(34)?;
+    let mult = 10u128.checked_pow(u32::from(power_factor)).unwrap_or(u128::MAX);
+    let num = (u128::from(base_factor) * u128::from(bin_step)).saturating_mul(mult);
+    let fee_bps = num.div_ceil(10_000).clamp(1, 1_000) as u16;
 
     Some(ParsedPool {
         pool_address: pubkey.to_string(),
@@ -75,5 +76,30 @@ mod tests {
     #[test]
     fn test_parse_too_short() {
         assert!(parse("p", &[0u8; 50], 0).is_none());
+    }
+
+    #[test]
+    fn test_parse_applies_base_fee_power_factor() {
+        let mut data = vec![0u8; 300];
+        data[..8].copy_from_slice(&LBPAIR_DISC);
+        data[8..10].copy_from_slice(&10_000u16.to_le_bytes()); // base_factor = 10_000
+        data[80..82].copy_from_slice(&10u16.to_le_bytes());    // bin_step = 10
+        data[82] = 0;                                          // status = Enabled
+        data[88..120].copy_from_slice(&[2u8; 32]);
+        data[120..152].copy_from_slice(&[3u8; 32]);
+        data[152..184].copy_from_slice(&[4u8; 32]);
+        data[184..216].copy_from_slice(&[5u8; 32]);
+
+        // power_factor = 0 -> 10_000 * 10 / 10_000 = 10 bps (0.1%)
+        data[34] = 0;
+        assert_eq!(parse("p", &data, 1).unwrap().fee_rate_bps, 10);
+
+        // power_factor = 1 -> 10_000 * 10 * 10 / 10_000 = 100 bps (1.0%)
+        data[34] = 1;
+        assert_eq!(parse("p", &data, 1).unwrap().fee_rate_bps, 100);
+
+        // power_factor = 2 -> 10_000 * 10 * 100 / 10_000 = 1_000 bps (10% cap)
+        data[34] = 2;
+        assert_eq!(parse("p", &data, 1).unwrap().fee_rate_bps, 1_000);
     }
 }

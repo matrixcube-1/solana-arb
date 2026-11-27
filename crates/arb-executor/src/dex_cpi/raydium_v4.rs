@@ -6,15 +6,13 @@
 //! `amount_in`/`min_amount_out` (u64 LE) — programa pre-Anchor, sem
 //! discriminador sha256.
 
-use super::DexCpiError;
-
 pub const V4_PROGRAM: &str = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8";
 
 /// Tag da instruction de swap sem contas market (observada on-chain).
-const SWAP_BASE_IN_V2_TAG: u8 = 16;
+pub const SWAP_BASE_IN_V2_TAG: u8 = 16;
 
 /// Authority PDA do V4: `["amm authority"]` → constante global.
-const V4_AUTHORITY: &str = "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1";
+pub const V4_AUTHORITY: &str = "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1";
 
 /// Offsets AmmInfo (752 bytes, repr(C, packed)) — espelha
 /// `arb_dex_parsers::raydium_v4`.
@@ -38,7 +36,7 @@ pub fn swap_base_in_v2_data(amount_in: u64, minimum_amount_out: u64) -> Vec<u8> 
 #[cfg(feature = "solana")]
 pub mod real {
     use super::*;
-    use crate::dex_cpi::read_pubkey_bytes;
+    use crate::dex_cpi::{read_pubkey_bytes, DexCpiError};
     use solana_sdk::instruction::{AccountMeta, Instruction};
     use solana_sdk::pubkey::Pubkey;
     use std::str::FromStr;
@@ -55,7 +53,6 @@ pub mod real {
     ///
     /// Ordem confirmada on-chain: token_program, amm, amm_authority,
     /// pool_coin_vault, pool_pc_vault, user_source, user_dest, user_owner.
-    /// `input_mint` deve ser coin_mint@400 ou pc_mint@432 do pool.
     pub fn swap_base_in_v2_ix(
         pool: &Pubkey,
         pool_data: &[u8],
@@ -67,17 +64,37 @@ pub mod real {
         amount_in: u64,
         minimum_amount_out: u64,
     ) -> Result<Instruction, DexCpiError> {
-        if pool_data.len() < off::POOL_LEN {
+        if amount_in == 0 {
             return Err(DexCpiError::InvalidPoolData(format!(
-                "v4 AmmInfo len {} < {}", pool_data.len(), off::POOL_LEN
+                "v4 swap_base_in_v2 amount_in=0 on pool {pool}"
             )));
         }
+        if pool_data.len() < off::POOL_LEN {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "v4 AmmInfo len {} < {}",
+                pool_data.len(),
+                off::POOL_LEN
+            )));
+        }
+        if input_mint == output_mint {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        }
+
         let coin_mint = pk_at(pool_data, off::COIN_MINT)?;
         let pc_mint = pk_at(pool_data, off::PC_MINT)?;
-        if input_mint != &coin_mint && input_mint != &pc_mint {
-            return Err(DexCpiError::MintMismatch(input_mint.to_string(), pool.to_string()));
+        let valid_pair = (input_mint == &coin_mint && output_mint == &pc_mint)
+            || (input_mint == &pc_mint && output_mint == &coin_mint);
+        if !valid_pair {
+            let bad = if input_mint != &coin_mint && input_mint != &pc_mint {
+                input_mint
+            } else {
+                output_mint
+            };
+            return Err(DexCpiError::MintMismatch(bad.to_string(), pool.to_string()));
         }
-        let _ = output_mint; // direção implícita: o programa infere por src/dst
 
         Ok(Instruction {
             program_id: parse_pk(V4_PROGRAM)?,

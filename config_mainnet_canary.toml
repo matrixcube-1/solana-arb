@@ -45,6 +45,7 @@ usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 # Canary: same scan width as full prod (1000 tokens, 100 SOL pool min)
 # but with reduced budget below.
 min_pool_liquidity_usd = 15000.0
+sol_usd_price = 150.0
 max_tokens = 1000
 poll_interval_ms = 200
 dexes = ["raydium_v4", "raydium_clmm", "raydium_cpmm", "orca_whirlpool", "meteora_dlmm", "meteora_pools"]
@@ -74,12 +75,11 @@ kamino_flash_fee_bps = 0.1
 tip_profit_share_pct = 50.0
 
 [execution]
-# CANARY: dry_run = false (real submission), simulate_before_send = true
-# (always pre-flight to catch reverts cheaply).
+# CANARY: safe shipped default dry_run = true; flip to false only at supervised launch.
 max_slippage_bps = 50
 timeout_ms = 2000
 compute_unit_limit = 800000
-dry_run = false
+dry_run = true
 simulate_before_send = true
 max_accounts_per_tx = 25
 kill_switch_path = "/opt/solana-arb/stop.txt"
@@ -124,3 +124,19 @@ execution_cpu = 1
 brain_priority = 90
 mlockall = true
 prefault_stack_bytes = 8388608
+
+[erpc]
+enabled = true
+grpc_endpoint = "https://grpc-far-point.erpc.global"
+api_key_env = "ERPC_API_KEY"
+rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
+vault_rpc_poller = false
+shredstream_endpoint = "https://shreds-far-point-2.erpc.global"
+
+[blockrazor]
+enabled = true
+endpoint = "https://frankfurt.solana.blockrazor.io"
+api_key_env = "BLOCKRAZOR_API_KEY"
+mode = "fast"
+safe_window = 3
+revert_protection = false

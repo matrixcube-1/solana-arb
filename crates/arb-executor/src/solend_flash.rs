@@ -310,6 +310,7 @@ pub mod real {
 mod tests {
     use super::*;
 
+    #[cfg(not(feature = "solana"))]
     fn sample_accounts() -> SolendFlashAccounts {
         SolendFlashAccounts {
             user_authority: "wallet111111111111111111111111111111".into(),

@@ -70,8 +70,23 @@ pub struct Quote {
     pub fee: u64,
 }
 
+/// Maximum tick/bin arrays a single Direct-CPI swap instruction packs on-chain.
+pub const MAX_TX_ARRAYS: usize = 3;
+
 pub trait ExactQuote {
     fn quote_exact_in(&self, amount_in: u64, a_to_b: bool) -> Result<Quote, QuoteError>;
+
+    /// Exact-in quote capped to at most `max_arrays` traversed tick/bin arrays
+    /// (`tx_array_budget`, default [`MAX_TX_ARRAYS`] = 3 for Direct-CPI).
+    /// Constant-product venues ignore `max_arrays`.
+    fn quote_exact_in_bounded(
+        &self,
+        amount_in: u64,
+        a_to_b: bool,
+        _max_arrays: usize,
+    ) -> Result<Quote, QuoteError> {
+        self.quote_exact_in(amount_in, a_to_b)
+    }
 }
 
 /// One pool of any supported venue.
@@ -84,6 +99,36 @@ pub enum ExactPool {
     MeteoraDlmm(dlmm::DlmmPool),
 }
 
+impl ExactPool {
+    /// Attach an on-chain transaction array traversal cap (`tx_array_budget`)
+    /// so every subsequent [`ExactQuote::quote_exact_in`] call on this pool
+    /// fails closed with [`QuoteError::InsufficientLiquidity`] past `max_arrays`.
+    pub fn with_max_arrays(self, max_arrays: usize) -> Self {
+        match self {
+            ExactPool::RaydiumV4(p) => ExactPool::RaydiumV4(p),
+            ExactPool::RaydiumCpmm(p) => ExactPool::RaydiumCpmm(p),
+            ExactPool::RaydiumClmm(p) => ExactPool::RaydiumClmm(p.with_max_arrays(max_arrays)),
+            ExactPool::Whirlpool(p) => ExactPool::Whirlpool(p.with_max_arrays(max_arrays)),
+            ExactPool::MeteoraDlmm(p) => ExactPool::MeteoraDlmm(p.with_max_arrays(max_arrays)),
+        }
+    }
+
+    pub fn quote_exact_in_bounded(
+        &self,
+        amount_in: u64,
+        a_to_b: bool,
+        max_arrays: usize,
+    ) -> Result<Quote, QuoteError> {
+        match self {
+            ExactPool::RaydiumV4(p) => p.quote_exact_in(amount_in, a_to_b),
+            ExactPool::RaydiumCpmm(p) => p.quote_exact_in(amount_in, a_to_b),
+            ExactPool::RaydiumClmm(p) => p.quote_exact_in_bounded(amount_in, a_to_b, max_arrays),
+            ExactPool::Whirlpool(p) => p.quote_exact_in_bounded(amount_in, a_to_b, max_arrays),
+            ExactPool::MeteoraDlmm(p) => p.quote_exact_in_bounded(amount_in, a_to_b, max_arrays),
+        }
+    }
+}
+
 impl ExactQuote for ExactPool {
     fn quote_exact_in(&self, amount_in: u64, a_to_b: bool) -> Result<Quote, QuoteError> {
         match self {
@@ -93,6 +138,15 @@ impl ExactQuote for ExactPool {
             ExactPool::Whirlpool(p) => p.quote_exact_in(amount_in, a_to_b),
             ExactPool::MeteoraDlmm(p) => p.quote_exact_in(amount_in, a_to_b),
         }
+    }
+
+    fn quote_exact_in_bounded(
+        &self,
+        amount_in: u64,
+        a_to_b: bool,
+        max_arrays: usize,
+    ) -> Result<Quote, QuoteError> {
+        ExactPool::quote_exact_in_bounded(self, amount_in, a_to_b, max_arrays)
     }
 }
 

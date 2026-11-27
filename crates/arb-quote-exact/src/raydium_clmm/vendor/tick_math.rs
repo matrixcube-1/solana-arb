@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Modified from raydium-io/raydium-clmm (`programs/amm/src/libraries/tick_math.rs`) for
+// standalone off-chain compilation in `arb-quote-exact` (`super::shim` replaces `anchor_lang`). See `mod.rs`.
+
 use super::{
     big_num::{U128, U256},
     fixed_point_64, Downcast256,

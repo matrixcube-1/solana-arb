@@ -2,6 +2,7 @@ pub mod tokens;
 
 use anyhow::Result;
 use serde::Deserialize;
+use std::fmt;
 use std::path::Path;
 
 // ── Top-level config ──
@@ -38,13 +39,99 @@ pub struct AppConfig {
     /// BlockRazor transaction submission backend — preferred when `enabled`.
     #[serde(default)]
     pub blockrazor: BlockrazorConfig,
+    /// OKX Pallas self-hosted aggregator (`okx/dex-solana-binary`) — optional.
+    #[serde(default)]
+    pub pallas: PallasConfig,
+    /// Cycle whitelist / cascade routing configuration — optional.
+    #[serde(default)]
+    pub cycles: CyclesConfig,
 }
 
 impl AppConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let contents = std::fs::read_to_string(path)?;
-        let config: AppConfig = toml::from_str(&contents)?;
+        let mut config: AppConfig = toml::from_str(&contents)?;
+        config.expand_env();
         Ok(config)
+    }
+
+    /// Expand `{VAR}` and `${VAR}` placeholders across all configured URL /
+    /// endpoint fields when the referenced environment variable is set and
+    /// non-empty. Unset variables remain intact as `{VAR}` / `${VAR}` so
+    /// [`Self::validate_live_ready`] rejects unexpanded live placeholders
+    /// fail-closed instead of silently emitting empty credentials.
+    pub fn expand_env(&mut self) {
+        self.network.rpc_url = expand_env_placeholders(&self.network.rpc_url);
+        self.network.rpc_ws_url = expand_env_placeholders(&self.network.rpc_ws_url);
+        self.network.jito_block_engine_url =
+            expand_env_placeholders(&self.network.jito_block_engine_url);
+        self.network.okx_router_url = expand_env_placeholders(&self.network.okx_router_url);
+
+        self.erpc.grpc_endpoint = expand_env_placeholders(&self.erpc.grpc_endpoint);
+        self.erpc.rpc_endpoint = expand_env_placeholders(&self.erpc.rpc_endpoint);
+        self.erpc.shredstream_endpoint = expand_env_placeholders(&self.erpc.shredstream_endpoint);
+
+        self.blockrazor.endpoint = expand_env_placeholders(&self.blockrazor.endpoint);
+
+        self.pallas.base_url = expand_env_placeholders(&self.pallas.base_url);
+        self.pallas.ops_url = expand_env_placeholders(&self.pallas.ops_url);
+
+        self.yellowstone.endpoint = expand_env_placeholders(&self.yellowstone.endpoint);
+    }
+
+    /// Validate that no live endpoint URL still carries an unexpanded `{...}`
+    /// or `${...}` placeholder (or a dangling empty `api-key=` parameter),
+    /// failing closed before the engine connects to external providers.
+    pub fn validate_live_ready(&self) -> Result<()> {
+        let fields: &[(&str, &str)] = &[
+            ("network.rpc_url", &self.network.rpc_url),
+            ("network.rpc_ws_url", &self.network.rpc_ws_url),
+            ("network.jito_block_engine_url", &self.network.jito_block_engine_url),
+            ("network.okx_router_url", &self.network.okx_router_url),
+            ("erpc.grpc_endpoint", &self.erpc.grpc_endpoint),
+            ("erpc.rpc_endpoint", &self.erpc.rpc_endpoint),
+            ("erpc.shredstream_endpoint", &self.erpc.shredstream_endpoint),
+            ("blockrazor.endpoint", &self.blockrazor.endpoint),
+            ("pallas.base_url", &self.pallas.base_url),
+            ("pallas.ops_url", &self.pallas.ops_url),
+            ("yellowstone.endpoint", &self.yellowstone.endpoint),
+        ];
+
+        for &(name, val) in fields {
+            if contains_unexpanded_placeholder(val) {
+                anyhow::bail!(
+                    "unexpanded environment placeholder in {}: {}",
+                    name,
+                    redact_url(val)
+                );
+            }
+            if has_empty_secret_param(val) {
+                anyhow::bail!(
+                    "empty credential query parameter in {}: {}",
+                    name,
+                    redact_url(val)
+                );
+            }
+        }
+
+        if !self.execution.dry_run && self.blockrazor.enabled {
+            if self.blockrazor.resolve_api_key().trim().is_empty() {
+                anyhow::bail!(
+                    "blockrazor.enabled=true with dry_run=false requires a non-empty BlockRazor API key"
+                );
+            }
+        }
+
+        if !self.execution.dry_run
+            && self.execution.exact_quotes
+            && self.execution.exact_max_slot_lag == 0
+        {
+            anyhow::bail!(
+                "execution.dry_run=false with execution.exact_quotes=true requires execution.exact_max_slot_lag > 0 (recommended: 2)"
+            );
+        }
+
+        Ok(())
     }
 
     pub fn profit_threshold_log(&self) -> f64 {
@@ -62,26 +149,246 @@ impl AppConfig {
         if self.erpc.enabled && !self.erpc.rpc_endpoint.is_empty() {
             expand_env_placeholders(&self.erpc.rpc_endpoint)
         } else {
-            self.network.rpc_url.clone()
+            expand_env_placeholders(&self.network.rpc_url)
         }
     }
 
     /// Effective WS URL (same precedence; we keep WS from NetworkConfig —
     /// eRPC exposes no distinct WebSocket endpoint).
     pub fn effective_ws_url(&self) -> String {
-        self.network.rpc_ws_url.clone()
+        expand_env_placeholders(&self.network.rpc_ws_url)
     }
+}
+
+/// Mask secret query/header values (`api-key=`, `api_key=`, `apikey=`,
+/// `x-token=`, `x_token=`, `token=`) and URL basic-auth credentials
+/// (`scheme://user:pass@host`) to `<REDACTED>`.
+///
+/// Safe to apply to standalone URLs as well as full error / log messages
+/// containing embedded URLs (e.g. `reqwest::Error` Display strings).
+pub fn redact_url(s: &str) -> String {
+    let stage1 = redact_basic_auth(s);
+    redact_secret_kv(&stage1)
+}
+
+/// Alias of [`redact_url`] for scrubbing error Display strings that may embed
+/// credentialed RPC/gRPC URLs.
+pub fn redact_err_str(s: &str) -> String {
+    redact_url(s)
+}
+
+fn redact_basic_auth(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(scheme_sep) = rest.find("://") {
+        let after_scheme = scheme_sep + 3;
+        out.push_str(&rest[..after_scheme]);
+        rest = &rest[after_scheme..];
+        let auth_end = rest
+            .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\t' | '\r' | '\n' | ')' | '"' | '\''))
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            if userinfo != "<REDACTED>" && !userinfo.is_empty() {
+                out.push_str("<REDACTED>@");
+                out.push_str(&authority[at_pos + 1..]);
+            } else {
+                out.push_str(authority);
+            }
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_secret_kv(s: &str) -> String {
+    const KEYS: &[&str] = &[
+        "x-api-key=",
+        "x_api_key=",
+        "api-key=",
+        "api_key=",
+        "apikey=",
+        "x-token=",
+        "x_token=",
+        "token=",
+    ];
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let boundary_ok = if i == 0 {
+            true
+        } else {
+            let prev = bytes[i - 1];
+            !prev.is_ascii_alphanumeric() && prev != b'_' && prev != b'-'
+        };
+
+        let mut matched_key_len = None;
+        if boundary_ok {
+            for key in KEYS {
+                let klen = key.len();
+                if i + klen <= bytes.len() && s[i..i + klen].eq_ignore_ascii_case(key) {
+                    matched_key_len = Some(klen);
+                    break;
+                }
+            }
+        }
+
+        if let Some(klen) = matched_key_len {
+            out.push_str(&s[i..i + klen]);
+            let val_start = i + klen;
+            let mut val_end = val_start;
+            while val_end < bytes.len() {
+                let b = bytes[val_end];
+                if matches!(
+                    b,
+                    b'&' | b'#' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b')' | b']' | b',' | b';'
+                ) {
+                    break;
+                }
+                val_end += 1;
+            }
+            if val_end > val_start {
+                out.push_str("<REDACTED>");
+            }
+            i = val_end;
+        } else {
+            let Some(ch) = s[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    out
+}
+
+fn contains_unexpanded_placeholder(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if let Some(close_rel) = s[i + 1..].find('}') {
+                let inner = &s[i + 1..i + 1 + close_rel];
+                if !inner.is_empty()
+                    && inner
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_empty_secret_param(s: &str) -> bool {
+    const KEYS: &[&str] = &["?api-key=", "&api-key=", "?apikey=", "&apikey=", "?token=", "&token=", "?x-token=", "&x-token="];
+    let lower = s.to_ascii_lowercase();
+    for k in KEYS {
+        if let Some(pos) = lower.find(k) {
+            let after = pos + k.len();
+            if after >= lower.len() || matches!(lower.as_bytes()[after], b'&' | b'#') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Expand `{VAR_NAME}` and `${VAR_NAME}` placeholders from environment
+/// variables — lets secrets live in env instead of tracked TOML.
+///
+/// When `VAR_NAME` is unset or empty in `std::env`, the original placeholder
+/// (`{VAR_NAME}` or `${VAR_NAME}`) is preserved verbatim so
+/// [`AppConfig::validate_live_ready`] catches missing environment variables
+/// fail-closed.
+pub fn expand_env_placeholders(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Support `${VAR_NAME}`
+        if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'{' {
+            if let Some(close_rel) = s[i + 2..].find('}') {
+                let name = &s[i + 2..i + 2 + close_rel];
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    match std::env::var(name) {
+                        Ok(val) if !val.is_empty() => out.push_str(&val),
+                        _ => out.push_str(&s[i..=i + 2 + close_rel]),
+                    }
+                    i += 2 + close_rel + 1;
+                    continue;
+                }
+            }
+        }
+
+        // Support `{VAR_NAME}`
+        if bytes[i] == b'{' {
+            if let Some(close_rel) = s[i + 1..].find('}') {
+                let name = &s[i + 1..i + 1 + close_rel];
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    match std::env::var(name) {
+                        Ok(val) if !val.is_empty() => out.push_str(&val),
+                        _ => out.push_str(&s[i..=i + 1 + close_rel]),
+                    }
+                    i += 1 + close_rel + 1;
+                    continue;
+                }
+            }
+        }
+
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
 }
 
 // ── Sub-configs ──
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct NetworkConfig {
     pub rpc_url: String,
     pub rpc_ws_url: String,
     pub jito_block_engine_url: String,
     pub jito_tip_accounts: Vec<String>,
     pub okx_router_url: String,
+}
+
+impl fmt::Debug for NetworkConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetworkConfig")
+            .field("rpc_url", &redact_url(&self.rpc_url))
+            .field("rpc_ws_url", &redact_url(&self.rpc_ws_url))
+            .field(
+                "jito_block_engine_url",
+                &redact_url(&self.jito_block_engine_url),
+            )
+            .field("jito_tip_accounts", &self.jito_tip_accounts)
+            .field("okx_router_url", &redact_url(&self.okx_router_url))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -208,36 +515,16 @@ pub struct ExecutionConfig {
     /// Default 60 s; set to 0 to disable freshness filtering.
     #[serde(default = "default_stale_pool_ttl_ms")]
     pub stale_pool_ttl_ms: u64,
-    /// [F6 FIX] Pre-send simulateTransaction gate. Was present in every
-    /// deployment TOML (tokyo/canary/frankfurt/devnet) but absent from
-    /// this struct — serde silently dropped it, so no simulation ever
-    /// ran despite ops believing it did. When true, the signed TX is
-    /// simulated via RPC before the primary submit; any revert or RPC
-    /// error skips the cycle fail-closed (a guaranteed revert only
-    /// costs 5k lamports — skipping is strictly cheaper).
+    /// [F6 FIX] Pre-send simulateTransaction gate.
     #[serde(default)]
     pub simulate_before_send: bool,
-    /// [F6 FIX] Budget of explicitly-addressed (non-ALT) accounts per
-    /// TX. Present in TOMLs (=25), previously dropped by serde. When
-    /// > 0 and the accounts that cannot be covered by ALTs exceed this
-    /// cap, the cycle is skipped before compile.
+    /// [F6 FIX] Budget of explicitly-addressed (non-ALT) accounts per TX.
     #[serde(default)]
     pub max_accounts_per_tx: usize,
-    /// [F6 FIX — declared, intentionally unwired] Jito `jitodontfront`
-    /// sandwich protection only matters for multi-transaction bundles:
-    /// it forces the flagged TX to index 0. Our submission is a SINGLE
-    /// atomic transaction — reordering inside a bundle cannot split it,
-    /// so the flag has nothing to protect. Declared so the TOML key
-    /// parses explicitly instead of being dropped; adding the account
-    /// to the compiled TX is deferred until a real multi-TX bundle path
-    /// exists.
+    /// [F6 FIX — declared, intentionally unwired] Jito `jitodontfront`.
     #[serde(default)]
     pub jitodontfront_enabled: bool,
-    /// [CALIBRATION 2026-11-05] Hot-pool scoping knobs — previously
-    /// compile-time constants in `hot_loop` (HOT_WINDOW 2 s,
-    /// HOT_POOL_CAP 200, HOT_FULL_SCAN_EVERY 150 ticks). Exposed so the
-    /// Optuna winner params deploy verbatim; defaults reproduce the old
-    /// constants for existing TOMLs.
+    /// [CALIBRATION 2026-11-05] Hot-pool scoping knobs.
     #[serde(default = "default_hot_window_ms")]
     pub hot_window_ms: u64,
     #[serde(default = "default_hot_pool_cap")]
@@ -245,53 +532,20 @@ pub struct ExecutionConfig {
     #[serde(default = "default_full_scan_every")]
     pub full_scan_every: u64,
     /// [FIX-2] Bit-exact quotes (`arb-quote-exact`) for sizing + gate.
-    /// Needs the raw-account store: pool accounts, vaults, AmmConfig,
-    /// tick/bin arrays (fetched on demand, then kept live by Geyser).
     #[serde(default = "default_true")]
     pub exact_quotes: bool,
     /// Tick/bin arrays held on each side of the current one.
     #[serde(default = "default_exact_array_radius")]
     pub exact_array_radius: i32,
     /// [FIX-2] Keep the old `impact_k·√(q/depth)` AMM slippage gate on
-    /// cycles that are exactly quoted (cycles without exact quotes keep
-    /// it regardless). Default off: exact net PnL ≥ min is the check.
+    /// cycles that are exactly quoted.
     #[serde(default)]
     pub legacy_sqrt_slippage_gate: bool,
-    /// [issue #3] Cold-start fail-closed. When `true` (default), a cycle
-    /// whose bit-exact quote is unavailable (AccountStore not yet warm
-    /// — typically a pool first seen this tick whose `wanted_keys`
-    /// hasn't filled) is rejected with `COLD_START_NO_EXACT_QUOTE`
-    /// instead of falling back to the `impact_k·√(q/depth)` proxy.
-    ///
-    /// Rationale: the √ proxy is a magic-number estimate unrelated to
-    /// the real curve impact. The cold-start window is exactly when the
-    /// detection f64 reserves are most stale (the pool was just added).
-    /// Fail-closed skips the cycle; the next tick the store is warm and
-    /// the cycle is judged on its real exact PnL.
-    ///
-    /// Operators who explicitly want the legacy √ proxy on cold-start
-    /// (e.g. for back-compat with a soak where every cycle was on the
-    /// proxy) can set this to `false`. Pre-canary deployments SHOULD
-    /// keep the default `true`.
+    /// [issue #3] Cold-start fail-closed.
     #[serde(default = "default_true")]
     pub skip_cold_start_cycles: bool,
     /// [issue #5] Maximum slot lag for `AccountStore::build_at_slot`.
-    /// A dependency (pool, vault, AmmConfig, tick/bin array) is
-    /// admissible at slot `s` when its stored slot is in
-    /// `[s - max_lag, s]`. Outside that window the quote fails closed
-    /// with `QuoteError::SlotMismatch`.
-    ///
-    /// `0` disables the slot check (back-compat — every dep admissible
-    /// at any slot, the original mixed-vintage behaviour). Recommended
-    /// production value: `2` (≈ 800 ms on Solana's 400 ms slots — a
-    /// coherent half-slot window that tolerates Geyser's ~400 ms lag
-    /// while rejecting clearly stale state).
-    ///
-    /// Pre-canary deployments SHOULD set this to `2`. Setting it to
-    /// `0` keeps the old behaviour but means a quote may be computed
-    /// against a mix of Geyser pushes and on-demand RPC pulls that
-    /// never coexisted in any single slot — the realized PnL on landing
-    /// can be very different from the quoted PnL.
+    /// Recommended production value: `2` (≈ 800 ms on Solana's 400 ms slots).
     #[serde(default = "default_exact_max_slot_lag")]
     pub exact_max_slot_lag: u64,
 }
@@ -302,10 +556,6 @@ fn default_true() -> bool {
 fn default_exact_array_radius() -> i32 {
     3
 }
-/// [issue #5] Default max slot lag for AccountStore::build_at_slot.
-/// `2` = ±800 ms on Solana's 400 ms slots — a coherent half-slot
-/// window that tolerates Geyser's ~400 ms lag while rejecting clearly
-/// stale state. `0` would disable the slot check (back-compat).
 fn default_exact_max_slot_lag() -> u64 {
     2
 }
@@ -333,10 +583,7 @@ fn default_full_scan_every() -> u64 {
 pub const BLOCKRAZOR_MIN_SEND_INTERVAL_MS: u64 = 334;
 
 impl ExecutionConfig {
-    /// Effective bundle submission interval. When BlockRazor is enabled
-    /// the provider's 3 TPS cap is a hard external constraint: the floor
-    /// applies even to `0` ("no limit"), which would otherwise 429.
-    /// With BlockRazor off, the configured value is returned verbatim.
+    /// Effective bundle submission interval.
     pub fn effective_bundle_rate_limit_ms(&self, blockrazor_enabled: bool) -> u64 {
         if blockrazor_enabled {
             self.bundle_rate_limit_ms
@@ -364,77 +611,51 @@ fn default_stale_pool_ttl_ms() -> u64 {
 }
 
 /// eRPC (erpc.global) — Yellowstone/Geyser gRPC provider.
-///
-/// eRPC exposes a standard Yellowstone gRPC interface, so the existing
-/// `grpc_stream` machinery applies unchanged; only endpoint/auth differ.
-/// Precedence in `resolve_endpoint`: eRPC (when `enabled` and
-/// `grpc_endpoint` set) > legacy `yellowstone`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct ErpcConfig {
     /// Master switch: when false the `[erpc]` section is ignored entirely.
     #[serde(default)]
     pub enabled: bool,
     /// Regional Geyser gRPC endpoint, e.g. "https://grpc-ams1.erpc.global".
-    /// Empty => fall back to `yellowstone` resolution.
     #[serde(default)]
     pub grpc_endpoint: String,
-    /// eRPC API key. Passed as the Yellowstone `x-token` metadata, which is
-    /// how token-authenticated Geyser providers identify the client.
-    /// Empty => IP-whitelist / no token.
+    /// eRPC API key. Passed as the Yellowstone `x-token` metadata.
     #[serde(default)]
     pub api_key: String,
-    /// Name of an environment variable holding the API key. Preferred over
-    /// `api_key` for deployments — keeps secrets out of tracked config files.
-    /// Resolution order: `api_key` (literal) > env var > no token.
+    /// Name of an environment variable holding the API key.
     #[serde(default)]
     pub api_key_env: String,
-    /// Optional RPC endpoint (e.g. "https://edge.erpc.global?api-key=…").
-    /// When set and `enabled`, `effective_rpc_url` prefers it.
-    /// `{VAR}` placeholders expand from environment variables so the
-    /// api-key never lands in tracked config:
-    /// `rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_API_KEY}"`
+    /// Optional RPC endpoint (e.g. "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}").
     #[serde(default)]
     pub rpc_endpoint: String,
-    /// eRPC Direct Shreds gRPC endpoint (Jito `ShredstreamProxy`
-    /// protocol), e.g. "https://shreds-far-point-2.erpc.global".
-    /// Empty => Shredstream ingestion disabled.
+    /// eRPC Direct Shreds gRPC endpoint (Jito `ShredstreamProxy` protocol).
     #[serde(default)]
     pub shredstream_endpoint: String,
-    /// Legacy vault-balance RPC poller. Default OFF — vault accounts are
-    /// pushed by the Geyser stream's dynamic account subscription (zero
-    /// RPC cost). Set true only if the provider rejects mid-stream
-    /// request updates AND an RPC endpoint with quota is available —
-    /// the poller burns ~50k `getMultipleAccounts` calls per hour.
+    /// Legacy vault-balance RPC poller. Default OFF.
     #[serde(default)]
     pub vault_rpc_poller: bool,
 }
 
-/// Expand `{VAR_NAME}` placeholders from environment variables — lets
-/// secrets live in env instead of tracked TOML. Unknown/empty vars
-/// expand to an empty string.
-fn expand_env_placeholders(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(start) = rest.find('{') {
-        out.push_str(&rest[..start]);
-        match rest[start..].find('}') {
-            Some(len) => {
-                let name = &rest[start + 1..start + len];
-                if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                    out.push_str(&std::env::var(name).unwrap_or_default());
-                } else {
-                    out.push_str(&rest[start..=start + len]);
-                }
-                rest = &rest[start + len + 1..];
-            }
-            None => {
-                out.push_str(&rest[start..]);
-                rest = "";
-            }
-        }
+impl fmt::Debug for ErpcConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let masked_key = if self.api_key.is_empty() {
+            ""
+        } else {
+            "<REDACTED>"
+        };
+        f.debug_struct("ErpcConfig")
+            .field("enabled", &self.enabled)
+            .field("grpc_endpoint", &redact_url(&self.grpc_endpoint))
+            .field("api_key", &masked_key)
+            .field("api_key_env", &self.api_key_env)
+            .field("rpc_endpoint", &redact_url(&self.rpc_endpoint))
+            .field(
+                "shredstream_endpoint",
+                &redact_url(&self.shredstream_endpoint),
+            )
+            .field("vault_rpc_poller", &self.vault_rpc_poller)
+            .finish()
     }
-    out.push_str(rest);
-    out
 }
 
 impl ErpcConfig {
@@ -452,40 +673,48 @@ impl ErpcConfig {
 }
 
 /// BlockRazor (blockrazor.io) — low-latency transaction submission backend.
-///
-/// When `enabled`, the hot loop submits signed transactions via
-/// `POST {endpoint}/sendTransaction` (header `apikey`) instead of the
-/// legacy Jito path. Tip accounts come from
-/// `POST {endpoint}/getTipAccounts` at boot, with the configured list as
-/// fallback.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct BlockrazorConfig {
     /// Master switch: when false, Jito submission is unchanged.
     #[serde(default)]
     pub enabled: bool,
     /// Regional base endpoint, e.g. "https://frankfurt.solana.blockrazor.io".
-    /// `/sendTransaction`, `/getTipAccounts`, `/health` are appended.
     #[serde(default)]
     pub endpoint: String,
     /// BlockRazor API key, sent as the `apikey` HTTP header.
     #[serde(default)]
     pub api_key: String,
-    /// Name of an environment variable holding the API key — same pattern
-    /// as `ErpcConfig::api_key_env` (secrets stay out of tracked files).
+    /// Name of an environment variable holding the API key.
     #[serde(default)]
     pub api_key_env: String,
     /// Submission mode: "fast" (default) or "sandwichMitigation".
-    /// Anything else is rejected at client construction.
     #[serde(default = "default_br_mode")]
     pub mode: String,
-    /// sandwichMitigation only: consecutive whitelist-validator slots
-    /// required before sending (BlockRazor range 3-13, default 3).
+    /// sandwichMitigation only: consecutive whitelist-validator slots (3-13).
     #[serde(default = "default_br_safe_window")]
     pub safe_window: u32,
-    /// revertProtection=true guarantees the TX does not fail on-chain but
-    /// hurts inclusion speed — off by default per BlockRazor docs.
+    /// revertProtection=true guarantees the TX does not fail on-chain.
     #[serde(default)]
     pub revert_protection: bool,
+}
+
+impl fmt::Debug for BlockrazorConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let masked_key = if self.api_key.is_empty() {
+            ""
+        } else {
+            "<REDACTED>"
+        };
+        f.debug_struct("BlockrazorConfig")
+            .field("enabled", &self.enabled)
+            .field("endpoint", &redact_url(&self.endpoint))
+            .field("api_key", &masked_key)
+            .field("api_key_env", &self.api_key_env)
+            .field("mode", &self.mode)
+            .field("safe_window", &self.safe_window)
+            .field("revert_protection", &self.revert_protection)
+            .finish()
+    }
 }
 
 fn default_br_mode() -> String {
@@ -508,23 +737,168 @@ impl BlockrazorConfig {
     }
 }
 
+/// OKX Pallas (`okx/dex-solana-binary`) self-hosted router configuration.
+///
+/// Verified two-port layout:
+/// - `base_url` (`PORT`, default `http://127.0.0.1:8080`):
+///   `POST /swap-instruction`, `POST /swap`, `GET /program-id-to-label`, `POST /evict-pools`
+/// - `ops_url` (`METRICS_PORT`, default `http://127.0.0.1:9100`):
+///   `GET /health`, `GET /ready`, `GET /status`, `GET /metrics`
+#[derive(Clone, Deserialize)]
+pub struct PallasConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_pallas_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_pallas_ops_url")]
+    pub ops_url: String,
+    #[serde(default = "default_pallas_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_pallas_slippage_pct")]
+    pub slippage_percent: String,
+    #[serde(default = "default_pallas_exec_mode")]
+    pub execution_mode: String,
+    #[serde(default)]
+    pub enable_cyclic_arbitrage: bool,
+    #[serde(default)]
+    pub use_okx_sa: bool,
+    #[serde(default)]
+    pub direct_route: bool,
+    #[serde(default)]
+    pub dex_ids: String,
+    #[serde(default = "default_pallas_max_slot_lag")]
+    pub max_slot_lag: u64,
+    #[serde(default = "default_pallas_max_fee_diff_bps")]
+    pub max_fee_diff_bps: f64,
+    #[serde(default = "default_true")]
+    pub shadow_mode: bool,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub api_key_env: String,
+}
+
+impl Default for PallasConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: default_pallas_base_url(),
+            ops_url: default_pallas_ops_url(),
+            timeout_ms: default_pallas_timeout_ms(),
+            slippage_percent: default_pallas_slippage_pct(),
+            execution_mode: default_pallas_exec_mode(),
+            enable_cyclic_arbitrage: false,
+            use_okx_sa: false,
+            direct_route: false,
+            dex_ids: String::new(),
+            max_slot_lag: default_pallas_max_slot_lag(),
+            max_fee_diff_bps: default_pallas_max_fee_diff_bps(),
+            shadow_mode: true,
+            api_key: String::new(),
+            api_key_env: String::new(),
+        }
+    }
+}
+
+impl fmt::Debug for PallasConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let masked_key = if self.api_key.is_empty() {
+            ""
+        } else {
+            "<REDACTED>"
+        };
+        f.debug_struct("PallasConfig")
+            .field("enabled", &self.enabled)
+            .field("base_url", &redact_url(&self.base_url))
+            .field("ops_url", &redact_url(&self.ops_url))
+            .field("timeout_ms", &self.timeout_ms)
+            .field("slippage_percent", &self.slippage_percent)
+            .field("execution_mode", &self.execution_mode)
+            .field("enable_cyclic_arbitrage", &self.enable_cyclic_arbitrage)
+            .field("use_okx_sa", &self.use_okx_sa)
+            .field("direct_route", &self.direct_route)
+            .field("dex_ids", &self.dex_ids)
+            .field("max_slot_lag", &self.max_slot_lag)
+            .field("max_fee_diff_bps", &self.max_fee_diff_bps)
+            .field("shadow_mode", &self.shadow_mode)
+            .field("api_key", &masked_key)
+            .field("api_key_env", &self.api_key_env)
+            .finish()
+    }
+}
+
+impl PallasConfig {
+    pub fn resolve_api_key(&self) -> String {
+        if !self.api_key.is_empty() {
+            return self.api_key.clone();
+        }
+        if !self.api_key_env.is_empty() {
+            return std::env::var(&self.api_key_env).unwrap_or_default();
+        }
+        String::new()
+    }
+}
+
+fn default_pallas_base_url() -> String {
+    "http://127.0.0.1:8080".to_string()
+}
+fn default_pallas_ops_url() -> String {
+    "http://127.0.0.1:9100".to_string()
+}
+fn default_pallas_timeout_ms() -> u64 {
+    100
+}
+fn default_pallas_slippage_pct() -> String {
+    "0.5".to_string()
+}
+fn default_pallas_exec_mode() -> String {
+    "singleTx".to_string()
+}
+fn default_pallas_max_slot_lag() -> u64 {
+    1
+}
+fn default_pallas_max_fee_diff_bps() -> f64 {
+    0.5
+}
+
+/// Cycle token whitelist & cascade configuration (`[cycles]` in `config_pallas.toml`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct CyclesConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub hub_mints: Vec<String>,
+    #[serde(default)]
+    pub whitelist_mints: Vec<String>,
+    #[serde(default = "default_cycles_max_hops")]
+    pub max_hops: usize,
+    #[serde(default = "default_true")]
+    pub use_max_in_cascade: bool,
+}
+
+impl Default for CyclesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hub_mints: Vec::new(),
+            whitelist_mints: Vec::new(),
+            max_hops: default_cycles_max_hops(),
+            use_max_in_cascade: true,
+        }
+    }
+}
+
+fn default_cycles_max_hops() -> usize {
+    4
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct RiskConfig {
     pub min_hub_balance_sol: f64,
     pub max_consecutive_failures: u32,
     pub failure_cooldown_ms: u64,
-    /// JSON file the RiskManager state is persisted to after every real
-    /// cycle and on shutdown; restored at boot so accumulated losses,
-    /// failure counters and an armed cooldown survive a restart. Empty
-    /// string disables persistence.
     #[serde(default = "default_risk_state_path")]
     pub state_path: String,
-    /// [F6 FIX] Rolling revert-rate ceiling (%). Present in TOMLs
-    /// (canary=10, tokyo/frankfurt=30, devnet=50) but never declared —
-    /// dropped by serde, so submissions never halted on revert bleed.
-    /// When < 100 and at least 10 landed TXs are on record, a rolling
-    /// revert rate above this stops new submissions for the tick.
-    /// Default 100.0 = disabled (behaviour-neutral for foreign TOMLs).
     #[serde(default = "default_max_revert_rate_pct")]
     pub max_revert_rate_pct: f64,
 }
@@ -545,7 +919,7 @@ pub struct SolverConfig {
     pub latency_budget_ms: f64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct YellowstoneConfig {
     pub endpoint: String,
     #[serde(default)]
@@ -560,12 +934,28 @@ pub struct YellowstoneConfig {
     pub grpc_timeout_ms: u64,
     #[serde(default = "default_http_timeout")]
     pub http_timeout_ms: u64,
-    /// Exact pool-account allowlist. When non-empty the 
-    /// subscription uses an exact  filter instead of the
-    ///  program filter — caps billed events on paid Geyser
-    /// providers (owner subs delivered ~7k updates/slot on eRPC).
     #[serde(default)]
     pub pool_accounts: Vec<String>,
+}
+
+impl fmt::Debug for YellowstoneConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let masked_tok = if self.x_token.is_empty() {
+            ""
+        } else {
+            "<REDACTED>"
+        };
+        f.debug_struct("YellowstoneConfig")
+            .field("endpoint", &redact_url(&self.endpoint))
+            .field("x_token", &masked_tok)
+            .field("commitment", &self.commitment)
+            .field("reconnect_delay_ms", &self.reconnect_delay_ms)
+            .field("buffer_capacity", &self.buffer_capacity)
+            .field("grpc_timeout_ms", &self.grpc_timeout_ms)
+            .field("http_timeout_ms", &self.http_timeout_ms)
+            .field("pool_accounts", &self.pool_accounts)
+            .finish()
+    }
 }
 
 fn default_commitment() -> String {
@@ -575,11 +965,6 @@ fn default_reconnect_delay() -> u64 {
     1000
 }
 fn default_buffer_capacity() -> usize {
-    // C1 (P3 pending): 8192 → 32768. At 312 updates/s sustained the old
-    // cap gave ~26 s of backlog; `WARN Channel full` showed up on shutdown
-    // when the consumer is draining. 32768 gives ~105 s of slack for the
-    // same throughput, eliminates the warn without measurable RAM cost
-    // (each PoolUpdate ≈ 120 B → 32768 × 120 B ≈ 3.9 MB worst case).
     32768
 }
 fn default_grpc_timeout() -> u64 {
@@ -642,12 +1027,6 @@ fn default_prefault_stack() -> usize {
 
 // ═════════════════════════════════════════════════════════════════════════
 // JX/M2a (2026-04-24): KaminoConfig — flash-loan addresses for Main Market.
-//
-// Every value below was validated by `solana account <pubkey>` against
-// mainnet at commit time and mirrors what `crates/arb-executor/examples/
-// p42_flash_test.rs` uses for the localnet fork test. Keep the two in sync
-// if Kamino ever redeploys the reserve — that is the whole point of
-// externalising these to config instead of hardcoding them in the crate.
 // ═════════════════════════════════════════════════════════════════════════
 
 #[derive(Debug, Clone, Deserialize)]
@@ -657,26 +1036,22 @@ pub struct KaminoConfig {
     pub program: String,
 
     /// Main Market account — `7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF`.
-    /// Derives the `lending_market_authority` PDA via
-    /// `find_program_address(&[b"lma", market.key], &program)`.
     #[serde(default = "default_kamino_main_market")]
     pub main_market: String,
 
     /// wSOL reserve account inside `main_market` —
-    /// `d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q`. Writable inside every
-    /// `flash_borrow_reserve_liquidity` / `flash_repay_reserve_liquidity`.
+    /// `d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q`.
     #[serde(default = "default_kamino_wsol_reserve")]
     pub wsol_reserve: String,
 
     /// Reserve's wSOL supply vault —
-    /// `GafNuUXj9rxGLn4y79dPu6MHSuPWeJR6UtTWuexpGh3U`. Source of liquidity
-    /// on the borrow leg, destination on the repay leg.
+    /// `GafNuUXj9rxGLn4y79dPu6MHSuPWeJR6UtTWuexpGh3U`.
     #[serde(default = "default_kamino_wsol_supply_vault")]
     pub wsol_supply_vault: String,
 
     /// Reserve's fee receiver vault —
-    /// `3JNof8s453bwG5UqiXBLJc77NRQXezYYEBbk3fqnoKph`. Receives the 9 bps
-    /// fee on every successful flash loan.
+    /// `3JNof8s453bwG5UqiXBLJc77NRQXezYYEBbk3fqnoKph`. Receives the 0.1 bp
+    /// flash-loan fee on every successful Kamino flash loan.
     #[serde(default = "default_kamino_wsol_fee_vault")]
     pub wsol_fee_vault: String,
 }
@@ -711,32 +1086,13 @@ fn default_kamino_wsol_fee_vault() -> String {
 
 // ═════════════════════════════════════════════════════════════════════════
 // P5.4 (2026-04-28): MetricsConfig — Prometheus HTTP endpoint
-// ─────────────────────────────────────────────────────────────────────────
-// Exposes the in-process `arb-metrics` singleton over a tiny HTTP/1.1
-// server. The accept loop runs on its own tokio task (away from the
-// brain CPU isolated by `arb-rt`), so this is a strict no-op for hot-loop
-// latency.
-//
-// Defaults:
-//   enabled = false                 ← opt-in, matches every other optional
-//                                     section in this file.
-//   bind    = "127.0.0.1:9091"      ← loopback only. The local dashboard
-//                                     polls this via an SSH tunnel
-//                                     (`ssh -L 9091:127.0.0.1:9091 …`).
-// To expose to a private subnet (e.g. a sidecar Prometheus scraper),
-// override `bind = "0.0.0.0:9091"` and rely on the security group.
 // ═════════════════════════════════════════════════════════════════════════
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct MetricsConfig {
-    /// Master switch. When false the bot does not bind any port — exact
-    /// behaviour as pre-P5.4 builds.
     #[serde(default)]
     pub enabled: bool,
 
-    /// `host:port` accepted by `tokio::net::TcpListener::bind`. Default is
-    /// loopback so accidental exposure is impossible without an explicit
-    /// override.
     #[serde(default = "default_metrics_bind")]
     pub bind: String,
 }
@@ -763,15 +1119,7 @@ pub const KAMINO_MARKET: &str = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF";
 pub const KAMINO_PROGRAM: &str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD";
 
 /// The 8 OFFICIAL Jito tip accounts, verbatim from
-/// https://docs.jito.wtf/lowlatencytxnsend/#response-example-tips and
-/// the `getTipAccounts` JSON-RPC response. **Any tip sent to an address
-/// not in this list is lost** and disqualifies the bundle from the
-/// auction. The list is also pinned in `jito_documentation.md`
-/// (extracted 2026-04-20).
-///
-/// Audit trail:
-/// - 2026-04-20 — corrected indices 1, 3, 5 (corrupted copies detected
-///   vs the official list).
+/// https://docs.jito.wtf/lowlatencytxnsend/#response-example-tips.
 pub const JITO_TIP_ACCOUNTS: &[&str] = &[
     "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
     "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
@@ -830,6 +1178,158 @@ mod tests {
         std::env::remove_var("BR_TEST_KEY_ENV_1");
     }
 
+    #[test]
+    fn test_redact_url_masks_all_secret_params_and_preserves_clean_urls() {
+        assert_eq!(
+            redact_url("https://edge.erpc.global?api-key=my-secret-uuid-1234"),
+            "https://edge.erpc.global?api-key=<REDACTED>"
+        );
+        assert_eq!(
+            redact_url("https://edge.erpc.global?api-key=sec1&commitment=processed"),
+            "https://edge.erpc.global?api-key=<REDACTED>&commitment=processed"
+        );
+        assert_eq!(
+            redact_url("wss://edge.erpc.global/?apikey=sec2&x-token=sec3&token=sec4"),
+            "wss://edge.erpc.global/?apikey=<REDACTED>&x-token=<REDACTED>&token=<REDACTED>"
+        );
+        assert_eq!(
+            redact_url("error sending request for url (https://edge.erpc.global?api-key=sec-99): timeout"),
+            "error sending request for url (https://edge.erpc.global?api-key=<REDACTED>): timeout"
+        );
+        assert_eq!(
+            redact_url("https://user:supersecret@restic.example.com/repo"),
+            "https://<REDACTED>@restic.example.com/repo"
+        );
+        // Must NOT corrupt unrelated identifiers like `max_tokens=5000`.
+        assert_eq!(
+            redact_url("https://api.mainnet-beta.solana.com?max_tokens=5000"),
+            "https://api.mainnet-beta.solana.com?max_tokens=5000"
+        );
+        // Idempotent when already redacted.
+        let once = redact_url("https://edge.erpc.global?api-key=abc");
+        assert_eq!(redact_url(&once), once);
+    }
+
+    #[test]
+    fn test_expand_env_placeholders_braced_and_dollar_braced() {
+        std::env::set_var("ARB_CFG_TEST_HOST", "grpc-fra.example.com");
+        std::env::set_var("ARB_CFG_TEST_TOKEN", "tok-val-42");
+
+        let expanded1 = expand_env_placeholders("https://{ARB_CFG_TEST_HOST}?api-key={ARB_CFG_TEST_TOKEN}");
+        assert_eq!(expanded1, "https://grpc-fra.example.com?api-key=tok-val-42");
+
+        let expanded2 = expand_env_placeholders("https://${ARB_CFG_TEST_HOST}?api-key=${ARB_CFG_TEST_TOKEN}");
+        assert_eq!(expanded2, "https://grpc-fra.example.com?api-key=tok-val-42");
+
+        // Unset placeholder stays intact so `validate_live_ready` rejects it fail-closed.
+        std::env::remove_var("ARB_CFG_UNSET_PLACEHOLDER_XYZ");
+        let unexpanded = expand_env_placeholders("https://edge.example.com?api-key={ARB_CFG_UNSET_PLACEHOLDER_XYZ}");
+        assert_eq!(
+            unexpanded,
+            "https://edge.example.com?api-key={ARB_CFG_UNSET_PLACEHOLDER_XYZ}"
+        );
+
+        std::env::remove_var("ARB_CFG_TEST_HOST");
+        std::env::remove_var("ARB_CFG_TEST_TOKEN");
+    }
+
+    #[test]
+    fn test_validate_live_ready_rejects_unexpanded_and_passes_when_expanded() {
+        let mut cfg: AppConfig = toml::from_str(include_str!("../../../config.toml")).unwrap();
+        cfg.network.rpc_url = "https://edge.example.com?api-key={ARB_CFG_MISSING_LIVE_VAR}".into();
+        let err = cfg.validate_live_ready().unwrap_err().to_string();
+        assert!(err.contains("network.rpc_url"), "unexpected err: {err}");
+
+        std::env::set_var("ARB_CFG_LIVE_TEST_KEY", "expanded-ok");
+        cfg.network.rpc_url = "https://edge.example.com?api-key=${ARB_CFG_LIVE_TEST_KEY}".into();
+        cfg.erpc.rpc_endpoint = "https://edge.example.com?api-key={ARB_CFG_LIVE_TEST_KEY}".into();
+        cfg.expand_env();
+        assert!(cfg.validate_live_ready().is_ok());
+        std::env::remove_var("ARB_CFG_LIVE_TEST_KEY");
+    }
+
+    #[test]
+    fn test_validate_live_ready_rejects_zero_exact_max_slot_lag_in_live_mode() {
+        let mut cfg: AppConfig = toml::from_str(include_str!("../../../config.toml")).unwrap();
+        cfg.network.rpc_url = "https://rpc.example.invalid".into();
+        cfg.erpc.rpc_endpoint = "https://edge.example.invalid".into();
+        cfg.blockrazor.enabled = false;
+        cfg.execution.dry_run = false;
+        cfg.execution.exact_quotes = true;
+        cfg.execution.exact_max_slot_lag = 0;
+
+        let err = cfg
+            .validate_live_ready()
+            .expect_err("live mode with exact_quotes=true and exact_max_slot_lag=0 must fail closed")
+            .to_string();
+        assert!(
+            err.contains("exact_max_slot_lag"),
+            "unexpected error: {err}"
+        );
+
+        // Positive lag passes live validation.
+        cfg.execution.exact_max_slot_lag = 2;
+        assert!(cfg.validate_live_ready().is_ok());
+
+        // Dry-run allows exact_max_slot_lag = 0.
+        cfg.execution.exact_max_slot_lag = 0;
+        cfg.execution.dry_run = true;
+        assert!(cfg.validate_live_ready().is_ok());
+
+        // Live with exact_quotes = false allows exact_max_slot_lag = 0.
+        cfg.execution.dry_run = false;
+        cfg.execution.exact_quotes = false;
+        assert!(cfg.validate_live_ready().is_ok());
+    }
+
+    #[test]
+    fn test_custom_debug_redacts_secrets() {
+        let net = NetworkConfig {
+            rpc_url: "https://edge.example.com?api-key=SUPER_SECRET_1".into(),
+            rpc_ws_url: "wss://edge.example.com?apikey=SUPER_SECRET_2".into(),
+            jito_block_engine_url: "https://jito.example.com?token=SUPER_SECRET_3".into(),
+            jito_tip_accounts: vec![],
+            okx_router_url: "http://127.0.0.1:8080".into(),
+        };
+        let net_dbg = format!("{:?}", net);
+        assert!(!net_dbg.contains("SUPER_SECRET"));
+        assert!(net_dbg.contains("<REDACTED>"));
+
+        let erpc = ErpcConfig {
+            enabled: true,
+            grpc_endpoint: "https://grpc.example.com?x-token=SUPER_SECRET_4".into(),
+            api_key: "SUPER_SECRET_5".into(),
+            api_key_env: "ERPC_API_KEY".into(),
+            rpc_endpoint: "https://edge.example.com?api-key=SUPER_SECRET_6".into(),
+            shredstream_endpoint: String::new(),
+            vault_rpc_poller: false,
+        };
+        let erpc_dbg = format!("{:?}", erpc);
+        assert!(!erpc_dbg.contains("SUPER_SECRET"));
+        assert!(erpc_dbg.contains("<REDACTED>"));
+
+        let br = BlockrazorConfig {
+            enabled: true,
+            endpoint: "https://frankfurt.solana.blockrazor.io".into(),
+            api_key: "SUPER_SECRET_7".into(),
+            api_key_env: String::new(),
+            mode: "fast".into(),
+            safe_window: 3,
+            revert_protection: false,
+        };
+        let br_dbg = format!("{:?}", br);
+        assert!(!br_dbg.contains("SUPER_SECRET_7"));
+        assert!(br_dbg.contains("<REDACTED>"));
+
+        let pallas = PallasConfig {
+            api_key: "SUPER_SECRET_8".into(),
+            ..PallasConfig::default()
+        };
+        let pallas_dbg = format!("{:?}", pallas);
+        assert!(!pallas_dbg.contains("SUPER_SECRET_8"));
+        assert!(pallas_dbg.contains("<REDACTED>"));
+    }
+
     fn exec_cfg(rate_ms: u64) -> ExecutionConfig {
         ExecutionConfig {
             max_slippage_bps: 50,
@@ -857,9 +1357,6 @@ mod tests {
 
     #[test]
     fn test_vault_rpc_poller_defaults_off() {
-        // The RPC vault poller is a legacy fallback — it must default to
-        // OFF so the dynamic Geyser subscription is the primary path
-        // (the poller burns ~50k getMultipleAccounts calls/h).
         let cfg = ErpcConfig::default();
         assert!(!cfg.vault_rpc_poller);
         let parsed: ErpcConfig = toml::from_str("enabled = true\nvault_rpc_poller = true").unwrap();
@@ -868,8 +1365,6 @@ mod tests {
 
     #[test]
     fn test_preblock_skip_window_defaults_and_explicit() {
-        // Missing key → 800 ms default (~2 slots, the shred→Geyser
-        // confirmation lag). Explicit values pass through; 0 disables.
         let toml_default: ExecutionConfig = toml::from_str(
             r#"max_slippage_bps=50
 timeout_ms=250
@@ -892,8 +1387,6 @@ preblock_skip_window_ms=1500"#,
 
     #[test]
     fn test_stale_pool_ttl_defaults_and_disable() {
-        // [AUDIT 2026-11-03] Missing key → 60 000 ms default; explicit
-        // values pass through; 0 disables freshness filtering entirely.
         let toml_default: ExecutionConfig = toml::from_str(
             r#"max_slippage_bps=50
 timeout_ms=250
@@ -916,7 +1409,6 @@ stale_pool_ttl_ms=0"#,
 
     #[test]
     fn test_br_floor_applies_when_blockrazor_enabled() {
-        // 200 ms = 5 TPS > BlockRazor's 3 TPS default → clamped to floor.
         assert_eq!(
             exec_cfg(200).effective_bundle_rate_limit_ms(true),
             BLOCKRAZOR_MIN_SEND_INTERVAL_MS
@@ -925,14 +1417,11 @@ stale_pool_ttl_ms=0"#,
 
     #[test]
     fn test_br_floor_respects_slower_configured_limit() {
-        // Operator set 500 ms (< 3 TPS) — keep it, never speed up.
         assert_eq!(exec_cfg(500).effective_bundle_rate_limit_ms(true), 500);
     }
 
     #[test]
     fn test_br_floor_overrides_explicit_zero() {
-        // 0 = "no limit" would blast the provider into 429s; the floor
-        // is a hard external constraint, not a preference.
         assert_eq!(
             exec_cfg(0).effective_bundle_rate_limit_ms(true),
             BLOCKRAZOR_MIN_SEND_INTERVAL_MS
@@ -986,15 +1475,6 @@ stale_pool_ttl_ms=0"#,
         assert_eq!(JITO_TIP_ACCOUNTS.len(), 8);
     }
 
-    // ─── JX/M2a: Kamino flash-loan config ────────────────────
-
-    /// The default Kamino config must point at the **validated mainnet**
-    /// addresses. These are cross-checked against `getProgramAccounts`
-    /// snapshots in `docs/p42_flash_loan_validation.md` and the localnet
-    /// clone script `Frankfurt_Ubuntu_RT/scripts/launch_kamino_localnet.sh`.
-    ///
-    /// Any drift here will either break the P4.2 localnet fork test OR
-    /// silently mis-route a real flash loan on mainnet. Guard hard.
     #[test]
     fn test_kamino_config_defaults_match_validated_mainnet_addresses() {
         let c = KaminoConfig::default();
@@ -1017,20 +1497,14 @@ stale_pool_ttl_ms=0"#,
         );
     }
 
-    /// A minimal TOML that omits the `[kamino]` section must still parse
-    /// and reinstate every default, so operators can upgrade without
-    /// editing every existing config file. Guards against a forgotten
-    /// `#[serde(default)]` on `AppConfig.kamino`.
     #[test]
     fn test_kamino_config_serde_default_reinstates_all_mainnet_fields() {
-        let toml_input = ""; // fully empty — all fields via default
+        let toml_input = "";
         let c: KaminoConfig =
             toml::from_str(toml_input).expect("empty TOML must build default KaminoConfig");
         assert_eq!(c, KaminoConfig::default());
     }
 
-    /// Custom TOML overrides win over defaults (guards against silent
-    /// config drop if `serde(default = …)` is accidentally removed).
     #[test]
     fn test_kamino_config_toml_override_wins_over_default() {
         let toml_input = r#"
@@ -1048,8 +1522,6 @@ stale_pool_ttl_ms=0"#,
         assert_eq!(c.wsol_fee_vault, "FEE_OVERRIDE_111111111111111111111");
     }
 
-    /// Partial override: only `main_market` is changed, every other field
-    /// reinstated from default. Anchors field-level serde defaults.
     #[test]
     fn test_kamino_config_partial_toml_override() {
         let toml_input = r#"
@@ -1063,13 +1535,6 @@ stale_pool_ttl_ms=0"#,
         assert_eq!(c.wsol_fee_vault, default_kamino_wsol_fee_vault());
     }
 
-    // ─── P5.4: MetricsConfig defaults & serde ─────────────────
-
-    /// Default-constructed MetricsConfig must be opt-in and bound to
-    /// loopback. Both invariants are part of the security contract: an
-    /// operator who upgrades the binary without editing `config.toml`
-    /// must NOT find an unauthenticated metrics endpoint exposed on a
-    /// public interface. Guard hard.
     #[test]
     fn test_metrics_config_defaults_safe() {
         let c = MetricsConfig::default();
@@ -1080,19 +1545,13 @@ stale_pool_ttl_ms=0"#,
         );
     }
 
-    /// A TOML input that omits `[metrics]` entirely must still parse and
-    /// produce an opted-out config. This guards `#[serde(default)]` on
-    /// `AppConfig.metrics` against accidental removal.
     #[test]
     fn test_metrics_config_serde_default_when_section_missing() {
-        // Empty TOML → `MetricsConfig::default()`.
         let c: MetricsConfig = toml::from_str("").unwrap();
         assert!(!c.enabled);
         assert_eq!(c.bind, "127.0.0.1:9091");
     }
 
-    /// Operator overrides win over defaults. Guards against silent loss
-    /// of `#[serde(default = …)]` on individual fields.
     #[test]
     fn test_metrics_config_toml_overrides() {
         let toml_input = r#"
@@ -1104,8 +1563,6 @@ stale_pool_ttl_ms=0"#,
         assert_eq!(c.bind, "0.0.0.0:9092");
     }
 
-    /// Partial override: only `enabled` is set, `bind` falls back to
-    /// loopback default. Mirrors the Kamino partial-override test.
     #[test]
     fn test_metrics_config_partial_override_bind_default() {
         let toml_input = "enabled = true\n";
@@ -1114,11 +1571,7 @@ stale_pool_ttl_ms=0"#,
         assert_eq!(c.bind, default_metrics_bind());
     }
 
-    // ─── Shipped config files must stay parseable ─────────────
-    // Regression guard: every config_*.toml shipped at the repo root
-    // must deserialize into AppConfig. Unknown/legacy sections are
-    // ignored by serde (no deny_unknown_fields); `{ENV_VAR}` strings
-    // are post-parse placeholders, valid TOML as-is.
+    // ─── Shipped config files must stay parseable & safe ──────────
     #[test]
     fn test_shipped_configs_parse() {
         for (name, src) in [
@@ -1143,16 +1596,58 @@ stale_pool_ttl_ms=0"#,
                 "config_tokyo.toml",
                 include_str!("../../../config_tokyo.toml"),
             ),
+            (
+                "config_live_minimal.toml",
+                include_str!("../../../config_live_minimal.toml"),
+            ),
+            (
+                "config_poc_fork.toml",
+                include_str!("../../../config_poc_fork.toml"),
+            ),
+            (
+                "config_pallas.toml",
+                include_str!("../../../config_pallas.toml"),
+            ),
         ] {
-            let _: AppConfig =
+            let cfg: AppConfig =
                 toml::from_str(src).unwrap_or_else(|e| panic!("{name} failed to parse: {e}"));
+            assert!(
+                cfg.execution.dry_run,
+                "shipped {name} must default to dry_run = true"
+            );
+            assert!(
+                cfg.scanner.sol_usd_price > 0.0,
+                "shipped {name} must set positive scanner.sol_usd_price"
+            );
+            for mint in cfg
+                .cycles
+                .hub_mints
+                .iter()
+                .chain(cfg.cycles.whitelist_mints.iter())
+            {
+                let raw = bs58::decode(mint)
+                    .into_vec()
+                    .unwrap_or_else(|e| panic!("{name}: invalid base58 mint {mint}: {e}"));
+                assert_eq!(raw.len(), 32, "{name}: mint {mint} is not 32 bytes");
+                assert_ne!(
+                    mint, "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
+                    "{name}: Jupiter v6 program ID used as token mint"
+                );
+            }
+        }
+
+        // Also validate gitignored local `config_live5.toml` when present on disk.
+        let local_live5 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config_live5.toml");
+        if local_live5.exists() {
+            let src = std::fs::read_to_string(&local_live5).expect("read config_live5.toml");
+            let cfg: AppConfig =
+                toml::from_str(&src).expect("config_live5.toml must parse into AppConfig");
+            assert!(cfg.execution.dry_run, "config_live5.toml must keep dry_run = true");
+            assert_eq!(cfg.execution.exact_max_slot_lag, 2);
         }
     }
 }
 
-// Allow `PartialEq` only inside the test module to avoid enlarging the
-// public API of KaminoConfig; derive under `#[cfg(test)]` is the idiomatic
-// Rust pattern for this.
 #[cfg(test)]
 impl PartialEq for KaminoConfig {
     fn eq(&self, other: &Self) -> bool {

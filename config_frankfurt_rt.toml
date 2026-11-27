@@ -19,9 +19,9 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 [network]
-# eRPC edge doubles as the general-purpose mainnet RPC in colo.
-rpc_url = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
-rpc_ws_url = "wss://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
+# Public mainnet fallback; [erpc].rpc_endpoint takes precedence when enabled.
+rpc_url = "https://api.mainnet-beta.solana.com"
+rpc_ws_url = "wss://api.mainnet-beta.solana.com"
 # Jito Frankfurt block engine for bundles (kept alongside BlockRazor).
 jito_block_engine_url = "https://frankfurt.mainnet.block-engine.jito.wtf"
 jito_tip_accounts = [
@@ -48,6 +48,7 @@ usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 
 [scanner]
 min_pool_liquidity_usd = 1000.0
+sol_usd_price = 150.0
 max_tokens = 5000
 poll_interval_ms = 50           # RT cadence — hot tick on isolated CPU
 dexes = ["raydium_v4", "raydium_clmm", "raydium_cpmm", "orca_whirlpool", "meteora_dlmm", "meteora_pools"]

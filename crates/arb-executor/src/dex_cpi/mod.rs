@@ -49,7 +49,12 @@ pub enum DexCpiError {
 pub fn read_pubkey_bytes(data: &[u8], offset: usize, ctx: &str) -> Result<[u8; 32], DexCpiError> {
     data.get(offset..offset + 32)
         .and_then(|s| <[u8; 32]>::try_from(s).ok())
-        .ok_or_else(|| DexCpiError::InvalidPoolData(format!("{ctx}: pubkey @{offset} out of bounds (len={})", data.len())))
+        .ok_or_else(|| {
+            DexCpiError::InvalidPoolData(format!(
+                "{ctx}: pubkey @{offset} out of bounds (len={})",
+                data.len()
+            ))
+        })
 }
 
 #[cfg(feature = "solana")]
@@ -70,14 +75,8 @@ pub mod real {
 
     /// Monta a instruction de swap CPI direta para a venue do leg.
     ///
-    /// A venue é derivada de `accts.pool_program` (o program id real do
-    /// pool) — o `DexType` do leg é ambíguo (RaydiumSwap cobre V4+CPMM).
-    /// `pool_data` são os bytes crus do pool no momento da resolução
-    /// (AccountStore/RPC) — necessário para derivar vaults, tick/bin
-    /// arrays e oráculo. `min_return` propaga o threshold do leg.
-    ///
-    /// Fail-closed: venue desconhecida, mint fora do pool, ou pool_data
-    /// ausente → `Err` e o compile aborta antes de assinar.
+    /// Fail-closed: venue desconhecida, `amount_in == 0`, `input_mint == output_mint`,
+    /// mint fora do pool, ou `pool_data` ausente → `Err` e o compile aborta antes de assinar.
     pub fn swap_ix(
         leg: &SwapLeg,
         accts: &DexRouterSwapAccounts,
@@ -91,12 +90,10 @@ pub mod real {
         })?;
         if accts.pool_data.is_empty() {
             return Err(DexCpiError::InvalidPoolData(format!(
-                "pool_data ausente para pool {}", accts.pool_account
+                "pool_data ausente para pool {}",
+                accts.pool_account
             )));
         }
-        // `amount_in = 0` era a convenção cascade do router OKX morto —
-        // uma CPI direta não lê saldo; 0 revert on-chain
-        // (ZeroTradableAmount). Rejeitar no compile = fail-closed.
         if leg.amount_in == 0 {
             return Err(DexCpiError::InvalidPoolData(format!(
                 "amount_in=0 no leg (cascade não existe em CPI direta) — pool {}",
@@ -106,20 +103,39 @@ pub mod real {
         let pool = pk(&accts.pool_account)?;
         let input_mint = pk(&leg.input_mint)?;
         let output_mint = pk(&leg.output_mint)?;
+        if input_mint == output_mint {
+            return Err(DexCpiError::MintMismatch(
+                leg.input_mint.clone(),
+                accts.pool_account.clone(),
+            ));
+        }
         let input_ata = pk(&accts.user_source_token_account)?;
         let output_ata = pk(&accts.user_destination_token_account)?;
 
         match venue {
             DexVenue::RaydiumCpmm => raydium_cpmm::real::swap_base_input_ix(
-                &pool, &accts.pool_data, payer, &input_mint, &output_mint,
-                &input_ata, &output_ata, leg.amount_in, leg.min_return,
+                &pool,
+                &accts.pool_data,
+                payer,
+                &input_mint,
+                &output_mint,
+                &input_ata,
+                &output_ata,
+                leg.amount_in,
+                leg.min_return,
             ),
             DexVenue::RaydiumV4 => raydium_v4::real::swap_base_in_v2_ix(
-                &pool, &accts.pool_data, payer, &input_mint, &output_mint,
-                &input_ata, &output_ata, leg.amount_in, leg.min_return,
+                &pool,
+                &accts.pool_data,
+                payer,
+                &input_mint,
+                &output_mint,
+                &input_ata,
+                &output_ata,
+                leg.amount_in,
+                leg.min_return,
             ),
             DexVenue::OrcaWhirlpool => {
-                // owner_ata_a/b seguem mint_a/mint_b do pool (offsets 101/181).
                 let mint_a = Pubkey::from(read_pubkey_bytes(&accts.pool_data, 101, "whirlpool")?);
                 let (ata_a, ata_b) = if input_mint == mint_a {
                     (input_ata, output_ata)
@@ -127,33 +143,45 @@ pub mod real {
                     (output_ata, input_ata)
                 };
                 orca_whirlpool::real::swap_ix(
-                    &pool, &accts.pool_data, payer, &input_mint, &output_mint,
-                    &ata_a, &ata_b, leg.amount_in, leg.min_return,
+                    &pool,
+                    &accts.pool_data,
+                    payer,
+                    &input_mint,
+                    &output_mint,
+                    &ata_a,
+                    &ata_b,
+                    leg.amount_in,
+                    leg.min_return,
                 )
             }
             DexVenue::RaydiumClmm => raydium_clmm::real::swap_ix(
-                &pool, &accts.pool_data, payer, &input_mint, &output_mint,
-                &input_ata, &output_ata, leg.amount_in, leg.min_return,
+                &pool,
+                &accts.pool_data,
+                payer,
+                &input_mint,
+                &output_mint,
+                &input_ata,
+                &output_ata,
+                leg.amount_in,
+                leg.min_return,
             ),
             DexVenue::MeteoraDlmm => {
-                // Bitmap extension: `Some(pda)` quando a conta existe
-                // on-chain (resolvido via AccountStore/RPC no caller);
-                // `None` → placeholder program id (convenção IDL).
-                let ext = accts
-                    .dlmm_bitmap_ext
-                    .as_deref()
-                    .map(pk)
-                    .transpose()?;
-                // TODO(token-2022): hoje ambos os lados assumem SPL Token.
-                // Pools com mint Token-2022 falham on-chain (fail-closed);
-                // owners dos mints devem vir do resolver quando a
-                // cobertura Token-2022 for ativada.
+                let ext = accts.dlmm_bitmap_ext.as_deref().map(pk).transpose()?;
                 let spl = Pubkey::from_str("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
                     .map_err(|_| DexCpiError::InvalidPubkey("spl token const".into()))?;
                 meteora_dlmm::real::swap2_ix(
-                    &pool, &accts.pool_data, payer, &input_mint, &output_mint,
-                    &input_ata, &output_ata, leg.amount_in, leg.min_return,
-                    ext, &spl, &spl,
+                    &pool,
+                    &accts.pool_data,
+                    payer,
+                    &input_mint,
+                    &output_mint,
+                    &input_ata,
+                    &output_ata,
+                    leg.amount_in,
+                    leg.min_return,
+                    ext,
+                    &spl,
+                    &spl,
                 )
             }
         }

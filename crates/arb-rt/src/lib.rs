@@ -7,6 +7,12 @@
 use anyhow::Result;
 use tracing::{info, warn};
 
+/// Hard upper bound for [`prefault_stack`] to guarantee bounded stack usage (8 MiB).
+pub const MAX_PREFAULT_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Safety headroom added above the prefaulted region when sizing Tokio worker stacks (2 MiB).
+pub const STACK_HEADROOM_BYTES: usize = 2 * 1024 * 1024;
+
 /// Initialize RT environment. Call ONCE at startup before spawning tasks.
 pub fn init_rt(enabled: bool, brain_cpu: usize, priority: i32, mlockall: bool) -> Result<()> {
     if !enabled {
@@ -79,6 +85,55 @@ pub fn set_sched_fifo(_priority: i32) -> Result<()> {
     Ok(())
 }
 
+/// Pre-fault up to `bytes` (clamped to [`MAX_PREFAULT_STACK_BYTES`]) of the
+/// calling thread's stack so minor page faults occur at thread startup rather
+/// than on the hot trading path.
+///
+/// Callers invoking this with multi-MiB values must ensure the thread stack
+/// includes at least `bytes.min(MAX_PREFAULT_STACK_BYTES) + STACK_HEADROOM_BYTES`.
+#[cfg(target_os = "linux")]
+pub fn prefault_stack(bytes: usize) {
+    const PAGE_BYTES: usize = 4096;
+    let clamped = bytes.min(MAX_PREFAULT_STACK_BYTES);
+    let pages = clamped / PAGE_BYTES;
+    if pages == 0 {
+        return;
+    }
+
+    #[inline(never)]
+    fn touch_pages(remaining: usize) {
+        let mut page = [0u8; PAGE_BYTES];
+        // SAFETY: volatile write to our own stack frame forces page commits
+        // without LLVM eliding the write as dead store.
+        unsafe {
+            std::ptr::write_volatile(page.as_mut_ptr(), 0u8);
+        }
+        std::hint::black_box(&page);
+        if remaining > 1 {
+            touch_pages(remaining - 1);
+        }
+    }
+
+    touch_pages(pages);
+    info!(
+        "[RT] ✓ prefault_stack — {} bytes ({} pages) touched",
+        pages * PAGE_BYTES,
+        pages
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn prefault_stack(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let clamped = bytes.min(MAX_PREFAULT_STACK_BYTES);
+    warn!(
+        "[RT] prefault_stack({} bytes): no-op on non-Linux",
+        clamped
+    );
+}
+
 /// Print RT diagnostics.
 pub fn print_diagnostics() {
     info!("[RT] CPUs: {}", num_cpus::get());
@@ -120,6 +175,17 @@ mod tests {
     #[test]
     fn test_cpu_count() {
         assert!(num_cpus::get() > 0);
+    }
+
+    #[test]
+    fn test_prefault_stack_safe_and_bounded() {
+        // 0 bytes is a clean no-op on every platform.
+        prefault_stack(0);
+        // 64 KiB stays well within default 2 MiB test thread stacks on Linux
+        // and runs as a logged no-op on Windows.
+        prefault_stack(64 * 1024);
+        assert_eq!(MAX_PREFAULT_STACK_BYTES, 8 * 1024 * 1024);
+        assert!(STACK_HEADROOM_BYTES >= 1024 * 1024);
     }
 }
 

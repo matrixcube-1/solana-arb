@@ -34,6 +34,7 @@ usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 # the borrow without slippage eating the margin. Empirical: 100 SOL pools
 # show <50 bps slippage on 10 SOL trades; 1 SOL pools show 500-1000 bps.
 min_pool_liquidity_usd = 15000.0
+sol_usd_price = 150.0
 # [TR4 PERF 2026-04-28] Reduced from 1000 to 200 after the dry-run on
 # 2026-04-28 22:58→23:25 measured tropical scan latency growing from
 # 214 ms (boot, N≈30) to 5549 ms (T+27 min, N→max_tokens). With 7
@@ -158,3 +159,19 @@ prefault_stack_bytes = 8388608
 [metrics]
 enabled = true
 bind    = "127.0.0.1:9091"
+
+[erpc]
+enabled = true
+grpc_endpoint = "https://grpc-far-point.erpc.global"
+api_key_env = "ERPC_API_KEY"
+rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
+vault_rpc_poller = false
+shredstream_endpoint = "https://shreds-far-point-2.erpc.global"
+
+[blockrazor]
+enabled = true
+endpoint = "https://frankfurt.solana.blockrazor.io"
+api_key_env = "BLOCKRAZOR_API_KEY"
+mode = "fast"
+safe_window = 3
+revert_protection = false

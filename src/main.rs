@@ -13,8 +13,7 @@ use tracing::{error, info, warn};
 
 mod hot_loop;
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 3)] // M7 FIX: 3 workers for 3 isolated CPUs (2,3,4)
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     // rustls 0.23: the dep tree carries both `ring` and `aws-lc-rs`
     // providers (tonic + quinn + reqwest), so rustls cannot auto-select
     // a CryptoProvider and panics on first TLS handshake. Install the
@@ -35,7 +34,40 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| "config.toml".into());
     let config = AppConfig::load(Path::new(&config_path))?;
 
-    // ── 1b. Initialize RT (F7 FIX: was never called) ──
+    // [`SYN-H08`] Fail-fast if live execution is requested on a build compiled
+    // without `--features solana` (which otherwise degrades to a silent no-op).
+    if !config.execution.dry_run && !cfg!(feature = "solana") {
+        anyhow::bail!(
+            "FATAL [SYN-H08]: execution.dry_run=false requires compiling with `--features solana` \
+             (live V0 signing and confirmation are disabled in default-feature builds)"
+        );
+    }
+
+    // [W1 FIX] Fail-closed live-readiness validation before RT init, runtime
+    // creation, or any external network connection. In `dry_run = true`, surface
+    // any remaining placeholders / live guards as a redacted startup warning.
+    if !config.execution.dry_run {
+        config.validate_live_ready()?;
+    } else if let Err(e) = config.validate_live_ready() {
+        warn!(
+            "[CONFIG] dry_run=true live-readiness notice (would fail-closed in live mode): {}",
+            arb_config::redact_url(&e.to_string())
+        );
+    }
+
+    // [`SYN-M11`] Pre-boot kill-switch check: do not spin up streams or RPC
+    // tasks when the operator stop file is already armed on disk.
+    if !config.execution.kill_switch_path.is_empty()
+        && Path::new(&config.execution.kill_switch_path).exists()
+    {
+        warn!(
+            "[KILL_SWITCH] {} already present at boot — exiting cleanly before startup",
+            config.execution.kill_switch_path
+        );
+        return Ok(());
+    }
+
+    // ── 1b. Initialize RT BEFORE spawning Tokio workers (W2 FIX) ──
     arb_rt::init_rt(
         config.rt.enabled,
         config.rt.brain_cpu,
@@ -43,6 +75,56 @@ async fn main() -> Result<()> {
         config.rt.mlockall,
     )?;
     arb_rt::print_diagnostics();
+
+    // Explicit multi-thread Tokio runtime (3 workers mapped to [brain_cpu,
+    // network_cpu, execution_cpu]) constructed AFTER `arb_rt::init_rt` so
+    // `mlockall(MCL_CURRENT | MCL_FUTURE)` covers worker thread stacks and
+    // each worker pins + pre-faults its stack in `on_thread_start`.
+    let worker_cpus = [
+        config.rt.brain_cpu,
+        config.rt.network_cpu,
+        config.rt.execution_cpu,
+    ];
+    let rt_enabled = config.rt.enabled;
+    let rt_priority = config.rt.brain_priority;
+    let prefault_bytes = config.rt.prefault_stack_bytes;
+    let worker_idx = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_idx_start = std::sync::Arc::clone(&worker_idx);
+
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder
+        .worker_threads(3)
+        .thread_name("arb-worker")
+        .enable_all();
+    if rt_enabled && prefault_bytes > 0 {
+        let clamped = prefault_bytes.min(arb_rt::MAX_PREFAULT_STACK_BYTES);
+        rt_builder.thread_stack_size(clamped.saturating_add(arb_rt::STACK_HEADROOM_BYTES));
+    }
+    rt_builder.on_thread_start(move || {
+        let idx = worker_idx_start.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if rt_enabled {
+            // Pin only the 3 Tokio worker threads (0..3); blocking-pool threads
+            // (idx >= 3) stay unpinned so they never steal isolated RT cores.
+            if let Some(&cpu) = worker_cpus.get(idx) {
+                if let Err(e) = arb_rt::pin_thread_to_cpu(cpu) {
+                    warn!("[RT] Failed to pin worker {} to CPU {}: {}", idx, cpu, e);
+                } else {
+                    info!("[RT] Worker {} pinned to CPU {}", idx, cpu);
+                }
+                if idx == 0 {
+                    let _ = arb_rt::set_sched_fifo(rt_priority);
+                }
+                if prefault_bytes > 0 {
+                    arb_rt::prefault_stack(prefault_bytes);
+                }
+            }
+        }
+    });
+    let runtime = rt_builder.build()?;
+    runtime.block_on(run_engine(config_path, config))
+}
+
+async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
 
     // ── 1c. Prometheus HTTP endpoint (P5.4, 2026-04-28) ──
     //
@@ -83,61 +165,20 @@ async fn main() -> Result<()> {
     let kp_path = arb_executor::load_keypair_path(&config.wallet.keypair_path)?;
     info!("Keypair:   {}", kp_path);
 
-    // ── 2b. FlashloanRouter (J2-M: Kamino primary. J2-E/M3: Solend added) ──
+    // ── 2b. FlashloanRouter (Kamino primary; Solend deregistered per SYN-H03) ──
     //
-    // Both KaminoProvider (0.1 bp, always) and SolendProvider (30 bps, backup
-    // when a Kamino reserve is dry or paused) are registered. The router's
-    // `pick()` method scores them on live stats (reserve_available_lamports,
-    // recent fail rate, fee_bps) and returns the highest-scoring provider
-    // whose reserve has enough liquidity for the requested loan size.
-    //
-    // Solend was previously gated out of the router because the real-mode
-    // dispatch in `tx_compiler::real::plan_to_instructions` returned a hard
-    // error for `provider = "solend"`. Since J2-E/M1 + M2 (commits
-    // `77fbe82` + `d2b6862`) that branch is wired against
-    // `solend_flash::real::flash_borrow_ix` / `flash_repay_ix`, so it is
-    // now safe to let the router pick Solend whenever its score beats
-    // Kamino — the on-chain dispatch succeeds either way.
-    //
-    // Invariant preserved: when no live stats are present (current state,
-    // AH8 provisioning pending), the router's scoring favours the lower
-    // `fee_bps`, which means Kamino (0.1) wins over Solend (30) and the hot
-    // loop behaviour is bit-identical to pre-J2-E/M3.
+    // [`SYN-H03`] Solend is intentionally NOT registered until `SolendFlashAccounts`
+    // (`solend_accounts: Some(...)` in `hot_loop.rs`) and dynamic 30 bps fee
+    // propagation into the solver/sizing layer are wired end-to-end.
     let mut flash_router = arb_executor::FlashloanRouter::new();
     flash_router.register(Box::new(arb_executor::KaminoProvider));
-    flash_router.register(Box::new(arb_executor::SolendProvider));
     info!(
-        "FlashLoan: router with {} provider(s) — Kamino (0.1 bp, primary) + Solend (30 bps, backup)",
+        "FlashLoan: router with {} provider(s) — Kamino (0.1 bp, primary; Solend deregistered)",
         flash_router.len()
     );
 
-    // [JX/M5 PROD 2026-04-27 PHASE G' — FL5 fix] Seed conservative
-    // reserve estimates so the router can actually pick a provider
-    // before a live `ProviderReserveOracle` is wired up.
-    //
-    // Background: the FL4 fix (earlier this same day) set the default
-    // `reserve_available_lamports = 0` to avoid the unsafe `u64::MAX`
-    // default. The intent was that a poller would push live reserve
-    // numbers in. Frankfurt soak T+1h55 confirmed the poller was never
-    // implemented — every cycle hit `Router returned no provider`
-    // and fell through to the Kamino default branch. Solend was
-    // effectively dead code.
-    //
-    // The numbers below are **conservative public estimates** for
-    // mainnet at 2026-04-27. They cover any borrow up to ~10 000 SOL,
-    // i.e. 100× the canary `budget_sol = 100`. They are intentionally
-    // pessimistic vs the real on-chain reserves so we never pick a
-    // provider whose actual liquidity has dried up. A future
-    // `ProviderReserveOracle` task will overwrite these every 30 s.
-    //
-    // Source: Kamino public reserves dashboard (~150 k SOL on the SOL
-    // reserve, mid-April 2026); Solend public reserves dashboard
-    // (~30 k SOL on the SOL reserve). We seed 10 k each — enough for
-    // the canary + a safety margin, and small enough that an
-    // unexpected real-world drop won't make us over-borrow.
     {
         const FL5_KAMINO_RESERVE_LAMPORTS: u64 = 10_000 * 1_000_000_000; // 10 000 SOL
-        const FL5_SOLEND_RESERVE_LAMPORTS: u64 = 10_000 * 1_000_000_000; // 10 000 SOL
         flash_router.update_stats(
             "kamino",
             arb_executor::ProviderStats {
@@ -147,40 +188,32 @@ async fn main() -> Result<()> {
                 disabled: false,
             },
         );
-        flash_router.update_stats(
-            "solend",
-            arb_executor::ProviderStats {
-                reserve_available_lamports: FL5_SOLEND_RESERVE_LAMPORTS,
-                recent_success_rate: 1.0,
-                recent_latency_us: 0,
-                disabled: false,
-            },
-        );
         info!(
-            "[FL5] Seeded conservative reserves: kamino={} SOL, solend={} SOL \
-             (until ProviderReserveOracle is wired)",
+            "[FL5] Seeded conservative reserves: kamino={} SOL (until ProviderReserveOracle is wired)",
             FL5_KAMINO_RESERVE_LAMPORTS / 1_000_000_000,
-            FL5_SOLEND_RESERVE_LAMPORTS / 1_000_000_000,
         );
     }
 
-    // ── 2c-static. Kamino static accounts (JX/M2c scaffold, 2026-04-24) ──
+    // ── 2c. Shared Keypair + Kamino static accounts + AltManager + RpcClient ──
     //
-    // Under `--features solana` we pre-resolve every Kamino account once at
-    // boot by deriving the PDA + user wSOL ATA from the payer pubkey. This
-    // Arc is ready to feed into a future `SignContext.kamino_accounts` when
-    // the hot loop is fully wired (pending resolution of the snapshot_svc →
-    // PoolInfo path, tracked as JX/M2c-hot-loop).
-    //
-    // Without `--features solana` we skip this step — the stub path does
-    // not need resolved accounts (it produces a fake TX for pipeline tests).
+    // [W3 FIX] Load the JSON keypair ONCE at boot (eliminates duplicate disk
+    // read) and reuse the shared `Arc<Keypair>` for Kamino PDA resolution,
+    // on-chain hub balance query, ALT provisioning, and hot-loop signing.
     #[cfg(feature = "solana")]
-    let kamino_static: Option<std::sync::Arc<arb_executor::KaminoFlashAccounts>> = {
-        let keypair = arb_executor::tx_compiler::real::load_keypair(&kp_path)
-            .map_err(|e| anyhow::anyhow!("keypair load at boot: {}", e))?;
+    let (keypair_arc, kamino_static): (
+        Option<std::sync::Arc<solana_sdk::signer::keypair::Keypair>>,
+        Option<std::sync::Arc<arb_executor::KaminoFlashAccounts>>,
+    ) = {
         use solana_sdk::signer::Signer;
+        let keypair = std::sync::Arc::new(
+            arb_executor::tx_compiler::real::load_keypair(&kp_path)
+                .map_err(|e| anyhow::anyhow!("keypair load at boot: {}", e))?,
+        );
         let payer = keypair.pubkey();
-        match arb_executor::kamino_flash::real::build_accounts_for_payer(&payer, &config.kamino) {
+        let kamino = match arb_executor::kamino_flash::real::build_accounts_for_payer(
+            &payer,
+            &config.kamino,
+        ) {
             Ok(accts) => {
                 info!(
                     "[JX/M2c] Kamino static accounts resolved for payer={} market={} reserve={}",
@@ -196,34 +229,13 @@ async fn main() -> Result<()> {
                 );
                 None
             }
-        }
+        };
+        (Some(keypair), kamino)
     };
-    // [JX/M5 PROD 2026-04-27] M8 fix: replace `let _ = &kamino_static` clippy
-    // hack with a `#[cfg(not(feature = "solana"))]` binding that's never
-    // referenced (no-op under default features, hot-loop is feature-gated
-    // anyway). The previous `let _ = &x` was a code smell flagged P1.
     #[cfg(not(feature = "solana"))]
     #[allow(unused_variables)]
     let kamino_static: Option<std::sync::Arc<arb_executor::KaminoFlashAccounts>> = None;
 
-    // ── 2c-bis. AltManager + NonblockingRpcClient + shared Keypair ────
-    //
-    // JX/M3 + cleanup (2026-04-26) — all three bindings are built once at
-    // boot so the hot loop only pays:
-    //   · one `RwLock::read` (+ optional `write` when we mutate the cache)
-    //   · zero extra disk reads of the keypair JSON per cycle
-    //   · zero re-construction of the RPC client
-    //
-    // The cleanup is motivated by the fact that **two** call sites now
-    // want `&Keypair` per cycle: `ensure_alt_or_create` (for ALT provision)
-    // and `compile_and_sign_real_with_keypair` (for final TX sign). Before
-    // this commit each of those reloaded the JSON independently — a 2x
-    // disk hit we could not afford on the hot path.
-    //
-    // Default features: bindings are guarded with `cfg(feature = "solana")`
-    // and never materialized. The hot-loop block that consumes them is
-    // also feature-gated, so the no-feature binary is bit-identical to
-    // pre-JX/M3.
     #[cfg(feature = "solana")]
     let alt_manager: std::sync::Arc<tokio::sync::RwLock<arb_executor::AltManager>> =
         std::sync::Arc::new(tokio::sync::RwLock::new(arb_executor::AltManager::new()));
@@ -232,30 +244,12 @@ async fn main() -> Result<()> {
         std::sync::Arc::new(solana_client::nonblocking::rpc_client::RpcClient::new(
             config.effective_rpc_url(),
         ));
-    // Shared signer — `None` if the JSON keypair can't be loaded at boot
-    // (path missing, malformed, etc.). The hot loop interprets `None` as
-    // "degrade to the stub path" and logs a one-shot warning; it never
-    // panics the Tokio runtime.
-    #[cfg(feature = "solana")]
-    let keypair_arc: Option<std::sync::Arc<solana_sdk::signer::keypair::Keypair>> = {
-        match arb_executor::tx_compiler::real::load_keypair(&kp_path) {
-            Ok(kp) => Some(std::sync::Arc::new(kp)),
-            Err(e) => {
-                warn!(
-                    "[JX/M3] Failed to pre-load keypair at boot: {}. \
-                     Hot loop ALT + real-sign path will be skipped per-cycle.",
-                    e
-                );
-                None
-            }
-        }
-    };
     #[cfg(feature = "solana")]
     info!(
         "[JX/M3] AltManager empty, NonblockingRpcClient ready, keypair_loaded={} \
          (RPC={})",
         keypair_arc.is_some(),
-        config.effective_rpc_url()
+        hot_loop::redact_rpc_str(&config.effective_rpc_url())
     );
 
     // ── 3. Initialize components ──
@@ -276,6 +270,7 @@ async fn main() -> Result<()> {
     // Pyth reader lands. 0.0 → SOL-sided pools stay unmeasurable and
     // are excluded by a positive floor (fail-closed).
     snapshot_svc.set_sol_price(config.scanner.sol_usd_price);
+    snapshot_svc.set_decimals_min_liquidity_usd(config.scanner.min_pool_liquidity_usd);
     if config.scanner.sol_usd_price > 0.0 {
         info!(
             "sol_usd_price = ${:.2} (operator-set)",
@@ -348,7 +343,7 @@ async fn main() -> Result<()> {
                             }
                             Err(e) => warn!(
                                 "[RISK] on-chain balance fetch failed ({}) — keeping configured {:.4} SOL",
-                                e, risk.balance()
+                                hot_loop::redact_rpc_str(&e.to_string()), risk.balance()
                             ),
                         }
                     }
@@ -363,7 +358,6 @@ async fn main() -> Result<()> {
         risk
     };
 
-    let _gate = arb_gate::PreTradeChecker::default();
     let http_client = arb_network::build_router_client(config.yellowstone.http_timeout_ms);
 
     // [JX/M5 PROD 2026-04-27] M5 fix: hoist AMM gate construction OUT of the
@@ -402,7 +396,10 @@ async fn main() -> Result<()> {
             floor
         }
         Err(e) => {
-            warn!("[TIP] Failed to fetch tip floor: {}. Using defaults.", e);
+            warn!(
+                "[TIP] Failed to fetch tip floor: {}. Using defaults.",
+                hot_loop::redact_rpc_str(&e.to_string())
+            );
             arb_network::TipFloor::default()
         }
     };
@@ -418,14 +415,19 @@ async fn main() -> Result<()> {
             match arb_network::BlockrazorClient::new(&http_client, &config.blockrazor) {
                 Ok(c) => {
                     info!(
-                    "[BLOCKRAZOR] enabled: endpoint={} mode={} safe_window={} revert_protection={}",
-                    config.blockrazor.endpoint, config.blockrazor.mode,
-                    config.blockrazor.safe_window, config.blockrazor.revert_protection
-                );
+                        "[BLOCKRAZOR] enabled: endpoint={} mode={} safe_window={} revert_protection={}",
+                        arb_config::redact_url(&config.blockrazor.endpoint),
+                        config.blockrazor.mode,
+                        config.blockrazor.safe_window,
+                        config.blockrazor.revert_protection
+                    );
                     Some(c)
                 }
                 Err(e) => {
-                    error!("[BLOCKRAZOR] invalid config, submission disabled: {}", e);
+                    error!(
+                        "[BLOCKRAZOR] invalid config, submission disabled: {}",
+                        hot_loop::redact_rpc_str(&e.to_string())
+                    );
                     None
                 }
             }
@@ -441,7 +443,7 @@ async fn main() -> Result<()> {
             Err(e) => {
                 warn!(
                     "[BLOCKRAZOR] getTipAccounts failed ({}), using Jito tip list",
-                    e
+                    hot_loop::redact_rpc_str(&e.to_string())
                 );
                 Vec::new()
             }
@@ -466,7 +468,10 @@ async fn main() -> Result<()> {
                 iv.tick().await;
                 match br.health().await {
                     Ok(d) => info!("[BLOCKRAZOR] health ok ({}ms)", d.as_millis()),
-                    Err(e) => warn!("[BLOCKRAZOR] health ping failed: {}", e),
+                    Err(e) => warn!(
+                        "[BLOCKRAZOR] health ping failed: {}",
+                        hot_loop::redact_rpc_str(&e.to_string())
+                    ),
                 }
             }
         });
@@ -518,7 +523,11 @@ async fn main() -> Result<()> {
     // programs (pools, AmmConfigs, tick/bin arrays — already in the owner
     // filter); this task keeps only keys the hot loop tracks.
     let exact_store = config.execution.exact_quotes.then(|| {
-        std::sync::Arc::new(std::sync::RwLock::new(arb_quote_exact::store::AccountStore::new()))
+        std::sync::Arc::new(std::sync::RwLock::new(
+            arb_quote_exact::store::AccountStore::with_max_slot_lag(
+                config.execution.exact_max_slot_lag,
+            ),
+        ))
     });
     let exact_tx = exact_store.as_ref().map(|store| {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, u64, Vec<u8>)>(8192);
@@ -527,6 +536,7 @@ async fn main() -> Result<()> {
             while let Some((k, slot, data)) = rx.recv().await {
                 if let Ok(mut st) = store.write() {
                     st.upsert_if_tracked(&k, slot, &data);
+                    st.advance_watermark(slot);
                 }
             }
         });
@@ -548,6 +558,7 @@ async fn main() -> Result<()> {
         .map(|s| s.to_string())
         .collect(),
     }));
+    let exact_store_for_watchdog = exact_store.clone();
     tokio::spawn(async move {
         let mut backoff_ms: u64 = 500;
         const BACKOFF_MAX_MS: u64 = 30_000;
@@ -555,9 +566,6 @@ async fn main() -> Result<()> {
             let tx_clone = ys_tx_for_watchdog.clone();
             let cfg_clone = ys_config.clone();
             let feed_clone = vault_feed.clone();
-            // Stamp a "stream-live" sentinel so the watchdog observer in
-            // the hot loop knows the watcher itself is at least running
-            // (even if no events have arrived yet).
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
@@ -575,12 +583,19 @@ async fn main() -> Result<()> {
                 Err(e) => {
                     error!(
                         "[MAIN] Yellowstone stream failed: {} — restarting in {} ms",
-                        e, backoff_ms
+                        hot_loop::redact_rpc_str(&e.to_string()),
+                        backoff_ms
                     );
                 }
             }
+            // Stream disconnected: reset watermark so accounts require fresh
+            // stream verification after reconnect rather than trusting across a gap.
+            if let Some(ref st_arc) = exact_store_for_watchdog {
+                if let Ok(mut st) = st_arc.write() {
+                    st.reset_watermark();
+                }
+            }
             tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-            // Exponential backoff with cap.
             backoff_ms = (backoff_ms * 2).min(BACKOFF_MAX_MS);
         }
     });
