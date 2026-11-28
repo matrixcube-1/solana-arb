@@ -66,12 +66,15 @@ fn token_balance(rpc: &RpcClient, addr: &Pubkey) -> u64 {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let rpc_url = arg(&args, "--rpc").unwrap_or_else(|| "http://127.0.0.1:8899".into());
+    let kp_path = arg(&args, "--keypair").unwrap_or_else(|| "./poc_fork_kp.json".into());
     let pool_addr = arg(&args, "--pool").expect("--pool required");
     let venue = arg(&args, "--venue").unwrap_or_else(|| "cpmm".into());
     let amount_in: u64 = arg(&args, "--amount-in")
         .and_then(|v| v.parse().ok())
         .unwrap_or(1_000_000_000);
     let min_out: u64 = arg(&args, "--min-out").map(|s| s.parse().unwrap()).unwrap_or(1);
+    let skip_preflight = args.iter().any(|a| a == "--skip-preflight");
+    let expect_revert = args.iter().any(|a| a == "--expect-revert");
     // offsets por venue: (mint_in_pos, mint_out_pos, vault_in_pos, vault_out_pos)
     let (mint0_off, mint1_off, vault0_off, vault1_off) = match venue.as_str() {
         "cpmm" => (168usize, 200usize, 72usize, 104usize),
@@ -102,10 +105,10 @@ fn main() {
     }
 
     // ── 0. payer ────────────────────────────────────────────────
-    let keypair = load_keypair("/home/ubuntu/poc_kp.json").unwrap_or_else(|_| {
+    let keypair = load_keypair(&kp_path).unwrap_or_else(|_| {
         let kp = Keypair::new();
         let bytes: Vec<u8> = kp.to_bytes().to_vec();
-        std::fs::write("/home/ubuntu/poc_kp.json", format!("{:?}", bytes)).unwrap();
+        std::fs::write(&kp_path, serde_json::to_string(&bytes).unwrap()).unwrap();
         kp
     });
     let wallet = keypair.pubkey();
@@ -212,9 +215,33 @@ fn main() {
     };
     let tx = Transaction::new_signed_with_payer(&[swap], Some(&wallet), &[&keypair],
         rpc.get_latest_blockhash().unwrap());
-    match rpc.send_and_confirm_transaction(&tx) {
-        Ok(sig) => println!("[POC-CPMM] swap landed: {sig}"),
-        Err(e) => { eprintln!("[POC-CPMM] swap FAILED: {e:?}"); exit(1); }
+    let send_res = if skip_preflight {
+        let mut cfg = solana_client::rpc_config::RpcSendTransactionConfig::default();
+        cfg.skip_preflight = true;
+        rpc.send_transaction_with_config(&tx, cfg)
+            .and_then(|sig| {
+                let _ = rpc.confirm_transaction(&sig)?;
+                Ok(sig)
+            })
+    } else {
+        rpc.send_and_confirm_transaction(&tx)
+    };
+    match send_res {
+        Ok(sig) => {
+            println!("[POC-CPMM] swap landed: {sig}");
+            if expect_revert {
+                eprintln!("[POC-CPMM] FAIL: --expect-revert set but swap landed");
+                exit(1);
+            }
+        }
+        Err(e) => {
+            if expect_revert {
+                println!("[POC-CPMM] REVERT_CONFIRMED (--expect-revert): {e:?}");
+                exit(0);
+            }
+            eprintln!("[POC-CPMM] swap FAILED: {e:?}");
+            exit(1);
+        }
     }
 
     // ── 4. verify deltas ────────────────────────────────────────

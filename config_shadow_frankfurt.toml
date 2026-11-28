@@ -1,0 +1,140 @@
+# config_shadow_frankfurt.toml — Frankfurt Colocation Live-Shadow Soak Profile (Phase In-Simple)
+# ─────────────────────────────────────────────────────────────────────────────
+# Zero-risk mainnet observation profile:
+#   - Locked Optuna t#23 params (l=3..4, max_tokens=200, hot_window=1524ms, tip=58.03%)
+#   - Geyser push vaults ONLY (vault_rpc_poller = false -> zero vault poll credits)
+#   - dry_run = true & blockrazor.enabled = false -> zero on-chain submissions
+#   - [rt].enabled = false by default -> boots cleanly on any vCPU count (pin CPUs
+#     explicitly once on dedicated 8+ vCPU Frankfurt host)
+#
+# Required env vars for Test C shadow soak: ERPC_API_KEY, ERPC_EDGE_KEY
+# Optional (when testing dry-run RPC simulation): set simulate_in_dry_run = true
+# ─────────────────────────────────────────────────────────────────────────────
+
+[network]
+rpc_url = "https://api.mainnet-beta.solana.com"
+rpc_ws_url = "wss://api.mainnet-beta.solana.com"
+jito_block_engine_url = "https://frankfurt.mainnet.block-engine.jito.wtf"
+jito_tip_accounts = [
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+    "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+    "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+]
+okx_router_url = "http://127.0.0.1:8080"
+
+[wallet]
+keypair_path = "./shadow_kp.json"
+
+[hub]
+sol_mint = "So11111111111111111111111111111111111111112"
+usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+[scanner]
+min_pool_liquidity_usd = 324.1604317454053
+sol_usd_price = 150.0
+max_tokens = 200
+poll_interval_ms = 200
+dexes = ["raydium_v4", "raydium_clmm", "raydium_cpmm", "orca_whirlpool", "meteora_dlmm"]
+mode = "yellowstone"
+
+[brain]
+l_min = 3
+l_max = 4
+min_profit_threshold_pct = 0.06717818566187829
+max_candidates = 64
+top_k_for_solver = 64
+budget_sol = 2.0
+max_simultaneous_cycles = 4
+reference_trade_sol = 0.12110635267595177
+mlofi_k = 0.003719520463677073
+synth_penalty_bps = 2.5
+
+[fees]
+base_tx_fee_sol = 0.000005
+priority_fee_micro_lamports = 0
+jito_tip_sol = 0.00004
+default_pool_fee_rate = 0.003
+kamino_flash_fee_bps = 0.1
+tip_profit_share_pct = 58.03080456145469
+
+[execution]
+exact_quotes = true
+exact_array_radius = 3
+exact_max_slot_lag = 2
+skip_cold_start_cycles = true
+max_slippage_bps = 50
+timeout_ms = 2000
+compute_unit_limit = 800000
+dry_run = true
+simulate_before_send = true
+simulate_in_dry_run = false
+kill_switch_path = "kill.txt"
+decimals_store_path = "decimals_store.tsv"
+preblock_skip_window_ms = 800
+stale_pool_ttl_ms = 169421
+hot_window_ms = 1524
+hot_pool_cap = 398
+full_scan_every = 133
+max_accounts_per_tx = 25
+bundle_rate_limit_ms = 334
+
+[risk]
+min_hub_balance_sol = 0.25
+max_consecutive_failures = 5
+failure_cooldown_ms = 10000
+max_revert_rate_pct = 30.0
+state_path = "risk_state_shadow.json"
+
+[solver]
+mip_time_limit = 0.054861137699624384
+mip_rel_gap = 0.01
+min_profit_threshold_solver = 0.005289734920191815
+latency_budget_ms = 151.76944795417512
+
+[yellowstone]
+endpoint = "http://your-yellowstone-grpc:10000"
+x_token = ""
+commitment = "processed"
+reconnect_delay_ms = 1000
+buffer_capacity = 32768
+grpc_timeout_ms = 5000
+http_timeout_ms = 200
+
+[oracle]
+pyth_sol_usd_feed = "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d"
+pyth_max_confidence_bps = 50.0
+pyth_max_age_ms = 2000
+
+[rt]
+enabled = false
+brain_cpu = 1
+network_cpu = 2
+execution_cpu = 3
+brain_priority = 90
+mlockall = false
+prefault_stack_bytes = 8388608
+
+[metrics]
+enabled = true
+bind = "127.0.0.1:9091"
+
+[erpc]
+enabled = true
+grpc_endpoint = "https://grpc-far-point.erpc.global"
+api_key_env = "ERPC_API_KEY"
+rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
+vault_rpc_poller = false
+shredstream_endpoint = "https://shreds-far-point-2.erpc.global"
+
+[blockrazor]
+enabled = false
+endpoint = "https://frankfurt.solana.blockrazor.io"
+api_key_env = "BLOCKRAZOR_API_KEY"
+mode = "fast"
+safe_window = 3
+revert_protection = true

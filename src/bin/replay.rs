@@ -193,6 +193,9 @@ fn overlay(cfg: &mut AppConfig, p: &serde_json::Value) {
     }
     if let Some(v) = f(p, "l_max") {
         cfg.brain.l_max = v as usize;
+    } else if let Some(span) = f(p, "l_span") {
+        // Optuna parameterizes `l_max = l_min + l_span` (WINNER_params.json).
+        cfg.brain.l_max = cfg.brain.l_min.saturating_add(span.max(0.0).round() as usize);
     }
     if let Some(v) = f(p, "top_k_for_solver") {
         cfg.brain.top_k_for_solver = v as usize;
@@ -857,6 +860,17 @@ mod tests {
         assert_eq!(cfg.execution.full_scan_every, 133);
         assert_eq!(cfg.execution.exact_max_slot_lag, 3);
         assert_eq!(cfg.execution.exact_array_radius, 2);
+    }
+
+    #[test]
+    fn overlay_derives_l_max_from_l_span_in_winner_params() {
+        let mut cfg: AppConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
+        let winner: serde_json::Value =
+            serde_json::from_str(include_str!("../../calibration/WINNER_params.json")).unwrap();
+        let params = winner.get("params").unwrap_or(&winner);
+        overlay(&mut cfg, params);
+        assert_eq!(cfg.brain.l_min, 3);
+        assert_eq!(cfg.brain.l_max, 4);
     }
 }
 

@@ -3,6 +3,20 @@
 
 ---
 
+### 🕐 28 novembre 2026 — **Vérification tridimensionnelle (3D) & durcissement intégral « Phase In-Simple »** (`8262bc1`+)
+
+- **Dimension 1 — Vérification protocole Solana / Agave / Raydium V4 / Kamino KLend / BlockRazor / Surfpool** :
+  - Confirmé `SwapBaseInV2` (`0x10`, `17 B`, `8` comptes post-OpenBook), Agave `(cu_limit * micro_lamports).div_ceil(1_000_000)`, plafond `64` verrous V0 (`TooManyAccountLocks`), Kamino `flash_borrow/repay_reserve_liquidity` (`KLend2g3...`), BlockRazor Francfort (`sendTransaction` / `getTipAccounts` / `3 TPS`), et Surfpool `surfnet_setAccount` + `skipPreflight`.
+- **Dimension 2 — Préparation Zéro-Friction de la Phase Test Réelle (« In-Simple »)** :
+  - **`src/hot_loop.rs`** : suppression du blocage HTTP `get_slot_leaders(svc_slot, 1).await` sur la boucle critique grâce au cache asynchrone `leader_cache` (`64` slots rafraîchis hors-boucle toutes les `16 s` / sur saut de slot, `leader_cache_lookup_returns_slot_without_blocking`), comptage `arb_metrics::count_rpc` complété (`get_account`, `simulate`, `get_latest_blockhash`), et support optionnel `ExecutionConfig::simulate_in_dry_run` (`[DRY-SIM]`).
+  - **`src/main.rs` & `crates/arb-config/src/lib.rs`** : maintien du solde simulé en `dry_run = true` lorsqu'un wallet shadow jetable a `0 SOL` on-chain ; ajout de `simulate_in_dry_run` et intégration de `config_shadow_frankfurt.toml` dans `test_shipped_configs_parse`.
+  - **`src/bin/replay.rs`** : dérivation automatique `l_max = l_min + l_span` dans `overlay()` pour [`calibration/WINNER_params.json`](calibration/WINNER_params.json) (`overlay_derives_l_max_from_l_span_in_winner_params`).
+  - **`src/bin/poc_fork.rs` & `src/bin/poc_cpmm_swap.rs`** : alignement `WSOL_MINT`, frais Kamino `0,1 bp`, flag `--keypair` portable (`./poc_fork_kp.json`), `--tip`, `--min-surplus`, `--skip-preflight`, `--expect-revert` (preuve SVM du revert `min_return`) et mesure combinée `SOL + wSOL`.
+  - **Outillage & Configs** : [`tools/fork_shim.py`](tools/fork_shim.py) (`replaceRecentBlockhash`), [`tools/run_poc.sh`](tools/run_poc.sh), [`tools/run_engine.sh`](tools/run_engine.sh), fix guillemets `SUBSTREAMS_API_KEY` (`extract*.sh`), script clé en main [`subsrtreams/tape_kit/run_10k_realworld_test.sh`](subsrtreams/tape_kit/run_10k_realworld_test.sh), [`config_poc_fork.toml`](config_poc_fork.toml) (`max_tokens=200` + `pool_accounts`), [`config_mainnet_canary.toml`](config_mainnet_canary.toml) (`revert_protection = true`), [`config_shadow_frankfurt.toml`](config_shadow_frankfurt.toml) et [`docs/REAL_WORLD_TEST_PLAYBOOK.md`](docs/REAL_WORLD_TEST_PLAYBOOK.md).
+- **Dimension 3 — Re-validation & Parité GitHub** : **`780 passed / 0 failed / 1 ignored`** (`--features solana`, `38` suites), **`759 passed / 0 failed / 1 ignored`** (défaut, `35` suites), **`0` warning `rustc`**, `12/12` Pallas self-test, `6/6` Monte Carlo self-test, `11/11` profils `config*.toml` (`dry_run = true` & `simulate_before_send = true`), `0` secret / `0` IP sensible.
+
+---
+
 ### 🕐 27 novembre 2026 — **Audit ultra-avancé E2E, chirurgie mathématique (Bug Class A/B/C), émulation latence 1 000 ticks, Monte Carlo 100k & documentation institutionnelle** (`aeae41f` + Stream 1–4)
 
 - **Verdict Officiel ([`docs/GO_PRODUCTION_VERDICT_2026-11-27.md`](docs/GO_PRODUCTION_VERDICT_2026-11-27.md))** :

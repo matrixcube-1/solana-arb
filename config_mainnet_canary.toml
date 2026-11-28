@@ -139,4 +139,4 @@ endpoint = "https://frankfurt.solana.blockrazor.io"
 api_key_env = "BLOCKRAZOR_API_KEY"
 mode = "fast"
 safe_window = 3
-revert_protection = false
+revert_protection = true

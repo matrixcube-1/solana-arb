@@ -334,6 +334,12 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
                         match arb_executor::confirmation::real::fetch_hub_balance_sol(
                             &rpc_client_arc, &payer, &wsol,
                         ).await {
+                            Ok(onchain) if config.execution.dry_run && onchain <= 0.0 => {
+                                warn!(
+                                    "[RISK] dry_run with 0 SOL on-chain wallet balance — keeping simulated {:.4} SOL for [DRY] compilation exercises",
+                                    risk.balance()
+                                );
+                            }
                             Ok(onchain) => {
                                 info!(
                                     "[RISK] on-chain hub balance: {:.6} SOL (was seeded with budget {:.4})",

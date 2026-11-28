@@ -10,7 +10,8 @@
 | Document | Scope | Audience |
 |---|---|---|
 | [`../README.md`](../README.md) | MIT-grade master overview, SVG blueprints, KaTeX math, DEX matrix, build/test commands & invariants | Institutional reviewers, quant & Rust engineers |
-| [`GO_PRODUCTION_VERDICT_2026-11-27.md`](GO_PRODUCTION_VERDICT_2026-11-27.md) | Complete Stream 1–4 audit: Bug Class A/B/C mathematical fixes, `777/0` Cargo scoreboard, `1,000`-tick E2E latency proof (`p99 = 50.05 ms`), `100,000`-day Monte Carlo & Canary promotion gates | Release gatekeepers, capital allocators, operators |
+| [`GO_PRODUCTION_VERDICT_2026-11-27.md`](GO_PRODUCTION_VERDICT_2026-11-27.md) | Complete Stream 1–4 audit: Bug Class A/B/C mathematical fixes, Cargo scoreboard, `1,000`-tick E2E latency proof (`p99 = 50.05 ms`), `100,000`-day Monte Carlo & Canary promotion gates | Release gatekeepers, capital allocators, operators |
+| [`REAL_WORLD_TEST_PLAYBOOK.md`](REAL_WORLD_TEST_PLAYBOOK.md) | Turnkey **Phase In-Simple** validation guide: Test A (`10k`-slot Substreams + `replay --exact`), Test B (`Surfpool` mainnet-fork + `min_return` revert), Test C (Frankfurt `config_shadow_frankfurt.toml` soak) | Operators running zero-risk real-world qualification |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | `13`-package workspace DAG, crate APIs, Linux `arb-rt` boot isolation, watermarked `AccountStore`, direct-CPI layouts & concurrency locks | Core Rust contributors |
 | [`VIABILITY.md`](VIABILITY.md) | Economic viability methodology, phantom-mechanism taxonomy (Type-I bang-bang & Type-II mixed-vintage) & honest limits of single-tape Optuna bounds | Quant researchers & risk oversight |
 | [`PALLAS_EXECUTION_MATRIX.md`](PALLAS_EXECUTION_MATRIX.md) | OKX Pallas `:8080`/`:9100` staging architecture, `swap_tob_v3` Borsh audit & empirical Gate T1 checklist | Execution & infra engineers |

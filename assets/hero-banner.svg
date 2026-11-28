@@ -70,7 +70,7 @@
     <rect x="0" y="0" width="178" height="96" rx="8" fill="url(#cardGrad)" stroke="#1E293B" stroke-width="1.2"/>
     <rect x="0" y="0" width="178" height="3" rx="1.5" fill="#14F195"/>
     <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">VERIFICATION</text>
-    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">777 / 777</text>
+    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">780 / 780</text>
     <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#4ADE80">--features solana (0 fail)</text>
   </g>
 
@@ -107,6 +107,6 @@
     <rect x="0" y="0" width="178" height="3" rx="1.5" fill="#10B981"/>
     <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">SAFETY POSTURE</text>
     <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">Fail-Closed</text>
-    <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#34D399">10/10 dry_run · 0 secrets</text>
+    <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#34D399">11/11 dry_run · 0 secrets</text>
   </g>
 </svg>

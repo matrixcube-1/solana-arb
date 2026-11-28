@@ -18,7 +18,7 @@ jito_tip_accounts = [
 okx_router_url = "http://127.0.0.1:8080"
 
 [wallet]
-keypair_path = "~/.config/solana/id.json"
+keypair_path = "./poc_fork_kp.json"
 
 [hub]
 sol_mint = "So11111111111111111111111111111111111111112"
@@ -31,7 +31,7 @@ min_pool_liquidity_usd = 324.1604317454053
 # on-chain Pyth reader lands, update this manually — 0.0 = unknown and
 # SOL-sided pools become unmeasurable (excluded under the floor above).
 sol_usd_price = 95.0
-max_tokens = 5000
+max_tokens = 200
 poll_interval_ms = 200
 dexes = ["raydium_v4", "raydium_clmm", "raydium_cpmm", "orca_whirlpool", "meteora_dlmm", "meteora_pools"]
 mode = "yellowstone"
@@ -92,7 +92,7 @@ hot_pool_cap = 398
 full_scan_every = 133
 
 [risk]
-min_hub_balance_sol = 0.5
+min_hub_balance_sol = 0.05
 max_consecutive_failures = 5
 failure_cooldown_ms = 10000
 # Persisted risk state (PnL, balance, failure counters, armed cooldown)
@@ -112,6 +112,12 @@ latency_budget_ms = 151.76944795417512  # t#23: tight HFT budget — late answer
 [yellowstone]
 endpoint = "http://your-yellowstone-grpc:10000"
 x_token = ""
+pool_accounts = [
+  "HJPjoWUrhoZzkNfRpHuieeFk9WcZWjwy6PBjZ81ngndJ",
+  "8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj",
+  "3ucNos4NbumPLZNWztqGHNFFgkHeRMBQAVemeeomsUxv",
+  "31KrYUDzgEQhEgr1JSNVfHAknWACcF97CtUaU8enKQsy",
+]
 commitment = "processed"
 reconnect_delay_ms = 1000
 buffer_capacity = 32768  # C1: 8192 → 32768 to absorb shutdown backpressure

@@ -518,6 +518,11 @@ pub struct ExecutionConfig {
     /// [F6 FIX] Pre-send simulateTransaction gate.
     #[serde(default)]
     pub simulate_before_send: bool,
+    /// Optional dry-run shadow RPC check: when `true` alongside `dry_run = true`,
+    /// simulates compiled V0 TXs (`replace_recent_blockhash = true`) without
+    /// ever submitting on-chain.
+    #[serde(default)]
+    pub simulate_in_dry_run: bool,
     /// [F6 FIX] Budget of explicitly-addressed (non-ALT) accounts per TX.
     #[serde(default)]
     pub max_accounts_per_tx: usize,
@@ -1342,6 +1347,7 @@ mod tests {
             preblock_skip_window_ms: 800,
             stale_pool_ttl_ms: 60_000,
             simulate_before_send: false,
+            simulate_in_dry_run: false,
             max_accounts_per_tx: 0,
             jitodontfront_enabled: false,
             hot_window_ms: 2000,
@@ -1571,6 +1577,20 @@ stale_pool_ttl_ms=0"#,
         assert_eq!(c.bind, default_metrics_bind());
     }
 
+    #[test]
+    fn test_simulate_in_dry_run_defaults_false_and_parses_true() {
+        let def: ExecutionConfig = toml::from_str(
+            "max_slippage_bps=50\ntimeout_ms=250\ncompute_unit_limit=400000\ndry_run=true",
+        )
+        .unwrap();
+        assert!(!def.simulate_in_dry_run);
+        let enabled: ExecutionConfig = toml::from_str(
+            "max_slippage_bps=50\ntimeout_ms=250\ncompute_unit_limit=400000\ndry_run=true\nsimulate_in_dry_run=true",
+        )
+        .unwrap();
+        assert!(enabled.simulate_in_dry_run);
+    }
+
     // ─── Shipped config files must stay parseable & safe ──────────
     #[test]
     fn test_shipped_configs_parse() {
@@ -1579,6 +1599,10 @@ stale_pool_ttl_ms=0"#,
             (
                 "config_frankfurt_rt.toml",
                 include_str!("../../../config_frankfurt_rt.toml"),
+            ),
+            (
+                "config_shadow_frankfurt.toml",
+                include_str!("../../../config_shadow_frankfurt.toml"),
             ),
             (
                 "config_devnet.toml",

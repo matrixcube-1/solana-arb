@@ -212,14 +212,23 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     let blockhash_cache: std::sync::Arc<
         std::sync::RwLock<Option<(solana_sdk::hash::Hash, Instant)>>,
     > = std::sync::Arc::new(std::sync::RwLock::new(None));
+    // [`3D-AUDIT`] Async cached slot-leader schedule (64-slot lookahead) so the
+    // hot path never stalls on `get_slot_leaders(svc_slot, 1).await` (+10-30ms
+    // RTT + 42 credits/tick). Updated off-loop inside the 2s background task.
+    let latest_svc_slot = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let leader_cache: std::sync::Arc<std::sync::RwLock<Option<(u64, Vec<String>)>>> =
+        std::sync::Arc::new(std::sync::RwLock::new(None));
     #[cfg(feature = "solana")]
     {
         let bh_cell = std::sync::Arc::clone(&blockhash_cache);
+        let ldr_cell = std::sync::Arc::clone(&leader_cache);
+        let slot_bg = std::sync::Arc::clone(&latest_svc_slot);
         let rpc_bg = std::sync::Arc::clone(rpc_client_arc);
         let mut shutdown_bg = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(2));
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut leader_ticks: u64 = 0;
             loop {
                 tokio::select! {
                     _ = shutdown_bg.changed() => {
@@ -228,6 +237,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                         }
                     }
                     _ = iv.tick() => {
+                        arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
                         match rpc_bg.get_latest_blockhash().await {
                             Ok(h) => {
                                 if let Ok(mut g) = bh_cell.write() {
@@ -239,6 +249,22 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     "[BLOCKHASH] background refresh failed: {}",
                                     redact_rpc_str(&e.to_string())
                                 );
+                            }
+                        }
+                        leader_ticks = leader_ticks.saturating_add(1);
+                        let cur_slot = slot_bg.load(std::sync::atomic::Ordering::Relaxed);
+                        if cur_slot > 0 {
+                            let need_refresh = leader_ticks % 8 == 1
+                                || lookup_cached_slot_leader(&ldr_cell, cur_slot) == "?";
+                            if need_refresh {
+                                arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
+                                if let Ok(leaders) = rpc_bg.get_slot_leaders(cur_slot, 64).await {
+                                    let mapped: Vec<String> =
+                                        leaders.into_iter().map(|p| p.to_string()).collect();
+                                    if let Ok(mut g) = ldr_cell.write() {
+                                        *g = Some((cur_slot, mapped));
+                                    }
+                                }
                             }
                         }
                     }
@@ -767,22 +793,12 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         }
 
         // [SLOT-LAG] Per candidate batch: report the newest Geyser slot
-        // stamped into the snapshot plus the leader scheduled for it
-        // (one RPC call per non-empty scan).
+        // stamped into the snapshot plus its scheduled leader from the
+        // non-blocking async cache (`0` HTTP RTT / `0` hot-path stalls).
         {
             let svc_slot = snapshot_svc.last_slot();
-            #[cfg(feature = "solana")]
-            let leader = {
-                match rpc_client_arc.get_slot_leaders(svc_slot, 1).await {
-                    Ok(v) => v
-                        .first()
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "?".into()),
-                    Err(_) => "?".into(),
-                }
-            };
-            #[cfg(not(feature = "solana"))]
-            let leader = "?".to_string();
+            latest_svc_slot.store(svc_slot, std::sync::atomic::Ordering::Relaxed);
+            let leader = lookup_cached_slot_leader(&leader_cache, svc_slot);
             info!(
                 "[SLOT] svc_slot={} leader={} scan={:.1}ms",
                 svc_slot, leader, scan_ms
@@ -1461,7 +1477,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             break;
                         }
                         match m.parse::<solana_sdk::pubkey::Pubkey>() {
-                            Ok(pk) => match rpc_client_arc.get_account(&pk).await {
+                            Ok(pk) => {
+                                arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
+                                match rpc_client_arc.get_account(&pk).await {
                                 Ok(acct) => {
                                     if acct.owner.to_string()
                                         == arb_dex_parsers::SPL_TOKEN_PROGRAM
@@ -1487,7 +1505,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     has_unsupported_t22 = true;
                                     break;
                                 }
-                            },
+                                }
+                            }
                             Err(_) => {
                                 has_unsupported_t22 = true;
                                 break;
@@ -2344,6 +2363,23 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     dry_no_alt <= arb_executor::MAX_TX_SIZE,
                     dry_with_alt <= arb_executor::MAX_TX_SIZE,
                 );
+                #[cfg(feature = "solana")]
+                if config.execution.simulate_in_dry_run {
+                    if let Some(ref r) = real_signed {
+                        match simulate_dry_run_b64(&rpc_client_arc, &r.base64_tx).await {
+                            Ok(()) => info!(
+                                "[DRY-SIM] PASS sig={} ({} B)",
+                                &r.signature[..r.signature.len().min(16)],
+                                r.tx_size_bytes
+                            ),
+                            Err(e) => warn!(
+                                "[DRY-SIM] REVERT sig={}: {}",
+                                &r.signature[..r.signature.len().min(16)],
+                                redact_rpc_str(&e)
+                            ),
+                        }
+                    }
+                }
                 // [`SYN-M04`] Claim pools and count gate acceptance ONLY once the
                 // candidate actually completes its execution / dry-run pipeline.
                 gate_passed_this_tick += 1;
@@ -2743,6 +2779,24 @@ pub(crate) fn pool_data_uses_token_2022(dex: &str, pool_data: &[u8]) -> bool {
     false
 }
 
+/// O(1) non-blocking lookup against the background-refreshed 64-slot leader
+/// schedule cache (`"?"` on cold/stale cache miss).
+fn lookup_cached_slot_leader(
+    cache: &std::sync::RwLock<Option<(u64, Vec<String>)>>,
+    slot: u64,
+) -> String {
+    if let Ok(guard) = cache.read() {
+        if let Some((base_slot, ref leaders)) = *guard {
+            if slot >= base_slot {
+                if let Some(leader) = leaders.get((slot - base_slot) as usize) {
+                    return leader.clone();
+                }
+            }
+        }
+    }
+    "?".to_string()
+}
+
 /// [`SYN-H04`] Return a cached recent blockhash (< 10 s old) without blocking
 /// the Tokio worker, falling back to an async `get_latest_blockhash` fetch
 /// when the cache is cold or stale (never holding a lock across `.await`).
@@ -2760,6 +2814,7 @@ async fn get_cached_or_fresh_blockhash(
             }
         }
     }
+    arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
     let fresh = rpc
         .get_latest_blockhash()
         .await
@@ -2778,15 +2833,36 @@ async fn simulate_signed_b64(
     rpc: &solana_client::nonblocking::rpc_client::RpcClient,
     base64_tx: &str,
 ) -> Result<(), String> {
+    simulate_b64_with_opts(rpc, base64_tx, true, false).await
+}
+
+/// Shadow dry-run transaction simulator (`sig_verify: false`,
+/// `replace_recent_blockhash: true`) for optional live-shadow verification.
+#[cfg(feature = "solana")]
+async fn simulate_dry_run_b64(
+    rpc: &solana_client::nonblocking::rpc_client::RpcClient,
+    base64_tx: &str,
+) -> Result<(), String> {
+    simulate_b64_with_opts(rpc, base64_tx, false, true).await
+}
+
+#[cfg(feature = "solana")]
+async fn simulate_b64_with_opts(
+    rpc: &solana_client::nonblocking::rpc_client::RpcClient,
+    base64_tx: &str,
+    sig_verify: bool,
+    replace_recent_blockhash: bool,
+) -> Result<(), String> {
     use base64::Engine as _;
+    arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
     let raw = base64::engine::general_purpose::STANDARD
         .decode(base64_tx)
         .map_err(|e| format!("b64 decode: {e}"))?;
     let vtx: solana_sdk::transaction::VersionedTransaction =
         bincode::deserialize(&raw).map_err(|e| format!("bincode: {e}"))?;
     let sim_cfg = solana_client::rpc_config::RpcSimulateTransactionConfig {
-        sig_verify: true,
-        replace_recent_blockhash: false,
+        sig_verify,
+        replace_recent_blockhash,
         commitment: Some(solana_sdk::commitment_config::CommitmentConfig::processed()),
         ..Default::default()
     };
@@ -3073,5 +3149,17 @@ mod tests {
             last_min_return,
             plan.flash_repay_amount + tx_fee_lamports + dynamic_tip + 100_000
         );
+    }
+
+    #[test]
+    fn leader_cache_lookup_returns_slot_without_blocking() {
+        let cache = std::sync::RwLock::new(Some((
+            1000u64,
+            vec!["LeaderA".to_string(), "LeaderB".to_string()],
+        )));
+        assert_eq!(lookup_cached_slot_leader(&cache, 1000), "LeaderA");
+        assert_eq!(lookup_cached_slot_leader(&cache, 1001), "LeaderB");
+        assert_eq!(lookup_cached_slot_leader(&cache, 1002), "?");
+        assert_eq!(lookup_cached_slot_leader(&cache, 999), "?");
     }
 }

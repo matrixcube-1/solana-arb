@@ -1,6 +1,6 @@
 #!/bin/bash
 cd ~/substreams
-export SUBSTREAMS_API_KEY='${SUBSTREAMS_API_KEY:?set in environment}'
+export SUBSTREAMS_API_KEY="${SUBSTREAMS_API_KEY:?set in environment}"
 S=463000000; E=463180000
 for i in 0 1 2 3 4; do
   echo "[extract] chunk_$i start $(date -u +%H:%M:%S)"

@@ -1,0 +1,86 @@
+# Playbook « Phase In-Simple » — Validation Réelle Zéro-Risque (`solana-arb`)
+
+Ce guide regroupe les **3 tests réels séquencés** permettant de certifier le **calibrage marché**, l'**exécution on-chain SVM** et l'**exploitation colocalisée à Francfort** avant d'engager le moindre capital mainnet en `dry_run = false`.
+
+---
+
+## Vue d'ensemble des 3 tests
+
+| Test | Objectif Principal | Fonds Mainnet Requis | Variables / Entrées Requises | Coût RPC / API |
+|---|---|---|---|---|
+| **Test A** — *Substreams 10k + `replay --exact`* | Mesurer $\hat{\lambda}_{\text{true}}/\text{jour}$ et `slot_persistence_histogram` sur vraie bande mainnet vs [monte_carlo_verdict.json](../calibration/monte_carlo_verdict.json) | **`0 SOL`** | `SUBSTREAMS_API_KEY`, CLI `substreams >= v1.27.0` | ~50k blocs traités (`~290 Mo`) |
+| **Test B** — *Surfpool Mainnet-Fork + Live Geyser* | Prouver `dex_cpi/`, flashloan Kamino `0,1 bp`, V0/ALT et rollback `min_return_last_leg` sur vraie SVM locale | **`0 SOL`** *(keypair `./poc_fork_kp.json` jetable)* | Hôte Linux/WSL2 + `surfpool >= 1.7.0` + 1 RPC mainnet **non facturé** *(jamais `edge.erpc.global`)* + `ERPC_API_KEY` *(étape B3 uniquement)* | **`0` crédit eRPC** en B1/B2 ; borné `180 s` en B3 |
+| **Test C** — *Shadow Live Francfort (`dry_run = true`)* | Valider `mlockall`/`SCHED_FIFO`, flux Geyser Francfort, `AccountStore` watermark, sobriété crédits eRPC et kill-switch | **`0 SOL` réel** *(ou `>= 0,50 SOL` si pré-chargement Canary)* | Serveur Ubuntu 24.04 Francfort + `ERPC_API_KEY` + `ERPC_EDGE_KEY` | `< 270k crédits/j` (`vault_rpc_poller = false`, cache `leader_cache` asynchrone) |
+
+---
+
+## Test A — Calibrage Marché Réel (10 000 slots The Graph / Substreams)
+
+Le script clé en main [`subsrtreams/tape_kit/run_10k_realworld_test.sh`](../subsrtreams/tape_kit/run_10k_realworld_test.sh) extrait `10 000` slots (`2 000` warmup + `8 000` eval à `--eval_every 1`) via les 5 `.spkg` pré-assemblés, fusionne les chunks et lance `replay --exact` avec surcharge `calibration/WINNER_params.json` (`l_span = 1` $\implies l_{\max} = 4$ vérifié) :
+
+```bash
+cargo build --release --features solana --bin replay
+export SUBSTREAMS_API_KEY="server_VOTRE_CLE"
+chmod +x subsrtreams/tape_kit/run_10k_realworld_test.sh
+./subsrtreams/tape_kit/run_10k_realworld_test.sh 463000000 10000 1
+```
+
+**Critères de réussite Test A** :
+- Extraction `5/5` chunks OK sans dépassement quota (`--limit-processed-blocks 12000`).
+- Rejeu `replay --exact` terminé avec `0` erreur de décodage et affichage de `lambda_true_est` (à situer sur la frontière 2D `5..500/jour` de [`calibration/monte_carlo_verdict.json`](../calibration/monte_carlo_verdict.json)) et de `slot_persistence_histogram`.
+
+---
+
+## Test B — Exécution On-Chain Réelle sur Surfpool (`0 SOL`)
+
+```bash
+cargo build --release --features solana --bins
+```
+
+### B1 — Swap Direct CPI + Preuve Revert `SlippageExceeded` (`0` crédit eRPC)
+```bash
+surfpool start --no-tui --rpc-url https://api.mainnet-beta.solana.com --port 8899 --db ./surfpool-db &
+./target/release/poc_cpmm_swap --rpc http://127.0.0.1:8899 --keypair ./poc_fork_kp.json --pool <POOL_CPMM_OU_V4> --venue cpmm --amount-in 100000000 --min-out 1 --allow-mainnet --skip-preflight
+./target/release/poc_cpmm_swap --rpc http://127.0.0.1:8899 --keypair ./poc_fork_kp.json --pool <POOL_CPMM_OU_V4> --venue cpmm --amount-in 100000000 --min-out 999999999999 --allow-mainnet --skip-preflight --expect-revert
+```
+
+### B2 — Cycle Flash Kamino `0,1 bp` + Plancher `min_return_last_leg` (`0` crédit eRPC)
+```bash
+# Marché honnête -> revert atomique attendu (0 perte de principal)
+./target/release/poc_fork --rpc http://127.0.0.1:8899 --keypair ./poc_fork_kp.json --pool-a <POOL_A> --pool-b <POOL_B> --dex-a raydium_v4 --dex-b orca_whirlpool --borrow 1000000000 --leg-amounts 1000000000,<USDC_RAW> --allow-mainnet --skip-preflight --expect-revert
+```
+Après injection d'un déséquilibre synthétique sur le vault B via Surfpool Studio (`:18488`, `surfnet_setAccount`), relancer sans `--expect-revert` et vérifier `[POC 2/7] land: PASS` et le delta positif `(SOL + wSOL)` calculé sur le compte réel.
+
+### B3 — Boucle Complète Geyser Live $\to$ Surfpool `:8899` + Shim `:8080` (`timeout 180 s`)
+```bash
+python3 tools/fork_shim.py &
+export ERPC_API_KEY="VOTRE_CLE_GEYSER"
+./tools/run_poc.sh config_poc_fork.toml
+```
+*(Attention : en mode hybride Geyser live + fork local, `exact_max_slot_lag = 2` déclenchera volontairement `COLD_START_NO_EXACT_QUOTE` / `JOINT_FRESHNESS_STALE` dès que le slot local Surfpool diverge de $> 2$ slots du mainnet — ce comportement prouve l'intégrité du garde-fou anti-fantômes.)*
+
+---
+
+## Test C — Shadow Live Colocation Francfort ([`config_shadow_frankfurt.toml`](../config_shadow_frankfurt.toml))
+
+Ce profil verrouille les paramètres `arb_pareto` t#23 (`max_tokens = 200`, `l_min = 3`, `l_max = 4`, `hot_window_ms = 1524`, `tip_profit_share_pct = 58.03%`, `vault_rpc_poller = false`) avec `dry_run = true`, `blockrazor.enabled = false`, et `[rt].enabled = false` par défaut afin de démarrer sur **tout nombre de vCPUs** sans erreur d'affinité `EINVAL`.
+
+```bash
+cp decimals_store.seed.tsv decimals_store.tsv
+export ERPC_API_KEY="VOTRE_CLE_GEYSER"
+export ERPC_EDGE_KEY="VOTRE_CLE_EDGE"
+./tools/run_engine.sh config_shadow_frankfurt.toml
+```
+
+### Contrôle de Santé & Arrêt Propre (1h–4h)
+```bash
+curl -s http://127.0.0.1:9091/metrics | grep -E "arb_cycles_detected|arb_tick_latency|arb_tx_submitted"
+grep -E "\[(VAULT|BRAIN|SIZE|GATE|JX/M2c-DRY|DRY|RPC-METER|WATCHDOG|RISK|SHUTDOWN)\]" logs/soak_*.log | tail -n 60
+
+# Test du kill-switch : arrêt propre et flush risk_state_shadow.json / decimals_store.tsv
+touch kill.txt
+```
+
+**Critères PASS Test C** : `arb_tx_submitted_total == 0`, `arb_tick_latency_ms_avg < 50 ms`, `[RPC-METER]` montrant `grpc_msgs > 0` continu et `getMultipleAccounts` chutant vers `0/min` après warmup, `0` blocage sur `risk.balance()` même avec wallet à `0 SOL` en `dry_run`, projection crédits eRPC `< 500k/jour` (`< 270k` cible), et sortie propre sous `kill.txt`.
+
+*(En option pour tester aussi `simulateTransaction` à blanc sans aucun envoi on-chain : passez `simulate_in_dry_run = true` dans [`config_shadow_frankfurt.toml`](../config_shadow_frankfurt.toml) pour observer `[DRY-SIM] PASS/REVERT`.)*

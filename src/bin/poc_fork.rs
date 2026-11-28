@@ -110,14 +110,22 @@ fn try_airdrop(rpc: &RpcClient, wallet: &Pubkey, lamports: u64) -> bool {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rpc_url = arg(&args, "--rpc").unwrap_or_else(|| "http://127.0.0.1:8899".into());
-    let kp_path = arg(&args, "--keypair").unwrap_or_else(|| "/etc/solana-arb/poc_kp.json".into());
+    let kp_path = arg(&args, "--keypair").unwrap_or_else(|| "./poc_fork_kp.json".into());
     let pool_a_addr = arg(&args, "--pool-a").expect("--pool-a required");
     let pool_b_addr = arg(&args, "--pool-b").expect("--pool-b required");
     let dex_a = arg(&args, "--dex-a").unwrap_or_else(|| "raydium_v4".into());
     let dex_b = arg(&args, "--dex-b").unwrap_or_else(|| "orca_whirlpool".into());
     let borrow_lamports: u64 = arg(&args, "--borrow")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(5_000_000_000); // 5 SOL
+        .unwrap_or(1_000_000_000); // 1 SOL
+    let tip_lamports: u64 = arg(&args, "--tip")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10_000);
+    let min_surplus_lamports: u64 = arg(&args, "--min-surplus")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| tx_builder::compute_min_last_leg_surplus_lamports(5_000, tip_lamports, 0.0));
+    let skip_preflight = args.iter().any(|a| a == "--skip-preflight");
+    let expect_revert = args.iter().any(|a| a == "--expect-revert");
     // [DEX-CPI] Montants raw par leg (unités de base de l'input mint).
     // Ex: --leg-amounts 1000000000,90000000 → leg0=1 SOL, leg1=90 USDC.
     let leg_amounts: Option<Vec<u64>> = arg(&args, "--leg-amounts").map(|s| {
@@ -189,22 +197,22 @@ fn main() {
 
     // ── 2. build the REAL arb plan: borrow → swap×2 → repay (+tip) ──
     let swap_pairs = vec![
-        ("SOL".to_string(), "USDC".to_string()),
-        ("USDC".to_string(), "SOL".to_string()),
+        (WSOL.to_string(), mid_mint_str.clone()),
+        (mid_mint_str.clone(), WSOL.to_string()),
     ];
     let dex_types = vec![dex_a.clone(), dex_b.clone()];
     let plan = match tx_builder::build_tx_plan_for_provider_with_dex(
         &swap_pairs,
         &dex_types,
         borrow_lamports,
-        10_000,  // jito_tip_lamports (small — fork only)
+        tip_lamports,
         TIP,
         800_000, // compute_unit_limit — borrow + 2 swaps + repay
-        "kamino",
-        9.0,     // kamino flash fee bps
+        arb_executor::KAMINO_PROVIDER_NAME,
+        arb_executor::KAMINO_FEE_BPS,
         WSOL,
         0,
-        0, // no profit floor yet — pure mechanics first
+        min_surplus_lamports,
         leg_amounts.as_deref(),
     ) {
         Ok(p) => p,
@@ -213,19 +221,11 @@ fn main() {
             exit(1);
         }
     };
-    println!("[POC] plan: {} instructions, repay={} lamports",
-        plan.instructions.len(), plan.flash_repay_amount);
+    println!("[POC] plan: {} instructions, repay={} lamports, min_surplus={} lamports",
+        plan.instructions.len(), plan.flash_repay_amount, min_surplus_lamports);
 
     // ── 3. resolve accounts + sign (CHECK 1) ───────────────────────
-    let swap_mints: Vec<(String, String)> = swap_pairs
-        .iter()
-        .map(|(i, o)| {
-            (
-                if i == "SOL" { WSOL.into() } else { mid_mint_str.clone() },
-                if o == "SOL" { WSOL.into() } else { mid_mint_str.clone() },
-            )
-        })
-        .collect();
+    let swap_mints: Vec<(String, String)> = swap_pairs.clone();
     let kcfg = arb_config::KaminoConfig::default();
     let kamino = kamino_flash::real::build_accounts_for_payer(&wallet, &kcfg)
         .expect("kamino accounts");
@@ -250,8 +250,8 @@ fn main() {
                     dex: arb_executor::dex_router_cpi::DexType::from_str_name(dex_type)
                         .unwrap_or(arb_executor::dex_router_cpi::DexType::RaydiumSwap),
                     pool_address: pool_addrs[i.min(pool_addrs.len() - 1)].clone(),
-                    input_mint: if input_mint == "SOL" { WSOL.into() } else { mid_mint_str.clone() },
-                    output_mint: if output_mint == "SOL" { WSOL.into() } else { mid_mint_str.clone() },
+                    input_mint: input_mint.clone(),
+                    output_mint: output_mint.clone(),
                     amount_in: *amount_in,
                     min_return: *min_return,
                 })
@@ -292,22 +292,52 @@ fn main() {
     );
     if !sig_ok { exit(1); }
 
-    // ── 4. send + confirm (CHECK 2 + CHECK 3) ──────────────────────
-    match rpc.send_transaction(&vtx) {
+    let mut cfg = solana_client::rpc_config::RpcSendTransactionConfig::default();
+    cfg.skip_preflight = skip_preflight;
+    let bal0 = rpc.get_balance(&wallet).unwrap_or(0);
+    let wsol_ata = derive_ata(&wallet, &wsol_pk);
+    let wsol0: u64 = rpc
+        .get_token_account_balance(&wsol_ata)
+        .ok()
+        .and_then(|b| b.amount.parse().ok())
+        .unwrap_or(0);
+    match rpc.send_transaction_with_config(&vtx, cfg) {
         Ok(sig) => {
             let ok = rpc
                 .confirm_transaction_with_commitment(&sig, CommitmentConfig::confirmed())
                 .map(|r| r.value)
                 .unwrap_or(false);
             let bal1 = rpc.get_balance(&wallet).unwrap_or(0);
-            println!("[POC 2/7] land: {} sig {}", if ok { "PASS" } else { "FAIL(unconfirmed)" }, sig);
-            println!("[POC 3/7] atomicity+wallet: balance {} → {} (delta {} lamports)",
-                bal0, bal1, bal1 as i64 - bal0 as i64);
+            let wsol1: u64 = rpc
+                .get_token_account_balance(&wsol_ata)
+                .ok()
+                .and_then(|b| b.amount.parse().ok())
+                .unwrap_or(0);
+            let delta_lamports = (bal1 as i128 - bal0 as i128) + (wsol1 as i128 - wsol0 as i128);
+            let realized_sol = delta_lamports as f64 / 1_000_000_000.0;
+            println!(
+                "[POC 2/7] land: {} sig {}",
+                if ok { "PASS" } else { "FAIL(unconfirmed)" },
+                sig
+            );
+            println!(
+                "[POC 3/7] atomicity+wallet: sol={}→{} wsol={}→{} total_delta={} lamports ({:+.6} SOL)",
+                bal0, bal1, wsol0, wsol1, delta_lamports, realized_sol
+            );
+            if expect_revert && ok {
+                eprintln!("[POC] FAIL: --expect-revert set but TX landed without error");
+                exit(1);
+            }
         }
         Err(e) => {
+            if expect_revert {
+                println!("[POC 2/7] REVERT_CONFIRMED (--expect-revert): {e}");
+                exit(0);
+            }
             // Rejection is a RESULT — print the full server error so the
             // account-list / router semantics can be diagnosed honestly.
             println!("[POC 2/7] land: REJECTED — {e}");
+            exit(1);
         }
     }
 }
