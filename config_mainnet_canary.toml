@@ -46,7 +46,7 @@ usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 # but with reduced budget below.
 min_pool_liquidity_usd = 15000.0
 sol_usd_price = 150.0
-max_tokens = 1000
+max_tokens = 200
 poll_interval_ms = 200
 dexes = ["raydium_v4", "raydium_clmm", "raydium_cpmm", "orca_whirlpool", "meteora_dlmm", "meteora_pools"]
 mode = "yellowstone"

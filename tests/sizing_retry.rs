@@ -9,6 +9,7 @@ use std::collections::HashMap;
 fn cp_pool(addr: &str, a: &str, b: &str, ra: f64, rb: f64) -> PoolReserves {
     PoolReserves {
         pool_address: addr.into(),
+        amm_config: None,
         dex: "raydium_v4".into(),
         token_a_mint: a.into(),
         token_b_mint: b.into(),

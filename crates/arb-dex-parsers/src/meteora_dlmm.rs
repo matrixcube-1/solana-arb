@@ -52,6 +52,8 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
         token_a_mint: mint_a, token_b_mint: mint_b,
         reserve_a: 0, reserve_b: 0, // filled by vault tracker
         fee_rate_bps: fee_bps,
+        fee_ppm: u32::from(fee_bps) * 100,
+        amm_config: None,
         pool_type: PoolType::BinLiquidity,
         vault_a: Some(vault_a), vault_b: Some(vault_b), slot,
         sqrt_price_x64: None, liquidity: None,

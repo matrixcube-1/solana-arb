@@ -214,6 +214,10 @@ pub struct PoolReserves {
     /// `None` for non-DLMM pools → BinLiquidity edges fail closed.
     pub active_id: Option<i32>,
     pub bin_step: Option<u16>,
+    /// [AUDIT-4 P1.1b] `amm_config` account key for CPMM/CLMM pools —
+    /// its streamed `trade_fee_rate` overrides `fee_rate` via
+    /// `SnapshotService::apply_amm_config_fee`.
+    pub amm_config: Option<String>,
 }
 
 pub struct GraphBuildResult {
@@ -979,6 +983,7 @@ mod tests {
                 clmm_tick_data: None,
                 decimals_a: None, decimals_b: None,
                 active_id: None, bin_step: None,
+            amm_config: None,
             }],
         );
         // Pool 2: SOL=1, B=147 → SOL→B log-rate ≈ 4.99 (just under cap).
@@ -1003,6 +1008,7 @@ mod tests {
                 clmm_tick_data: None,
                 decimals_a: None, decimals_b: None,
                 active_id: None, bin_step: None,
+            amm_config: None,
             }],
         );
 
@@ -1070,6 +1076,7 @@ mod tests {
                     clmm_tick_data: None,
                 decimals_a: None, decimals_b: None,
                 active_id: None, bin_step: None,
+                amm_config: None,
                 }],
             );
         }
@@ -1126,12 +1133,54 @@ mod tests {
                 decimals_b: None,
                 active_id: None,
                 bin_step: None,
+            amm_config: None,
             }],
         );
         let r = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0, 0.0, None, 0.0);
         assert!(
             r.w.iter().all(|v| !arb_math::is_live_edge(*v)),
             "zero-fee pool must not create any live edge"
+        );
+    }
+
+    /// [AUDIT-4 P1.1] Companion to `test_f0_zero_fee_pool_produces_no_edge`:
+    /// a Whirlpool with raw fee_rate=50 (0.5 bps) now carries
+    /// `fee_rate = 5e-5` via `fee_ppm` — it must produce live edges, not
+    /// be dropped as unproven-zero.
+    #[test]
+    fn test_sub_bps_fee_pool_produces_edge() {
+        let mints = vec!["SOL".to_string(), "A".to_string()];
+        let mut pools: HashMap<String, Vec<PoolReserves>> = HashMap::new();
+        pools.insert(
+            "wp".into(),
+            vec![PoolReserves {
+                pool_address: "wp1".into(),
+                dex: "orca_whirlpool".into(),
+                token_a_mint: "SOL".into(),
+                token_b_mint: "A".into(),
+                reserve_a: 100.0,
+                reserve_b: 100.0,
+                reserves_normalized: true,
+                fee_rate: 5e-5, // 50 ppm — previously truncated to 0 bps
+                liquidity_usd: 0.0,
+                pool_math: PoolMathType::ConstantProduct,
+                pool_program: String::new(),
+                sqrt_price_x64: None,
+                liquidity: None,
+                vault_a: None,
+                vault_b: None,
+                clmm_tick_data: None,
+                decimals_a: None,
+                decimals_b: None,
+                active_id: None,
+                bin_step: None,
+                amm_config: None,
+            }],
+        );
+        let r = build_log_matrix_from_pools(&mints, &pools, 0.01, &[0], 0.0, 0.0, None, 0.0);
+        assert!(
+            r.w.iter().any(|v| arb_math::is_live_edge(*v)),
+            "sub-1bps pool with real fee must produce a live edge"
         );
     }
 
@@ -1165,6 +1214,7 @@ mod tests {
                 clmm_tick_data: None,
                 decimals_a: None, decimals_b: None,
                 active_id: None, bin_step: None,
+            amm_config: None,
             }],
         );
         let result = build_log_matrix_from_pools(&mints, &pools, 1.0, &[], 0.0, 0.0, None, 0.0);
@@ -1211,6 +1261,7 @@ mod tests {
             clmm_tick_data: None,
                 decimals_a: None, decimals_b: None,
                 active_id: None, bin_step: None,
+        amm_config: None,
         }
     }
 
@@ -1453,6 +1504,7 @@ mod tests {
                 clmm_tick_data: None,
                 decimals_a: None, decimals_b: None,
                 active_id: None, bin_step: None,
+            amm_config: None,
             }],
         );
         pools.insert(
@@ -1473,6 +1525,7 @@ mod tests {
                 clmm_tick_data: None,
                 decimals_a: None, decimals_b: None,
                 active_id: None, bin_step: None,
+            amm_config: None,
             }],
         );
 
@@ -1685,6 +1738,7 @@ mod tests {
             clmm_tick_data: None,
                 decimals_a: None, decimals_b: None,
                 active_id: None, bin_step: None,
+        amm_config: None,
         };
         pools.insert("p_A_SOL".into(), vec![mk("p_AS", "A", "SOL")]);
         pools.insert("p_SOL_USDC".into(), vec![mk("p_SU", "SOL", "USDC")]);
@@ -1753,6 +1807,7 @@ mod tests {
             decimals_b: None,
             active_id: None,
             bin_step: None,
+        amm_config: None,
         };
         let mut pools = HashMap::new();
         // Direct A↔B with a BAD implied A→B rate (reserve_b < reserve_a).
@@ -1805,6 +1860,7 @@ mod tests {
                 clmm_tick_data: None,
                 decimals_a: None, decimals_b: None,
                 active_id: None, bin_step: None,
+            amm_config: None,
             }],
         );
         // SOL↔B pool
@@ -1829,6 +1885,7 @@ mod tests {
                 clmm_tick_data: None,
                 decimals_a: None, decimals_b: None,
                 active_id: None, bin_step: None,
+            amm_config: None,
             }],
         );
 
@@ -1891,6 +1948,7 @@ mod tests {
             decimals_b: Some(6),
             active_id: None,
             bin_step: None,
+        amm_config: None,
         };
 
         // Pumpswap quotes a BETTER spot rate (1 SOL -> 200 MEME) than Raydium CPMM (1 SOL -> 100 MEME).

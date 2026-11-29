@@ -76,6 +76,17 @@ pub struct ParsedPool {
     pub reserve_a: u64,
     pub reserve_b: u64,
     pub fee_rate_bps: u16,
+    /// [AUDIT-4 P1.1] Fee in millionths (1e-6 units) — full-precision
+    /// counterpart of `fee_rate_bps`. Whirlpool's on-chain `fee_rate` is
+    /// already in 1e-6 units ("hundredths of a bip"), so pools with
+    /// fee < 1 bps (e.g. raw=50 → 0.5 bps) are no longer truncated to 0.
+    /// Consumers converting to f64 MUST use `fee_ppm as f64 / 1e6`.
+    pub fee_ppm: u32,
+    /// [AUDIT-4 P1.1b] `amm_config` pubkey for CPMM (@8) / CLMM (@9)
+    /// `PoolState` accounts — its `trade_fee_rate` overrides the
+    /// heuristic `fee_rate_bps` once the config account lands. `None`
+    /// for venues without a separate config account.
+    pub amm_config: Option<String>,
     pub pool_type: PoolType,
     pub vault_a: Option<String>,
     pub vault_b: Option<String>,
@@ -216,6 +227,43 @@ pub fn parse_account(owner: &str, pubkey: &str, data: &[u8], slot: u64) -> Optio
     parsed
 }
 
+/// [AUDIT-4 P1.1b] Anchor `AmmConfig` discriminator
+/// `sha256("account:AmmConfig")[..8]` — shared by the Raydium CPMM and
+/// CLMM programs (verified against `arb_quote_exact::{cp,raydium_clmm}`
+/// constants, identical bytes).
+const AMM_CONFIG_DISC: [u8; 8] = [218, 244, 33, 104, 203, 203, 43, 111];
+
+/// [AUDIT-4 P1.1b] Extract `trade_fee_rate` (1e-6 units) from a Raydium
+/// `AmmConfig` account owned by the CPMM or CLMM program.
+///
+/// Layout source of truth is `arb_quote_exact` (kept inline here so
+/// this crate stays free of that dependency):
+/// * CPMM `AmmConfig`: `trade_fee_rate u64 @12` (`cp.rs`), min len 116.
+/// * CLMM `AmmConfig`: `trade_fee_rate u32 @47` (`raydium_clmm::off`),
+///   min len 57.
+///
+/// `None` for any other owner, wrong discriminator, or truncated data.
+pub fn parse_amm_config_fee_ppm(owner_program: &str, data: &[u8]) -> Option<u32> {
+    if data.len() < 8 || data[..8] != AMM_CONFIG_DISC {
+        return None;
+    }
+    match owner_program {
+        RAYDIUM_CPMM_PROGRAM => {
+            if data.len() < 116 {
+                return None;
+            }
+            u64::from_le_bytes(data[12..20].try_into().ok()?).try_into().ok()
+        }
+        RAYDIUM_CLMM_PROGRAM => {
+            if data.len() < 57 {
+                return None;
+            }
+            Some(u32::from_le_bytes(data[47..51].try_into().ok()?))
+        }
+        _ => None,
+    }
+}
+
 /// Convenience pool-first entry point `(pubkey, owner, data, slot)` delegating
 /// to [`parse_account`].
 #[inline]
@@ -342,5 +390,35 @@ mod tests {
     #[test]
     fn test_parse_too_short_data_returns_none() {
         assert!(parse_account(RAYDIUM_V4_PROGRAM, "pool1", &[0u8; 10], 0).is_none());
+    }
+
+    /// [AUDIT-4 P1.1b] `parse_amm_config_fee_ppm` reads the real
+    /// `trade_fee_rate` from both AmmConfig layouts sharing the
+    /// `sha256("account:AmmConfig")` discriminator:
+    /// CPMM u64@12, CLMM u32@47.
+    #[test]
+    fn test_parse_amm_config_fee_ppm_both_layouts() {
+        // CPMM AmmConfig: trade_fee_rate u64 @12, 1e6 units.
+        let mut cpmm = vec![0u8; 116];
+        cpmm[..8].copy_from_slice(&[218, 244, 33, 104, 203, 203, 43, 111]);
+        cpmm[12..20].copy_from_slice(&10_000u64.to_le_bytes()); // 1%
+        assert_eq!(
+            parse_amm_config_fee_ppm(RAYDIUM_CPMM_PROGRAM, &cpmm),
+            Some(10_000)
+        );
+        // CLMM AmmConfig: trade_fee_rate u32 @47, 1e6 units.
+        let mut clmm = vec![0u8; 57];
+        clmm[..8].copy_from_slice(&[218, 244, 33, 104, 203, 203, 43, 111]);
+        clmm[47..51].copy_from_slice(&2_500u32.to_le_bytes()); // 0.25%
+        assert_eq!(
+            parse_amm_config_fee_ppm(RAYDIUM_CLMM_PROGRAM, &clmm),
+            Some(2_500)
+        );
+        // Wrong owner / wrong disc / truncated → None.
+        assert_eq!(parse_amm_config_fee_ppm(ORCA_WHIRLPOOL_PROGRAM, &clmm), None);
+        assert_eq!(parse_amm_config_fee_ppm(RAYDIUM_CPMM_PROGRAM, &[0u8; 116]), None);
+        assert_eq!(parse_amm_config_fee_ppm(RAYDIUM_CPMM_PROGRAM, &cpmm[..100]), None);
+        assert_eq!(parse_amm_config_fee_ppm(RAYDIUM_CLMM_PROGRAM, &clmm[..50]), None);
+        assert_eq!(parse_amm_config_fee_ppm(RAYDIUM_CPMM_PROGRAM, &[]), None);
     }
 }

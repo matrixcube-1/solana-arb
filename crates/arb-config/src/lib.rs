@@ -8,6 +8,7 @@ use std::path::Path;
 // ── Top-level config ──
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppConfig {
     pub network: NetworkConfig,
     pub wallet: WalletConfig,
@@ -157,6 +158,56 @@ impl AppConfig {
     /// eRPC exposes no distinct WebSocket endpoint).
     pub fn effective_ws_url(&self) -> String {
         expand_env_placeholders(&self.network.rpc_ws_url)
+    }
+
+    /// [AUDIT-4 P1.2c] Declared-but-unwired config fields that were set to
+    /// a non-default value — they parse and are accepted but no runtime
+    /// code path reads them. Each entry is a human-readable warning.
+    pub fn unwired_field_warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        if !self.erpc.shredstream_endpoint.is_empty() {
+            w.push("erpc.shredstream_endpoint is set but no Shredstream client is wired".into());
+        }
+        if self.pallas.enabled {
+            w.push("[pallas] enabled=true but PallasClient is not wired into the runtime".into());
+        }
+        if self.cycles.enabled
+            || !self.cycles.hub_mints.is_empty()
+            || !self.cycles.whitelist_mints.is_empty()
+        {
+            w.push("[cycles] is configured but no cyclic-arbitrage path reads it".into());
+        }
+        if !self.oracle.pyth_sol_usd_feed.is_empty() {
+            w.push("[oracle] pyth_sol_usd_feed is set but no Pyth oracle client is wired".into());
+        }
+        if self.execution.jitodontfront_enabled {
+            w.push("execution.jitodontfront_enabled=true but nothing reads it".into());
+        }
+        if self.execution.timeout_ms != 250 {
+            w.push(format!(
+                "execution.timeout_ms={} is set but no runtime path reads it",
+                self.execution.timeout_ms
+            ));
+        }
+        if !self.network.okx_router_url.is_empty() {
+            w.push("network.okx_router_url is set but no OKX router client is wired".into());
+        }
+        if self.scanner.mode != default_scanner_mode() {
+            w.push(format!(
+                "scanner.mode='{}' is set but no runtime path reads it",
+                self.scanner.mode
+            ));
+        }
+        if !self.network.rpc_ws_url.is_empty() {
+            w.push("network.rpc_ws_url is set but no WebSocket consumer is wired".into());
+        }
+        if self.execution.preblock_skip_window_ms > 0 {
+            w.push(format!(
+                "execution.preblock_skip_window_ms={} is set but the pre-block filter is inactive (no Shredstream client feeds mark_preblock_touched)",
+                self.execution.preblock_skip_window_ms
+            ));
+        }
+        w
     }
 }
 
@@ -368,6 +419,7 @@ pub fn expand_env_placeholders(s: &str) -> String {
 // ── Sub-configs ──
 
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkConfig {
     pub rpc_url: String,
     pub rpc_ws_url: String,
@@ -392,17 +444,20 @@ impl fmt::Debug for NetworkConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WalletConfig {
     pub keypair_path: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HubConfig {
     pub sol_mint: String,
     pub usdc_mint: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScannerConfig {
     /// Minimum measurable USD depth for a pool to emit graph edges.
     /// `0.0` disables. Pools with no SOL/USDC side are unmeasurable and
@@ -426,6 +481,7 @@ fn default_scanner_mode() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BrainConfig {
     pub l_min: usize,
     pub l_max: usize,
@@ -446,6 +502,7 @@ pub struct BrainConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FeesConfig {
     pub base_tx_fee_sol: f64,
     /// [AUDIT-FIX B3] Renamed: the value now reaches
@@ -474,6 +531,7 @@ fn default_tip_profit_share_pct() -> f64 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionConfig {
     pub max_slippage_bps: u16,
     pub timeout_ms: u64,
@@ -617,6 +675,7 @@ fn default_stale_pool_ttl_ms() -> u64 {
 
 /// eRPC (erpc.global) — Yellowstone/Geyser gRPC provider.
 #[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ErpcConfig {
     /// Master switch: when false the `[erpc]` section is ignored entirely.
     #[serde(default)]
@@ -679,6 +738,7 @@ impl ErpcConfig {
 
 /// BlockRazor (blockrazor.io) — low-latency transaction submission backend.
 #[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlockrazorConfig {
     /// Master switch: when false, Jito submission is unchanged.
     #[serde(default)]
@@ -750,6 +810,7 @@ impl BlockrazorConfig {
 /// - `ops_url` (`METRICS_PORT`, default `http://127.0.0.1:9100`):
 ///   `GET /health`, `GET /ready`, `GET /status`, `GET /metrics`
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PallasConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -868,6 +929,7 @@ fn default_pallas_max_fee_diff_bps() -> f64 {
 
 /// Cycle token whitelist & cascade configuration (`[cycles]` in `config_pallas.toml`).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CyclesConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -898,6 +960,7 @@ fn default_cycles_max_hops() -> usize {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RiskConfig {
     pub min_hub_balance_sol: f64,
     pub max_consecutive_failures: u32,
@@ -917,6 +980,7 @@ fn default_risk_state_path() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SolverConfig {
     pub mip_time_limit: f64,
     pub mip_rel_gap: f64,
@@ -925,6 +989,7 @@ pub struct SolverConfig {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct YellowstoneConfig {
     pub endpoint: String,
     #[serde(default)]
@@ -980,6 +1045,7 @@ fn default_http_timeout() -> u64 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OracleConfig {
     #[serde(default)]
     pub pyth_sol_usd_feed: String,
@@ -997,6 +1063,7 @@ fn default_pyth_max_age() -> u64 {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct RtConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -1035,6 +1102,7 @@ fn default_prefault_stack() -> usize {
 // ═════════════════════════════════════════════════════════════════════════
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KaminoConfig {
     /// KLend program id — `KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD` on mainnet.
     #[serde(default = "default_kamino_program")]
@@ -1094,6 +1162,7 @@ fn default_kamino_wsol_fee_vault() -> String {
 // ═════════════════════════════════════════════════════════════════════════
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MetricsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -1119,6 +1188,9 @@ fn default_metrics_bind() -> String {
 
 pub const SOL_MINT: &str = "So11111111111111111111111111111111111111112";
 pub const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+/// [AUDIT-4 P2.4d] USD Tether mainnet mint — USD-anchored like USDC ($1)
+/// in `pool_liquidity_usd` so USDT-sided pools aren't "unmeasurable".
+pub const USDT_MINT: &str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 
 pub const KAMINO_MARKET: &str = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF";
 pub const KAMINO_PROGRAM: &str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD";
@@ -1589,6 +1661,63 @@ stale_pool_ttl_ms=0"#,
         )
         .unwrap();
         assert!(enabled.simulate_in_dry_run);
+    }
+
+    /// [AUDIT-4 P1.2b] A typo'd key must fail loudly instead of being
+    /// silently ignored.
+    #[test]
+    fn test_unknown_field_rejected() {
+        let src = "[execution]\ndry_runn = true\n";
+        let res: Result<AppConfig, _> = toml::from_str(src);
+        let err = res.expect_err("typo'd key must not parse");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "expected unknown-field error, got: {err}"
+        );
+    }
+
+    /// [AUDIT-4 P1.2c] Declared-but-unwired fields surface startup
+    /// warnings only when set to a non-default value.
+    #[test]
+    fn test_unwired_field_warnings() {
+        let mut app: AppConfig = toml::from_str(include_str!("../../../config.toml")).unwrap();
+        app.erpc.shredstream_endpoint = "grpc://shred".into();
+        app.pallas.enabled = true;
+        app.cycles.enabled = true;
+        app.oracle.pyth_sol_usd_feed = "feed".into();
+        app.execution.jitodontfront_enabled = true;
+        app.execution.timeout_ms = 999;
+        app.network.okx_router_url = "https://okx".into();
+        app.scanner.mode = "other".into();
+        app.network.rpc_ws_url = "ws://x".into();
+        let w = app.unwired_field_warnings();
+        for needle in [
+            "shredstream_endpoint",
+            "pallas",
+            "cycles",
+            "pyth_sol_usd_feed",
+            "jitodontfront_enabled",
+            "timeout_ms=999",
+            "okx_router_url",
+            "scanner.mode",
+            "rpc_ws_url",
+            "preblock_skip_window_ms",
+        ] {
+            assert!(w.iter().any(|m| m.contains(needle)), "missing warning for {needle}: {w:?}");
+        }
+        // Defaults → no warnings.
+        let mut quiet = app.clone();
+        quiet.erpc.shredstream_endpoint = String::new();
+        quiet.pallas.enabled = false;
+        quiet.cycles = CyclesConfig::default();
+        quiet.oracle.pyth_sol_usd_feed = String::new();
+        quiet.execution.jitodontfront_enabled = false;
+        quiet.execution.timeout_ms = 250;
+        quiet.network.okx_router_url = String::new();
+        quiet.scanner.mode = default_scanner_mode();
+        quiet.network.rpc_ws_url = String::new();
+        quiet.execution.preblock_skip_window_ms = 0;
+        assert!(quiet.unwired_field_warnings().is_empty());
     }
 
     // ─── Shipped config files must stay parseable & safe ──────────

@@ -42,8 +42,12 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
         // tracker once balance updates land.
         reserve_a: 0, reserve_b: 0,
         // Trade fee lives in the AmmConfig account, not the pool —
-        // 0.25% is the overwhelmingly common CPMM tier.
+        // 0.25% is the overwhelmingly common CPMM tier (overridden by
+        // the real `trade_fee_rate` once the config account lands).
         fee_rate_bps: 25,
+        fee_ppm: 2500,
+        // [AUDIT-4 P1.1b] amm_config @8 (CPMM PoolState layout).
+        amm_config: read_pubkey_bs58(data, 8),
         pool_type: PoolType::ConstantProduct,
         vault_a: Some(vault_a), vault_b: Some(vault_b), slot,
         sqrt_price_x64: None, liquidity: None,

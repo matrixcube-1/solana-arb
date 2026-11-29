@@ -390,12 +390,14 @@ fn parsed_pool_to_update(p: &arb_dex_parsers::ParsedPool, owner_program: &str) -
     };
     PoolUpdate {
         pool_address: p.pool_address.clone(),
+        amm_config: p.amm_config.clone(),
+        amm_config_fee_ppm: None,
         dex: p.dex_name.to_string(),
         token_a_mint: p.token_a_mint.clone(),
         token_b_mint: p.token_b_mint.clone(),
         reserve_a: p.reserve_a,
         reserve_b: p.reserve_b,
-        fee_rate: (p.fee_rate_bps as f64) / 10_000.0,
+        fee_rate: (p.fee_ppm as f64) / 1e6,
         slot: p.slot,
         timestamp_ms: 1_760_000_000_000,
         sqrt_price_x64: p.sqrt_price_x64,
@@ -2278,7 +2280,9 @@ mod solana_e2e {
             "V0 TX {}B exceeds 1232B cap",
             signed.tx_size_bytes
         );
-        assert_eq!(signed.num_instructions, 8); // 2 CU + borrow + 3 swaps + repay + tip
+        // [AUDIT-4 P0.1] ATA CreateIdempotent ixs are emitted before the
+        // borrow: 2 CU + 3 ATA creates + borrow + 3 swaps + repay + tip.
+        assert_eq!(signed.num_instructions, 11);
 
         // Decode compiled V0 TX to verify total static + ALT account locks <= 60 (< MAX_TX_ACCOUNT_LOCKS=64):
         let decoded_tx: VersionedTransaction = bincode::deserialize(

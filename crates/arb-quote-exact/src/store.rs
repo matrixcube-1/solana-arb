@@ -60,6 +60,32 @@ struct AccountEntry {
     data: Vec<u8>,
 }
 
+/// [AUDIT-4 P0.2] Subscription coverage of the live stream when the
+/// DEX owner filter is replaced by a `pool_accounts` exact-match
+/// allowlist. `static_keys` are the accounts the allowlist itself
+/// subscribes (listed pools + derived auxiliary PDAs); `dynamic` is
+/// shared with the stream's watch set so mid-stream resubscribes are
+/// reflected immediately. `None` (default) = owner-filter mode, where
+/// every program account is streamed and every tracked key is covered.
+#[derive(Debug, Clone)]
+pub struct StreamScope {
+    pub static_keys: HashSet<String>,
+    pub dynamic: std::sync::Arc<std::sync::RwLock<HashSet<String>>>,
+}
+
+impl StreamScope {
+    /// `key` is a base58 pubkey. A poisoned `dynamic` lock is treated
+    /// as an empty set — coverage is only claimed for `static_keys`.
+    pub fn contains(&self, key: &str) -> bool {
+        self.static_keys.contains(key)
+            || self
+                .dynamic
+                .read()
+                .map(|g| g.contains(key))
+                .unwrap_or(false)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct AccountStore {
     accounts: HashMap<Pubkey, AccountEntry>,
@@ -85,6 +111,9 @@ pub struct AccountStore {
     ///   `AccountStore::effective_max_lag(cfg_lag)`.
     /// * Recommended production value: `2` (≈ 800 ms window on 400 ms slots).
     max_slot_lag: u64,
+    /// [AUDIT-4 P0.2] `Some` when the stream uses a `pool_accounts`
+    /// allowlist: watermark promotion is limited to scoped keys.
+    stream_scope: Option<StreamScope>,
 }
 
 impl AccountStore {
@@ -146,6 +175,33 @@ impl AccountStore {
         self.watermark_slot
     }
 
+    /// [AUDIT-4 P0.2] Declare which accounts the live stream actually
+    /// subscribes when running in `pool_accounts` allowlist mode. `None`
+    /// (default) restores owner-mode promotion. `dynamic` MUST be the
+    /// same set the stream's watch list uses so resubscribed keys gain
+    /// promotion the moment they are covered.
+    pub fn set_stream_scope(&mut self, scope: Option<StreamScope>) {
+        self.stream_scope = scope;
+    }
+
+    pub fn stream_scope(&self) -> Option<&StreamScope> {
+        self.stream_scope.as_ref()
+    }
+
+    /// Tracked keys (base58) not covered by the stream scope — empty
+    /// when no scope is set (owner mode streams every program account).
+    /// Callers push these through the mid-stream resubscribe channel.
+    pub fn unscoped_tracked_b58(&self) -> Vec<String> {
+        let Some(scope) = self.stream_scope.as_ref() else {
+            return Vec::new();
+        };
+        self.tracked
+            .iter()
+            .map(pda::b58)
+            .filter(|k| !scope.contains(k))
+            .collect()
+    }
+
     /// [`SYN-F04`] Advance the unbroken Geyser stream watermark to `slot`.
     ///
     /// Every account in `self.tracked` that is already present in `self.accounts`
@@ -155,10 +211,19 @@ impl AccountStore {
     /// `slot` (preventing static `AmmConfig` and quiet tick/bin arrays or vaults
     /// from failing `build_at_slot` 800 ms after initial fetch). Untracked accounts
     /// keep `verified_slot == last_write_slot` and fail closed once stale.
+    ///
+    /// [AUDIT-4 P0.2] With a `StreamScope` set (allowlist mode) only keys
+    /// the subscription covers are promoted — otherwise unsubscribed
+    /// arrays would have their stale bytes marked verified.
     pub fn advance_watermark(&mut self, slot: u64) {
         self.watermark_slot = self.watermark_slot.max(slot);
         self.max_slot = self.max_slot.max(slot);
         for key in &self.tracked {
+            if let Some(scope) = self.stream_scope.as_ref() {
+                if !scope.contains(&pda::b58(key)) {
+                    continue;
+                }
+            }
             if let Some(entry) = self.accounts.get_mut(key) {
                 if entry.last_write_slot <= slot && entry.verified_slot < slot {
                     entry.verified_slot = slot;
@@ -299,9 +364,42 @@ impl AccountStore {
         Some(k)
     }
 
+    /// [AUDIT-4 P2.2] Nearest initialized array index below and above
+    /// `cur_idx` in a 16×u64 in-account bitmap (bit p ↔ array index
+    /// `p − 512`; CLMM tick arrays and DLMM bin arrays share the
+    /// convention).
+    fn nearest_bitmap_array_indices(bitmap: &[u64; 16], cur_idx: i64) -> (Option<i64>, Option<i64>) {
+        let mut below: Option<i64> = None;
+        let mut above: Option<i64> = None;
+        for (w_i, w) in bitmap.iter().enumerate() {
+            let mut bits = *w;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as i64;
+                let idx = (w_i as i64) * 64 + bit - 512;
+                if idx < cur_idx {
+                    below = Some(below.map_or(idx, |b| b.max(idx)));
+                } else if idx > cur_idx {
+                    above = Some(above.map_or(idx, |a| a.min(idx)));
+                }
+                bits &= bits - 1;
+            }
+        }
+        (below, above)
+    }
+
     /// Array identifiers (CLMM/Orca start tick, DLMM array index) within
     /// `radius` arrays of the current price.
     fn array_ids(&self, venue: Venue, pool_data: &[u8], radius: i32) -> Option<Vec<i64>> {
+        /// Read the 16×u64 bitmap words at `off`; short accounts decode
+        /// to all-zeros (fail-closed to the plain ±radius behaviour).
+        fn bitmap_words(d: &[u8], off: usize) -> [u64; 16] {
+            let mut bm = [0u64; 16];
+            for (i, w) in bm.iter_mut().enumerate() {
+                *w = crate::bytes::u64_at(d, off + 8 * i).unwrap_or(0);
+            }
+            bm
+        }
+
         let (cur, step) = match venue {
             Venue::RaydiumClmm => {
                 let ts = crate::bytes::u16_at(pool_data, raydium_clmm::off::TICK_SPACING)?;
@@ -328,7 +426,31 @@ impl AccountStore {
         if step == 0 {
             return None;
         }
-        Some((-radius..=radius).map(|k| cur + i64::from(k) * step).collect())
+        let mut ids: Vec<i64> = (-radius..=radius).map(|k| cur + i64::from(k) * step).collect();
+        // [AUDIT-4 P2.2] Beyond the contiguous ±radius, also subscribe the
+        // nearest initialized array on each side found in the in-account
+        // bitmap (CLMM tick_array_bitmap / DLMM bin_array_bitmap, both
+        // 16×u64 with bit p ↔ array index p − 512). Whirlpool has no
+        // in-account bitmap and stays radius-only.
+        let extras: Vec<i64> = match venue {
+            Venue::RaydiumClmm => {
+                let bm = bitmap_words(pool_data, raydium_clmm::off::TICK_ARRAY_BITMAP);
+                let (lo, hi) = Self::nearest_bitmap_array_indices(&bm, cur / step);
+                [lo, hi].into_iter().flatten().map(|i| i * step).collect()
+            }
+            Venue::MeteoraDlmm => {
+                let bm = bitmap_words(pool_data, dlmm::off::BIN_ARRAY_BITMAP);
+                let (lo, hi) = Self::nearest_bitmap_array_indices(&bm, cur);
+                [lo, hi].into_iter().flatten().collect()
+            }
+            _ => Vec::new(),
+        };
+        for e in extras {
+            if !ids.contains(&e) {
+                ids.push(e);
+            }
+        }
+        Some(ids)
     }
 
     /// Static (non-array) dependencies: vaults, fee config, bitmap ext.
@@ -590,6 +712,66 @@ mod tests {
         k
     }
 
+    /// Helper: set one bit in a 16×u64 bitmap at array index `idx`
+    /// (bit p ↔ array index p − 512) inside pool data at `off`.
+    fn set_bitmap_bit(d: &mut [u8], off: usize, idx: i64) {
+        let p = idx + 512;
+        let word = (p / 64) as usize;
+        let bit = p % 64;
+        let cur = crate::bytes::u64_at(d, off + 8 * word).unwrap_or(0) | (1u64 << bit);
+        d[off + 8 * word..off + 8 * word + 8].copy_from_slice(&cur.to_le_bytes());
+    }
+
+    /// [AUDIT-4 P2.2] CLMM: a tick array initialized far outside the
+    /// contiguous ±radius still appears in `wanted_keys` via the
+    /// in-account `tick_array_bitmap`.
+    #[test]
+    fn wanted_keys_includes_far_bitmap_array_clmm() {
+        let mut store = AccountStore::new();
+        let pool = key(50);
+        let mut d = vec![0u8; raydium_clmm::POOL_LEN];
+        d[raydium_clmm::off::TICK_SPACING..raydium_clmm::off::TICK_SPACING + 2]
+            .copy_from_slice(&1u16.to_le_bytes()); // tick_spacing = 1 → step 60
+        // Only array index 400 initialized → start tick 400 * 60.
+        set_bitmap_bit(&mut d, raydium_clmm::off::TICK_ARRAY_BITMAP, 400);
+        store.upsert(pool, 1, &d);
+        let keys = store.wanted_keys(Venue::RaydiumClmm, &pool, 1);
+        let far = pda::clmm_tick_array(&pool, 400 * 60).unwrap();
+        assert!(keys.contains(&far), "far bitmap array must be wanted");
+        // Near-side radius arrays still wanted.
+        assert!(keys.contains(&pda::clmm_tick_array(&pool, 0).unwrap()));
+    }
+
+    /// [AUDIT-4 P2.2] DLMM: nearest initialized bin array on EACH side of
+    /// the current index is added even when outside ±radius.
+    #[test]
+    fn wanted_keys_includes_far_bitmap_arrays_dlmm() {
+        let mut store = AccountStore::new();
+        let pool = key(51);
+        let mut d = vec![0u8; dlmm::LB_PAIR_LEN];
+        // active_id = 0 → current bin array index 0.
+        set_bitmap_bit(&mut d, dlmm::off::BIN_ARRAY_BITMAP, 100); // above
+        set_bitmap_bit(&mut d, dlmm::off::BIN_ARRAY_BITMAP, -212); // below
+        store.upsert(pool, 1, &d);
+        let keys = store.wanted_keys(Venue::MeteoraDlmm, &pool, 1);
+        assert!(keys.contains(&pda::dlmm_bin_array(&pool, 100).unwrap()));
+        assert!(keys.contains(&pda::dlmm_bin_array(&pool, -212).unwrap()));
+    }
+
+    /// [AUDIT-4 P2.2] An empty bitmap adds nothing beyond ±radius.
+    #[test]
+    fn wanted_keys_empty_bitmap_unchanged() {
+        let mut store = AccountStore::new();
+        let pool = key(52);
+        let d = vec![0u8; dlmm::LB_PAIR_LEN];
+        store.upsert(pool, 1, &d);
+        let keys = store.wanted_keys(Venue::MeteoraDlmm, &pool, 1);
+        assert!(keys.contains(&pda::dlmm_bin_array(&pool, -1).unwrap()));
+        assert!(keys.contains(&pda::dlmm_bin_array(&pool, 0).unwrap()));
+        assert!(keys.contains(&pda::dlmm_bin_array(&pool, 1).unwrap()));
+        assert!(!keys.contains(&pda::dlmm_bin_array(&pool, 100).unwrap()));
+    }
+
     /// [issue #5] `get_at_slot` admits a key whose stored slot is in
     /// `[requested - max_lag, requested]`. At lag = 2, slot 100 admits
     /// slots 98, 99, 100 — but rejects 97 (too stale) and 101 (future).
@@ -708,5 +890,55 @@ mod tests {
         // Stream reconnect resets watermark back to last_write_slot.
         store.reset_watermark();
         assert!(store.get_at_slot(&tracked_cfg, 100, 2).is_none());
+    }
+
+    /// [AUDIT-4 P0.2] In `pool_accounts` allowlist mode the owner filter
+    /// is dropped — AmmConfig / tick / bin arrays are only streamed when
+    /// explicitly subscribed. A `StreamScope` must therefore restrict
+    /// `advance_watermark` promotion to keys the subscription actually
+    /// covers (static ∪ dynamic); out-of-scope tracked keys stay stale
+    /// instead of looking fresh.
+    #[test]
+    fn stream_scope_limits_watermark_promotion() {
+        use std::sync::{Arc, RwLock};
+        let mut store = AccountStore::with_max_slot_lag(2);
+        let static_key = key(20);
+        let out_of_scope = key(21);
+        let dyn_key = key(22);
+        for k in [static_key, out_of_scope, dyn_key] {
+            store.track(k);
+            store.upsert(k, 50, &[9]);
+        }
+
+        let dynamic: Arc<RwLock<std::collections::HashSet<String>>> =
+            Arc::new(RwLock::new(std::collections::HashSet::new()));
+        store.set_stream_scope(Some(StreamScope {
+            static_keys: [pda::b58(&static_key)].into_iter().collect(),
+            dynamic: dynamic.clone(),
+        }));
+
+        store.advance_watermark(100);
+        assert_eq!(store.verified_slot_of(&static_key), Some(100));
+        assert_eq!(store.verified_slot_of(&out_of_scope), Some(50));
+        assert_eq!(store.verified_slot_of(&dyn_key), Some(50));
+
+        // A key joining the dynamic set (mid-stream resubscribe) is
+        // promoted on the next advance.
+        dynamic.write().unwrap().insert(pda::b58(&dyn_key));
+        store.advance_watermark(200);
+        assert_eq!(store.verified_slot_of(&dyn_key), Some(200));
+        assert_eq!(store.verified_slot_of(&out_of_scope), Some(50));
+    }
+
+    /// [AUDIT-4 P0.2] No scope set → legacy owner-mode behaviour is
+    /// unchanged: every tracked key is promoted.
+    #[test]
+    fn no_stream_scope_keeps_legacy_watermark_behaviour() {
+        let mut store = AccountStore::with_max_slot_lag(2);
+        let k = key(30);
+        store.track(k);
+        store.upsert(k, 50, &[9]);
+        store.advance_watermark(100);
+        assert_eq!(store.verified_slot_of(&k), Some(100));
     }
 }

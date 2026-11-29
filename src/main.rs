@@ -55,6 +55,12 @@ fn main() -> Result<()> {
         );
     }
 
+    // [AUDIT-4 P1.2c] Declared-but-unwired config fields set to non-default
+    // values — they parse but nothing reads them at runtime.
+    for w in config.unwired_field_warnings() {
+        warn!("[CONFIG] unwired field: {}", w);
+    }
+
     // [`SYN-M11`] Pre-boot kill-switch check: do not spin up streams or RPC
     // tasks when the operator stop file is already armed on disk.
     if !config.execution.kill_switch_path.is_empty()
@@ -103,20 +109,36 @@ fn main() -> Result<()> {
     rt_builder.on_thread_start(move || {
         let idx = worker_idx_start.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if rt_enabled {
-            // Pin only the 3 Tokio worker threads (0..3); blocking-pool threads
-            // (idx >= 3) stay unpinned so they never steal isolated RT cores.
-            if let Some(&cpu) = worker_cpus.get(idx) {
-                if let Err(e) = arb_rt::pin_thread_to_cpu(cpu) {
-                    warn!("[RT] Failed to pin worker {} to CPU {}: {}", idx, cpu, e);
-                } else {
-                    info!("[RT] Worker {} pinned to CPU {}", idx, cpu);
+            // [AUDIT-4 P1.3] Tokio threads spawned from the RT main thread
+            // inherit its brain-CPU affinity AND SCHED_FIFO. Workers 0..3
+            // keep their pinned CPU (only worker 0 stays FIFO); the
+            // blocking pool (idx >= 3) is moved to every CPU except the
+            // brain CPU and reset to SCHED_OTHER so it cannot compete
+            // with the hot loop on the isolated core.
+            let policy = arb_rt::worker_rt_policy(idx, worker_cpus, worker_cpus[0]);
+            match policy.affinity {
+                arb_rt::CpuAffinity::Pin(cpu) => {
+                    if let Err(e) = arb_rt::pin_thread_to_cpu(cpu) {
+                        warn!("[RT] Failed to pin worker {} to CPU {}: {}", idx, cpu, e);
+                    } else {
+                        info!("[RT] Worker {} pinned to CPU {}", idx, cpu);
+                    }
+                    if prefault_bytes > 0 {
+                        arb_rt::prefault_stack(prefault_bytes);
+                    }
                 }
-                if idx == 0 {
-                    let _ = arb_rt::set_sched_fifo(rt_priority);
+                arb_rt::CpuAffinity::AllExcept(excluded) => {
+                    if let Err(e) = arb_rt::pin_thread_to_cpus_except(excluded) {
+                        warn!("[RT] Failed to unpin thread {} off CPU {}: {}", idx, excluded, e);
+                    } else {
+                        info!("[RT] Thread {} pinned to all CPUs except {}", idx, excluded);
+                    }
                 }
-                if prefault_bytes > 0 {
-                    arb_rt::prefault_stack(prefault_bytes);
-                }
+            }
+            if policy.fifo {
+                let _ = arb_rt::set_sched_fifo(rt_priority);
+            } else {
+                let _ = arb_rt::set_sched_other();
             }
         }
     });
@@ -564,6 +586,31 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
         .map(|s| s.to_string())
         .collect(),
     }));
+    // [AUDIT-4 P0.2] `pool_accounts` allowlist mode drops the DEX owner
+    // filter: only the listed pools + their auxiliary PDAs are subscribed
+    // statically; everything else must join via the dynamic watch set.
+    // Declaring that scope to the store prevents `advance_watermark` from
+    // marking unsubscribed AmmConfig / tick / bin arrays as fresh.
+    if !config.yellowstone.pool_accounts.is_empty() {
+        if let Some(store) = exact_store.as_ref() {
+            let static_keys: std::collections::HashSet<String> = config
+                .yellowstone
+                .pool_accounts
+                .iter()
+                .flat_map(|p| {
+                    std::iter::once(p.clone())
+                        .chain(arb_network::grpc_stream::derive_auxiliary_pool_pdas(p))
+                })
+                .collect();
+            let dynamic = vault_feed.lock().await.watch.clone();
+            if let Ok(mut st) = store.write() {
+                st.set_stream_scope(Some(arb_quote_exact::store::StreamScope {
+                    static_keys,
+                    dynamic,
+                }));
+            }
+        }
+    }
     let exact_store_for_watchdog = exact_store.clone();
     tokio::spawn(async move {
         let mut backoff_ms: u64 = 500;

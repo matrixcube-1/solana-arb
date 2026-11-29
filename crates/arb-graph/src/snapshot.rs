@@ -112,6 +112,11 @@ pub struct SnapshotService {
     decimals_store_path: Option<std::path::PathBuf>,
     /// Set when `set_decimals` records a new value; cleared on flush.
     decimals_store_dirty: bool,
+    /// [AUDIT-4 P1.1b] `amm_config` account key → real `trade_fee_rate`
+    /// (1e-6 units) as streamed from Raydium AmmConfig accounts.
+    /// Overrides the heuristic `fee_rate` on every pool referencing the
+    /// config; pools inserted later pick the cached value up at ingest.
+    amm_config_fees: HashMap<String, u32>,
 }
 
 impl SnapshotService {
@@ -142,6 +147,7 @@ impl SnapshotService {
             decimals_min_liquidity_usd: 0.0,
             decimals_store_path: None,
             decimals_store_dirty: false,
+            amm_config_fees: HashMap::with_capacity(64),
         };
         // Hub SOL always index 0
         s.get_or_create_index(arb_config::SOL_MINT, "SOL");
@@ -188,8 +194,31 @@ impl SnapshotService {
         let _ = receiver; // Placeholder — see apply_update below
     }
 
+    /// [AUDIT-4 P1.1b] AmmConfig-fee envelope: record `fee_ppm` for
+    /// `config_key` and override `fee_rate` on every known pool whose
+    /// `amm_config` matches. Pools inserted later pick the cached value
+    /// at ingest — the parser's heuristic (CPMM 25 bps / CLMM
+    /// tick_spacing table) only applies while the config is unknown.
+    pub fn apply_amm_config_fee(&mut self, config_key: &str, fee_ppm: u32) {
+        self.amm_config_fees.insert(config_key.to_string(), fee_ppm);
+        let fee_rate = fee_ppm as f64 / 1e6;
+        for pool_list in self.pools.values_mut() {
+            for p in pool_list.iter_mut() {
+                if p.amm_config.as_deref() == Some(config_key) {
+                    p.fee_rate = fee_rate;
+                }
+            }
+        }
+    }
+
     /// Apply a single PoolUpdate to the internal state.
     pub fn apply_update(&mut self, update: &PoolUpdate) {
+        // [AUDIT-4 P1.1b] AmmConfig-fee envelope: `pool_address` is the
+        // config account key — route before validity checks.
+        if let Some(ppm) = update.amm_config_fee_ppm {
+            self.apply_amm_config_fee(&update.pool_address, ppm);
+            return;
+        }
         if !update.is_valid() {
             // [AUDIT #2] Tick-array envelope: the gRPC stream forwards
             // a parsed tick-array account as a PoolUpdate addressed to
@@ -223,8 +252,17 @@ impl SnapshotService {
         // Ensure both tokens are registered
         let sym_a = abbreviate_mint(&update.token_a_mint);
         let sym_b = abbreviate_mint(&update.token_b_mint);
-        self.get_or_create_index(&update.token_a_mint, &sym_a);
-        self.get_or_create_index(&update.token_b_mint, &sym_b);
+        let idx_a = self.get_or_create_index(&update.token_a_mint, &sym_a);
+        let idx_b = self.get_or_create_index(&update.token_b_mint, &sym_b);
+        // [AUDIT-4 P2.4a] max_tokens cap: a pool whose mints can't be
+        // indexed must not enter `self.pools` either — it would grow the
+        // tracked-pool set (and every downstream iterator) past the cap.
+        if idx_a.is_none() || idx_b.is_none() {
+            if update.slot > self.last_slot {
+                self.last_slot = update.slot;
+            }
+            return;
+        }
 
         // Update slot tracking
         if update.slot > self.last_slot {
@@ -303,7 +341,14 @@ impl SnapshotService {
             reserve_a,
             reserve_b,
             reserves_normalized: normalized,
-            fee_rate: update.fee_rate,
+            // [AUDIT-4 P1.1b] A known AmmConfig trade_fee_rate overrides
+            // the parser's heuristic fee (CPMM 25 bps / CLMM tick table).
+            fee_rate: update
+                .amm_config
+                .as_ref()
+                .and_then(|k| self.amm_config_fees.get(k).copied())
+                .map(|ppm| ppm as f64 / 1e6)
+                .unwrap_or(update.fee_rate),
             liquidity_usd: pool_liquidity_usd(
                 &update.token_a_mint, &update.token_b_mint,
                 reserve_a, reserve_b, self.sol_price_usd,
@@ -321,6 +366,7 @@ impl SnapshotService {
             decimals_b: dec_b,
             active_id: update.active_id,
             bin_step: update.bin_step,
+            amm_config: update.amm_config.clone(),
         };
 
         // Replace or insert pool (keep latest per pool_address within same pair)
@@ -439,6 +485,37 @@ impl SnapshotService {
         Some((ra.saturating_sub(da), rb.saturating_sub(db)))
     }
 
+    /// [AUDIT-4 P2.4c] Remove a live (materialized) pool entirely:
+    /// bucket entry, `pool_index`, vault reverse-mapping, and every
+    /// freshness/tick side-table so nothing references it again. Graph
+    /// edges are derived from `pools` at build time, so they go with it.
+    /// No-op when the address is not live (pending pools stay pending).
+    fn remove_live_pool(&mut self, pool_address: &str) {
+        let Some((key, pos)) = self.pool_index.remove(pool_address) else {
+            return;
+        };
+        let Some(list) = self.pools.get_mut(&key) else {
+            return;
+        };
+        list.remove(pos);
+        // Reindex the rest of the bucket — positions shifted.
+        for (i, p) in list.iter().enumerate() {
+            self.pool_index
+                .insert(p.pool_address.clone(), (key.clone(), i));
+        }
+        // The `vault_to_pools` mapping is intentionally KEPT: the pool
+        // stays in `pending_vault_pools`, so a later vault refill (or a
+        // transient PnL-deduction zero) can re-materialise it via
+        // apply_vault_account → try_materialize_vault_pool instead of
+        // being orphaned until the pool account itself re-streams.
+        self.tick_arrays.remove(pool_address);
+        self.confirmed_at.remove(pool_address);
+        self.preblock_touched.remove(pool_address);
+        self.price_updated_at.remove(pool_address);
+        self.last_updated_slot.remove(pool_address);
+        self.vault_deductions.remove(pool_address);
+    }
+
     /// Materialise a pending vault pool once both balances are known.
     /// The stashed update gets its reserves injected, then flows through
     /// the normal apply path (validity + decimals normalisation).
@@ -450,12 +527,29 @@ impl SnapshotService {
             return;
         };
         let Some((ra, rb)) = self.vault_reserves(pool_address, &va, &vb) else {
+            // [AUDIT-4 P2.4c] `vault_reserves` is also None when a
+            // STREAMED balance is zero — a live pool whose vault drained
+            // must be removed, not left routable on stale reserves.
+            // (Only when BOTH vaults have streamed at least once —
+            // registered-but-never-reported vaults stay pending-only.)
+            let both_reported = self
+                .vault_tracker
+                .reserve_pair_oldest_update(&va, &vb)
+                .is_some();
+            let side_drained = self.vault_tracker.get_balance(&va) == Some(0)
+                || self.vault_tracker.get_balance(&vb) == Some(0);
+            if both_reported && side_drained {
+                self.remove_live_pool(pool_address);
+            }
             return;
         };
-        // [V4-FIX] A side that nets to zero after the PnL deduction would
-        // re-enter apply_update as invalid (→ re-stash → recursion). Keep
-        // it pending until a vault update makes both sides positive.
+        // [AUDIT-4 P2.4c] A side that nets to zero after the PnL
+        // deduction would re-enter apply_update as invalid (→ re-stash →
+        // recursion) — keep it pending. But if the pool is ALREADY live
+        // (materialized earlier, then its vaults drained), its stale
+        // reserves stay routable — remove it entirely instead.
         if ra == 0 || rb == 0 {
+            self.remove_live_pool(pool_address);
             return;
         }
         let Some(mut materialized) = self.pending_vault_pools.remove(pool_address) else {
@@ -961,9 +1055,10 @@ pub fn pool_liquidity_usd(
     reserve_b: f64,
     sol_usd: f64,
 ) -> f64 {
-    if token_a == arb_config::USDC_MINT {
+    // [AUDIT-4 P2.4d] USDT is USD-anchored exactly like USDC ($1).
+    if token_a == arb_config::USDC_MINT || token_a == arb_config::USDT_MINT {
         2.0 * reserve_a
-    } else if token_b == arb_config::USDC_MINT {
+    } else if token_b == arb_config::USDC_MINT || token_b == arb_config::USDT_MINT {
         2.0 * reserve_b
     } else if token_a == arb_config::SOL_MINT {
         2.0 * reserve_a * sol_usd
@@ -993,6 +1088,8 @@ mod tests {
             pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
             active_id: None, bin_step: None,
             vault_deduct: (0, 0),
+            amm_config: None,
+            amm_config_fee_ppm: None,
         }
     }
 
@@ -1020,6 +1117,8 @@ mod tests {
             clmm_tick_data: None,
             active_id: None, bin_step: None,
             vault_deduct: (0, 0),
+            amm_config: None,
+            amm_config_fee_ppm: None,
         }
     }
 
@@ -1073,6 +1172,8 @@ mod tests {
             }),
             active_id: None, bin_step: None,
             vault_deduct: (0, 0),
+            amm_config: None,
+            amm_config_fee_ppm: None,
         }
     }
 
@@ -1408,6 +1509,8 @@ mod tests {
             clmm_tick_data: None,
             active_id: None, bin_step: None,
             vault_deduct: (0, 0),
+            amm_config: None,
+            amm_config_fee_ppm: None,
         }
     }
 
@@ -1460,6 +1563,106 @@ mod tests {
         // Fresh vault balance → live pool re-priced in place.
         ss.apply_vault_account("vA", &spl_vault_account(3_500_000_000));
         assert_eq!(pool_reserves(&ss, "p_dlmm").unwrap().0, 3.5);
+    }
+
+    /// [AUDIT-4 P2.4c] A live vault-reserved pool whose vaults net to
+    /// zero has no liquidity left — it must be removed, not left
+    /// routable on stale reserves.
+    #[test]
+    fn drained_vault_pool_is_removed() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_vault_account("vA", &spl_vault_account(1_000_000_000));
+        ss.apply_vault_account("vB", &spl_vault_account(10_000_000));
+        ss.apply_update(&make_vault_update("p_dlmm", "vA", "vB"));
+        assert!(pool_reserves(&ss, "p_dlmm").is_some());
+
+        // Vault drains → a fresh 0-reserve pool update re-stashes and
+        // `try_materialize_vault_pool` sees ra==0 → live pool removed.
+        ss.apply_vault_account("vA", &spl_vault_account(0));
+        ss.apply_update(&make_vault_update("p_dlmm", "vA", "vB"));
+        assert!(
+            pool_reserves(&ss, "p_dlmm").is_none(),
+            "drained live pool must be removed from the snapshot"
+        );
+    }
+
+    /// [AUDIT-4 follow-up] The drained pool stays in `pending_vault_pools`
+    /// and keeps its `vault_to_pools` mapping, so a later vault refill
+    /// alone (no pool re-stream) re-materialises it with fresh reserves.
+    #[test]
+    fn drained_vault_pool_rematerializes_on_refill() {
+        let mut ss = SnapshotService::new(100);
+        ss.apply_vault_account("vA", &spl_vault_account(1_000_000_000));
+        ss.apply_vault_account("vB", &spl_vault_account(10_000_000));
+        ss.apply_update(&make_vault_update("p_dlmm", "vA", "vB"));
+        assert!(pool_reserves(&ss, "p_dlmm").is_some());
+
+        ss.apply_vault_account("vA", &spl_vault_account(0));
+        ss.apply_update(&make_vault_update("p_dlmm", "vA", "vB"));
+        assert!(pool_reserves(&ss, "p_dlmm").is_none());
+
+        // Refill ONLY the vault — no apply_update — the pool must come
+        // back with the new reserves.
+        assert!(ss.apply_vault_account("vA", &spl_vault_account(2_000_000_000)));
+        let reserves = pool_reserves(&ss, "p_dlmm")
+            .expect("refilled vault must re-materialise the pool");
+        assert_eq!(reserves.0, 2.0); // 2_000_000_000 lamports = 2 SOL
+    }
+
+    // ── [AUDIT-4 P1.1b] AmmConfig fee override ───────────────────────
+
+    #[test]
+    fn amm_config_fee_overrides_pool_fee_both_orders() {
+        // Order 1: pool first (heuristic 25 bps), then config lands.
+        let mut ss = SnapshotService::new(100);
+        let mut u = make_update("p_cpmm", "raydium_cpmm", "A", "B", 1000, 5000);
+        u.amm_config = Some("cfg1".into());
+        u.fee_rate = 0.0025;
+        ss.apply_update(&u);
+        assert_eq!(ss.get_pool_reserves("p_cpmm").unwrap().fee_rate, 0.0025);
+        ss.apply_amm_config_fee("cfg1", 10_000); // 1%
+        assert_eq!(ss.get_pool_reserves("p_cpmm").unwrap().fee_rate, 0.01);
+
+        // Order 2: config first, pool inserted later picks it up.
+        let mut ss2 = SnapshotService::new(100);
+        ss2.apply_amm_config_fee("cfg1", 10_000);
+        ss2.apply_update(&u);
+        assert_eq!(ss2.get_pool_reserves("p_cpmm").unwrap().fee_rate, 0.01);
+
+        // A pool on a different config key is untouched.
+        let mut u2 = make_update("p_other", "raydium_cpmm", "A", "B", 1000, 5000);
+        u2.amm_config = Some("cfg2".into());
+        u2.fee_rate = 0.0025;
+        ss2.apply_update(&u2);
+        assert_eq!(ss2.get_pool_reserves("p_other").unwrap().fee_rate, 0.0025);
+    }
+
+    /// The streamed AmmConfig envelope routes through apply_update.
+    #[test]
+    fn amm_config_envelope_routes_via_apply_update() {
+        let mut ss = SnapshotService::new(100);
+        let mut u = make_update("p_cpmm", "raydium_cpmm", "A", "B", 1000, 5000);
+        u.amm_config = Some("cfg1".into());
+        u.fee_rate = 0.0025;
+        ss.apply_update(&u);
+
+        let mut env = make_update("cfg1", "amm-config", "", "", 0, 0);
+        env.fee_rate = 0.0;
+        env.amm_config_fee_ppm = Some(5_000); // 0.5%
+        ss.apply_update(&env);
+        assert_eq!(ss.get_pool_reserves("p_cpmm").unwrap().fee_rate, 0.005);
+    }
+
+    /// [AUDIT-4 P2.4a] `max_tokens` cap: a pool whose mints can't be
+    /// indexed must not enter `self.pools` (SOL+USDC fill the table).
+    #[test]
+    fn pool_over_token_cap_is_not_inserted() {
+        let mut ss = SnapshotService::new(2); // SOL idx0 + USDC idx1 = full
+        ss.apply_update(&make_update("p1", "ray", "NEWA", "NEWB", 1000, 5000));
+        assert_eq!(ss.pool_count(), 0, "pool over the token cap must not be stored");
+        // A pool on already-indexed mints still lands.
+        ss.apply_update(&make_update("p2", "ray", arb_config::SOL_MINT, arb_config::USDC_MINT, 1, 1));
+        assert_eq!(ss.pool_count(), 1);
     }
 
     // ── Price freshness (stale-pool TTL, AUDIT 2026-11-03) ────────

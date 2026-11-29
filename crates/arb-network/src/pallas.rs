@@ -453,11 +453,85 @@ impl PallasClient {
         PallasError::Http(redact_url(&e.to_string()))
     }
 
+    /// [AUDIT-4 P1.2a] Shared program-id check: empty ids and the dead
+    /// OKX v1 router are rejected wherever a program id appears —
+    /// decomposed `swap-instruction` payloads AND decoded `swap`
+    /// VersionedTransaction program ids.
+    fn audit_program_id(program_id: &str) -> Result<(), PallasError> {
+        if program_id.is_empty() || program_id == DEAD_OKX_V1_ROUTER_PROGRAM {
+            return Err(PallasError::DeadRouterProgram(program_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// [AUDIT-4 P1.2a] Decode `data.swapTransactionData` (base64 →
+    /// `VersionedTransaction` wire format) and audit every instruction's
+    /// program id, resolved through static account keys (invoked programs
+    /// are always static keys, never ALT-loaded). Fail closed: undecodable
+    /// bytes are `Malformed`. Legacy and v0 (0x80-prefixed) messages both
+    /// parse; v0 ALT tables trail the instructions and are not needed.
+    fn audit_swap_tx_b64(tx_b64: &str) -> Result<(), PallasError> {
+        fn read_shortvec<'a>(cur: &mut &'a [u8]) -> Result<usize, PallasError> {
+            let mut len = 0usize;
+            let mut shift = 0u32;
+            loop {
+                let b = *cur.first().ok_or_else(|| {
+                    PallasError::Malformed("swap tx: shortvec overruns".into())
+                })?;
+                *cur = &cur[1..];
+                len |= ((b & 0x7f) as usize) << shift;
+                if b & 0x80 == 0 {
+                    return Ok(len);
+                }
+                shift += 7;
+                if shift > 28 {
+                    return Err(PallasError::Malformed("swap tx: shortvec too long".into()));
+                }
+            }
+        }
+        fn take<'a>(cur: &mut &'a [u8], n: usize) -> Result<&'a [u8], PallasError> {
+            if cur.len() < n {
+                return Err(PallasError::Malformed("swap tx: truncated".into()));
+            }
+            let (h, t) = cur.split_at(n);
+            *cur = t;
+            Ok(h)
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(tx_b64)
+            .map_err(|e| PallasError::Malformed(format!("swap tx not base64: {e}")))?;
+        let mut cur = &bytes[..];
+        let n_sigs = read_shortvec(&mut cur)?;
+        take(&mut cur, n_sigs.saturating_mul(64))?;
+        // Optional v0 version byte (bit7 set). Legacy messages start with
+        // the header byte whose bit7 is never set.
+        if cur.first().is_some_and(|b| b & 0x80 != 0) {
+            take(&mut cur, 1)?;
+        }
+        take(&mut cur, 3)?; // header
+        let n_keys = read_shortvec(&mut cur)?;
+        let key_bytes = take(&mut cur, n_keys.saturating_mul(32))?;
+        take(&mut cur, 32)?; // recent blockhash
+        let n_ixs = read_shortvec(&mut cur)?;
+        for _ in 0..n_ixs {
+            let pid_idx = *take(&mut cur, 1)?.first().unwrap() as usize;
+            let n_accts = read_shortvec(&mut cur)?;
+            take(&mut cur, n_accts)?;
+            let data_len = read_shortvec(&mut cur)?;
+            take(&mut cur, data_len)?;
+            let key = key_bytes
+                .get(pid_idx.saturating_mul(32)..pid_idx.saturating_mul(32) + 32)
+                .ok_or_else(|| {
+                    PallasError::Malformed("swap tx: program_id_index out of range".into())
+                })?;
+            Self::audit_program_id(&bs58::encode(key).into_string())?;
+        }
+        Ok(())
+    }
+
     fn audit_instructions(ixs: &[PallasInstructionJson]) -> Result<(), PallasError> {
         for ix in ixs {
-            if ix.program_id.is_empty() || ix.program_id == DEAD_OKX_V1_ROUTER_PROGRAM {
-                return Err(PallasError::DeadRouterProgram(ix.program_id.clone()));
-            }
+            Self::audit_program_id(&ix.program_id)?;
             let bytes = ix.decode_data_bytes()?;
             if bytes.len() >= 8 && bytes[..8] == SWAP_TOB_V3_DISCRIMINATOR {
                 if bytes.len() < 47 {
@@ -605,6 +679,11 @@ impl PallasClient {
             arb_metrics::record_pallas_quote(false, elapsed_us);
             PallasError::Malformed("code==0 but data is null".into())
         })?;
+
+        if let Err(e) = Self::audit_swap_tx_b64(&data.swap_transaction_data) {
+            arb_metrics::record_pallas_quote(false, elapsed_us);
+            return Err(e);
+        }
 
         if let Some(local_slot) = expected_local_slot {
             if let Err(e) = validate_slot_coherence(data.context_slot, local_slot, self.max_slot_lag)
@@ -779,6 +858,48 @@ mod tests {
         buf.extend_from_slice(&0u16.to_le_bytes()); // platform_fee_rate
         buf.extend_from_slice(&77u64.to_le_bytes()); // order_id
         base64::engine::general_purpose::STANDARD.encode(&buf)
+    }
+
+    /// [AUDIT-4 P1.2a] Build an unsigned legacy VersionedTransaction
+    /// whose sole instruction invokes `program` (base58), base64-encoded
+    /// as returned by `POST /swap` (`data.swapTransactionData`).
+    fn build_swap_tx_b64(program: &str) -> String {
+        let program_id = bs58::decode(program).into_vec().unwrap();
+        assert_eq!(program_id.len(), 32);
+        let payer = [7u8; 32];
+        let mut buf = vec![1u8]; // sig count
+        buf.extend_from_slice(&[0u8; 64]); // placeholder sig
+        buf.extend_from_slice(&[1, 0, 1]); // header: 1 signer, 1 ro unsigned
+        buf.push(2); // account keys: payer, program
+        buf.extend_from_slice(&payer);
+        buf.extend_from_slice(&program_id);
+        buf.extend_from_slice(&[0u8; 32]); // recent blockhash
+        buf.push(1); // 1 instruction
+        buf.push(1); // program_id_index
+        buf.extend_from_slice(&[1, 0]); // accounts: [0]
+        buf.extend_from_slice(&[3, 1, 2, 3]); // data
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    }
+
+    #[test]
+    fn audit_swap_tx_rejects_dead_router_program() {
+        let tx_b64 = build_swap_tx_b64(DEAD_OKX_V1_ROUTER_PROGRAM);
+        assert!(matches!(
+            PallasClient::audit_swap_tx_b64(&tx_b64),
+            Err(PallasError::DeadRouterProgram(ref p)) if p == DEAD_OKX_V1_ROUTER_PROGRAM
+        ));
+    }
+
+    #[test]
+    fn audit_swap_tx_accepts_allowlisted_program() {
+        let tx_b64 = build_swap_tx_b64(ACTIVE_ROUTER);
+        assert!(PallasClient::audit_swap_tx_b64(&tx_b64).is_ok());
+    }
+
+    #[test]
+    fn audit_swap_tx_fails_closed_on_garbage() {
+        let res = PallasClient::audit_swap_tx_b64("not-base64-!!!");
+        assert!(res.is_err());
     }
 
     struct MockHttpServer {

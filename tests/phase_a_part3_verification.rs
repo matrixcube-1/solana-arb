@@ -671,6 +671,7 @@ fn verify_syn_h01_pumpswap_non_eclipsing_and_cpmm_routability() {
     let mints = vec![WSOL_MINT.to_string(), JUP_MINT.to_string()];
     let cpmm_pool = PoolReserves {
         pool_address: "CpmmExecutablePool1111111111111111111111111".into(),
+        amm_config: None,
         dex: "raydium_cpmm".into(),
         token_a_mint: WSOL_MINT.into(),
         token_b_mint: JUP_MINT.into(),
@@ -829,6 +830,7 @@ fn verify_concave_q_star_exact_resize_and_phantom_disambiguation() {
     let pools_res = [
         PoolReserves {
             pool_address: fix_cpmm.pool.clone(),
+        amm_config: None,
             dex: "raydium_cpmm".into(),
             token_a_mint: WSOL_MINT.into(),
             token_b_mint: token_b_mint.into(),
@@ -851,6 +853,7 @@ fn verify_concave_q_star_exact_resize_and_phantom_disambiguation() {
         },
         PoolReserves {
             pool_address: "CounterCpmmPool1111111111111111111111111111".into(),
+        amm_config: None,
             dex: "raydium_cpmm".into(),
             token_a_mint: WSOL_MINT.into(),
             token_b_mint: token_b_mint.into(),
@@ -977,6 +980,7 @@ fn verify_concave_q_star_exact_resize_and_phantom_disambiguation() {
     let su_pools = [
         PoolReserves {
             pool_address: f_wp.pool.clone(),
+        amm_config: None,
             dex: "orca_whirlpool".into(),
             token_a_mint: WSOL_MINT.into(),
             token_b_mint: USDC_MINT.into(),
@@ -999,6 +1003,7 @@ fn verify_concave_q_star_exact_resize_and_phantom_disambiguation() {
         },
         PoolReserves {
             pool_address: f_v4.pool.clone(),
+        amm_config: None,
             dex: "raydium_v4".into(),
             token_a_mint: WSOL_MINT.into(),
             token_b_mint: USDC_MINT.into(),

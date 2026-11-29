@@ -43,6 +43,10 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
         token_a_mint: mint_a, token_b_mint: mint_b,
         reserve_a: approx_reserve_a, reserve_b: approx_reserve_b,
         fee_rate_bps: fee_bps,
+        // [AUDIT-4 P1.1] `fee_rate` on-chain is already in 1e-6 units —
+        // keep full precision so sub-1bps pools aren't truncated to 0.
+        fee_ppm: u32::from(fee_rate_raw),
+        amm_config: None,
         pool_type: PoolType::ConcentratedLiq,
         vault_a: Some(vault_a), vault_b: Some(vault_b), slot,
         sqrt_price_x64: Some(sqrt_price_x64), // B1: real CLMM data
@@ -89,5 +93,27 @@ mod tests {
         assert_eq!(p.vault_a.as_deref(), Some(bs58::encode([4u8; 32]).into_string().as_str()));
         assert_eq!(p.vault_b.as_deref(), Some(bs58::encode([6u8; 32]).into_string().as_str()));
         assert_eq!(p.fee_rate_bps, 5);
+        assert_eq!(p.fee_ppm, 500);
+    }
+
+    /// [AUDIT-4 P1.1] `fee_rate` raw=50 (0.5 bps) truncated to 0 bps by
+    /// `fee_rate_raw / 100` — the graph then dropped the pool as
+    /// zero-fee. `fee_ppm` keeps full precision: 50 → 5e-5 as f64.
+    #[test]
+    fn sub_bps_fee_survives_in_fee_ppm() {
+        let mut d = vec![0u8; 653];
+        d[..8].copy_from_slice(&WHIRLPOOL_DISC);
+        d[41..43].copy_from_slice(&64u16.to_le_bytes());
+        d[45..47].copy_from_slice(&50u16.to_le_bytes()); // 0.5 bps
+        d[49..65].copy_from_slice(&1_000_000u128.to_le_bytes());
+        d[65..81].copy_from_slice(&(1u128 << 64).to_le_bytes());
+        d[101..133].copy_from_slice(&[3u8; 32]);
+        d[133..165].copy_from_slice(&[4u8; 32]);
+        d[181..213].copy_from_slice(&[5u8; 32]);
+        d[213..245].copy_from_slice(&[6u8; 32]);
+        let p = parse("wp", &d, 0).expect("must parse");
+        assert_eq!(p.fee_rate_bps, 0, "legacy bps field still truncates");
+        assert_eq!(p.fee_ppm, 50);
+        assert!(p.fee_ppm as f64 / 1e6 > 0.0);
     }
 }

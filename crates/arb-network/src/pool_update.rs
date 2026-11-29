@@ -35,6 +35,15 @@ pub struct PoolUpdate {
     /// [V4-FIX] Subtract from raw vault balances to get swap reserves
     /// (Raydium V4: `need_take_pnl_coin/pc`). `(0, 0)` elsewhere.
     pub vault_deduct: (u64, u64),
+    /// [AUDIT-4 P1.1b] `amm_config` key of a CPMM/CLMM pool, propagated
+    /// from `ParsedPool::amm_config`. `None` elsewhere.
+    pub amm_config: Option<String>,
+    /// [AUDIT-4 P1.1b] `Some(ppm)` turns this update into an
+    /// **AmmConfig-fee envelope**: `pool_address` then carries the
+    /// *config* account key and the snapshot routes it to
+    /// `apply_amm_config_fee` instead of the pool path — the same
+    /// envelope trick as `clmm_tick_data.array_start` tick arrays.
+    pub amm_config_fee_ppm: Option<u32>,
 }
 
 impl PoolUpdate {
@@ -65,6 +74,8 @@ mod tests {
             pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
             active_id: None, bin_step: None,
             vault_deduct: (0, 0),
+            amm_config: None,
+            amm_config_fee_ppm: None,
         };
         assert!(pu.is_valid());
     }
@@ -85,6 +96,8 @@ mod tests {
             pool_program: String::new(), vault_a: None, vault_b: None, clmm_tick_data: None,
             active_id: None, bin_step: None,
             vault_deduct: (0, 0),
+            amm_config: None,
+            amm_config_fee_ppm: None,
         };
         assert!(!pu.is_valid());
     }

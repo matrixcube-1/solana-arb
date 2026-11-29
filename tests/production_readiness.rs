@@ -367,10 +367,13 @@ fn p9_validation_catches_zero_borrow() {
 #[test]
 fn p10_jito_bundle_has_base64_encoding() {
     let payload = arb_network::jito_submitter::build_bundle_payload("AQID");
+    // [AUDIT-4 P2.5] Jito sendBundle params are [[txs...], {encoding}] —
+    // the encoding object lives INSIDE params, not at the root.
     assert_eq!(
-        payload["encoding"], "base64",
+        payload["params"][1]["encoding"], "base64",
         "Must use base64 encoding (not base58)"
     );
+    assert!(payload.get("encoding").is_none());
 }
 
 #[test]

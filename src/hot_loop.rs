@@ -15,6 +15,80 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+/// [AUDIT-4 P0.4] Outcome of a cycle's dispatch attempt — drives
+/// whether its pools may be claimed and whether it counts as executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchOutcome {
+    /// Dry-run branch completed its pipeline.
+    DryRunCompleted,
+    /// A relay send succeeded (incl. ambiguous BlockRazor outcome, which
+    /// may have landed — treated as submitted to prevent double-send).
+    SubmittedOk,
+    /// A relay send was actually attempted and errored. Ambiguous — the
+    /// TX may exist on the wire — so pools stay claimed to prevent a
+    /// double execution, but nothing provably executed.
+    SubmitErrAfterDispatch,
+    /// Nothing reached any relay beyond a provable BlockRazor rejection
+    /// (fallback sim failed / no fallback TX compiled) — no claim, no
+    /// count; the runner-up gets its shot. These paths `continue` before
+    /// the outcome is computed, so the variant is only built in tests.
+    #[allow(dead_code)]
+    NotDispatched,
+}
+
+/// [AUDIT-4 P0.4] What the loop may record for a dispatch outcome.
+/// `claim_pools` = `gate_passed_this_tick += 1` + `claimed_pools.insert`
+/// + `pool_tracker.mark_many_used`. `count_executed` = `total_executed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DispatchAccounting {
+    claim_pools: bool,
+    count_executed: bool,
+}
+
+fn dispatch_accounting(o: DispatchOutcome) -> DispatchAccounting {
+    match o {
+        DispatchOutcome::DryRunCompleted | DispatchOutcome::SubmittedOk => DispatchAccounting {
+            claim_pools: true,
+            count_executed: true,
+        },
+        DispatchOutcome::SubmitErrAfterDispatch => DispatchAccounting {
+            claim_pools: true,
+            count_executed: false,
+        },
+        DispatchOutcome::NotDispatched => DispatchAccounting {
+            claim_pools: false,
+            count_executed: false,
+        },
+    }
+}
+
+/// [AUDIT-4 P2.1] Derive ALT candidates from the actually compiled
+/// instructions: the order-stable union of all account metas that are
+/// neither signers nor used as any instruction's program id. Invoked
+/// program ids cannot be loaded from ALTs (they must stay static keys in
+/// the message); every other non-signer meta — AmmConfig, observation
+/// state, oracle, tick/bin arrays, mints, token programs passed as
+/// accounts, the new ATA accounts — is a valid candidate.
+#[cfg(feature = "solana")]
+fn alt_candidates_from_ixs(ixs: &[solana_sdk::instruction::Instruction]) -> Vec<solana_sdk::pubkey::Pubkey> {
+    use solana_sdk::pubkey::Pubkey;
+    use std::collections::HashSet;
+    let program_ids: HashSet<Pubkey> = ixs.iter().map(|ix| ix.program_id).collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for ix in ixs {
+        for meta in &ix.accounts {
+            if meta.is_signer || program_ids.contains(&meta.pubkey) {
+                continue;
+            }
+            if seen.insert(meta.pubkey) {
+                out.push(meta.pubkey);
+            }
+        }
+    }
+    out
+}
+
 /// Boot-time resources consumed by the per-tick hot loop.
 pub struct HotLoopCtx {
     pub config: AppConfig,
@@ -662,8 +736,17 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             seen.insert(config.hub.sol_mint.clone());
             seen.insert(usdc_mint.to_string());
             for p in scoped_pools.values().flatten() {
+                // [AUDIT-4 P2.4b] `scoped_mints` feeds index-addressed
+                // graph vectors sized by `max_tokens` — never grow it
+                // past the cap (extra mints just don't enter the scope).
+                if scoped_mints.len() >= config.scanner.max_tokens {
+                    break;
+                }
                 if seen.insert(p.token_a_mint.clone()) {
                     scoped_mints.push(p.token_a_mint.clone());
+                }
+                if scoped_mints.len() >= config.scanner.max_tokens {
+                    break;
                 }
                 if seen.insert(p.token_b_mint.clone()) {
                     scoped_mints.push(p.token_b_mint.clone());
@@ -970,6 +1053,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         let exact_radius = config.execution.exact_array_radius.max(1);
         if let Some(store) = exact_store.as_ref() {
             let mut want: Vec<String> = Vec::new();
+            let mut unscoped: Vec<String> = Vec::new();
             if let Ok(mut st) = store.write() {
                 let mut seen = std::collections::HashSet::new();
                 for c in &latency_ok {
@@ -988,6 +1072,19 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                         };
                         want.extend(st.wanted_keys(v, &k, exact_radius).iter().map(arb_quote_exact::pda::b58));
                     }
+                }
+                // [AUDIT-4 P0.2] Allowlist mode (`StreamScope` set): keys
+                // `wanted_keys` just tracked are NOT streamed until they
+                // join the exact-account filter — push every scoped-out
+                // tracked key through the resubscribe channel so it joins
+                // `watch` (and thus `vault_accounts`). No-op in owner mode.
+                unscoped = st.unscoped_tracked_b58();
+            }
+            if !unscoped.is_empty() {
+                if let Some(tx) = new_vaults_tx {
+                    // A full channel drops this batch — the keys stay
+                    // unscoped so next tick's pass re-sends them.
+                    let _ = tx.try_send(unscoped);
                 }
             }
             if !want.is_empty()
@@ -1728,6 +1825,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // pools for the rest of the tick and for ~30 s cross-tick.
             #[allow(unused_mut)]
             let mut real_signed: Option<arb_executor::SignedTxResult> = None;
+            // [AUDIT-4 P2.1] Number of ALT-coverable accounts derived from
+            // the compiled instructions; feeds the dry-run size estimate.
+            let mut alt_candidate_count: Option<usize> = None;
             #[allow(unused_mut)]
             let mut real_signed_fallback: Option<arb_executor::SignedTxResult> = None;
 
@@ -1950,53 +2050,47 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 use solana_sdk::pubkey::Pubkey;
                                 use std::collections::HashSet;
 
-                                // 1. Non-signer ALT candidates: per-leg pool/vault/ext/fee
-                                //    accounts + all 6 non-signer Kamino reserve/market accounts.
-                                let mut seen = HashSet::new();
-                                let mut candidates: Vec<Pubkey> = Vec::new();
-                                let push =
-                                    |s: &str, seen: &mut HashSet<Pubkey>, out: &mut Vec<Pubkey>| {
-                                        if let Ok(pk) = s.parse::<Pubkey>() {
-                                            if seen.insert(pk) {
-                                                out.push(pk);
+                                // 1. [AUDIT-4 P2.1] ALT candidates are derived from the
+                                //    actually compiled instructions — the order-stable
+                                //    union of non-signer metas that are not used as any
+                                //    instruction's program id. This covers AmmConfig /
+                                //    observation / oracle / tick/bin arrays / mints /
+                                //    token programs / the new ATA accounts automatically
+                                //    and drops pool_authority where the venue ix doesn't
+                                //    use it.
+                                let candidates: Vec<Pubkey> = match kamino_arc
+                                    .user_authority
+                                    .parse::<Pubkey>()
+                                {
+                                    Ok(payer) => {
+                                        match arb_executor::tx_compiler::real::plan_to_instructions(
+                                            &tx_plan,
+                                            &resolved.kamino,
+                                            None,
+                                            &swap_legs,
+                                            &swap_accts,
+                                            tip_account,
+                                            &payer,
+                                        ) {
+                                            Ok(ixs) => alt_candidates_from_ixs(&ixs),
+                                            Err(e) => {
+                                                warn!(
+                                                    "[JX/M3] plan_to_instructions for ALT candidates failed: {}",
+                                                    redact_rpc_str(&e.to_string())
+                                                );
+                                                Vec::new()
                                             }
                                         }
-                                    };
-                                for a in swap_accts.iter() {
-                                    push(&a.pool_program, &mut seen, &mut candidates);
-                                    push(&a.pool_authority, &mut seen, &mut candidates);
-                                    push(&a.pool_account, &mut seen, &mut candidates);
-                                    push(&a.pool_source_vault, &mut seen, &mut candidates);
-                                    push(&a.pool_destination_vault, &mut seen, &mut candidates);
-                                    if let Some(ref ext) = a.dlmm_bitmap_ext {
-                                        push(ext, &mut seen, &mut candidates);
                                     }
-                                    if let Some(ref fee_acct) = a.pool_fee_account {
-                                        push(fee_acct, &mut seen, &mut candidates);
+                                    Err(e) => {
+                                        warn!(
+                                            "[JX/M3] payer pubkey parse failed for ALT candidates: {}",
+                                            e
+                                        );
+                                        Vec::new()
                                     }
-                                }
-                                push(
-                                    &resolved.kamino.lending_market_authority,
-                                    &mut seen,
-                                    &mut candidates,
-                                );
-                                push(&resolved.kamino.lending_market, &mut seen, &mut candidates);
-                                push(&resolved.kamino.reserve, &mut seen, &mut candidates);
-                                push(
-                                    &resolved.kamino.reserve_liquidity_mint,
-                                    &mut seen,
-                                    &mut candidates,
-                                );
-                                push(
-                                    &resolved.kamino.reserve_source_liquidity,
-                                    &mut seen,
-                                    &mut candidates,
-                                );
-                                push(
-                                    &resolved.kamino.reserve_liquidity_fee_receiver,
-                                    &mut seen,
-                                    &mut candidates,
-                                );
+                                };
+                                alt_candidate_count = Some(candidates.len());
 
                                 // 2. Diff against cached ALT addresses
                                 //    (per-payer key) so we only extend
@@ -2336,9 +2430,15 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 }
             }
 
+            // [AUDIT-4 P0.4] `total_executed` is only incremented when the
+            // dispatch accounting says the cycle provably executed.
+            let count_this_cycle: bool;
             if config.execution.dry_run {
                 let dry_no_alt = arb_executor::estimate_tx_size_no_alt(ix_accounts, ix_data_bytes);
-                let alt_coverable = ix_accounts.saturating_sub(4);
+                // [AUDIT-4 P2.1] Use the compiled-instruction ALT candidate
+                // count when available; fall back to the old estimate.
+                let alt_coverable =
+                    alt_candidate_count.unwrap_or_else(|| ix_accounts.saturating_sub(4));
                 let dry_with_alt = arb_executor::estimate_tx_size_with_alt(
                     ix_accounts,
                     alt_coverable,
@@ -2382,11 +2482,15 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 }
                 // [`SYN-M04`] Claim pools and count gate acceptance ONLY once the
                 // candidate actually completes its execution / dry-run pipeline.
-                gate_passed_this_tick += 1;
-                for p in &cycle_pools {
-                    claimed_pools.insert(p.clone());
+                let acct = dispatch_accounting(DispatchOutcome::DryRunCompleted);
+                if acct.claim_pools {
+                    gate_passed_this_tick += 1;
+                    for p in &cycle_pools {
+                        claimed_pools.insert(p.clone());
+                    }
+                    pool_tracker.mark_many_used(cycle_pools.clone());
                 }
-                pool_tracker.mark_many_used(cycle_pools.clone());
+                count_this_cycle = acct.count_executed;
                 risk.record_simulated(real_net_sol);
                 last_bundle_sent_ms = now_ms;
             } else {
@@ -2411,14 +2515,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             }
                         }
 
-                        // [`SYN-M04`] Compile + pre-send simulation succeeded — NOW claim
-                        // pools and increment `gate_passed_this_tick` immediately before dispatch.
-                        gate_passed_this_tick += 1;
-                        for p in &cycle_pools {
-                            claimed_pools.insert(p.clone());
-                        }
-                        pool_tracker.mark_many_used(cycle_pools.clone());
-
+                        // [AUDIT-4 P0.4] Pools are claimed and the cycle
+                        // counted ONLY after the dispatch outcome is known —
+                        // see `dispatch_accounting` below the submit match.
                         let (submit_outcome, via, submitted_sig): (Result<String, String>, &str, String) =
                             if let Some(br) = blockrazor.as_ref() {
                                 match br.send_transaction(&result.base64_tx).await {
@@ -2484,15 +2583,15 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                                 )
                                             }
                                             None => {
+                                                // [AUDIT-4 P0.4] Nothing
+                                                // reached any relay →
+                                                // NotDispatched: no pool
+                                                // claim, runner-up next.
                                                 warn!(
                                                     "[BLOCKRAZOR] submit rejected ({}) and no Jito-tipped fallback TX compiled — aborting fallback",
                                                     redact_rpc_str(&e.to_string())
                                                 );
-                                                (
-                                                    Err("no Jito-tipped fallback TX compiled".into()),
-                                                    "jito",
-                                                    result.signature.clone(),
-                                                )
+                                                continue;
                                             }
                                         }
                                     }
@@ -2509,6 +2608,27 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     result.signature.clone(),
                                 )
                             };
+
+                        // [AUDIT-4 P0.4] Now that the dispatch outcome is
+                        // known, apply the accounting: `Ok` (incl. the
+                        // ambiguous BlockRazor path) = submitted → claim +
+                        // count; `Err` = a relay send was attempted and
+                        // failed → claim (anti double-execution) but no
+                        // `total_executed`. `NotDispatched` paths already
+                        // `continue`d above.
+                        let outcome = match &submit_outcome {
+                            Ok(_) => DispatchOutcome::SubmittedOk,
+                            Err(_) => DispatchOutcome::SubmitErrAfterDispatch,
+                        };
+                        let acct = dispatch_accounting(outcome);
+                        if acct.claim_pools {
+                            gate_passed_this_tick += 1;
+                            for p in &cycle_pools {
+                                claimed_pools.insert(p.clone());
+                            }
+                            pool_tracker.mark_many_used(cycle_pools.clone());
+                        }
+                        count_this_cycle = acct.count_executed;
 
                         match submit_outcome {
                             Ok(sig) => {
@@ -2571,7 +2691,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 }
             }
 
-            total_executed += 1;
+            if count_this_cycle {
+                total_executed += 1;
+            }
         }
 
         // 5i. Status log
@@ -3149,6 +3271,72 @@ mod tests {
             last_min_return,
             plan.flash_repay_amount + tx_fee_lamports + dynamic_tip + 100_000
         );
+    }
+
+    /// [AUDIT-4 P0.4] `dispatch_accounting` is the single source of truth
+    /// for when a cycle's pools may be claimed and when it counts as
+    /// executed — a relay rejection must never claim pools, and a failed
+    /// submit must never count as executed.
+    #[test]
+    fn dispatch_accounting_matrix() {
+        use super::{dispatch_accounting, DispatchOutcome};
+        let a = dispatch_accounting(DispatchOutcome::DryRunCompleted);
+        assert!(a.claim_pools && a.count_executed);
+        let a = dispatch_accounting(DispatchOutcome::SubmittedOk);
+        assert!(a.claim_pools && a.count_executed);
+        // Relay send attempted but errored: claim (anti double-execution)
+        // but do NOT count an execution that provably didn't happen.
+        let a = dispatch_accounting(DispatchOutcome::SubmitErrAfterDispatch);
+        assert!(a.claim_pools && !a.count_executed);
+        let a = dispatch_accounting(DispatchOutcome::NotDispatched);
+        assert!(!a.claim_pools && !a.count_executed);
+    }
+
+    /// [AUDIT-4 P2.1] ALT candidates: signers and invoked program ids are
+    /// excluded; duplicates collapse; a program passed only as an account
+    /// meta IS a candidate unless it is also invoked elsewhere in the tx.
+    #[test]
+    #[cfg(feature = "solana")]
+    fn alt_candidates_exclude_signers_and_program_ids() {
+        use solana_sdk::instruction::{AccountMeta, Instruction};
+        use solana_sdk::pubkey::Pubkey;
+        let prog_a = Pubkey::new_unique();
+        let prog_b = Pubkey::new_unique();
+        let signer = Pubkey::new_unique();
+        let plain = Pubkey::new_unique();
+        let dup = Pubkey::new_unique();
+        let token_program_meta = Pubkey::new_unique(); // meta-only program
+        let ixs = vec![
+            Instruction {
+                program_id: prog_a,
+                accounts: vec![
+                    AccountMeta::new(signer, true),
+                    AccountMeta::new_readonly(plain, false),
+                    AccountMeta::new(dup, false),
+                    AccountMeta::new_readonly(token_program_meta, false),
+                    AccountMeta::new_readonly(prog_b, false), // prog_b as meta
+                ],
+                data: vec![],
+            },
+            Instruction {
+                program_id: prog_b, // prog_b invoked here → excluded
+                accounts: vec![
+                    AccountMeta::new(dup, false), // duplicate
+                    AccountMeta::new_readonly(plain, false),
+                ],
+                data: vec![],
+            },
+        ];
+        let cands = alt_candidates_from_ixs(&ixs);
+        assert!(cands.contains(&plain));
+        assert!(cands.contains(&dup));
+        assert!(cands.contains(&token_program_meta));
+        assert!(!cands.contains(&signer));
+        assert!(!cands.contains(&prog_a));
+        assert!(!cands.contains(&prog_b));
+        assert_eq!(cands.len(), 3);
+        // Order-stable: first-seen order preserved.
+        assert_eq!(cands, vec![plain, dup, token_program_meta]);
     }
 
     #[test]

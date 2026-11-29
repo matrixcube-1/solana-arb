@@ -286,7 +286,7 @@ fn pool_update_from_parsed(
         token_b_mint: parsed.token_b_mint,
         reserve_a: parsed.reserve_a,
         reserve_b: parsed.reserve_b,
-        fee_rate: parsed.fee_rate_bps as f64 / 10_000.0,
+        fee_rate: parsed.fee_ppm as f64 / 1e6,
         slot,
         timestamp_ms: vms as i64,
         sqrt_price_x64: parsed.sqrt_price_x64,
@@ -299,6 +299,8 @@ fn pool_update_from_parsed(
         active_id: parsed.active_id,
         bin_step: parsed.bin_step,
         vault_deduct: parsed.vault_deduct,
+        amm_config: parsed.amm_config.clone(),
+        amm_config_fee_ppm: None,
     }
 }
 
@@ -312,6 +314,8 @@ fn tick_envelope(
 ) -> PoolUpdate {
     PoolUpdate {
         pool_address: pool,
+        amm_config: None,
+        amm_config_fee_ppm: None,
         dex: "tick-array".to_string(),
         token_a_mint: String::new(),
         token_b_mint: String::new(),

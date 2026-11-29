@@ -92,6 +92,8 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
         reserve_a: 0,
         reserve_b: 0,
         fee_rate_bps: fee_bps,
+        fee_ppm: u32::from(fee_bps) * 100,
+        amm_config: None,
         pool_type: PoolType::ConstantProduct,
         vault_a: Some(vault_a),
         vault_b: Some(vault_b),

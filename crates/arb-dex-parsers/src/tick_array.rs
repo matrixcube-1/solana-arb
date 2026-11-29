@@ -98,7 +98,7 @@ pub fn parse_orca_tick_array(data: &[u8], tick_spacing: Option<i32>) -> Option<V
 /// is inferred from the account length. Ticks with `liquidity_gross == 0`
 /// were never initialized and are skipped.
 pub fn parse_raydium_tick_array(data: &[u8]) -> Option<Vec<(i32, i128)>> {
-    if data[..8] != RAYDIUM_TICK_ARRAY_DISC {
+    if data.len() < 8 || data[..8] != RAYDIUM_TICK_ARRAY_DISC {
         return None;
     }
     let stride = [RAYDIUM_TICK_STRIDE_V1, RAYDIUM_TICK_STRIDE_V2]
@@ -372,6 +372,19 @@ mod tests {
         let mut ray = raydium_account(RAYDIUM_TICK_STRIDE_V1, &[]);
         ray[40..44].copy_from_slice(&(-30720i32).to_le_bytes());
         assert_eq!(raydium_tick_array_start(&ray), Some(-30720));
+    }
+
+    /// [AUDIT-4 P0.3] `parse_raydium_tick_array` checked `data[..8]`
+    /// before any length guard — sub-8-byte buffers panicked
+    /// (panic=abort in release). Truncated input must return None.
+    #[test]
+    fn raydium_tick_array_truncated_returns_none() {
+        assert_eq!(parse_raydium_tick_array(&[]), None);
+        assert_eq!(parse_raydium_tick_array(&[0u8; 7]), None);
+        // Valid disc prefix but truncated body → None, not a panic.
+        let short = &RAYDIUM_TICK_ARRAY_DISC[..7];
+        assert_eq!(parse_raydium_tick_array(short), None);
+        assert_eq!(parse_raydium_tick_array(&RAYDIUM_TICK_ARRAY_DISC), None);
     }
 
     /// [issue #4 follow-up] `whirlpool_tick_spacing` reads the u16 at

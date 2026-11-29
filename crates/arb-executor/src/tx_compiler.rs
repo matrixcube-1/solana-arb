@@ -218,6 +218,35 @@ pub mod real {
             .map_err(|e| TxCompileError::BlockhashFetch(e.to_string()))
     }
 
+    /// [AUDIT-4 P0.1] `CreateIdempotent` ATA instruction — same account
+    /// layout as `src/bin/poc_fork.rs::create_ata_ix` (payer writable
+    /// signer, ata writable, owner/mint/system/token readonly, data=[1]).
+    /// Idempotent so a pre-existing ATA is a no-op instead of an abort.
+    pub(crate) fn create_ata_ix(payer: &Pubkey, owner: &Pubkey, mint: &Pubkey) -> Instruction {
+        use solana_sdk::instruction::AccountMeta;
+        let ata_program =
+            Pubkey::from_str("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL").unwrap();
+        let token_program =
+            Pubkey::from_str("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA").unwrap();
+        let ata = Pubkey::find_program_address(
+            &[owner.as_ref(), token_program.as_ref(), mint.as_ref()],
+            &ata_program,
+        )
+        .0;
+        Instruction {
+            program_id: ata_program,
+            accounts: vec![
+                AccountMeta::new(*payer, true),
+                AccountMeta::new(ata, false),
+                AccountMeta::new_readonly(*owner, false),
+                AccountMeta::new_readonly(*mint, false),
+                AccountMeta::new_readonly(solana_sdk::system_program::id(), false),
+                AccountMeta::new_readonly(token_program, false),
+            ],
+            data: vec![1u8], // CreateIdempotent
+        }
+    }
+
     /// Convert a `TxPlan` to real Solana `Instruction`s.
     ///
     /// Requires resolved account addresses for every provider that the
@@ -251,6 +280,11 @@ pub mod real {
         // which silently broke if any extra pre-borrow ix was added
         // (e.g. set_loaded_accounts_data_size, ATA create).
         let mut borrow_position_in_ixs: Option<u8> = None;
+        // [AUDIT-4 P0.1] ATA creates are emitted once, immediately before
+        // the first FlashBorrow — `borrow_position_in_ixs` is captured
+        // below at the FlashBorrow arm, AFTER these pushes, so the repay's
+        // encoded borrow index stays exact.
+        let mut ata_block_emitted = false;
 
         for ix in &plan.instructions {
             match ix {
@@ -261,6 +295,63 @@ pub mod real {
                     ixs.push(ComputeBudgetInstruction::set_compute_unit_price(*price));
                 }
                 TxInstruction::FlashBorrow { amount_lamports, provider } => {
+                    // [AUDIT-4 P0.1] CreateIdempotent ATA for every token
+                    // account the cycle touches: payer's wSOL ATA first
+                    // (flash-loan destination), then each leg's input /
+                    // output mint ATA, deduplicated by derived address.
+                    // Fail closed when `swap_accts` disagrees with the
+                    // derived ATA — a mismatched resolver would send
+                    // borrowed funds to the wrong account.
+                    if !ata_block_emitted {
+                        ata_block_emitted = true;
+                        let owner = payer.to_string();
+                        let mut seen: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
+                        let mut mints: Vec<&str> = vec![crate::solana_tx::WSOL_MINT];
+                        for (i, leg) in swap_legs.iter().enumerate() {
+                            let accts = swap_accts.get(i).ok_or_else(|| {
+                                TxCompileError::CompileFailed(format!(
+                                    "swap_accts[{}] missing for swap leg",
+                                    i
+                                ))
+                            })?;
+                            let src_ata = crate::account_resolver::real::derive_ata_real(
+                                &owner,
+                                &leg.input_mint,
+                            )
+                            .map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
+                            if src_ata != accts.user_source_token_account {
+                                return Err(TxCompileError::CompileFailed(format!(
+                                    "leg {} ATA mismatch: derived {} != user_source_token_account {}",
+                                    i, src_ata, accts.user_source_token_account
+                                )));
+                            }
+                            let dst_ata = crate::account_resolver::real::derive_ata_real(
+                                &owner,
+                                &leg.output_mint,
+                            )
+                            .map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
+                            if dst_ata != accts.user_destination_token_account {
+                                return Err(TxCompileError::CompileFailed(format!(
+                                    "leg {} ATA mismatch: derived {} != user_destination_token_account {}",
+                                    i, dst_ata, accts.user_destination_token_account
+                                )));
+                            }
+                            mints.push(&leg.input_mint);
+                            mints.push(&leg.output_mint);
+                        }
+                        for mint in mints {
+                            let ata = crate::account_resolver::real::derive_ata_real(&owner, mint)
+                                .map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
+                            if !seen.insert(ata) {
+                                continue;
+                            }
+                            let mint_pk = Pubkey::from_str(mint).map_err(|e| {
+                                TxCompileError::CompileFailed(format!("mint {}: {}", mint, e))
+                            })?;
+                            ixs.push(create_ata_ix(payer, payer, &mint_pk));
+                        }
+                    }
                     // [JX/M5 PROD 2026-04-27] KF3 fix: capture the actual
                     // index BEFORE push so the matching repay can reference
                     // it. Cast to u8 with overflow check (Solana TX caps at
@@ -1111,12 +1202,13 @@ mod tests {
         )
         .expect("solend dispatch must succeed with full accounts bundle");
 
-        // 2 CU + 1 borrow + 1 repay + 1 tip = 5 instructions
-        assert_eq!(result.len(), 5);
+        // 2 CU + 1 ATA create (payer wSOL ATA, AUDIT-4 P0.1) + 1 borrow
+        // + 1 repay + 1 tip = 6 instructions.
+        assert_eq!(result.len(), 6);
         // Check the borrow and repay both target the Solend program id.
         let solend_program = Pubkey::from_str(crate::solend_flash::SOLEND_PROGRAM).unwrap();
-        assert_eq!(result[2].program_id, solend_program, "borrow must hit Solend program");
-        assert_eq!(result[3].program_id, solend_program, "repay must hit Solend program");
+        assert_eq!(result[3].program_id, solend_program, "borrow must hit Solend program");
+        assert_eq!(result[4].program_id, solend_program, "repay must hit Solend program");
 
         // Unhappy path: solend_accounts = None → hard error (no silent fallback).
         let err = real::plan_to_instructions(
@@ -1190,5 +1282,290 @@ mod tests {
             "ALT must shrink the TX bytes: with_alt={} B vs without_alt={} B",
             with_alt.tx_size_bytes, without_alt.tx_size_bytes,
         );
+    }
+
+    // ─── AUDIT-4 P0.1: ATA CreateIdempotent before FlashBorrow ──────
+    //
+    // Without ATA creation ixs a live send aborts with
+    // AccountNotInitialized on the payer's wSOL ATA / intermediate-mint
+    // ATAs. The compiler must emit one CreateIdempotent ix per unique
+    // ATA immediately before the first FlashBorrow, deduplicated by ATA
+    // address, and fail closed when `swap_accts` disagrees with the
+    // derived ATA.
+
+    #[cfg(feature = "solana")]
+    fn p01_kamino() -> crate::kamino_flash::KaminoFlashAccounts {
+        crate::kamino_flash::KaminoFlashAccounts {
+            user_authority: "11111111111111111111111111111112".into(),
+            lending_market_authority: "11111111111111111111111111111113".into(),
+            lending_market: "11111111111111111111111111111114".into(),
+            reserve: "11111111111111111111111111111115".into(),
+            reserve_liquidity_mint: "11111111111111111111111111111116".into(),
+            reserve_source_liquidity: "11111111111111111111111111111117".into(),
+            user_destination_liquidity: "11111111111111111111111111111118".into(),
+            reserve_liquidity_fee_receiver: "11111111111111111111111111111119".into(),
+        }
+    }
+
+    #[cfg(feature = "solana")]
+    fn p01_plan() -> crate::tx_builder::TxPlan {
+        use crate::tx_builder::{TxInstruction, TxPlan};
+        TxPlan {
+            instructions: vec![
+                TxInstruction::ComputeUnitLimit(800_000),
+                TxInstruction::ComputeUnitPrice(0),
+                TxInstruction::FlashBorrow {
+                    amount_lamports: 1_000_000_000,
+                    provider: "kamino".into(),
+                },
+                TxInstruction::FlashRepay {
+                    amount_lamports: 1_000_900_000,
+                    provider: "kamino".into(),
+                },
+                TxInstruction::JitoTip {
+                    lamports: 10_000,
+                    tip_account: "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5".into(),
+                },
+            ],
+            flash_borrow_amount: 1_000_000_000,
+            flash_repay_amount: 1_000_900_000,
+            jito_tip_lamports: 10_000,
+            total_compute_units: 800_000,
+        }
+    }
+
+    /// 2-hop SOL→X→SOL legs whose `swap_accts` carry the ATAs derived
+    /// for `payer` — the shape `account_resolver` produces upstream.
+    #[cfg(feature = "solana")]
+    fn p01_two_hop_legs(
+        payer: &solana_sdk::pubkey::Pubkey,
+    ) -> (
+        Vec<crate::dex_router_cpi::SwapLeg>,
+        Vec<crate::dex_router_cpi::DexRouterSwapAccounts>,
+    ) {
+        use crate::dex_router_cpi::{DexRouterSwapAccounts, DexType, SwapLeg};
+        use solana_sdk::signer::Signer;
+        let x_mint = j1e_test_kp(50).pubkey().to_string();
+        let owner = payer.to_string();
+        let ata = |mint: &str| {
+            crate::account_resolver::real::derive_ata_real(&owner, mint)
+                .expect("test mints are valid pubkeys")
+        };
+        let mk = |input: &str, output: &str| {
+            (
+                SwapLeg {
+                    dex: DexType::RaydiumClmmSwap,
+                    pool_address: "pool".into(),
+                    input_mint: input.to_string(),
+                    output_mint: output.to_string(),
+                    amount_in: 1,
+                    min_return: 1,
+                },
+                DexRouterSwapAccounts {
+                    user_source_token_account: ata(input),
+                    user_destination_token_account: ata(output),
+                    ..Default::default()
+                },
+            )
+        };
+        let (l0, a0) = mk(crate::solana_tx::WSOL_MINT, &x_mint);
+        let (l1, a1) = mk(&x_mint, crate::solana_tx::WSOL_MINT);
+        (vec![l0, l1], vec![a0, a1])
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_plan_to_instructions_emits_ata_creates_before_borrow() {
+        use solana_sdk::{pubkey::Pubkey, signer::Signer};
+        use std::str::FromStr;
+
+        let payer = j1e_test_kp(60).pubkey();
+        let (legs, accts) = p01_two_hop_legs(&payer);
+        let ixs = real::plan_to_instructions(
+            &p01_plan(),
+            &p01_kamino(),
+            None,
+            &legs,
+            &accts,
+            "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+            &payer,
+        )
+        .expect("2-hop plan must compile");
+
+        // 2 CU + 2 ATA creates (wSOL deduped across legs) + borrow + repay + tip.
+        assert_eq!(ixs.len(), 7, "expected 2 unique ATA ixs: {:?}", ixs.len());
+        let ata_program =
+            Pubkey::from_str("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL").unwrap();
+        let kamino_program = Pubkey::from_str(crate::tx_builder::KAMINO_PROGRAM).unwrap();
+        assert_eq!(ixs[2].program_id, ata_program);
+        assert_eq!(ixs[3].program_id, ata_program);
+        assert_eq!(
+            ixs[4].program_id, kamino_program,
+            "FlashBorrow must come right after the ATA block"
+        );
+        // The wSOL ATA (borrow destination) must be created first.
+        let wsol_ata: Pubkey = crate::account_resolver::real::derive_ata_real(
+            &payer.to_string(),
+            crate::solana_tx::WSOL_MINT,
+        )
+        .unwrap()
+        .parse()
+        .unwrap();
+        assert_eq!(ixs[2].accounts[1].pubkey, wsol_ata);
+        // CreateIdempotent discrimininator byte.
+        assert_eq!(ixs[2].data, vec![1u8]);
+        assert_eq!(ixs[3].data, vec![1u8]);
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_plan_to_instructions_repay_borrow_index_accounts_for_ata_ixs() {
+        use solana_sdk::{pubkey::Pubkey, signer::Signer};
+        use std::str::FromStr;
+
+        let payer = j1e_test_kp(61).pubkey();
+        let (legs, accts) = p01_two_hop_legs(&payer);
+        let ixs = real::plan_to_instructions(
+            &p01_plan(),
+            &p01_kamino(),
+            None,
+            &legs,
+            &accts,
+            "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+            &payer,
+        )
+        .expect("2-hop plan must compile");
+
+        let kamino_program = Pubkey::from_str(crate::tx_builder::KAMINO_PROGRAM).unwrap();
+        let borrow_pos = ixs
+            .iter()
+            .position(|ix| {
+                ix.program_id == kamino_program
+                    && ix.data.starts_with(&crate::kamino_flash::FLASH_BORROW_DISCRIMINATOR)
+            })
+            .expect("borrow ix must exist") as u8;
+        let repay = ixs
+            .iter()
+            .find(|ix| {
+                ix.program_id == kamino_program
+                    && ix.data.starts_with(&crate::kamino_flash::FLASH_REPAY_DISCRIMINATOR)
+            })
+            .expect("repay ix must exist");
+        // kamino repay layout: disc(8) + amount u64 + borrow_ix_index u8.
+        assert_eq!(
+            *repay.data.last().unwrap(),
+            borrow_pos,
+            "repay's encoded borrow index must equal the borrow ix position"
+        );
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_plan_to_instructions_ata_mismatch_fails_closed() {
+        use solana_sdk::signer::Signer;
+
+        let payer = j1e_test_kp(62).pubkey();
+        let (legs, mut accts) = p01_two_hop_legs(&payer);
+        accts[0].user_source_token_account = j1e_test_kp(63).pubkey().to_string();
+        let err = real::plan_to_instructions(
+            &p01_plan(),
+            &p01_kamino(),
+            None,
+            &legs,
+            &accts,
+            "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+            &payer,
+        )
+        .expect_err("mismatched user_source_token_account must fail closed");
+        match err {
+            TxCompileError::CompileFailed(m) => assert!(
+                m.contains("ATA"),
+                "error must name the ATA mismatch: {}",
+                m
+            ),
+            other => panic!("expected CompileFailed, got {:?}", other),
+        }
+    }
+
+    /// Size regression: ATA creates add ~2 unique accounts + ix overhead
+    /// per extra mint. A 3-hop and a 4-hop cycle (worst-case DLMM-style
+    /// 15-meta swap ixs) must still compile ≤1232 B with an ALT and stay
+    /// under the 64-lock cap.
+    #[cfg(feature = "solana")]
+    fn p01_cycle_ixs(
+        payer: &solana_sdk::pubkey::Pubkey,
+        hops: usize,
+    ) -> (
+        Vec<solana_sdk::instruction::Instruction>,
+        Vec<solana_sdk::pubkey::Pubkey>,
+    ) {
+        use solana_sdk::instruction::{AccountMeta, Instruction};
+        use solana_sdk::pubkey::Pubkey;
+        use solana_sdk::signer::Signer;
+        use std::str::FromStr;
+
+        let ata_program =
+            Pubkey::from_str("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL").unwrap();
+        let mut ixs = vec![
+            solana_sdk::compute_budget::ComputeBudgetInstruction::set_compute_unit_limit(800_000),
+            solana_sdk::compute_budget::ComputeBudgetInstruction::set_compute_unit_price(0),
+        ];
+        let mut covered: Vec<Pubkey> = Vec::new();
+        // hops+1 unique mints → hops+1 ATA creates (cycle returns to SOL).
+        for i in 0..=hops {
+            let mint = j1e_test_kp(80 + i as u8).pubkey();
+            ixs.push(real::create_ata_ix(payer, payer, &mint));
+            covered.push(mint);
+        }
+        // Fake borrow/repay + per-leg swap ix with 15 ALT-covered metas
+        // (Meteora DLMM is the heaviest venue: ~13-15 accounts).
+        let dummy_prog = j1e_test_kp(70).pubkey();
+        for _ in 0..hops {
+            let metas: Vec<Pubkey> = (0..15).map(|j| j1e_test_kp((j + 90) as u8).pubkey()).collect();
+            covered.extend(metas.iter().copied());
+            ixs.push(Instruction {
+                program_id: dummy_prog,
+                accounts: metas
+                    .iter()
+                    .map(|pk| AccountMeta::new(*pk, false))
+                    .collect(),
+                data: vec![0u8; 16],
+            });
+        }
+        ixs.push(Instruction {
+            program_id: dummy_prog,
+            accounts: vec![AccountMeta::new(*payer, true)],
+            data: vec![0u8; 17],
+        });
+        ixs.push(Instruction {
+            program_id: dummy_prog,
+            accounts: vec![AccountMeta::new(*payer, true)],
+            data: vec![0u8; 17],
+        });
+        let _ = ata_program;
+        (ixs, covered)
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_cycle_with_ata_creates_fits_1232_with_alt() {
+        use solana_sdk::address_lookup_table::AddressLookupTableAccount;
+        use solana_sdk::{hash::Hash, pubkey::Pubkey, signer::Signer};
+        let kp = j1e_test_kp(79);
+        for hops in [3usize, 4] {
+            let (ixs, covered) = p01_cycle_ixs(&kp.pubkey(), hops);
+            let alt = AddressLookupTableAccount {
+                key: Pubkey::new_unique(),
+                addresses: covered,
+            };
+            let r = real::compile_sign_encode_with_alts(ixs, &kp, Hash::default(), &[alt])
+                .unwrap_or_else(|e| panic!("{}-hop cycle must compile with ALT: {}", hops, e));
+            assert!(
+                r.tx_size_bytes <= 1232,
+                "{}-hop cycle TX {} B exceeds 1232 B cap",
+                hops,
+                r.tx_size_bytes
+            );
+        }
     }
 }

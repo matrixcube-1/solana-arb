@@ -57,6 +57,8 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
         reserve_a: 0,
         reserve_b: 0, // filled by vault tracker
         fee_rate_bps: FEE_BPS,
+        fee_ppm: u32::from(FEE_BPS) * 100,
+        amm_config: None,
         pool_type: PoolType::ConstantProduct,
         vault_a: Some(vault_a),
         vault_b: Some(vault_b),

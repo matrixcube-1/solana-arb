@@ -17,6 +17,11 @@ pub enum JitoSubmitError {
     Rejected(String),
     #[error("No tip accounts configured")]
     NoTipAccounts,
+    /// [AUDIT-4 P2.5] Non-2xx HTTP status — surfaced before any `.json()`
+    /// decode so a non-JSON error page (or empty body) reports the status
+    /// instead of a generic serde failure.
+    #[error("Jito HTTP error: status {0}")]
+    BadStatus(u16),
 }
 
 /// Submit a signed transaction bundle to Jito Block Engine.
@@ -36,21 +41,20 @@ pub async fn submit_bundle(
 
     let _tip_account = &tip_accounts[tip_account_idx % tip_accounts.len()];
 
-    let payload = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "sendBundle",
-        "params": [[base64_tx]],
-        "encoding": "base64"
-    });
+    // [AUDIT-4 P2.5] Jito `sendBundle` params are `[[txs...], {encoding}]`
+    // — the encoding object lives INSIDE params, not at the root.
+    let payload = build_bundle_payload(base64_tx);
 
     let resp = client
         .post(format!("{}/api/v1/bundles", jito_url))
         .json(&payload)
         .send()
-        .await?
-        .json::<serde_json::Value>()
         .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(JitoSubmitError::BadStatus(status.as_u16()));
+    }
+    let resp = resp.json::<serde_json::Value>().await?;
 
     if let Some(bundle_id) = resp.get("result").and_then(|v| v.as_str()) {
         info!("[JITO] Bundle accepted: {}", bundle_id);
@@ -89,9 +93,12 @@ pub async fn send_transaction(
         .post(&url)
         .json(&payload)
         .send()
-        .await?
-        .json::<serde_json::Value>()
         .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(JitoSubmitError::BadStatus(status.as_u16()));
+    }
+    let resp = resp.json::<serde_json::Value>().await?;
 
     if let Some(sig) = resp.get("result").and_then(|v| v.as_str()) {
         info!("[JITO] TX sent: {}", sig);
@@ -105,13 +112,14 @@ pub async fn send_transaction(
 }
 
 /// Build the JSON-RPC payload for a Jito bundle (for testing/inspection).
+/// [AUDIT-4 P2.5] params = `[[txs...], {"encoding": "base64"}]` — no
+/// root-level `encoding` key.
 pub fn build_bundle_payload(base64_tx: &str) -> serde_json::Value {
     json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "sendBundle",
-        "params": [[base64_tx]],
-        "encoding": "base64"
+        "params": [[base64_tx], {"encoding": "base64"}]
     })
 }
 
@@ -151,10 +159,14 @@ mod tests {
     }
 
     #[test]
+    /// [AUDIT-4 P2.5] params = [[txs...], {"encoding":"base64"}] with no
+    /// root-level `encoding` key.
     fn test_jito_payload_format() {
         let payload = build_bundle_payload("AQID");
         assert_eq!(payload["method"], "sendBundle");
         assert_eq!(payload["params"][0][0], "AQID");
+        assert_eq!(payload["params"][1]["encoding"], "base64");
+        assert!(payload.get("encoding").is_none());
         assert_eq!(payload["jsonrpc"], "2.0");
     }
 

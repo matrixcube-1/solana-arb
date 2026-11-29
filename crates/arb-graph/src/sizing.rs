@@ -564,6 +564,7 @@ mod tests {
             decimals_b: Some(6),
             active_id: None,
             bin_step: None,
+        amm_config: None,
         }
     }
 

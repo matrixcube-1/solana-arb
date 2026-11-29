@@ -42,6 +42,12 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
         token_a_mint: mint_a, token_b_mint: mint_b,
         reserve_a: approx_reserve_a, reserve_b: approx_reserve_b,
         fee_rate_bps: fee_bps,
+        // [AUDIT-4 P1.1] heuristic tick_spacing→bps table kept for
+        // `fee_rate_bps` compat; ppm carries the same heuristic until
+        // the real AmmConfig `trade_fee_rate` lands.
+        fee_ppm: u32::from(fee_bps) * 100,
+        // [AUDIT-4 P1.1b] amm_config @9 (CLMM PoolState: disc 8 + bump 1).
+        amm_config: read_pubkey_bs58(data, 9),
         pool_type: PoolType::ConcentratedLiq,
         vault_a: Some(vault_a), vault_b: Some(vault_b), slot,
         sqrt_price_x64: Some(sqrt_price_x64), // B1: real CLMM data

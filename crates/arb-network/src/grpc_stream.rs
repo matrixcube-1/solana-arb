@@ -117,15 +117,18 @@ pub const MAX_VAULT_WATCH_ACCOUNTS: usize = 8_192;
 pub const MAX_ORCA_TICK_SPACING_CACHE: usize = 16_384;
 
 /// Insert newly discovered vault pubkeys into `watch` up to `max_cap`.
-/// Returns `(changed, hit_cap)`.
+/// Returns `(changed, hit_cap, inserted)` — `inserted` lists only the
+/// keys this call actually added, so a failed resubscribe can roll them
+/// back out of `watch` (`AUDIT-4 P0.2`).
 #[cfg(any(feature = "grpc", test))]
 fn insert_vault_batch_bounded(
     watch: &mut std::collections::HashSet<String>,
     batch: impl IntoIterator<Item = String>,
     max_cap: usize,
-) -> (bool, bool) {
+) -> (bool, bool, Vec<String>) {
     let mut changed = false;
     let mut hit_cap = false;
+    let mut inserted = Vec::new();
     for addr in batch {
         if watch.len() >= max_cap {
             if !watch.contains(&addr) {
@@ -133,16 +136,48 @@ fn insert_vault_batch_bounded(
             }
             continue;
         }
-        changed |= watch.insert(addr);
+        if watch.insert(addr.clone()) {
+            changed = true;
+            inserted.push(addr);
+        }
     }
-    (changed, hit_cap)
+    (changed, hit_cap, inserted)
+}
+
+/// [AUDIT-4 P0.2] Routing decision for a streamed account update.
+///
+/// In `pool_accounts` allowlist mode the exact-store's dynamic scope
+/// shares the vault `watch` set — DEX-program-owned keys (AmmConfig,
+/// tick/bin arrays, oracle accounts) pushed through `new_vaults_rx`
+/// also land in `watch`. Those are NOT SPL vault balances: sending
+/// them to `data_tx` would feed binary pool state into
+/// `apply_vault_account`. `ExactOnly` forwards to `exact_tx` and skips
+/// the vault path entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchRoute {
+    /// In `watch` but owned by a DEX program → exact_tx only.
+    ExactOnly,
+    /// In `watch`, SPL-token-owned → vault balance (data_tx + exact_tx).
+    Vault,
+    /// Not in `watch` → normal pool-parser path.
+    PoolParser,
+}
+
+#[cfg(any(feature = "grpc", test))]
+fn route_watched_account(is_watched: bool, is_exact_owned: bool) -> WatchRoute {
+    match (is_watched, is_exact_owned) {
+        (true, true) => WatchRoute::ExactOnly,
+        (true, false) => WatchRoute::Vault,
+        (false, _) => WatchRoute::PoolParser,
+    }
 }
 
 /// Derive deterministic CLMM/DLMM/Whirlpool auxiliary PDAs for an allowlisted pool
 /// so `pool_accounts` exact-match mode never starves bitmap-extension, observation,
-/// or oracle accounts (`SYN-H05`).
+/// or oracle accounts (`SYN-H05`). `pub` so `main.rs` can build the exact-store
+/// `StreamScope` static set from the same derivation (`AUDIT-4 P0.2`).
 #[cfg(feature = "grpc")]
-fn derive_auxiliary_pool_pdas(pool_str: &str) -> Vec<String> {
+pub fn derive_auxiliary_pool_pdas(pool_str: &str) -> Vec<String> {
     use solana_sdk::pubkey::Pubkey;
     use std::str::FromStr;
 
@@ -428,11 +463,13 @@ async fn connect_and_stream(
         if !resubscribe_broken {
             if let Some(feed) = vault_feed.as_mut() {
                 let mut changed = false;
+                let mut newly_inserted: Vec<String> = Vec::new();
                 while let Ok(batch) = feed.new_vaults_rx.try_recv() {
                     if let Ok(mut w) = feed.watch.write() {
-                        let (batch_changed, hit_cap) =
+                        let (batch_changed, hit_cap, inserted) =
                             insert_vault_batch_bounded(&mut w, batch, MAX_VAULT_WATCH_ACCOUNTS);
                         changed |= batch_changed;
+                        newly_inserted.extend(inserted);
                         if hit_cap && !vault_watch_cap_warned {
                             warn!(
                                 "[GRPC] vault watch set reached cap ({}) — ignoring excess vault subscriptions",
@@ -451,6 +488,15 @@ async fn connect_and_stream(
                         ..Default::default()
                     };
                     if let Err(e) = request_tx.send(req).await {
+                        // [AUDIT-4 P0.2] The server never received these
+                        // keys — remove them from `watch` so the exact
+                        // store's dynamic scope never claims coverage the
+                        // subscription doesn't have.
+                        if let Ok(mut w) = feed.watch.write() {
+                            for k in &newly_inserted {
+                                w.remove(k);
+                            }
+                        }
                         warn!(
                             "[GRPC] vault resubscribe rejected ({}): provider \
                              may not support mid-stream request updates — \
@@ -492,19 +538,52 @@ async fn connect_and_stream(
                     // this update is an SPL vault balance, routed raw to
                     // `apply_vault_account` (not a pool parser).
                     if let Some(feed) = vault_feed.as_mut() {
-                        let is_vault = feed
+                        let is_watched = feed
                             .watch
                             .read()
                             .map(|g| g.contains(&pubkey))
                             .unwrap_or(false);
-                        if let Some(tx) = feed.exact_tx.as_ref() {
-                            if is_vault || feed.exact_owners.iter().any(|o| *o == owner) {
-                                // best effort: a full channel drops the update
-                                // (the store refetches on demand)
-                                let _ = tx.try_send((pubkey.clone(), slot, account_info.data.clone()));
+                        let is_exact_owned = feed.exact_owners.iter().any(|o| *o == owner);
+                        // [AUDIT-4 P0.2] In allowlist mode, `watch` also
+                        // carries DEX-program-owned exact-store keys
+                        // (AmmConfig / tick / bin arrays) — `ExactOnly`
+                        // keeps them off the SPL-vault path.
+                        match route_watched_account(is_watched, is_exact_owned) {
+                            WatchRoute::ExactOnly => {
+                                if let Some(tx) = feed.exact_tx.as_ref() {
+                                    let _ = tx.try_send((
+                                        pubkey.clone(),
+                                        slot,
+                                        account_info.data.clone(),
+                                    ));
+                                }
+                                continue;
+                            }
+                            WatchRoute::Vault => {
+                                if let Some(tx) = feed.exact_tx.as_ref() {
+                                    let _ = tx.try_send((
+                                        pubkey.clone(),
+                                        slot,
+                                        account_info.data.clone(),
+                                    ));
+                                }
+                            }
+                            WatchRoute::PoolParser => {
+                                if let Some(tx) = feed.exact_tx.as_ref() {
+                                    if is_exact_owned {
+                                        // best effort: a full channel drops
+                                        // the update (the store refetches on
+                                        // demand)
+                                        let _ = tx.try_send((
+                                            pubkey.clone(),
+                                            slot,
+                                            account_info.data.clone(),
+                                        ));
+                                    }
+                                }
                             }
                         }
-                        if is_vault {
+                        if is_watched {
                             let data = account_info.data.clone();
                             if let Err(e) = feed.data_tx.try_send((pubkey.clone(), data)) {
                                 use tokio::sync::mpsc::error::TrySendError;
@@ -599,6 +678,8 @@ async fn connect_and_stream(
                             active_id: None,
                             bin_step: None,
                             vault_deduct: (0, 0),
+                            amm_config: None,
+                            amm_config_fee_ppm: None,
                         };
                         match sender.try_send(update) {
                             Ok(()) => {}
@@ -610,6 +691,52 @@ async fn connect_and_stream(
                                         dropped_updates
                                     );
                                 }
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                return Err(GrpcStreamError::ConsumerDisconnected);
+                            }
+                        }
+                        continue;
+                    }
+
+                    // [AUDIT-4 P1.1b] AmmConfig accounts on the CPMM /
+                    // CLMM owner filters carry the real `trade_fee_rate`
+                    // — forward as an envelope so the snapshot can
+                    // override the heuristic pool fees.
+                    if let Some(ppm) = arb_dex_parsers::parse_amm_config_fee_ppm(
+                        &owner,
+                        &account_info.data,
+                    ) {
+                        let update = PoolUpdate {
+                            pool_address: pubkey.clone(), // = the config account key
+                            dex: "amm-config".to_string(),
+                            token_a_mint: String::new(),
+                            token_b_mint: String::new(),
+                            reserve_a: 0,
+                            reserve_b: 0,
+                            fee_rate: 0.0,
+                            slot,
+                            timestamp_ms: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis() as i64,
+                            sqrt_price_x64: None,
+                            liquidity: None,
+                            pool_type: 0,
+                            pool_program: owner.clone(),
+                            vault_a: None,
+                            vault_b: None,
+                            clmm_tick_data: None,
+                            active_id: None,
+                            bin_step: None,
+                            vault_deduct: (0, 0),
+                            amm_config: None,
+                            amm_config_fee_ppm: Some(ppm),
+                        };
+                        match sender.try_send(update) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                dropped_updates += 1;
                             }
                             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                                 return Err(GrpcStreamError::ConsumerDisconnected);
@@ -633,7 +760,7 @@ async fn connect_and_stream(
                             token_b_mint: parsed.token_b_mint,
                             reserve_a: parsed.reserve_a,
                             reserve_b: parsed.reserve_b,
-                            fee_rate: parsed.fee_rate_bps as f64 / 10_000.0,
+                            fee_rate: parsed.fee_ppm as f64 / 1e6,
                             slot,
                             timestamp_ms: std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -655,6 +782,8 @@ async fn connect_and_stream(
                             active_id: parsed.active_id,
                             bin_step: parsed.bin_step,
                             vault_deduct: parsed.vault_deduct,
+                            amm_config: parsed.amm_config,
+                            amm_config_fee_ppm: None,
                         };
 
                         parse_count += 1;
@@ -759,7 +888,7 @@ mod tests {
     #[test]
     fn test_insert_vault_batch_bounded_caps_growth() {
         let mut watch = std::collections::HashSet::new();
-        let (changed, hit_cap) = insert_vault_batch_bounded(
+        let (changed, hit_cap, inserted) = insert_vault_batch_bounded(
             &mut watch,
             (0..5).map(|i| format!("vault_{i}")),
             3,
@@ -767,12 +896,35 @@ mod tests {
         assert!(changed);
         assert!(hit_cap);
         assert_eq!(watch.len(), 3);
+        assert_eq!(inserted.len(), 3);
         // Existing entries do not trigger false changes or grow past cap.
-        let (changed2, hit_cap2) =
+        let (changed2, hit_cap2, inserted2) =
             insert_vault_batch_bounded(&mut watch, vec!["vault_0".to_string()], 3);
         assert!(!changed2);
         assert!(!hit_cap2);
         assert_eq!(watch.len(), 3);
+        assert!(inserted2.is_empty());
+    }
+
+    /// [AUDIT-4 P0.2] Allowlist mode pushes DEX-program-owned keys
+    /// (AmmConfig, tick/bin arrays) through the same `watch` set as SPL
+    /// vaults — they must be routed to `exact_tx` only, never parsed as
+    /// vault balances.
+    #[test]
+    fn route_watched_account_dex_owned_goes_exact_only() {
+        assert_eq!(
+            route_watched_account(true, true),
+            WatchRoute::ExactOnly
+        );
+        assert_eq!(route_watched_account(true, false), WatchRoute::Vault);
+        assert_eq!(
+            route_watched_account(false, true),
+            WatchRoute::PoolParser
+        );
+        assert_eq!(
+            route_watched_account(false, false),
+            WatchRoute::PoolParser
+        );
     }
 
     #[cfg(feature = "grpc")]

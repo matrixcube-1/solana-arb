@@ -459,3 +459,48 @@ fn visit_all_rs(dir: &str, callback: &mut dyn FnMut(&std::path::Path, &str)) {
     }
     walk(dir, callback);
 }
+
+// ═══════════════════════════════════════════════════════
+// [AUDIT-4 P1.3] TRACKED CONFIG INVARIANTS
+// Every shipped config*.toml must keep dry_run + simulate_before_send,
+// stay under the max_tokens cap (O(N^3) scan blowup above ~500), and
+// fit at least l_min swaps within its compute_unit_limit.
+// ═══════════════════════════════════════════════════════
+
+#[test]
+fn audit_tracked_config_invariants() {
+    for name in [
+        "config.toml",
+        "config_devnet.toml",
+        "config_frankfurt.toml",
+        "config_frankfurt_rt.toml",
+        "config_mainnet_canary.toml",
+        "config_tokyo.toml",
+        "config_shadow_frankfurt.toml",
+        "config_live_minimal.toml",
+        "config_poc_fork.toml",
+        "config_pallas.toml",
+    ] {
+        let src = std::fs::read_to_string(name)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let cfg: arb_config::AppConfig =
+            toml::from_str(&src).unwrap_or_else(|e| panic!("{name} parse: {e}"));
+        assert!(
+            cfg.execution.dry_run && cfg.execution.simulate_before_send,
+            "{name}: dry_run and simulate_before_send must stay true"
+        );
+        assert!(
+            cfg.scanner.max_tokens <= 500,
+            "{name}: max_tokens {} exceeds 500 (O(N^3) scan blowup)",
+            cfg.scanner.max_tokens
+        );
+        assert!(
+            arb_graph::pipeline::cu_max_swaps(cfg.execution.compute_unit_limit)
+                >= cfg.brain.l_min,
+            "{name}: compute_unit_limit {} fits {} swaps < l_min {}",
+            cfg.execution.compute_unit_limit,
+            arb_graph::pipeline::cu_max_swaps(cfg.execution.compute_unit_limit),
+            cfg.brain.l_min
+        );
+    }
+}
