@@ -20,3 +20,13 @@
   et doit passer.
 - `cargo test --workspace` s'arrête au premier binaire en échec →
   utiliser `--no-fail-fast` pour le score complet.
+- Le code `#[cfg(target_os = "linux")]` (ex. `crates/arb-rt`) n'est PAS
+  compilé sous Windows : toute modif doit être relue contre les API réelles
+  (nix 0.29, libc) et vérifiée par `cargo check` sur la cible Linux.
+- `hot_loop::run` tourne dans `runtime.block_on` sur le thread main
+  (`src/main.rs`) : l'épinglage `brain_cpu` + SCHED_FIFO du main via
+  `arb_rt::init_rt` est ce qui rend la boucle chaude temps réel.
+- `cargo test` ré-horodate `Cargo.lock` (retire source/checksum de
+  autotools + protobuf-src) et `calibration/e2e_latency_emulation_report.json` :
+  `git checkout -- Cargo.lock calibration/e2e_latency_emulation_report.json`
+  avant commit si aucune dépendance n'a changé.

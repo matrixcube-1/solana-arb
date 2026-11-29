@@ -1827,6 +1827,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             let mut real_signed: Option<arb_executor::SignedTxResult> = None;
             // [AUDIT-4 P2.1] Number of ALT-coverable accounts derived from
             // the compiled instructions; feeds the dry-run size estimate.
+            #[allow(unused_mut)]
             let mut alt_candidate_count: Option<usize> = None;
             #[allow(unused_mut)]
             let mut real_signed_fallback: Option<arb_executor::SignedTxResult> = None;

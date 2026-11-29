@@ -6,8 +6,8 @@
 
 <br/>
 
-[![Tests](https://img.shields.io/badge/tests-780%20passed%20%2F%200%20failed%20(--features%20solana)-10B981?style=flat-square)](#8-reproducible-build-replay--verification)
-[![Default Build](https://img.shields.io/badge/default%20build-759%20passed%20%2F%200%20warnings-38BDF8?style=flat-square)](#8-reproducible-build-replay--verification)
+[![Tests](https://img.shields.io/badge/tests-808%20passed%20%2F%200%20failed%20(--features%20solana)-10B981?style=flat-square)](#8-reproducible-build-replay--verification)
+[![Default Build](https://img.shields.io/badge/default%20build-782%20passed%20%2F%200%20warnings-38BDF8?style=flat-square)](#8-reproducible-build-replay--verification)
 [![Quoting](https://img.shields.io/badge/arb--quote--exact-63%2F63%20mainnet%20%40%200--lamport%20err-8B5CF6?style=flat-square)](#33-exact-integer-concave-sizing-over-piecewise-liquidity-manifolds)
 [![Latency](https://img.shields.io/badge/e2e%20latency-p50%2030.13ms%20%7C%20p99%2050.05ms-22D3EE?style=flat-square)](#5-empirical-latency-benchmark-calibration--monte-carlo)
 [![Monte Carlo](https://img.shields.io/badge/monte%20carlo-100k%20days%20%C3%97%205%20regimes-F59E0B?style=flat-square)](#5-empirical-latency-benchmark-calibration--monte-carlo)
@@ -28,7 +28,7 @@
 
 > [!IMPORTANT]
 > **Operational & Certification Posture (`2026-11-28`, base `8262bc1` + Phase In-Simple hardening).**
-> - **Software, Mathematical Formulations & Atomic Safety: `GO PRODUCTION VALIDÉ`** — `780 / 780` tests passing under `--features solana` (`759 / 759` default, `0` `rustc` warnings), `1,000 / 1,000` ticks inside the `151.8 ms` latency ceiling (`p50 = 30.13 ms`, `p99 = 50.05 ms`), and **`0` negative `ConfirmedOk` transactions** across `1,000,000` simulated regime-days.
+> - **Software, Mathematical Formulations & Atomic Safety: `GO PRODUCTION VALIDÉ`** — `808 / 808` tests passing under `--features solana` (`782 / 782` default, `0` `rustc` warnings), `1,000 / 1,000` ticks inside the `151.8 ms` latency ceiling (`p50 = 30.13 ms`, `p99 = 50.05 ms`), and **`0` negative `ConfirmedOk` transactions** across `1,000,000` simulated regime-days.
 > - **Live Capital Rollout: `GO CANARY SÉQUENCÉ`** (`0.50 SOL` wallet / `2.00 SOL` Flash $\to$ `2.00 SOL` / `28.48 SOL` Flash) — all `11` shipped/local `config*.toml` profiles enforce `dry_run = true`, `simulate_before_send = true`, and `{ENV_VAR}` placeholders (`0` secrets, `0` active hosts). Ready for zero-risk real-world qualification via [`docs/REAL_WORLD_TEST_PLAYBOOK.md`](docs/REAL_WORLD_TEST_PLAYBOOK.md) · Audit sign-off: [`docs/GO_PRODUCTION_VERDICT_2026-11-27.md`](docs/GO_PRODUCTION_VERDICT_2026-11-27.md).
 
 ---
@@ -48,7 +48,7 @@ Sub-slot decentralized exchange (DEX) arbitrage on Solana faces four coupled sys
 | Verification Axis | Artifact / Harness | Certified Result |
 |---|---|---|
 | **Workspace Static Integrity** | `cargo check --workspace --bins --tests --examples --features solana` | **`EXIT 0` · `0` errors · `0` `rustc` warnings** (`13` packages, `27` test targets) |
-| **Full Automated Test Suite** | `cargo test --workspace --features solana --no-fail-fast` | **`780 passed, 0 failed, 1 ignored`** (`759 / 0 / 1` default features) |
+| **Full Automated Test Suite** | `cargo test --workspace --features solana --no-fail-fast` | **`808 passed, 0 failed, 1 ignored`** (`782 / 0 / 1` default features) |
 | **Bit-Exact Mainnet Swap Parity** | `crates/arb-quote-exact` (`63` mainnet swap fixtures + `8,520` Orca ticks) | **`63 / 63` exact-in @ `0`-lamport error** · **`8,520 / 8,520` ticks exact** |
 | **E2E Mock Cluster & Fault Injection** | [`tests/ultra_e2e_latency_emulation.rs`](tests/ultra_e2e_latency_emulation.rs) (`127.0.0.1:0` loopback) | **`8 / 8 PASS`** (V0 `1,116 B`, skew block, loss-zone block, `502` hold vs `400` Jito, `[REVERT-GATE]`, Pallas `swap_tob_v3`) |
 | **1,000-Tick E2E Latency Budget** | [`calibration/e2e_latency_emulation_report.json`](calibration/e2e_latency_emulation_report.json) | **`p50 = 30.13 ms` · `p95 = 41.66 ms` · `p99 = 50.05 ms`** (`100.0% < 151.8 ms`, `--release` compute `~2.60 ms`) |
@@ -391,8 +391,8 @@ cargo build --release --features solana
 cargo check --workspace --bins --tests --examples --features solana
 
 # Full workspace verification (sole ignored test: paid live probe `erpc_probe_plain_vs_bidi_subscribe`)
-cargo test --workspace --features solana --no-fail-fast   # 780 passed, 0 failed, 1 ignored
-cargo test --workspace --no-fail-fast                     # 759 passed, 0 failed, 1 ignored
+cargo test --workspace --features solana --no-fail-fast   # 808 passed, 0 failed, 1 ignored
+cargo test --workspace --no-fail-fast                     # 782 passed, 0 failed, 1 ignored
 
 # Dedicated E2E mock-cluster & 1,000-tick latency emulation suite
 cargo test --workspace --test ultra_e2e_latency_emulation --features solana -- --nocapture

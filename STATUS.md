@@ -3,6 +3,16 @@
 
 ---
 
+### 🕐 29 novembre 2026 — **AUDIT-4 : corrections chirurgicales Lots P0 / P1 / P2** (`6f27921` → branche `fix/audit4-p0-p2`)
+
+- **P0** : instructions ATA `CreateIdempotent` émises avant `FlashBorrow` (`tx_compiler.rs`, index de repay exact, contrôle fail-closed ATA dérivée vs `swap_accts`) ; mode `pool_accounts` : `StreamScope` limite la promotion `verified_slot` aux comptes réellement souscrits + ajout dynamique des AmmConfig / tick / bin arrays à la souscription (routage `exact_tx` seul) ; garde `len < 8` dans `parse_raydium_tick_array` ; `claimed_pools` / `total_executed` comptés uniquement après issue connue de la soumission (`dispatch_accounting`).
+- **P1** : `ParsedPool.fee_ppm` (Whirlpool < 1 bp conservées) + frais CPMM/CLMM lus depuis `AmmConfig.trade_fee_rate` ; audit des program ids de la TX `PallasClient::swap` ; `#[serde(deny_unknown_fields)]` sur toute la config + avertissements de démarrage pour les champs non câblés (Shredstream / pré-bloc inclus) ; threads Tokio non-brain remis en `SCHED_OTHER` et pool bloquant sorti du cœur `brain_cpu` (le thread main, qui exécute `hot_loop::run`, garde pin + FIFO) ; `config_tokyo.toml` `compute_unit_limit = 800000`, `max_tokens = 200` (tokyo, canary, `config.toml`, `config_frankfurt_rt.toml`).
+- **P2** : candidats ALT dérivés des instructions compilées (estimation dry-run alignée) ; préchargement de l'array initialisé le plus proche hors rayon (bitmaps CLMM/DLMM) ; plafond `max_tokens` strict, éviction des pools à vault vide (rematérialisation au réapprovisionnement), USDT dans `pool_liquidity_usd` ; payload Jito `params[1].encoding` + contrôle du statut HTTP ; `.gitattributes` `*.sh text eol=lf`.
+- **Non modifié (justifié)** : CPU `1/1/1` de Frankfurt / Canary (2 vCPU, un seul cœur isolé) ; token program par mint pour Meteora DLMM (mints Token-2022 déjà rejetés fail-closed avant compilation).
+- **Validation** : **`808 passed / 0 failed / 1 ignored`** (`--features solana`, `38` suites), **`782 passed / 0 failed / 1 ignored`** (défaut, `35` suites), `0` warning `rustc`, `12/12` Pallas, `6/6` Monte Carlo, `bash -n` 68/68 `.sh`, `dry_run = true` & `simulate_before_send = true` sur tous les profils. Code `#[cfg(target_os = "linux")]` d'`arb-rt` non compilé sous Windows : `cargo check` Linux requis avant déploiement.
+
+---
+
 ### 🕐 28 novembre 2026 — **Vérification tridimensionnelle (3D) & durcissement intégral « Phase In-Simple »** (`8262bc1`+)
 
 - **Dimension 1 — Vérification protocole Solana / Agave / Raydium V4 / Kamino KLend / BlockRazor / Surfpool** :
