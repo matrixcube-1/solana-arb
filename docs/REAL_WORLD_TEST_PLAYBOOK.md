@@ -1,6 +1,16 @@
 # Playbook « Phase In-Simple » — Validation Réelle Zéro-Risque (`solana-arb`)
 
-Ce guide regroupe les **3 tests réels séquencés** permettant de certifier le **calibrage marché**, l'**exécution on-chain SVM** et l'**exploitation colocalisée à Francfort** avant d'engager le moindre capital mainnet en `dry_run = false`.
+Ce guide regroupe les **3 tests réels séquencés** permettant de certifier le **calibrage marché**, l'**exécution on-chain SVM** et l'**exploitation colocalisée à Francfort (100 % Linux gRPC)** avant d'engager le moindre capital mainnet en `dry_run = false`.
+
+### Étape 0 — Pré-contrôle Colocation Linux Francfort
+
+Sur l'hôte Ubuntu 24.04 (une fois le dépôt cloné et les variables exportées), exécutez d'abord le vérificateur sans fuite de secrets :
+
+```bash
+./tools/preflight_linux_coloc.sh
+```
+
+Ce script vérifie le noyau (`PREEMPT_RT` ou standard), les vCPUs, `ulimit -l`, les outils (`cargo`, `rustc`, `tmux`, `substreams`, `surfpool`), la présence des variables d'environnement (sans jamais afficher leurs valeurs), la latence TCP/TLS vers `grpc-far-point.erpc.global` / `edge.erpc.global` / Jito / BlockRazor Francfort, les graines (`decimals_store.seed.tsv`, `amm_configs.json`, `spkg/`), et lance `cargo check --workspace --bins --tests --examples --features solana` nativement sous Linux (validant `crates/arb-rt`).
 
 ---
 
@@ -16,7 +26,7 @@ Ce guide regroupe les **3 tests réels séquencés** permettant de certifier le 
 
 ## Test A — Calibrage Marché Réel (10 000 slots The Graph / Substreams)
 
-Le script clé en main [`subsrtreams/tape_kit/run_10k_realworld_test.sh`](../subsrtreams/tape_kit/run_10k_realworld_test.sh) extrait `10 000` slots (`2 000` warmup + `8 000` eval à `--eval_every 1`) via les 5 `.spkg` pré-assemblés, fusionne les chunks et lance `replay --exact` avec surcharge `calibration/WINNER_params.json` (`l_span = 1` $\implies l_{\max} = 4$ vérifié) :
+Le script clé en main [`subsrtreams/tape_kit/run_10k_realworld_test.sh`](../subsrtreams/tape_kit/run_10k_realworld_test.sh) extrait `10 000` slots (`2 000` warmup + `8 000` eval à `--eval_every 1`) via les 5 `.spkg` pré-assemblés, fusionne les chunks, précharge automatiquement les `47` [`amm_configs.json`](../subsrtreams/tape_kit/amm_configs.json) mainnet (requis pour que CPMM & CLMM quotent en `--exact` sur une bande delta) et lance `replay --exact` avec surcharge [`WINNER_params.json`](../calibration/WINNER_params.json) (`l_span = 1` $\implies l_{\max} = 4$ vérifié ; `--exact-max-slot-lag <N>` disponible en diagnostic si une bande présente des trous de blocs vides) :
 
 ```bash
 cargo build --release --features solana --bin replay
@@ -39,6 +49,7 @@ cargo build --release --features solana --bins
 
 ### B1 — Swap Direct CPI + Preuve Revert `SlippageExceeded` (`0` crédit eRPC)
 ```bash
+# Passez --venue cpmm pour Raydium CPMM ou --venue v4 pour Raydium AMM V4
 surfpool start --no-tui --rpc-url https://api.mainnet-beta.solana.com --port 8899 --db ./surfpool-db &
 ./target/release/poc_cpmm_swap --rpc http://127.0.0.1:8899 --keypair ./poc_fork_kp.json --pool <POOL_CPMM_OU_V4> --venue cpmm --amount-in 100000000 --min-out 1 --allow-mainnet --skip-preflight
 ./target/release/poc_cpmm_swap --rpc http://127.0.0.1:8899 --keypair ./poc_fork_kp.json --pool <POOL_CPMM_OU_V4> --venue cpmm --amount-in 100000000 --min-out 999999999999 --allow-mainnet --skip-preflight --expect-revert
@@ -66,7 +77,9 @@ export ERPC_API_KEY="VOTRE_CLE_GEYSER"
 Ce profil verrouille les paramètres `arb_pareto` t#23 (`max_tokens = 200`, `l_min = 3`, `l_max = 4`, `hot_window_ms = 1524`, `tip_profit_share_pct = 58.03%`, `vault_rpc_poller = false`) avec `dry_run = true`, `blockrazor.enabled = false`, et `[rt].enabled = false` par défaut afin de démarrer sur **tout nombre de vCPUs** sans erreur d'affinité `EINVAL`.
 
 ```bash
-cp decimals_store.seed.tsv decimals_store.tsv
+# run_engine.sh copie decimals_store.seed.tsv -> decimals_store.tsv si absent,
+# crée un ./shadow_kp.json jetable 0 SOL si absent (en dry_run = true), et
+# injecte ERPC_API_KEY / ERPC_EDGE_KEY dans tmux sans exposer de secrets dans /proc/*/cmdline
 export ERPC_API_KEY="VOTRE_CLE_GEYSER"
 export ERPC_EDGE_KEY="VOTRE_CLE_EDGE"
 ./tools/run_engine.sh config_shadow_frankfurt.toml

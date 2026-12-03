@@ -116,11 +116,12 @@ pyth_max_confidence_bps = 50.0
 pyth_max_age_ms = 2000
 
 [rt]
-# Canary inherits Frankfurt RT setup.
+# Canary inherits Frankfurt RT setup: worker 0 (brain) runs FIFO on CPU 1 while
+# workers 1-2 (network/execution) run SCHED_OTHER on CPU 0 (2+ vCPU safe).
 enabled = true
 brain_cpu = 1
-network_cpu = 1
-execution_cpu = 1
+network_cpu = 0
+execution_cpu = 0
 brain_priority = 90
 mlockall = true
 prefault_stack_bytes = 8388608

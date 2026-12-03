@@ -503,17 +503,15 @@ impl SnapshotService {
             self.pool_index
                 .insert(p.pool_address.clone(), (key.clone(), i));
         }
-        // The `vault_to_pools` mapping is intentionally KEPT: the pool
-        // stays in `pending_vault_pools`, so a later vault refill (or a
-        // transient PnL-deduction zero) can re-materialise it via
-        // apply_vault_account → try_materialize_vault_pool instead of
-        // being orphaned until the pool account itself re-streams.
+        // The `vault_to_pools` and `vault_deductions` mappings are intentionally
+        // KEPT alongside `pending_vault_pools`, so a later vault refill (or a
+        // transient PnL-deduction zero) re-materialises the pool with its V4
+        // `need_take_pnl_*` deductions still intact instead of resetting to 0.
         self.tick_arrays.remove(pool_address);
         self.confirmed_at.remove(pool_address);
         self.preblock_touched.remove(pool_address);
         self.price_updated_at.remove(pool_address);
         self.last_updated_slot.remove(pool_address);
-        self.vault_deductions.remove(pool_address);
     }
 
     /// Materialise a pending vault pool once both balances are known.
@@ -598,6 +596,57 @@ impl SnapshotService {
                 continue;
             };
             // [V4-FIX] Apply the pool's PnL deduction (V4) on live reprice.
+            // If either vault (or net balance after deduction) drains to 0,
+            // stash the pool descriptor back into `pending_vault_pools` and
+            // evict the stale live pool immediately instead of leaving zeroed
+            // vaults routable on old reserves.
+            let drained = match self.vault_reserves(&pool_addr, &va, &vb) {
+                Some((ra, rb)) if ra > 0 && rb > 0 => None,
+                Some(_) => Some(true),
+                None => Some(
+                    self.vault_tracker.get_balance(&va) == Some(0)
+                        || self.vault_tracker.get_balance(&vb) == Some(0),
+                ),
+            };
+            if let Some(is_drained) = drained {
+                if is_drained {
+                    if !self.pending_vault_pools.contains_key(&pool_addr) {
+                        let slot = self.last_updated_slot.get(&pool_addr).copied().unwrap_or(self.last_slot);
+                        let deduct = self.vault_deductions.get(&pool_addr).copied().unwrap_or((0, 0));
+                        let pt = match pool.pool_math {
+                            crate::PoolMathType::ConcentratedLiq => 1,
+                            crate::PoolMathType::BinLiquidity => 2,
+                            crate::PoolMathType::ConstantProduct => 0,
+                        };
+                        let stashed = PoolUpdate {
+                            pool_address: pool.pool_address.clone(),
+                            dex: pool.dex.clone(),
+                            token_a_mint: pool.token_a_mint.clone(),
+                            token_b_mint: pool.token_b_mint.clone(),
+                            reserve_a: 0,
+                            reserve_b: 0,
+                            fee_rate: pool.fee_rate,
+                            slot,
+                            timestamp_ms: 0,
+                            sqrt_price_x64: pool.sqrt_price_x64,
+                            liquidity: pool.liquidity,
+                            pool_type: pt,
+                            pool_program: pool.pool_program.clone(),
+                            vault_a: pool.vault_a.clone(),
+                            vault_b: pool.vault_b.clone(),
+                            clmm_tick_data: pool.clmm_tick_data.clone(),
+                            active_id: pool.active_id,
+                            bin_step: pool.bin_step,
+                            vault_deduct: deduct,
+                            amm_config: pool.amm_config.clone(),
+                            amm_config_fee_ppm: None,
+                        };
+                        self.pending_vault_pools.insert(pool_addr.clone(), stashed);
+                    }
+                    self.remove_live_pool(&pool_addr);
+                }
+                continue;
+            }
             let Some((ra, rb)) = self.vault_reserves(&pool_addr, &va, &vb) else {
                 continue;
             };
@@ -1607,6 +1656,30 @@ mod tests {
         let reserves = pool_reserves(&ss, "p_dlmm")
             .expect("refilled vault must re-materialise the pool");
         assert_eq!(reserves.0, 2.0); // 2_000_000_000 lamports = 2 SOL
+    }
+
+    #[test]
+    fn live_pool_vault_only_drain_removes_and_refill_preserves_deduct() {
+        let mut ss = SnapshotService::new(100);
+        let mut upd = make_vault_update("p_v4", "vA", "vB");
+        upd.dex = "raydium_v4".into();
+        upd.vault_deduct = (500_000_000, 0); // 0.5 SOL need_take_pnl_coin
+        ss.apply_vault_account("vA", &spl_vault_account(2_000_000_000));
+        ss.apply_vault_account("vB", &spl_vault_account(10_000_000));
+        ss.apply_update(&upd);
+        assert_eq!(pool_reserves(&ss, "p_v4").unwrap().0, 1.5);
+
+        // Vault drains to 0 WITHOUT a pool account update → live pool evicted immediately.
+        assert!(ss.apply_vault_account("vA", &spl_vault_account(0)));
+        assert!(
+            pool_reserves(&ss, "p_v4").is_none(),
+            "vault-only drain must remove live pool instead of keeping stale reserves"
+        );
+
+        // Refill vault without pool re-stream → rematerializes AND preserves 0.5 SOL deduction!
+        assert!(ss.apply_vault_account("vA", &spl_vault_account(3_000_000_000)));
+        let reserves = pool_reserves(&ss, "p_v4").expect("refill must rematerialize");
+        assert_eq!(reserves.0, 2.5, "V4 need_take_pnl deduction must survive drain+refill");
     }
 
     // ── [AUDIT-4 P1.1b] AmmConfig fee override ───────────────────────

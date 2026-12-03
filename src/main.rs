@@ -146,6 +146,30 @@ fn main() -> Result<()> {
     runtime.block_on(run_engine(config_path, config))
 }
 
+/// Resolve the configured keypair path at startup. Live mode (`dry_run = false`)
+/// always fails closed if the file is missing; `dry_run = true` tolerates a
+/// missing keypair (`Ok(None)`) so dry-run observation boots without an on-disk
+/// wallet (zero `Keypair::new()` in production orchestrator per `SYN-Y01`).
+fn resolve_boot_keypair_path(config: &AppConfig) -> Result<Option<String>> {
+    match arb_executor::load_keypair_path(&config.wallet.keypair_path) {
+        Ok(p) => {
+            info!("Keypair:   {}", p);
+            Ok(Some(p))
+        }
+        Err(arb_executor::keypair::KeypairError::FileNotFound(missing))
+            if config.execution.dry_run =>
+        {
+            warn!(
+                "[KEYPAIR] dry_run=true and keypair '{}' not found — continuing in observation dry-run without keypair \
+                 (run_engine.sh / run_poc.sh can generate a 0-SOL shadow keypair for TX compilation; live mode requires an existing wallet file)",
+                missing
+            );
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
 
     // ── 1c. Prometheus HTTP endpoint (P5.4, 2026-04-28) ──
@@ -184,8 +208,7 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
     info!("Dry run:   {}", config.execution.dry_run);
 
     // ── 2. Keypair ──
-    let kp_path = arb_executor::load_keypair_path(&config.wallet.keypair_path)?;
-    info!("Keypair:   {}", kp_path);
+    let kp_path_opt = resolve_boot_keypair_path(&config)?;
 
     // ── 2b. FlashloanRouter (Kamino primary; Solend deregistered per SYN-H03) ──
     //
@@ -225,38 +248,44 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
     let (keypair_arc, kamino_static): (
         Option<std::sync::Arc<solana_sdk::signer::keypair::Keypair>>,
         Option<std::sync::Arc<arb_executor::KaminoFlashAccounts>>,
-    ) = {
-        use solana_sdk::signer::Signer;
-        let keypair = std::sync::Arc::new(
-            arb_executor::tx_compiler::real::load_keypair(&kp_path)
-                .map_err(|e| anyhow::anyhow!("keypair load at boot: {}", e))?,
-        );
-        let payer = keypair.pubkey();
-        let kamino = match arb_executor::kamino_flash::real::build_accounts_for_payer(
-            &payer,
-            &config.kamino,
-        ) {
-            Ok(accts) => {
-                info!(
-                    "[JX/M2c] Kamino static accounts resolved for payer={} market={} reserve={}",
-                    payer, accts.lending_market, accts.reserve,
-                );
-                Some(std::sync::Arc::new(accts))
-            }
-            Err(e) => {
-                warn!(
-                    "[JX/M2c] Failed to resolve Kamino static accounts: {}. \
-                     Hot loop will fall back to the stub tx_compiler path.",
-                    e
-                );
-                None
-            }
-        };
-        (Some(keypair), kamino)
+    ) = match kp_path_opt.as_deref() {
+        Some(kp_path) => {
+            use solana_sdk::signer::Signer;
+            let keypair = std::sync::Arc::new(
+                arb_executor::tx_compiler::real::load_keypair(kp_path)
+                    .map_err(|e| anyhow::anyhow!("keypair load at boot: {}", e))?,
+            );
+            let payer = keypair.pubkey();
+            let kamino = match arb_executor::kamino_flash::real::build_accounts_for_payer(
+                &payer,
+                &config.kamino,
+            ) {
+                Ok(accts) => {
+                    info!(
+                        "[JX/M2c] Kamino static accounts resolved for payer={} market={} reserve={}",
+                        payer, accts.lending_market, accts.reserve,
+                    );
+                    Some(std::sync::Arc::new(accts))
+                }
+                Err(e) => {
+                    warn!(
+                        "[JX/M2c] Failed to resolve Kamino static accounts: {}. \
+                         Hot loop will fall back to the stub tx_compiler path.",
+                        e
+                    );
+                    None
+                }
+            };
+            (Some(keypair), kamino)
+        }
+        None => (None, None),
     };
     #[cfg(not(feature = "solana"))]
     #[allow(unused_variables)]
-    let kamino_static: Option<std::sync::Arc<arb_executor::KaminoFlashAccounts>> = None;
+    let kamino_static: Option<std::sync::Arc<arb_executor::KaminoFlashAccounts>> = {
+        let _ = &kp_path_opt;
+        None
+    };
 
     #[cfg(feature = "solana")]
     let alt_manager: std::sync::Arc<tokio::sync::RwLock<arb_executor::AltManager>> =
@@ -658,7 +687,7 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
     // ── 5. Hot loop (#22: extracted to src/hot_loop.rs) ──
     let mut ctx = hot_loop::HotLoopCtx {
         config,
-        kp_path,
+        kp_path: kp_path_opt.unwrap_or_default(),
         ys_rx,
         snapshot_svc,
         risk,
@@ -681,4 +710,28 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
         exact_store,
     };
     hot_loop::run(&mut ctx).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_boot_keypair_path_allows_ephemeral_only_in_dry_run() {
+        let mut cfg: AppConfig =
+            toml::from_str(include_str!("../config_shadow_frankfurt.toml")).unwrap();
+        cfg.wallet.keypair_path = "/nonexistent/audit_missing_shadow_kp.json".into();
+        cfg.execution.dry_run = true;
+        assert!(
+            resolve_boot_keypair_path(&cfg)
+                .expect("dry_run=true must tolerate missing keypair file")
+                .is_none()
+        );
+
+        cfg.execution.dry_run = false;
+        assert!(
+            resolve_boot_keypair_path(&cfg).is_err(),
+            "dry_run=false must fail closed on missing keypair file"
+        );
+    }
 }

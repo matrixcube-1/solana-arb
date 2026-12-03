@@ -434,6 +434,10 @@ impl DriveState {
                 self.stats.tick_updates += 1;
                 continue;
             }
+            if let Some(ppm) = arb_dex_parsers::parse_amm_config_fee_ppm(&a.owner, &raw) {
+                self.svc.apply_amm_config_fee(&a.address, ppm);
+                continue;
+            }
             if let Some(parsed) = parse_account(&a.owner, &a.address, &raw, block) {
                 if let Some(v) = &parsed.vault_a {
                     self.vault_pools
@@ -509,6 +513,42 @@ fn stale(
     }
 }
 
+#[derive(Deserialize)]
+struct AmmConfigSeedEntry {
+    owner: String,
+    data_b64: String,
+}
+
+/// Preload static Raydium CLMM/CPMM `AmmConfig` accounts so delta-only
+/// Substreams tapes can quote CPMM & CLMM pools with `--exact` without
+/// failing `SlotMismatch` on unmutated config PDAs.
+fn preload_amm_configs(ds: &mut DriveState, path: &std::path::Path) -> Result<usize> {
+    use base64::Engine;
+    let raw_json = std::fs::read_to_string(path)
+        .with_context(|| format!("read amm_configs {}", path.display()))?;
+    let map: HashMap<String, AmmConfigSeedEntry> = serde_json::from_str(&raw_json)
+        .with_context(|| format!("parse amm_configs {}", path.display()))?;
+    let mut loaded = 0usize;
+    for (addr, entry) in map {
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(&entry.data_b64)
+            .with_context(|| format!("decode amm_config base64 {}", addr))?;
+        if let Some(ppm) = arb_dex_parsers::parse_amm_config_fee_ppm(&entry.owner, &raw) {
+            ds.svc.apply_amm_config_fee(&addr, ppm);
+        }
+        if let Some(store) = ds.exact_store.as_ref() {
+            if let Some(pk) = arb_quote_exact::pda::from_b58(&addr) {
+                if let Ok(mut st) = store.write() {
+                    st.track(pk);
+                    st.upsert(pk, 0, &raw);
+                }
+            }
+        }
+        loaded += 1;
+    }
+    Ok(loaded)
+}
+
 fn cfg_genesis(path: &str) -> Result<u64> {
     let mut r = open_tape(path)?;
     let mut buf = String::new();
@@ -565,6 +605,15 @@ fn main() -> Result<()> {
         first_slot + warmup_slots
     };
     let eval_end = eval_end_arg;
+    // Overwrite exact_max_slot_lag if passed explicitly on CLI (useful for sparse delta tapes).
+    if let Some(lag) = args
+        .get("exact-max-slot-lag")
+        .or_else(|| args.get("exact_max_slot_lag"))
+    {
+        cfg.execution.exact_max_slot_lag = lag
+            .parse()
+            .with_context(|| format!("--exact-max-slot-lag parse '{}'", lag))?;
+    }
     let exact_enabled = args.contains_key("exact");
     let exact_store: Option<Arc<RwLock<arb_quote_exact::store::AccountStore>>> = if exact_enabled {
         Some(Arc::new(RwLock::new(
@@ -603,6 +652,24 @@ fn main() -> Result<()> {
             ds.svc.set_decimals(mint, *dec);
         }
         eprintln!("[replay] decimals preloaded: {}", m.len());
+    }
+
+    // AmmConfig preload (--amm-configs <path>, or auto <decimals_dir>/amm_configs.json)
+    if !args.contains_key("no-amm-configs") && !args.contains_key("no_amm_configs") {
+        let explicit = args
+            .get("amm-configs")
+            .or_else(|| args.get("amm_configs"))
+            .map(std::path::PathBuf::from);
+        let auto_path = explicit.or_else(|| {
+            args.get("decimals").and_then(|dp| {
+                let candidate = std::path::Path::new(dp).parent()?.join("amm_configs.json");
+                candidate.exists().then_some(candidate)
+            })
+        });
+        if let Some(ap) = auto_path {
+            let n = preload_amm_configs(&mut ds, &ap)?;
+            eprintln!("[replay] amm_configs preloaded: {} ({})", n, ap.display());
+        }
     }
 
     let out = std::fs::File::create(&out_path)?;
@@ -875,6 +942,51 @@ mod tests {
         overlay(&mut cfg, params);
         assert_eq!(cfg.brain.l_min, 3);
         assert_eq!(cfg.brain.l_max, 4);
+    }
+
+    #[test]
+    fn amm_config_preload_enables_exact_cpmm_and_clmm_across_watermark() {
+        use base64::Engine;
+        let path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/subsrtreams/tape_kit/amm_configs.json"
+        ));
+        let mut ds = DriveState {
+            svc: SnapshotService::new(64),
+            touched_ms: HashMap::new(),
+            confirmed_ms: HashMap::new(),
+            last_price_ms: HashMap::new(),
+            vault_pools: HashMap::new(),
+            orca_tick_spacing: HashMap::new(),
+            last_pool_mutation_block: HashMap::new(),
+            resize_executed_epoch: HashMap::new(),
+            exact_executed_epoch: HashMap::new(),
+            active_streaks: HashMap::new(),
+            stats: Stats::default(),
+            exact_store: Some(Arc::new(RwLock::new(
+                arb_quote_exact::store::AccountStore::with_max_slot_lag(2),
+            ))),
+        };
+        let n = preload_amm_configs(&mut ds, path).expect("amm_configs.json must load cleanly");
+        assert!(n >= 40, "expected >=40 mainnet AmmConfigs, got {n}");
+
+        // Sample CPMM index-0 AmmConfig (D4FPEruKEHrG5TenZ2mpDGEfu1iUvTiqBxvpU8HLBvC2):
+        // after advance_watermark(463_005_000) it must be readable at lag=2 without SlotMismatch.
+        let cfg_pk = arb_quote_exact::pda::from_b58("D4FPEruKEHrG5TenZ2mpDGEfu1iUvTiqBxvpU8HLBvC2").unwrap();
+        let store = ds.exact_store.as_ref().unwrap();
+        {
+            let mut st = store.write().unwrap();
+            st.advance_watermark(463_005_000);
+            let bytes = st.get_at_slot(&cfg_pk, 463_005_000, 2);
+            assert!(bytes.is_some(), "preloaded AmmConfig must stay verified across watermark");
+        }
+        // Also verify SnapshotService fee override from raw amm_configs.json entry.
+        let raw_json = std::fs::read_to_string(path).unwrap();
+        let map: HashMap<String, AmmConfigSeedEntry> = serde_json::from_str(&raw_json).unwrap();
+        let entry = &map["D4FPEruKEHrG5TenZ2mpDGEfu1iUvTiqBxvpU8HLBvC2"];
+        let decoded = base64::engine::general_purpose::STANDARD.decode(&entry.data_b64).unwrap();
+        let ppm = arb_dex_parsers::parse_amm_config_fee_ppm(&entry.owner, &decoded).unwrap();
+        assert_eq!(ppm, 2500);
     }
 }
 

@@ -59,11 +59,16 @@ python3 "$KIT_DIR/merge.py" "$WORK_DIR/tape_merged.jsonl.gz" \
   "$WORK_DIR/tape_3.jsonl.gz" "$WORK_DIR/tape_4.jsonl.gz"
 
 echo "[Test A] Running bit-exact replay (--exact, WINNER_params.json overlay)..."
+AMM_ARGS=()
+if [ -f "$KIT_DIR/amm_configs.json" ]; then
+  AMM_ARGS=(--amm-configs "$KIT_DIR/amm_configs.json")
+fi
 "$REPLAY_BIN" \
   --tape "$WORK_DIR/tape_merged.jsonl.gz" \
   --config "$REPO_DIR/config_live_minimal.toml" \
   --params "$REPO_DIR/calibration/WINNER_params.json" \
   --decimals "$KIT_DIR/decimals.json" \
+  "${AMM_ARGS[@]}" \
   --out "$WORK_DIR/replay_exact.jsonl" \
   --eval_start "$EVAL_START" \
   --eval_end "$END_SLOT" \
@@ -85,6 +90,6 @@ s = last.get("stats", last)
 evals = max(1, s.get("evals", 1))
 acc = s.get("exact_accepted", 0)
 lam_day = acc * 216000.0 / evals
-hist = s.get("persistence_buckets", [])
+hist = s.get("slot_persistence_histogram", s.get("persistence_buckets", {}))
 print(f"evals={evals} exact_accepted={acc} lambda_true_est={lam_day:.2f}/day exact_pnl_sum={s.get('exact_pnl_sum', 0.0):.6f} SOL hist={hist}")
 PY

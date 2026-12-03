@@ -74,11 +74,17 @@ fn alt_candidates_from_ixs(ixs: &[solana_sdk::instruction::Instruction]) -> Vec<
     use solana_sdk::pubkey::Pubkey;
     use std::collections::HashSet;
     let program_ids: HashSet<Pubkey> = ixs.iter().map(|ix| ix.program_id).collect();
+    // Signers (e.g., `payer` also passed readonly as `owner` in CreateIdempotent ATA)
+    // must always remain static keys, never consuming ALT slots.
+    let signers: HashSet<Pubkey> = ixs
+        .iter()
+        .flat_map(|ix| ix.accounts.iter().filter(|m| m.is_signer).map(|m| m.pubkey))
+        .collect();
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for ix in ixs {
         for meta in &ix.accounts {
-            if meta.is_signer || program_ids.contains(&meta.pubkey) {
+            if meta.is_signer || signers.contains(&meta.pubkey) || program_ids.contains(&meta.pubkey) {
                 continue;
             }
             if seen.insert(meta.pubkey) {
@@ -3324,6 +3330,7 @@ mod tests {
                 accounts: vec![
                     AccountMeta::new(dup, false), // duplicate
                     AccountMeta::new_readonly(plain, false),
+                    AccountMeta::new_readonly(signer, false), // non-signer meta of signer (like ATA owner) → excluded
                 ],
                 data: vec![],
             },

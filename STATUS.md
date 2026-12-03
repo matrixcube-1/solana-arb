@@ -3,6 +3,19 @@
 
 ---
 
+### 🟢 3 décembre 2026 — **Green Light Colocation Linux gRPC & Phase In-Simple (Test A / B / C)** (`1d6c0bc`+)
+
+- **Audit atomique bout-en-bout (`2` sous-agents `research` parallèles sur 4 sauts : Wire → Parsers → Snapshot/AccountStore → Graph/MILP/Sizing → Hot-Loop/TX V0 → Relay/Settlement/Linux RT)** :
+  - **Fix critique `parse_raydium_tick_array` ([`tick_array.rs`](crates/arb-dex-parsers/src/tick_array.rs))** : priorité corrigée vers le stride V2 (`168` octets, `≥ 10 124 B`) **avant** V1 (`120` octets) — les comptes mainnet v2 de `10 240 B` ne lisent plus d'octets corrompus sur les slots de tick `1..59`.
+  - **Fix cycle vie vaults ([`snapshot.rs`](crates/arb-graph/src/snapshot.rs))** : conservation de `vault_deductions` lors de `remove_live_pool` + éviction immédiate des pools live dont un vault tombe à `0` lors d'`apply_vault_account` (rematérialisation automatique au réapprovisionnement avec déductions V4 intactes).
+  - **Optimisation ALT ([`src/hot_loop.rs`](src/hot_loop.rs))** : `alt_candidates_from_ixs` filtre tous les signataires du TX (même référencés en meta non-signataire comme `owner` de `CreateIdempotent` ATA).
+- **Déblocage clé-en-main Tests A / B / C & Colocation Linux Francfort** :
+  - **Test A (`replay --exact` + Substreams)** : versionnement des `5` `.spkg` (`subsrtreams/tape_kit/spkg/`), [`amm_configs.json`](subsrtreams/tape_kit/amm_configs.json) (`47` comptes `AmmConfig` CLMM/CPMM mainnet préchargés automatiquement pour débloquer `--exact` sur bandes delta), [`make_chunks.py`](subsrtreams/tape_kit/make_chunks.py) portable Linux/Windows, fix `slot_persistence_histogram` et option CLI `--exact-max-slot-lag` dans [`replay.rs`](src/bin/replay.rs).
+  - **Test B & C (`Surfpool` + `Shadow Live Francfort`)** : symétrie `WatchRoute::ExactOnly` dans [`grpc_stream.rs`](crates/arb-network/src/grpc_stream.rs) (les `tick_array` / `AmmConfig` alimentent aussi `SnapshotService` en mode `pool_accounts`), tolérance boot `dry_run = true` sans `Keypair::new()` dans [`src/main.rs`](src/main.rs) (respect strict `SYN-Y01`), auto-seeding `decimals_store.tsv` + keypair jetable Ed25519 + passage des variables d'environnement dans `tmux` sans exposition `/proc/*/cmdline` via [`tools/run_engine.sh`](tools/run_engine.sh) & [`tools/run_poc.sh`](tools/run_poc.sh), nouveau script [`tools/preflight_linux_coloc.sh`](tools/preflight_linux_coloc.sh), et isolation RT `[1, 0, 0]` dans [`config_mainnet_canary.toml`](config_mainnet_canary.toml) (évite toute famine `SCHED_FIFO` sur 2 vCPU).
+- **Validation après dernier edit** : **`811 passed / 0 failed / 1 ignored`** (`--features solana`, `38` suites), **`784 passed / 0 failed / 1 ignored`** (défaut, `35` suites), **`0` warning `rustc`**, `12/12` Pallas, `6/6` Monte Carlo, `68/68` `.sh` (`bash -n` + LF pur), `3/3` SVGs valides, `11/11` `config*.toml` (`dry_run = true` & `simulate_before_send = true`), zéro secret/IP exposé.
+
+---
+
 ### 🕐 29 novembre 2026 — **AUDIT-4 : corrections chirurgicales Lots P0 / P1 / P2** (`6f27921` → branche `fix/audit4-p0-p2`)
 
 - **P0** : instructions ATA `CreateIdempotent` émises avant `FlashBorrow` (`tx_compiler.rs`, index de repay exact, contrôle fail-closed ATA dérivée vs `swap_accts`) ; mode `pool_accounts` : `StreamScope` limite la promotion `verified_slot` aux comptes réellement souscrits + ajout dynamique des AmmConfig / tick / bin arrays à la souscription (routage `exact_tx` seul) ; garde `len < 8` dans `parse_raydium_tick_array` ; `claimed_pools` / `total_executed` comptés uniquement après issue connue de la soumission (`dispatch_accounting`).

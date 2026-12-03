@@ -547,19 +547,13 @@ async fn connect_and_stream(
                         // [AUDIT-4 P0.2] In allowlist mode, `watch` also
                         // carries DEX-program-owned exact-store keys
                         // (AmmConfig / tick / bin arrays) — `ExactOnly`
-                        // keeps them off the SPL-vault path.
-                        match route_watched_account(is_watched, is_exact_owned) {
-                            WatchRoute::ExactOnly => {
-                                if let Some(tx) = feed.exact_tx.as_ref() {
-                                    let _ = tx.try_send((
-                                        pubkey.clone(),
-                                        slot,
-                                        account_info.data.clone(),
-                                    ));
-                                }
-                                continue;
-                            }
-                            WatchRoute::Vault => {
+                        // forwards to `exact_tx`, skips the SPL vault
+                        // channel (`data_tx`), and falls through so
+                        // `SnapshotService` still receives tick arrays
+                        // and `AmmConfig` fee updates.
+                        let route = route_watched_account(is_watched, is_exact_owned);
+                        match route {
+                            WatchRoute::ExactOnly | WatchRoute::Vault => {
                                 if let Some(tx) = feed.exact_tx.as_ref() {
                                     let _ = tx.try_send((
                                         pubkey.clone(),
@@ -583,7 +577,7 @@ async fn connect_and_stream(
                                 }
                             }
                         }
-                        if is_watched {
+                        if route == WatchRoute::Vault {
                             let data = account_info.data.clone();
                             if let Err(e) = feed.data_tx.try_send((pubkey.clone(), data)) {
                                 use tokio::sync::mpsc::error::TrySendError;

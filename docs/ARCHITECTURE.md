@@ -7,7 +7,7 @@
 
 ## 1. Workspace Package & Dependency Topology (`13` Packages)
 
-The workspace forms a strictly acyclic directed graph (`resolver = "2"`) compiling under both default features (`782` tests, lightweight local check) and `--features solana` (`808` tests, enabling `solana-sdk` V0 compilation, `solana-client` RPC, `AltManager`, direct 5-venue CPI, and real Kamino Lend execution).
+The workspace forms a strictly acyclic directed graph (`resolver = "2"`) compiling under both default features (`784` tests, lightweight local check) and `--features solana` (`811` tests, enabling `solana-sdk` V0 compilation, `solana-client` RPC, `AltManager`, direct 5-venue CPI, and real Kamino Lend execution).
 
 ```mermaid
 flowchart BT

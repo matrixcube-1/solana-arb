@@ -107,3 +107,5 @@ cpmm*.json
 pools.json
 real_mints.json
 rpc_probe.json
+subsrtreams/tape_kit/chunks/
+subsrtreams/tape_kit/run_*/

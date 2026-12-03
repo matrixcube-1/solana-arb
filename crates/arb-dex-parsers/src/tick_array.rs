@@ -101,7 +101,10 @@ pub fn parse_raydium_tick_array(data: &[u8]) -> Option<Vec<(i32, i128)>> {
     if data.len() < 8 || data[..8] != RAYDIUM_TICK_ARRAY_DISC {
         return None;
     }
-    let stride = [RAYDIUM_TICK_STRIDE_V1, RAYDIUM_TICK_STRIDE_V2]
+    // Check v2 (168 B/tick → ≥10,124 B) BEFORE v1 (120 B/tick → ≥7,244 B):
+    // mainnet v2 TickArrayState accounts are 10,240 B ≥ 7,244 B, so checking v1
+    // first picked stride 120 and read mid-struct bytes on tick slots 1..59.
+    let stride = [RAYDIUM_TICK_STRIDE_V2, RAYDIUM_TICK_STRIDE_V1]
         .into_iter()
         .find(|s| data.len() >= RAYDIUM_TICKS_OFFSET + RAYDIUM_TICKS_PER_ARRAY * s)?;
     let mut out = Vec::with_capacity(RAYDIUM_TICKS_PER_ARRAY);
@@ -299,8 +302,17 @@ mod tests {
 
     #[test]
     fn raydium_parses_v2_layout() {
-        let d = raydium_account(RAYDIUM_TICK_STRIDE_V2, &[(0, -50, 1_000, 2_000)]);
-        assert_eq!(parse_raydium_tick_array(&d).unwrap(), vec![(-50, 1_000)]);
+        // Test slots 0, 1, and 59 (not just slot 0, which aligns under both strides)
+        // in a real 10,240-byte v2 TickArrayState account.
+        let mut d = raydium_account(
+            RAYDIUM_TICK_STRIDE_V2,
+            &[(0, -50, 1_000, 2_000), (1, -40, -500, 3_000), (59, 120, 7_777, 4_000)],
+        );
+        d.resize(10_240, 0);
+        assert_eq!(
+            parse_raydium_tick_array(&d).unwrap(),
+            vec![(-50, 1_000), (-40, -500), (120, 7_777)]
+        );
     }
 
     #[test]
