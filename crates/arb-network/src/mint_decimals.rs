@@ -79,27 +79,25 @@ struct RpcAccount {
     owner: Option<String>,  // token program that owns the account
 }
 
-/// Fetch decimals for a batch of mints. Returns one entry per input
-/// mint, in order: `Some(dec)` when the account exists and decodes,
-/// `None` otherwise (missing account, short data, or RPC failure —
-/// any transport/parse failure maps the *whole batch* to `None` so the
-/// caller can retry each mint individually).
-pub async fn fetch_mint_decimals(
+/// Fetch decimals for a batch of mints, distinguishing transport/RPC errors
+/// (`None`) from a valid JSON-RPC response (`Some(entries)` where individual
+/// accounts that are missing on-chain or not valid mints carry `None`).
+pub async fn try_fetch_mint_decimals(
     client: &Client,
     rpc_url: &str,
     mints: &[String],
-) -> Vec<(String, Option<u8>)> {
+) -> Option<Vec<(String, Option<u8>)>> {
     let mut out: Vec<(String, Option<u8>)> =
         mints.iter().map(|m| (m.clone(), None)).collect();
     if mints.is_empty() {
-        return out;
+        return Some(out);
     }
 
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "getMultipleAccounts",
-        "params": [mints, { "encoding": "base64" }],
+        "params": [mints, { "encoding": "base64", "commitment": "processed" }],
     });
 
     arb_metrics::count_rpc(arb_metrics::RpcMethod::GetMultipleAccounts);
@@ -110,13 +108,13 @@ pub async fn fetch_mint_decimals(
         .await
         .and_then(|r| r.error_for_status());
     let Ok(res) = res else {
-        return out; // transport/HTTP failure → all None (retryable)
+        return None; // transport/HTTP failure
     };
     let Ok(rpc) = res.json::<RpcResponse>().await else {
-        return out; // malformed body → all None (retryable)
+        return None; // malformed body
     };
     let Some(values) = rpc.result.map(|r| r.value) else {
-        return out; // RPC error object → all None (retryable)
+        return None; // RPC error object
     };
 
     for (i, acct) in values.iter().enumerate() {
@@ -131,7 +129,22 @@ pub async fn fetch_mint_decimals(
             None => spl_mint_decimals(&bytes),
         };
     }
-    out
+    Some(out)
+}
+
+/// Fetch decimals for a batch of mints. Returns one entry per input
+/// mint, in order: `Some(dec)` when the account exists and decodes,
+/// `None` otherwise (missing account, short data, or RPC failure —
+/// any transport/parse failure maps the *whole batch* to `None` so the
+/// caller can retry each mint individually).
+pub async fn fetch_mint_decimals(
+    client: &Client,
+    rpc_url: &str,
+    mints: &[String],
+) -> Vec<(String, Option<u8>)> {
+    try_fetch_mint_decimals(client, rpc_url, mints)
+        .await
+        .unwrap_or_else(|| mints.iter().map(|m| (m.clone(), None)).collect())
 }
 
 /// Fetch raw account data bytes for a batch of addresses — the vault
@@ -150,7 +163,7 @@ pub async fn fetch_account_datas(
         "jsonrpc": "2.0",
         "id": 1,
         "method": "getMultipleAccounts",
-        "params": [addrs, { "encoding": "base64" }],
+        "params": [addrs, { "encoding": "base64", "commitment": "processed" }],
     });
     arb_metrics::count_rpc(arb_metrics::RpcMethod::GetMultipleAccounts);
     let Ok(res) = client
@@ -212,7 +225,7 @@ pub async fn fetch_accounts_with_nulls(
         "jsonrpc": "2.0",
         "id": 1,
         "method": "getMultipleAccounts",
-        "params": [addrs, { "encoding": "base64" }],
+        "params": [addrs, { "encoding": "base64", "commitment": "processed" }],
     });
     arb_metrics::count_rpc(arb_metrics::RpcMethod::GetMultipleAccounts);
     let res = client.post(rpc_url).json(&body).send().await.ok()?.error_for_status().ok()?;

@@ -834,6 +834,11 @@ impl SnapshotService {
         }
     }
 
+    /// Number of mints currently awaiting RPC decimals resolution.
+    pub fn pending_decimals_len(&self) -> usize {
+        self.decimals_pending.len()
+    }
+
     /// Drain the list of mints whose decimals need an RPC fetch.
     /// The caller issues `getAccountInfo`/`getMultipleAccounts` in the
     /// background and reports results via `set_decimals` /

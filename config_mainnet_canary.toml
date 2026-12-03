@@ -132,6 +132,8 @@ grpc_endpoint = "https://grpc-far-point.erpc.global"
 api_key_env = "ERPC_API_KEY"
 rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
 vault_rpc_poller = false
+max_rpc_credits = 900000
+poll_slot_leaders = false
 shredstream_endpoint = "https://shreds-far-point-2.erpc.global"
 
 [blockrazor]

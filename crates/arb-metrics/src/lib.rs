@@ -42,7 +42,11 @@ pub struct Metrics {
     pub rpc_get_transaction: AtomicU64,
     pub rpc_get_balance: AtomicU64,
     pub rpc_get_latest_blockhash: AtomicU64,
+    pub rpc_simulate_transaction: AtomicU64,
     pub rpc_other: AtomicU64,
+    /// Estimated eRPC Edge credits consumed in the current 60s window & cumulative session.
+    pub rpc_credits_window: AtomicU64,
+    pub rpc_credits_total: AtomicU64,
     /// Yellowstone/gRPC stream messages received.
     pub grpc_msgs: AtomicU64,
 
@@ -84,7 +88,10 @@ impl Metrics {
             rpc_get_transaction: AtomicU64::new(0),
             rpc_get_balance: AtomicU64::new(0),
             rpc_get_latest_blockhash: AtomicU64::new(0),
+            rpc_simulate_transaction: AtomicU64::new(0),
             rpc_other: AtomicU64::new(0),
+            rpc_credits_window: AtomicU64::new(0),
+            rpc_credits_total: AtomicU64::new(0),
             grpc_msgs: AtomicU64::new(0),
             pallas_quotes_ok: AtomicU64::new(0),
             pallas_quotes_err: AtomicU64::new(0),
@@ -134,7 +141,7 @@ impl Metrics {
         }
     }
 
-    /// Record one outbound JSON-RPC call.
+    /// Record one outbound JSON-RPC call and accumulate its estimated eRPC Edge credit weight.
     pub fn record_rpc(&self, m: RpcMethod) {
         match m {
             RpcMethod::GetMultipleAccounts => &self.rpc_get_multiple_accounts,
@@ -142,9 +149,18 @@ impl Metrics {
             RpcMethod::GetTransaction => &self.rpc_get_transaction,
             RpcMethod::GetBalance => &self.rpc_get_balance,
             RpcMethod::GetLatestBlockhash => &self.rpc_get_latest_blockhash,
+            RpcMethod::SimulateTransaction => &self.rpc_simulate_transaction,
             RpcMethod::Other => &self.rpc_other,
         }
         .fetch_add(1, Ordering::Relaxed);
+        let weight = m.erpc_credit_weight();
+        self.rpc_credits_window.fetch_add(weight, Ordering::Relaxed);
+        self.rpc_credits_total.fetch_add(weight, Ordering::Relaxed);
+    }
+
+    /// Monotonic cumulative estimated eRPC Edge credits consumed in this process.
+    pub fn estimated_rpc_credits_total(&self) -> u64 {
+        self.rpc_credits_total.load(Ordering::Relaxed)
     }
 
     /// Record `n` received gRPC stream messages (batched by the caller).
@@ -160,14 +176,22 @@ impl Metrics {
             ("getTransaction", &self.rpc_get_transaction),
             ("getBalance", &self.rpc_get_balance),
             ("getLatestBlockhash", &self.rpc_get_latest_blockhash),
+            ("simulateTransaction", &self.rpc_simulate_transaction),
             ("other", &self.rpc_other),
             ("grpc_msgs", &self.grpc_msgs),
         ];
-        pairs
+        let mut out = pairs
             .iter()
             .map(|(name, c)| format!("{name}={}", c.swap(0, Ordering::Relaxed)))
             .collect::<Vec<_>>()
-            .join(" ")
+            .join(" ");
+        let credits_60s = self.rpc_credits_window.swap(0, Ordering::Relaxed);
+        let credits_total = self.rpc_credits_total.load(Ordering::Relaxed);
+        let proj_h = credits_60s.saturating_mul(60);
+        out.push_str(&format!(
+            " est_credits_60s={credits_60s} est_credits_total={credits_total} proj_credits_h={proj_h}"
+        ));
+        out
     }
 
     /// Record profit/loss (in lamports).
@@ -350,6 +374,12 @@ impl Metrics {
             ));
         }
 
+        output.push_str("\n# TYPE arb_rpc_credits_estimated_total counter\n");
+        output.push_str(&format!(
+            "arb_rpc_credits_estimated_total {}\n",
+            self.rpc_credits_total.load(Ordering::Relaxed)
+        ));
+
         output
     }
 }
@@ -375,7 +405,22 @@ pub enum RpcMethod {
     GetTransaction,
     GetBalance,
     GetLatestBlockhash,
+    SimulateTransaction,
     Other,
+}
+
+impl RpcMethod {
+    /// Conservative eRPC.global Edge credit weight per JSON-RPC call.
+    pub const fn erpc_credit_weight(self) -> u64 {
+        match self {
+            RpcMethod::GetMultipleAccounts => 420,
+            RpcMethod::SimulateTransaction | RpcMethod::GetTransaction => 100,
+            RpcMethod::GetSignatureStatus
+            | RpcMethod::GetBalance
+            | RpcMethod::GetLatestBlockhash
+            | RpcMethod::Other => 42,
+        }
+    }
 }
 
 /// Global singleton instance (lazy-initialized).
@@ -410,6 +455,10 @@ pub fn count_grpc(n: u64) {
 
 pub fn rpc_report() -> String {
     METRICS.rpc_report_reset()
+}
+
+pub fn estimated_rpc_credits() -> u64 {
+    METRICS.estimated_rpc_credits_total()
 }
 
 pub fn record_latency(latency_ms: f64) {
@@ -672,7 +721,9 @@ mod tests {
         m.record_rpc(RpcMethod::GetMultipleAccounts);
         m.record_rpc(RpcMethod::GetMultipleAccounts);
         m.record_rpc(RpcMethod::GetSignatureStatus);
+        m.record_rpc(RpcMethod::SimulateTransaction);
         m.record_grpc_msgs(4096);
+        assert_eq!(m.estimated_rpc_credits_total(), 420 * 2 + 42 + 100);
         let report = m.rpc_report_reset();
         assert!(
             report.contains("getMultipleAccounts=2"),
@@ -682,10 +733,17 @@ mod tests {
             report.contains("getSignatureStatus=1"),
             "report missing sig count: {report}"
         );
+        assert!(report.contains("simulateTransaction=1"));
         assert!(report.contains("grpc_msgs=4096"));
+        assert!(report.contains("est_credits_60s=982"));
+        assert!(report.contains("est_credits_total=982"));
         let empty = m.rpc_report_reset();
         assert!(empty.contains("getMultipleAccounts=0"));
         assert!(empty.contains("grpc_msgs=0"));
+        assert!(empty.contains("est_credits_60s=0"));
+        assert!(empty.contains("est_credits_total=982"));
+        let prom = m.export_prometheus();
+        assert!(prom.contains("arb_rpc_credits_estimated_total 982"));
     }
 
     async fn spawn_test_server() -> u16 {

@@ -13,7 +13,46 @@ use arb_network::PoolUpdate;
 use solana_sdk::signature::Signer;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
+
+/// eRPC Edge credit budget enforcement tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CreditGuardVerdict {
+    Normal,
+    SoftThrottle,
+    HardStop,
+}
+
+/// Evaluate cumulative estimated eRPC Edge credits against `max_credits`
+/// (`0` = unlimited). Trips `SoftThrottle` at 80% and `HardStop` at 100%.
+pub(crate) fn evaluate_credit_guard(used_credits: u64, max_credits: u64) -> CreditGuardVerdict {
+    if max_credits == 0 {
+        return CreditGuardVerdict::Normal;
+    }
+    if used_credits >= max_credits {
+        return CreditGuardVerdict::HardStop;
+    }
+    let soft_threshold = (max_credits.saturating_mul(4) / 5).max(1);
+    if used_credits >= soft_threshold {
+        CreditGuardVerdict::SoftThrottle
+    } else {
+        CreditGuardVerdict::Normal
+    }
+}
+
+#[derive(Debug)]
+enum DecimalsWorkerMsg {
+    Resolved(Vec<(String, Option<u8>)>),
+    TransportErr(Vec<String>),
+}
+
+#[inline]
+fn epoch_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// [AUDIT-4 P0.4] Outcome of a cycle's dispatch attempt — drives
 /// whether its pools may be claimed and whether it counts as executed.
@@ -193,8 +232,16 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         });
     }
     let mut tick_count = 0u64;
-    // [FIX-2] one on-demand exact-state fetch in flight at a time
+    // [FIX-2] one on-demand exact-state fetch in flight at a time, plus
+    // exponential backoff across transport/429/401 failures so cold-start
+    // `getMultipleAccounts` never hammers Edge 5x/sec.
     let exact_fetch_inflight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exact_fetch_backoff_until_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let exact_fetch_fail_streak = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let credit_guard_hard_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut credit_soft_throttled = false;
+    let mut credit_soft_warned = false;
+    let mut credit_hard_warned = false;
     // Vault addresses that failed to reach the Geyser resubscribe
     // channel (full during a stream outage) — retried every tick so an
     // announced-once vault is never lost.
@@ -285,28 +332,29 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         });
     }
 
-    // [`SYN-H04`] Background async blockhash cache refreshed every 2 s via
-    // `nonblocking::RpcClient::get_latest_blockhash` — eliminates per-cycle
-    // blocking `RpcClient` creation and HTTP calls on Tokio worker threads.
+    // [`SYN-H04`] Background async blockhash (every 15 s, live only) and optional
+    // slot-leader schedule cache. Skipping background `getLatestBlockhash` in
+    // `dry_run = true` and keeping `poll_slot_leaders = false` by default prevents
+    // ~85k credits/hour of idle Edge JSON-RPC burn during shadow monitoring.
     #[cfg(feature = "solana")]
     let blockhash_cache: std::sync::Arc<
         std::sync::RwLock<Option<(solana_sdk::hash::Hash, Instant)>>,
     > = std::sync::Arc::new(std::sync::RwLock::new(None));
-    // [`3D-AUDIT`] Async cached slot-leader schedule (64-slot lookahead) so the
-    // hot path never stalls on `get_slot_leaders(svc_slot, 1).await` (+10-30ms
-    // RTT + 42 credits/tick). Updated off-loop inside the 2s background task.
     let latest_svc_slot = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let leader_cache: std::sync::Arc<std::sync::RwLock<Option<(u64, Vec<String>)>>> =
         std::sync::Arc::new(std::sync::RwLock::new(None));
     #[cfg(feature = "solana")]
-    {
+    if !config.execution.dry_run || config.erpc.poll_slot_leaders {
         let bh_cell = std::sync::Arc::clone(&blockhash_cache);
         let ldr_cell = std::sync::Arc::clone(&leader_cache);
         let slot_bg = std::sync::Arc::clone(&latest_svc_slot);
         let rpc_bg = std::sync::Arc::clone(rpc_client_arc);
+        let guard_bg = std::sync::Arc::clone(&credit_guard_hard_flag);
+        let fetch_bh = !config.execution.dry_run;
+        let fetch_leaders = config.erpc.poll_slot_leaders;
         let mut shutdown_bg = shutdown_rx.clone();
         tokio::spawn(async move {
-            let mut iv = tokio::time::interval(Duration::from_secs(2));
+            let mut iv = tokio::time::interval(Duration::from_secs(15));
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut leader_ticks: u64 = 0;
             loop {
@@ -317,32 +365,39 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                         }
                     }
                     _ = iv.tick() => {
-                        arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
-                        match rpc_bg.get_latest_blockhash().await {
-                            Ok(h) => {
-                                if let Ok(mut g) = bh_cell.write() {
-                                    *g = Some((h, Instant::now()));
+                        if guard_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                            continue;
+                        }
+                        if fetch_bh {
+                            arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
+                            match rpc_bg.get_latest_blockhash().await {
+                                Ok(h) => {
+                                    if let Ok(mut g) = bh_cell.write() {
+                                        *g = Some((h, Instant::now()));
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::debug!(
+                                        "[BLOCKHASH] background refresh failed: {}",
+                                        redact_rpc_str(&e.to_string())
+                                    );
                                 }
                             }
-                            Err(e) => {
-                                tracing::debug!(
-                                    "[BLOCKHASH] background refresh failed: {}",
-                                    redact_rpc_str(&e.to_string())
-                                );
-                            }
                         }
-                        leader_ticks = leader_ticks.saturating_add(1);
-                        let cur_slot = slot_bg.load(std::sync::atomic::Ordering::Relaxed);
-                        if cur_slot > 0 {
-                            let need_refresh = leader_ticks % 8 == 1
-                                || lookup_cached_slot_leader(&ldr_cell, cur_slot) == "?";
-                            if need_refresh {
-                                arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
-                                if let Ok(leaders) = rpc_bg.get_slot_leaders(cur_slot, 64).await {
-                                    let mapped: Vec<String> =
-                                        leaders.into_iter().map(|p| p.to_string()).collect();
-                                    if let Ok(mut g) = ldr_cell.write() {
-                                        *g = Some((cur_slot, mapped));
+                        if fetch_leaders {
+                            leader_ticks = leader_ticks.saturating_add(1);
+                            let cur_slot = slot_bg.load(std::sync::atomic::Ordering::Relaxed);
+                            if cur_slot > 0 {
+                                let need_refresh = leader_ticks % 2 == 1
+                                    || lookup_cached_slot_leader(&ldr_cell, cur_slot) == "?";
+                                if need_refresh {
+                                    arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
+                                    if let Ok(leaders) = rpc_bg.get_slot_leaders(cur_slot, 64).await {
+                                        let mapped: Vec<String> =
+                                            leaders.into_iter().map(|p| p.to_string()).collect();
+                                        if let Ok(mut g) = ldr_cell.write() {
+                                            *g = Some((cur_slot, mapped));
+                                        }
                                     }
                                 }
                             }
@@ -374,27 +429,39 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     // are applied to the snapshot on the next tick — reserves then
     // switch from raw base units to human units.
     let (dec_req_tx, mut dec_req_rx) = mpsc::channel::<Vec<String>>(8);
-    let (dec_res_tx, mut dec_res_rx) = mpsc::channel::<Vec<(String, Option<u8>)>>(8);
+    let (dec_res_tx, mut dec_res_rx) = mpsc::channel::<DecimalsWorkerMsg>(8);
     {
         let client = http_client.clone();
         let rpc_url = config.effective_rpc_url();
         tokio::spawn(async move {
+            let mut backoff_ms: u64 = 2000;
             while let Some(mints) = dec_req_rx.recv().await {
                 for chunk in mints.chunks(arb_network::MINTS_PER_RPC_BATCH) {
-                    let mut res = arb_network::fetch_mint_decimals(&client, &rpc_url, chunk).await;
-                    // [AUDIT-FIX DEC] An all-None chunk is almost always a
-                    // transport failure (429/timeout) — `fetch_*` maps any
-                    // HTTP error to all-None. One retry after a pause is
-                    // cheap and saves the mint's limited retry budget.
-                    if !chunk.is_empty() && res.iter().all(|(_, d)| d.is_none()) {
-                        tokio::time::sleep(Duration::from_millis(1000)).await;
-                        res = arb_network::fetch_mint_decimals(&client, &rpc_url, chunk).await;
+                    match arb_network::try_fetch_mint_decimals(&client, &rpc_url, chunk).await {
+                        Some(res) => {
+                            backoff_ms = 2000;
+                            if dec_res_tx.send(DecimalsWorkerMsg::Resolved(res)).await.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                        None => {
+                            warn!(
+                                "[DECIMALS] getMultipleAccounts transport/RPC error ({} mints) — backing off {}ms",
+                                chunk.len(),
+                                backoff_ms
+                            );
+                            if dec_res_tx
+                                .send(DecimalsWorkerMsg::TransportErr(chunk.to_vec()))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            backoff_ms = (backoff_ms * 2).min(30_000);
+                        }
                     }
-                    if dec_res_tx.send(res).await.is_err() {
-                        return;
-                    }
-                    // Public RPC rate-limits bursts — pace the chunks.
-                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }
         });
@@ -448,6 +515,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     // directly — the burn source (stream vs JSON-RPC vs settle path)
     // is visible at a glance instead of only on the eRPC dashboard.
     let mut last_rpc_meter = Instant::now() - Duration::from_secs(60);
+    let mut last_dec_dispatch = Instant::now() - Duration::from_secs(3);
+    let mut last_exact_fetch_dispatch = Instant::now() - Duration::from_secs(2);
 
     loop {
         let t0 = Instant::now();
@@ -472,6 +541,40 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         if last_rpc_meter.elapsed() >= Duration::from_secs(60) {
             info!("[RPC-METER] last 60s: {}", arb_metrics::rpc_report());
             last_rpc_meter = Instant::now();
+        }
+
+        let used_credits = arb_metrics::estimated_rpc_credits();
+        let credit_verdict = evaluate_credit_guard(used_credits, config.erpc.max_rpc_credits);
+        match credit_verdict {
+            CreditGuardVerdict::SoftThrottle => {
+                credit_soft_throttled = true;
+                if !credit_soft_warned {
+                    warn!(
+                        "[CREDIT-GUARD] Soft eRPC credit threshold reached ({}/{}) — pausing cold-start exact_fetch & decimals RPCs; warm pools continue on 0-credit Geyser stream",
+                        used_credits, config.erpc.max_rpc_credits
+                    );
+                    credit_soft_warned = true;
+                }
+            }
+            CreditGuardVerdict::HardStop => {
+                credit_soft_throttled = true;
+                credit_guard_hard_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                if config.execution.dry_run {
+                    warn!(
+                        "[CREDIT-GUARD] Hard eRPC credit budget reached ({}/{}) in dry_run — flushing stores and stopping cleanly to protect remaining eRPC tokens",
+                        used_credits, config.erpc.max_rpc_credits
+                    );
+                    snapshot_svc.flush_decimals_store();
+                    break;
+                } else if !credit_hard_warned {
+                    error!(
+                        "[CREDIT-GUARD] Hard eRPC credit budget reached ({}/{}) in live mode — all background RPCs halted and new submissions paused after in-flight settlement",
+                        used_credits, config.erpc.max_rpc_credits
+                    );
+                    credit_hard_warned = true;
+                }
+            }
+            CreditGuardVerdict::Normal => {}
         }
 
         let tx_fee_lamports = arb_executor::compute_tx_fee_lamports(
@@ -513,34 +616,53 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 }
             }
         }
-        // Decimals oracle: hand newly-seen mints to the fetch worker and
-        // apply results that landed since last tick (non-blocking both
-        // ways — a busy worker or full channel retries next tick). If
-        // the worker task is gone (channel closed) skip the drain —
-        // take/requeue would spin uselessly every tick.
-        if !dec_req_tx.is_closed() {
+        if matches!(credit_verdict, CreditGuardVerdict::HardStop) {
+            if let Some(rx) = vault_data_rx {
+                while rx.try_recv().is_ok() {}
+            }
+            sleep_remaining(t0, interval, &mut shutdown_rx).await;
+            continue;
+        }
+
+        // Decimals oracle: coalesce newly-seen mints for up to 3s (or 50+ mints)
+        // so bursts pack into 1 getMultipleAccounts call instead of firing 1-mint
+        // calls every 200ms tick. Also paused under SoftThrottle.
+        if !credit_soft_throttled
+            && !dec_req_tx.is_closed()
+            && (snapshot_svc.pending_decimals_len() >= 50
+                || last_dec_dispatch.elapsed() >= Duration::from_secs(3))
+        {
             let pending = snapshot_svc.take_pending_decimals();
             if !pending.is_empty() {
                 if let Err(e) = dec_req_tx.try_send(pending) {
                     snapshot_svc.requeue_decimals(e.into_inner());
+                } else {
+                    last_dec_dispatch = Instant::now();
                 }
             }
         }
-        while let Ok(results) = dec_res_rx.try_recv() {
-            for (mint, dec) in results {
-                match dec {
-                    Some(d) => snapshot_svc.set_decimals(&mint, d),
-                    None => {
-                        if snapshot_svc.mark_decimals_failed(&mint) {
-                            warn!(
-                                "[DECIMALS] mint {} permanently unresolved \
-                                 after {} RPC attempts — its pools keep raw \
-                                 base-unit reserves for this session",
-                                mint,
-                                SnapshotService::MAX_DECIMALS_RETRIES
-                            );
+        while let Ok(msg) = dec_res_rx.try_recv() {
+            match msg {
+                DecimalsWorkerMsg::Resolved(results) => {
+                    for (mint, dec) in results {
+                        match dec {
+                            Some(d) => snapshot_svc.set_decimals(&mint, d),
+                            None => {
+                                if snapshot_svc.mark_decimals_failed(&mint) {
+                                    warn!(
+                                        "[DECIMALS] mint {} permanently unresolved \
+                                         after {} RPC attempts — its pools keep raw \
+                                         base-unit reserves for this session",
+                                        mint,
+                                        SnapshotService::MAX_DECIMALS_RETRIES
+                                    );
+                                }
+                            }
                         }
                     }
+                }
+                DecimalsWorkerMsg::TransportErr(failed_mints) => {
+                    snapshot_svc.requeue_decimals(failed_mints);
                 }
             }
         }
@@ -1057,12 +1179,13 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         // exactly quoted from the next tick on. Until then its legs use
         // the f64 model (DLMM legs stay UNSIZABLE_DLMM).
         let exact_radius = config.execution.exact_array_radius.max(1);
+        let max_exact_cands = config.brain.max_simultaneous_cycles.saturating_mul(3).max(12);
         if let Some(store) = exact_store.as_ref() {
             let mut want: Vec<String> = Vec::new();
             let mut unscoped: Vec<String> = Vec::new();
             if let Ok(mut st) = store.write() {
                 let mut seen = std::collections::HashSet::new();
-                for c in &latency_ok {
+                for c in latency_ok.iter().take(max_exact_cands) {
                     let expanded = arb_graph::expand_synthetic_path(&c.path, &graph.edge_info);
                     for w in expanded.windows(2) {
                         let Some(ei) = graph.edge_info.get(&(w[0] as usize, w[1] as usize)) else { continue };
@@ -1093,17 +1216,26 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     let _ = tx.try_send(unscoped);
                 }
             }
+            let now_ms_u64 = epoch_ms_now();
             if !want.is_empty()
+                && !credit_soft_throttled
+                && last_exact_fetch_dispatch.elapsed() >= Duration::from_millis(1000)
+                && now_ms_u64 >= exact_fetch_backoff_until_ms.load(std::sync::atomic::Ordering::Relaxed)
                 && !exact_fetch_inflight.swap(true, std::sync::atomic::Ordering::AcqRel)
             {
+                last_exact_fetch_dispatch = Instant::now();
                 let (store, flag, client) = (store.clone(), exact_fetch_inflight.clone(), http_client.clone());
+                let backoff_until = exact_fetch_backoff_until_ms.clone();
+                let fail_streak = exact_fetch_fail_streak.clone();
                 let url = config.effective_rpc_url();
                 want.sort();
                 want.dedup();
+                want.truncate(200);
                 tokio::spawn(async move {
                     for chunk in want.chunks(100) {
                         match arb_network::fetch_accounts_with_nulls(&client, &url, chunk).await {
                             Some((slot, accts)) => {
+                                fail_streak.store(0, std::sync::atomic::Ordering::Relaxed);
                                 if let Ok(mut st) = store.write() {
                                     for (k, d) in accts {
                                         let Some(key) = arb_quote_exact::pda::from_b58(&k) else { continue };
@@ -1115,9 +1247,16 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 }
                             }
                             None => {
+                                let streak = fail_streak.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let wait_ms = (2000u64 << streak.min(4)).min(30_000);
+                                backoff_until.store(
+                                    epoch_ms_now().saturating_add(wait_ms),
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
                                 warn!(
-                                    "[EXACT] getMultipleAccounts failed ({} keys) — retry next tick",
-                                    chunk.len()
+                                    "[EXACT] getMultipleAccounts failed ({} keys) — backing off {}ms",
+                                    chunk.len(),
+                                    wait_ms
                                 );
                                 break;
                             }
@@ -2342,19 +2481,23 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             let kp_opt = keypair_arc
                                 .as_deref()
                                 .or(fallback_kp_owned.as_ref());
-                            let bh_opt = match get_cached_or_fresh_blockhash(
-                                &blockhash_cache,
-                                rpc_client_arc,
-                            )
-                            .await
-                            {
-                                Ok(h) => Some(h),
-                                Err(e) => {
-                                    warn!(
-                                        "[JX/M2c-DRY] blockhash fetch failed: {}",
-                                        redact_rpc_str(&e)
-                                    );
-                                    None
+                            let bh_opt = if config.execution.dry_run {
+                                Some(solana_sdk::hash::Hash::default())
+                            } else {
+                                match get_cached_or_fresh_blockhash(
+                                    &blockhash_cache,
+                                    rpc_client_arc,
+                                )
+                                .await
+                                {
+                                    Ok(h) => Some(h),
+                                    Err(e) => {
+                                        warn!(
+                                            "[JX/M2c-DRY] blockhash fetch failed: {}",
+                                            redact_rpc_str(&e)
+                                        );
+                                        None
+                                    }
                                 }
                             };
                             if let (Some(kp_ref), Some(recent_blockhash)) = (kp_opt, bh_opt) {
@@ -2926,7 +3069,7 @@ fn lookup_cached_slot_leader(
     "?".to_string()
 }
 
-/// [`SYN-H04`] Return a cached recent blockhash (< 10 s old) without blocking
+/// [`SYN-H04`] Return a cached recent blockhash (< 20 s old) without blocking
 /// the Tokio worker, falling back to an async `get_latest_blockhash` fetch
 /// when the cache is cold or stale (never holding a lock across `.await`).
 #[cfg(feature = "solana")]
@@ -2937,7 +3080,7 @@ async fn get_cached_or_fresh_blockhash(
     {
         if let Ok(guard) = cache.read() {
             if let Some((hash, fetched_at)) = *guard {
-                if fetched_at.elapsed() < Duration::from_secs(10) {
+                if fetched_at.elapsed() < Duration::from_secs(20) {
                     return Ok(hash);
                 }
             }
@@ -2983,7 +3126,7 @@ async fn simulate_b64_with_opts(
     replace_recent_blockhash: bool,
 ) -> Result<(), String> {
     use base64::Engine as _;
-    arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
+    arb_metrics::count_rpc(arb_metrics::RpcMethod::SimulateTransaction);
     let raw = base64::engine::general_purpose::STANDARD
         .decode(base64_tx)
         .map_err(|e| format!("b64 decode: {e}"))?;
@@ -3357,5 +3500,16 @@ mod tests {
         assert_eq!(lookup_cached_slot_leader(&cache, 1001), "LeaderB");
         assert_eq!(lookup_cached_slot_leader(&cache, 1002), "?");
         assert_eq!(lookup_cached_slot_leader(&cache, 999), "?");
+    }
+
+    #[test]
+    fn evaluate_credit_guard_enforces_unlimited_soft_and_hard_thresholds() {
+        assert_eq!(evaluate_credit_guard(5_000_000, 0), CreditGuardVerdict::Normal);
+        assert_eq!(evaluate_credit_guard(0, 1_000_000), CreditGuardVerdict::Normal);
+        assert_eq!(evaluate_credit_guard(799_999, 1_000_000), CreditGuardVerdict::Normal);
+        assert_eq!(evaluate_credit_guard(800_000, 1_000_000), CreditGuardVerdict::SoftThrottle);
+        assert_eq!(evaluate_credit_guard(999_999, 1_000_000), CreditGuardVerdict::SoftThrottle);
+        assert_eq!(evaluate_credit_guard(1_000_000, 1_000_000), CreditGuardVerdict::HardStop);
+        assert_eq!(evaluate_credit_guard(1_200_000, 1_000_000), CreditGuardVerdict::HardStop);
     }
 }

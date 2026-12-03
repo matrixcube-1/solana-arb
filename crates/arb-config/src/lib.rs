@@ -698,6 +698,14 @@ pub struct ErpcConfig {
     /// Legacy vault-balance RPC poller. Default OFF.
     #[serde(default)]
     pub vault_rpc_poller: bool,
+    /// Session cap on estimated eRPC Edge JSON-RPC credits (`0` = unlimited).
+    /// Trips a soft cold-start throttle at 80% and a hard guard at 100%.
+    #[serde(default)]
+    pub max_rpc_credits: u64,
+    /// Opt-in background `getSlotLeaders` polling (default OFF to avoid burning
+    /// Edge credits on purely cosmetic `[SLOT] leader=...` logging).
+    #[serde(default)]
+    pub poll_slot_leaders: bool,
 }
 
 impl fmt::Debug for ErpcConfig {
@@ -718,6 +726,8 @@ impl fmt::Debug for ErpcConfig {
                 &redact_url(&self.shredstream_endpoint),
             )
             .field("vault_rpc_poller", &self.vault_rpc_poller)
+            .field("max_rpc_credits", &self.max_rpc_credits)
+            .field("poll_slot_leaders", &self.poll_slot_leaders)
             .finish()
     }
 }
@@ -1380,6 +1390,8 @@ mod tests {
             rpc_endpoint: "https://edge.example.com?api-key=SUPER_SECRET_6".into(),
             shredstream_endpoint: String::new(),
             vault_rpc_poller: false,
+            max_rpc_credits: 0,
+            poll_slot_leaders: false,
         };
         let erpc_dbg = format!("{:?}", erpc);
         assert!(!erpc_dbg.contains("SUPER_SECRET"));
@@ -1437,8 +1449,15 @@ mod tests {
     fn test_vault_rpc_poller_defaults_off() {
         let cfg = ErpcConfig::default();
         assert!(!cfg.vault_rpc_poller);
-        let parsed: ErpcConfig = toml::from_str("enabled = true\nvault_rpc_poller = true").unwrap();
+        assert_eq!(cfg.max_rpc_credits, 0);
+        assert!(!cfg.poll_slot_leaders);
+        let parsed: ErpcConfig = toml::from_str(
+            "enabled = true\nvault_rpc_poller = true\nmax_rpc_credits = 800000\npoll_slot_leaders = true",
+        )
+        .unwrap();
         assert!(parsed.vault_rpc_poller);
+        assert_eq!(parsed.max_rpc_credits, 800_000);
+        assert!(parsed.poll_slot_leaders);
     }
 
     #[test]

@@ -392,10 +392,12 @@ pub mod real {
     pub const ALT_POST_EXTEND_SETTLE_MS: u64 = 450;
 
     async fn wait_post_extend_slot_settle(rpc: &NonblockingRpcClient) {
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
         let base_slot = rpc.get_slot().await.ok();
         tokio::time::sleep(Duration::from_millis(ALT_POST_EXTEND_SETTLE_MS)).await;
         if let Some(s0) = base_slot {
             for _ in 0..5 {
+                arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
                 match rpc.get_slot().await {
                     Ok(cur) if cur > s0 => break,
                     Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -500,6 +502,7 @@ pub mod real {
         rpc: &NonblockingRpcClient,
         authority: &Keypair,
     ) -> Result<AltRecord, AltError> {
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
         let recent_slot = rpc
             .get_slot()
             .await
@@ -508,6 +511,7 @@ pub mod real {
         let (create_ix, table_pk) =
             create_lookup_table_ix(&authority.pubkey(), &authority.pubkey(), recent_slot);
 
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
         let blockhash = rpc
             .get_latest_blockhash()
             .await
@@ -520,6 +524,7 @@ pub mod real {
             blockhash,
         );
 
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
         let sig = rpc
             .send_and_confirm_transaction(&tx)
             .await
@@ -570,6 +575,7 @@ pub mod real {
         // batches sequentially. We re-fetch only on `BlockhashNotFound`
         // failure (handled by send_and_confirm internally), saving N-1
         // RPC roundtrips when more than one batch is needed.
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
         let mut blockhash = rpc
             .get_latest_blockhash()
             .await
@@ -587,6 +593,7 @@ pub mod real {
             // accumulated wallclock). Practically unreachable since N≤9 with
             // EXTEND_BATCH_LIMIT=30 covers ALT_MAX_ADDRESSES=256.
             if batch_idx > 0 && batch_idx % 100 == 0 {
+                arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
                 blockhash = rpc
                     .get_latest_blockhash()
                     .await
@@ -600,6 +607,7 @@ pub mod real {
                 blockhash,
             );
 
+            arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
             let sig = rpc
                 .send_and_confirm_transaction(&tx)
                 .await

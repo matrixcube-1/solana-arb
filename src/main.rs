@@ -376,41 +376,42 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
     #[cfg(feature = "solana")]
     let risk = {
         let mut risk = risk;
-        match keypair_arc.as_ref() {
-            Some(kp) => {
-                use solana_sdk::signer::Signer;
-                let payer = kp.pubkey();
-                match arb_config::SOL_MINT.parse::<solana_sdk::pubkey::Pubkey>() {
-                    Ok(wsol) => {
-                        match arb_executor::confirmation::real::fetch_hub_balance_sol(
-                            &rpc_client_arc, &payer, &wsol,
-                        ).await {
-                            Ok(onchain) if config.execution.dry_run && onchain <= 0.0 => {
-                                warn!(
-                                    "[RISK] dry_run with 0 SOL on-chain wallet balance — keeping simulated {:.4} SOL for [DRY] compilation exercises",
-                                    risk.balance()
-                                );
-                            }
-                            Ok(onchain) => {
-                                info!(
-                                    "[RISK] on-chain hub balance: {:.6} SOL (was seeded with budget {:.4})",
-                                    onchain, risk.balance()
-                                );
-                                risk.set_hub_balance(onchain);
-                            }
-                            Err(e) => warn!(
-                                "[RISK] on-chain balance fetch failed ({}) — keeping configured {:.4} SOL",
-                                hot_loop::redact_rpc_str(&e.to_string()), risk.balance()
-                            ),
-                        }
-                    }
-                    Err(e) => warn!("[RISK] bad SOL_MINT constant: {}", e),
-                }
-            }
-            None => warn!(
-                "[RISK] no keypair — balance stays at configured {:.4} SOL",
+        if config.execution.dry_run {
+            info!(
+                "[RISK] dry_run=true — skipping boot on-chain balance RPC; keeping simulated {:.4} SOL",
                 risk.balance()
-            ),
+            );
+        } else {
+            match keypair_arc.as_ref() {
+                Some(kp) => {
+                    use solana_sdk::signer::Signer;
+                    let payer = kp.pubkey();
+                    match arb_config::SOL_MINT.parse::<solana_sdk::pubkey::Pubkey>() {
+                        Ok(wsol) => {
+                            match arb_executor::confirmation::real::fetch_hub_balance_sol(
+                                &rpc_client_arc, &payer, &wsol,
+                            ).await {
+                                Ok(onchain) => {
+                                    info!(
+                                        "[RISK] on-chain hub balance: {:.6} SOL (was seeded with budget {:.4})",
+                                        onchain, risk.balance()
+                                    );
+                                    risk.set_hub_balance(onchain);
+                                }
+                                Err(e) => warn!(
+                                    "[RISK] on-chain balance fetch failed ({}) — keeping configured {:.4} SOL",
+                                    hot_loop::redact_rpc_str(&e.to_string()), risk.balance()
+                                ),
+                            }
+                        }
+                        Err(e) => warn!("[RISK] bad SOL_MINT constant: {}", e),
+                    }
+                }
+                None => warn!(
+                    "[RISK] no keypair — balance stays at configured {:.4} SOL",
+                    risk.balance()
+                ),
+            }
         }
         risk
     };
