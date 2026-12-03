@@ -6,54 +6,59 @@
 
 <br/>
 
-[![Tests](https://img.shields.io/badge/tests-811%20passed%20%2F%200%20failed%20(--features%20solana)-10B981?style=flat-square)](#8-reproducible-build-replay--verification)
-[![Default Build](https://img.shields.io/badge/default%20build-784%20passed%20%2F%200%20warnings-38BDF8?style=flat-square)](#8-reproducible-build-replay--verification)
+[![Tests](https://img.shields.io/badge/tests-824%20passed%20%2F%200%20failed%20(--features%20solana)-10B981?style=flat-square)](#8-reproducible-build-replay--verification)
+[![Default Build](https://img.shields.io/badge/default%20build-795%20passed%20%2F%200%20warnings-38BDF8?style=flat-square)](#8-reproducible-build-replay--verification)
+[![V0 Wire](https://img.shields.io/badge/V0%20%2B%20ALT%20wire-0--byte%20err%20vs%20bincode%20(12%2F12)-7C3AED?style=flat-square)](#35-triple-verified-solana-v0--alt-wire-geometry--agave-64-lock-law)
 [![Quoting](https://img.shields.io/badge/arb--quote--exact-63%2F63%20mainnet%20%40%200--lamport%20err-8B5CF6?style=flat-square)](#33-exact-integer-concave-sizing-over-piecewise-liquidity-manifolds)
 [![Latency](https://img.shields.io/badge/e2e%20latency-p50%2030.13ms%20%7C%20p99%2050.05ms-22D3EE?style=flat-square)](#5-empirical-latency-benchmark-calibration--monte-carlo)
-[![Monte Carlo](https://img.shields.io/badge/monte%20carlo-100k%20days%20%C3%97%205%20regimes-F59E0B?style=flat-square)](#5-empirical-latency-benchmark-calibration--monte-carlo)
+[![eRPC Guard](https://img.shields.io/badge/eRPC%20budget-%5BCREDIT--GUARD%5D%201M%2Fday-F59E0B?style=flat-square)](#44-erpc-1000000-credit-self-limiting-economics-credit-guard)
 [![Verdict](https://img.shields.io/badge/verdict-GO%20PRODUCTION%20(Code)%20%7C%20CANARY%20(Live)-14F195?style=flat-square)](docs/GO_PRODUCTION_VERDICT_2026-11-27.md)
 
 <p>
   <a href="#1-abstract--system-overview"><strong>Abstract</strong></a> ·
   <a href="#2-multi-plane-systems-architecture"><strong>Architecture</strong></a> ·
   <a href="#3-formal-mathematical-foundations"><strong>Mathematics</strong></a> ·
-  <a href="#4-protocol-exact-dex-matrix--atomic-v0-anatomy"><strong>Direct CPI &amp; V0</strong></a> ·
+  <a href="#35-triple-verified-solana-v0--alt-wire-geometry--agave-64-lock-law"><strong>V0 / ALT Wire</strong></a> ·
+  <a href="#4-protocol-exact-dex-matrix--atomic-v0-anatomy"><strong>Direct CPI &amp; eRPC</strong></a> ·
   <a href="#5-empirical-latency-benchmark-calibration--monte-carlo"><strong>Benchmarks &amp; MC</strong></a> ·
   <a href="#8-reproducible-build-replay--verification"><strong>Verification</strong></a> ·
-  <a href="docs/ARCHITECTURE.md"><strong>Internals (EN)</strong></a> ·
-  <a href="docs/GO_PRODUCTION_VERDICT_2026-11-27.md"><strong>Verdict Officiel (FR)</strong></a>
+  <a href="docs/QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md"><strong>Quant Spec (FR)</strong></a> ·
+  <a href="CHANGELOG.md"><strong>Changelog</strong></a> ·
+  <a href="docs/ARCHITECTURE.md"><strong>Internals (EN)</strong></a>
 </p>
 
 </div>
 
 > [!IMPORTANT]
-> **Operational & Certification Posture (`2026-12-03`, Green Light Linux gRPC Colocation).**
-> - **Software, Mathematical Formulations & Atomic Safety: `GO PRODUCTION VALIDÉ`** — `811 / 811` tests passing under `--features solana` (`784 / 784` default, `0` `rustc` warnings), `1,000 / 1,000` ticks inside the `151.8 ms` latency ceiling (`p50 = 30.13 ms`, `p99 = 50.05 ms`), and **`0` negative `ConfirmedOk` transactions** across `1,000,000` simulated regime-days.
-> - **Live Capital Rollout: `GO CANARY SÉQUENCÉ`** (`0.50 SOL` wallet / `2.00 SOL` Flash $\to$ `2.00 SOL` / `28.48 SOL` Flash) — all `11` shipped/local `config*.toml` profiles enforce `dry_run = true`, `simulate_before_send = true`, and `{ENV_VAR}` placeholders (`0` secrets, `0` active hosts). Ready for zero-risk real-world qualification via [`docs/REAL_WORLD_TEST_PLAYBOOK.md`](docs/REAL_WORLD_TEST_PLAYBOOK.md) · Audit sign-off: [`docs/GO_PRODUCTION_VERDICT_2026-11-27.md`](docs/GO_PRODUCTION_VERDICT_2026-11-27.md).
+> **Operational & Certification Posture (`2026-12-03`, `main @ ed333e0` — Green Light Linux Coloc + eRPC 1M-Credit Guard + 5-Axis Quant & Triple-ALT Audit).**
+> - **Software, Mathematical Formulations, V0/ALT Wire & Atomic Safety: `GO PRODUCTION VALIDÉ`** — **`824 / 824`** tests passing under `--features solana` (`795 / 795` default, `0` `rustc` warnings across `39` test targets), **`12 / 12` PASS** on [`tests/quant_math_alt_audit.rs`](tests/quant_math_alt_audit.rs) (`0`-byte wire delta vs `bincode::serialize` on 2/3/4-hop ALT TXs), `1,000 / 1,000` ticks inside the `151.8 ms` latency ceiling (`p50 = 30.13 ms`, `p99 = 50.05 ms`), and **`0` negative `ConfirmedOk` transactions** across `1,000,000` simulated regime-days.
+> - **Infrastructure & Capital Posture (`GO CANARY SÉQUENCÉ`)**: [`62f5526`](CHANGELOG.md) enforces a strict `1,000,000`-credit daily eRPC ceiling (`[CREDIT-GUARD]` + method-weighted `[RPC-METER]` + zero idle `dry_run` burn); all `11` shipped/local `config*.toml` profiles enforce `dry_run = true`, `simulate_before_send = true`, and `{ENV_VAR}` placeholders (`0` secrets, `0` active hosts). Full certification: [`docs/QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md`](docs/QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md) & [`docs/GO_PRODUCTION_VERDICT_2026-11-27.md`](docs/GO_PRODUCTION_VERDICT_2026-11-27.md) · Qualification guide: [`docs/REAL_WORLD_TEST_PLAYBOOK.md`](docs/REAL_WORLD_TEST_PLAYBOOK.md).
 
 ---
 
 ## 1. Abstract & System Overview
 
 Sub-slot decentralized exchange (DEX) arbitrage on Solana faces four coupled systems and quantitative constraints:
-1. **Non-atomic multi-venue state observation**: asynchronous Geyser streams deliver cross-DEX account updates at slightly different slots; naive mixing creates spurious *mixed-vintage phantom spreads* (`69.54%` of naive historical candidates).
-2. **Piecewise non-linear liquidity manifolds**: constant-product vaults ($xy = k$), concentrated-liquidity ticks ($Q64.64$ `sqrt_price`), and discretized liquidity bins execute through distinct integer rounding rules and hard transaction tick/bin array caps (`MAX_TX_ARRAYS = 3`). Linear vertex optimization suffers systematic *bang-bang over-sizing*.
-3. **Strict transaction geometry & atomic accounting**: Solana versioned (`V0`) transactions are capped at `1,232` serialized bytes and `64` account locks, while **Kamino Lend** (`0.1 bp`) flashloans settle in the payer's **wSOL ATA** whereas network base/priority fees and validator tips debit **native SOL lamports**.
-4. **Adversarial latency races**: any transaction whose final swap floor covers only post-tip modeled net PnL rather than `repay + tx_fee + tip + min_profit` risks landing *successfully* on-chain with a negative net wealth delta when pools slip intra-slot.
+1. **Non-atomic multi-venue state observation**: asynchronous Geyser streams deliver cross-DEX account updates at slightly different slots; naive mixing creates spurious *mixed-vintage phantom spreads* (`69.54%` of naive historical candidates), while un-deducted CPMM protocol/fund/creator fees inflate vaults by up to `+34.8%`.
+2. **Piecewise non-linear liquidity manifolds**: constant-product vaults ($xy = k$), concentrated-liquidity ticks ($Q64.64$ `sqrt_price` + V2 `168 B` arrays & Orca `DynamicTickArray`), and discretized liquidity bins with dynamic volatility fees execute through distinct integer rounding rules and hard transaction array caps (`MAX_TX_ARRAYS = 3`). Linear vertex optimization suffers systematic *bang-bang over-sizing*.
+3. **Strict V0 wire geometry & dual-ledger atomic accounting**: Solana versioned (`V0`) transactions obey an exact binary byte cap (`1,232` B, `104 B` base / `138 B` 1-ALT / `-31 B` per ALT key) and Agave runtime lock ceiling (`K_static + W + R <= 64` where the ALT table itself consumes `0` locks), while **Kamino Lend** (`0.1 bp`) flashloans settle in the payer's **wSOL ATA** whereas network base/priority fees, validator tips, and `CreateIdempotent` ATA rent (`2,039,280` lamports/ATA) debit **native SOL lamports**.
+4. **Adversarial latency races**: any transaction whose final swap floor covers only post-tip modeled net PnL rather than `repay + tx_fee + tip + min_profit` (or allows non-zero CLMM `sqrt_price_limit_x64` partial fills) risks landing *successfully* on-chain with a negative net wealth delta when pools slip intra-slot.
 
-**`solana-arb`** resolves all four constraints inside a **single-process deterministic Rust workspace (`13` packages, `12` library crates, `4` binaries)** built around stream-watermarked `AccountStore` state reconstruction, max-plus tropical DFS enumeration, **HiGHS** binary MILP portfolio selection, `O(log Q)` piecewise integer concave resizing, direct 5-venue CPI instruction synthesis, dual pre-send simulation, anti-double-submit relay dispatch (**BlockRazor** primary / **Jito** fallback), and integer-first `i128` V0 settlement.
+**`solana-arb`** resolves all four constraints inside a **single-process deterministic Rust workspace (`13` packages, `12` library crates, `4` binaries)** built around stream-watermarked `AccountStore` state reconstruction, max-plus tropical DFS enumeration, exact gross-tip-linearized **HiGHS** binary MILP selection, `O(log Q)` piecewise integer concave resizing with integer `q_raw` propagation, direct 5-venue CPI instruction synthesis, byte-exact `V0` + `ALT` compilation, dual pre-send simulation, anti-double-submit relay dispatch (**BlockRazor** primary / **Jito** fallback), and ATA-rent-neutral `i128` V0 settlement with automatic wSOL unwrap.
 
 ### Executive Verification Scorecard
 
 | Verification Axis | Artifact / Harness | Certified Result |
 |---|---|---|
-| **Workspace Static Integrity** | `cargo check --workspace --bins --tests --examples --features solana` | **`EXIT 0` · `0` errors · `0` `rustc` warnings** (`13` packages, `27` test targets) |
-| **Full Automated Test Suite** | `cargo test --workspace --features solana --no-fail-fast` | **`811 passed, 0 failed, 1 ignored`** (`784 / 0 / 1` default features) |
+| **Workspace Static Integrity** | `cargo check --workspace --bins --tests --examples --features solana` | **`EXIT 0` · `0` errors · `0` `rustc` warnings** (`13` packages, `39` test targets) |
+| **Full Automated Test Suite** | `cargo test --workspace --features solana --no-fail-fast` | **`824 passed, 0 failed, 1 ignored`** (`795 / 0 / 1` default features) |
+| **Quant Math & Triple-ALT Suite** | [`tests/quant_math_alt_audit.rs`](tests/quant_math_alt_audit.rs) (`--features solana`) | **`12 / 12 PASS` (`0.02s`)** — `0`-byte parity vs `bincode` (2/3/4 hops), Agave `64`-lock cap, CPMM/CLMM/DLMM/Orca, MILP tip linearization, ATA rent neutrality |
 | **Bit-Exact Mainnet Swap Parity** | `crates/arb-quote-exact` (`63` mainnet swap fixtures + `8,520` Orca ticks) | **`63 / 63` exact-in @ `0`-lamport error** · **`8,520 / 8,520` ticks exact** |
 | **E2E Mock Cluster & Fault Injection** | [`tests/ultra_e2e_latency_emulation.rs`](tests/ultra_e2e_latency_emulation.rs) (`127.0.0.1:0` loopback) | **`8 / 8 PASS`** (V0 `1,116 B`, skew block, loss-zone block, `502` hold vs `400` Jito, `[REVERT-GATE]`, Pallas `swap_tob_v3`) |
 | **1,000-Tick E2E Latency Budget** | [`calibration/e2e_latency_emulation_report.json`](calibration/e2e_latency_emulation_report.json) | **`p50 = 30.13 ms` · `p95 = 41.66 ms` · `p99 = 50.05 ms`** (`100.0% < 151.8 ms`, `--release` compute `~2.60 ms`) |
 | **100,000-Day Production Monte Carlo** | [`tools/monte_carlo_production_sim.py`](tools/monte_carlo_production_sim.py) (`seed = 20261127`) | **`6/6` `--self-test` PASS** · **`0` negative `ConfirmedOk` TXs** in `1M` regime-days · `+0.1577 SOL/d` (`R3` Prod) |
-| **Staged OKX Pallas Gate T1** | [`deploy/pallas/t1_smoke_test.py`](deploy/pallas/t1_smoke_test.py) (`:8080` / `:9100`) | **`12 / 12 PASS`** offline contract & zero-commission verification |
+| **eRPC 1M-Credit Self-Limitation** | [`docs/QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md`](docs/QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md) §5 | **`[CREDIT-GUARD]` + `[RPC-METER]`** (`1,000,000/day` hard trip-wire, `0` idle `dry_run` burn, coalesced decimals) |
+| **Linux Coloc Preflight & Pallas T1** | [`tools/preflight_linux_coloc.sh`](tools/preflight_linux_coloc.sh) & [`deploy/pallas/t1_smoke_test.py`](deploy/pallas/t1_smoke_test.py) | **`68 / 68` LF `.sh` scripts** · **`12 / 12 PASS`** Pallas offline contract |
 | **Credentials & Safety Hygiene** | `git diff` + `config*.toml` static scan | **`0` leaked secrets / IPs** · **`dry_run = true`** & **`simulate_before_send = true`** on `11 / 11` configs |
 
 ---
@@ -169,11 +174,13 @@ Evaluating path gains in the **max-plus tropical semiring** $(\mathbb{R} \cup \{
 
 $$\alpha_{\mathcal{C}} = \exp\!\left(\sum_{j=0}^{l-1} W_{v_j \to v_{j+1}}\right) - 1, \qquad 0 < \alpha_{\mathcal{C}} \le 0.20$$
 
-### 3.2 Binary Mixed-Integer Portfolio Optimization (`arb-solver`)
+### 3.2 Binary Mixed-Integer Portfolio Optimization & Gross-Tip Linearization (`arb-solver`, `arb-graph`)
 
-Given up to `top_k_for_solver = 64` DFS candidates indexed by $c \in \{1,\dots,K\}$, the solver submits a compact mixed-integer program to **HiGHS** (`mip_time_limit = 55 ms`, `mip_rel_gap` wired):
+Given up to `top_k_for_solver = 64` WSOL-anchored (`[ANCHOR]`) DFS candidates indexed by $c \in \{1,\dots,K\}$, [`candidates_to_solver_inputs`](crates/arb-graph/src/pipeline.rs) translates each candidate using exact gross-tip share linearization ($s = \text{clamp}(\text{tip\_profit\_share\_pct}/100,\,0,\,0.95)$) and splits synthetic multi-hop references (`poolA|poolB`) in `extract_cycle_pools` to enforce exclusive pool ownership before submitting the program to **HiGHS** (`mip_time_limit = 55 ms`, `mip_rel_gap` wired):
 
-$$\max_{q_c \ge 0,\; z_c \in \{0,1\}} \sum_{c=1}^{K} \Big[(\alpha_c - \beta_c)\, q_c - (\gamma_c + \varepsilon_{\text{solve}})\, z_c\Big]$$
+$$\alpha_{o,c} = \beta_c + (1 - s)(\alpha_c - \beta_c), \qquad \gamma_{o,c} = F_{\text{base}}$$
+
+$$\max_{q_c \ge 0,\; z_c \in \{0,1\}} \sum_{c=1}^{K} \Big[(\alpha_{o,c} - \beta_c)\, q_c - (\gamma_{o,c} + \varepsilon_{\text{solve}})\, z_c\Big]$$
 
 subject to:
 
@@ -181,7 +188,7 @@ $$\sum_{c=1}^{K} q_c \le B \quad (\text{C1: Budget}), \qquad 0 \le q_c \le d_c\,
 
 $$\sum_{c=1}^{K} z_c \le K_{\max} \quad (\text{C3: } K_{\max}=4), \qquad \sum_{c=1}^{K} \ell_c\, z_c \le L_{\text{budget}} \quad (\text{C8: } 151.8\text{ ms})$$
 
-If HiGHS exceeds `55 ms` under burst load, `solve_mip_with_timeout_and_gap` falls back deterministically to `tropical_top1_fallback`. Crucially, because the MILP objective is linear in $q_c$, every raw MILP pick allocates boundary mass $q_c = \min(d_c, B)$ (*bang-bang over-sizing*), which is immediately discarded and replaced by Stage 3.3 exact non-linear concave sizing.
+Using exact $\alpha_{o,c}$ aligns the linear MILP objective identically with post-tip realized margin (`< 1e-12` SOL diff vs `net_after_costs`), eliminating the `+50.85%` overstatement at $s = 0.5803$ caused by naive $1/(1 + s)$ scaling. Because the MILP remains linear in $q_c$, every raw pick is immediately replaced by Stage 3.3 exact non-linear concave resizing (with deterministic `tropical_top1_fallback` if HiGHS exceeds `55 ms`).
 
 ### 3.3 Exact Integer Concave Sizing Over Piecewise Liquidity Manifolds
 
@@ -194,9 +201,9 @@ where `TooSmall` (`ZeroAmount`) captures cross-decimal underflow ($6$-decimal ou
 2. **Exact `u128` Kamino flash-repayment ceiling** (`compute_flash_fee_lamports` $\equiv$ `repay_ceil_u128`):
    $$F_{\text{flash}}(q, f_{\text{bps}}) = \left\lceil \frac{q \times \text{round}(f_{\text{bps}} \cdot 10^8)}{10^{12}} \right\rceil, \qquad R(q) = q + F_{\text{flash}}(q, f_{\text{bps}})$$
    Eliminates IEEE-754 mantissa truncation beyond $2^{53}$ and binary representation drift at $f_{\text{bps}} = 0.1\text{ bp}$ ($10^{-5}$ exact in `u128`).
-3. **Plateau-safe integer golden section + terminal exhaustive scan (`SCAN = 24`)**: Maximizes true integer gross surplus $G_{\text{lamports}}(q) = y_m(q) - R(q)$ without `old_f1` memo overwrite corruption, propagating `(quantity_sol, pnl_gross_sol, pnl_net_sol, leg_amounts_raw)` for `attempt_plan` runner-up execution.
+3. **Plateau-safe integer golden section + zero-drift `q_raw: Option<u64>`**: Maximizes true integer gross surplus $G_{\text{lamports}}(q) = y_m(q) - R(q)$ without `old_f1` memo overwrite corruption or `u64 -> f64 -> u64` round-trip drift, propagating `(q_raw, quantity_sol, pnl_gross_sol, pnl_net_sol, leg_amounts_raw)` for `attempt_plan` runner-up execution.
 
-### 3.4 Theorem — Loss-Proof Atomic Settlement Invariant
+### 3.4 Theorem — Loss-Proof Atomic Settlement & ATA-Rent Neutrality
 
 Let $s = \text{clamp}(\text{tip\_profit\_share\_pct} / 100,\, 0,\, 0.95) = 0.580308$.
 
@@ -205,15 +212,30 @@ $$F_{\text{prio}} = \left\lceil \frac{\text{CU}_{\text{limit}} \times P_{\mu\tex
 
 $$T(G_{\text{SOL}}) = \max\!\Big(\text{round}\big(s \cdot \max(G_{\text{SOL}}, 0) \cdot 10^9\big),\; T_{\text{p75}},\; T_{\min}\Big), \qquad \Pi_{\text{net,SOL}} = G_{\text{SOL}} - \frac{T + F_{\text{tx}}}{10^9}$$
 
-**On-Chain Dual-Ledger Conservation Law:** Because Kamino borrows/repays wSOL in the payer's **wSOL ATA** while $F_{\text{tx}}$ and $T$ debit **native SOL lamports**:
+**On-Chain Dual-Ledger & ATA-Rent Conservation Law:** Because Kamino borrows/repays wSOL in the payer's **wSOL ATA** while $F_{\text{tx}}$, $T$, and `CreateIdempotent` intermediate ATA rent (`2,039,280` lamports per new payer-owned ATA) debit **native SOL lamports**:
 
-$$\Delta_{\text{wealth}} = \underbrace{\big(y_m^{\text{real}} - R(q^*)\big)}_{\Delta_{\text{wSOL ATA}}} + \underbrace{\big(-(F_{\text{tx}} + T)\big)}_{\Delta_{\text{SOL native}}} = y_m^{\text{real}} - \big(R(q^*) + F_{\text{tx}} + T\big)$$
+$$\Delta_{\text{wealth}} = \underbrace{\big(y_m^{\text{real}} - R(q^*)\big)}_{\Delta_{\text{wSOL ATA}}} + \underbrace{\big(-(F_{\text{tx}} + T)\big)}_{\Delta_{\text{SOL native, ex-rent}}} = y_m^{\text{real}} - \big(R(q^*) + F_{\text{tx}} + T\big)$$
 
 Setting the final swap instruction's `min_return` floor via `compute_min_last_leg_surplus_lamports`:
 
 $$\text{min\_return}_{\text{last}} = R(q^*) + F_{\text{tx}} + T + \left\lceil \Pi_{\min,\text{SOL}} \cdot 10^9 \right\rceil$$
 
-guarantees that **every non-reverting transaction (`ConfirmedOk`)** satisfies $\Delta_{\text{wealth}} \ge \lceil \Pi_{\min,\text{SOL}} \cdot 10^9 \rceil \ge 0$, while any adverse intra-slot slippage failing $\text{min\_return}_{\text{last}}$ reverts the final CPI swap and atomically unwinds both the Kamino flashloan and the validator tip. *(Proven empirically by Stream 1 Bug Class A surgical fixes, `test_3` in [`tests/ultra_e2e_latency_emulation.rs`](tests/ultra_e2e_latency_emulation.rs), and `0` negative `ConfirmedOk` TXs across `1,000,000` Monte Carlo regime-days.)*
+guarantees that **every non-reverting transaction (`ConfirmedOk`)** satisfies $\Delta_{\text{wealth}} \ge \lceil \Pi_{\min,\text{SOL}} \cdot 10^9 \rceil \ge 0$, while `realized_delta_sol_with_ata_rent` neutralizes payer-owned ATA rent so `RiskManager` never misbooks profitable multi-mint trades as false losses, and `maybe_unwrap_wsol_if_native_low` (`CloseAccount` SPL tag `9`) recycles accumulated wSOL winnings back to native SOL whenever gas reserves dip below `0.05 SOL`. *(Verified across [`tests/quant_math_alt_audit.rs`](tests/quant_math_alt_audit.rs), [`tests/ultra_e2e_latency_emulation.rs`](tests/ultra_e2e_latency_emulation.rs), and `1,000,000` Monte Carlo regime-days with `0` negative `ConfirmedOk` TXs.)*
+
+### 3.5 Triple-Verified Solana `V0` + `ALT` Wire Geometry & Agave `64`-Lock Law
+
+Three independent research audits converged to the byte-exact `VersionedTransaction(VersionedMessage::V0)` serialization equation (verified at **`0`-byte delta** against `bincode::serialize` on 2-, 3-, and 4-hop Direct-CPI cycles in [`alt_manager.rs`](crates/arb-executor/src/alt_manager.rs) and [`quant_math_alt_audit.rs`](tests/quant_math_alt_audit.rs)):
+
+$$\text{Bytes}(\text{V0}) = \operatorname{short\_u16}(S) + 64S + 4 + \operatorname{short\_u16}(K_{\text{static}}) + 32K_{\text{static}} + 32 + \operatorname{short\_u16}(M) + \sum_{m=1}^{M}\Bigl(1 + \operatorname{short\_u16}(A_m) + A_m + \operatorname{short\_u16}(D_m) + D_m\Bigr) + \operatorname{short\_u16}(T) + \sum_{t=1}^{T}\Bigl(32 + \operatorname{short\_u16}(W_t) + W_t + \operatorname{short\_u16}(R_t) + R_t\Bigr)$$
+
+$$\text{Locks}_{\text{Agave}} = K_{\text{static}} + \sum_{t=1}^{T}(W_t + R_t) \le 64$$
+
+<div align="center">
+  <img src="assets/v0-alt-wire-anatomy.svg" alt="SOLANA-ARB Triple-Verified V0 Wire Equation, Agave 64-Lock Budget &amp; Dual-Ledger Settlement" width="100%"/>
+</div>
+
+- **Canonical Constants ($S=1$, counts $< 128$)**: **`104 B`** no-ALT base (`V0_BASE_OVERHEAD_BYTES`), **`+34 B`** per ALT table (`V0_ALT_TABLE_OVERHEAD_BYTES`), and **`-31 B / key`** marginal compression (`32 B -> 1 B`, break-even at `2` keys). The ALT table address itself consumes `0` Agave account locks.
+- **Static Key Pinning & Rollover**: Signers, invoked `program_id`s, `sysvar::instructions` (Kamino introspection), and all Jito/BlockRazor tip recipients remain pinned in `K_static`; full-table rollover (`> 256` keys) passes full `&candidates`; and `dry_run = true` synthesizes a deterministic in-memory ALT to expose exact compiled V0 byte sizes without on-chain writes.
 
 ---
 
@@ -223,27 +245,28 @@ guarantees that **every non-reverting transaction (`ConfirmedOk`)** satisfies $\
 
 | Venue | Mainnet Program ID | Curve / Precision | Direct CPI Instruction & Layout | Safety & Parsing Guards |
 |---|---|---|---|---|
-| **Raydium V4** | `675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8` | Constant Product (`cp`, integer fee) | `SwapBaseInV2` (`tag 0x10`, `17 B`, `8` accounts post-OpenBook) | Open time, `need_take_pnl`, vault sync |
-| **Raydium CPMM** | `CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C` | Constant Product (`cp`, Anchor) | `swap_base_input` (`13` accounts, Anchor discriminator) | Token-2022 reject (`@232`/`@264`), `status@329` |
-| **Raydium CLMM** | `CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK` | Concentrated Liquidity (`Q64.64`) | `swap` (`9` fixed + `bitmap_ext` + `<= 3` tick arrays) | Bit-4 swap-disabled guard, `U1024` bitmap |
-| **Orca Whirlpool** | `whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc` | Concentrated Liquidity (`Q64.64`) | `swap` (`11` accounts + tick arrays + oracle PDA) | Interleaved mint/vault offsets, `8,520` ticks `0` err |
-| **Meteora DLMM** | `LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo` | Discretized Bins (`Q64.64`, $2^{\pm\Delta}$) | `swap2` (`19` accounts, fixed `mint_x/y`, `b"bitmap"` PDA, `<= 3` bins) | `10^base_fee_power_factor`, `status != 0`, readonly `dlmm_pk` |
+| **Raydium V4** | `675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8` | Constant Product (`cp`, integer fee) | `SwapBaseInV2` (`tag 0x10`, `17 B`, `8` accounts post-OpenBook) | Open time, `need_take_pnl`, vault sync + deduction persistence |
+| **Raydium CPMM** | `CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C` | Constant Product (`cp`, Anchor) | `swap_base_input` (`13` accounts, canonical `RaydiumCPMM` plan) | Deducts `protocol + fund + creator_fees` (`vault_deduct`), `r0/zero-fee` & Token-2022 guards |
+| **Raydium CLMM** | `CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK` | Concentrated Liquidity (`Q64.64`) | `swap` (`9` fixed + readonly `bitmap_ext` + `<= 3` tick arrays) | V2 `168 B` stride priority, `MAX_SQRT_PRICE_X64`, `sqrt_price_limit=0` (anti-partial-fill) |
+| **Orca Whirlpool** | `whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc` | Concentrated Liquidity (`Q64.64`) | `swap` (`11` accounts + static/`DynamicTickArray` + oracle PDA) | Interleaved mint/vault offsets, `DynamicTickArray` sparse bitmap, `8,520` ticks `0` err |
+| **Meteora DLMM** | `LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo` | Discretized Bins (`Q64.64`, $2^{\pm\Delta}$) | `swap2` (`19` accounts, fixed `mint_x/y`, `b"bitmap"` PDA, `<= 3` bins) | `1e9` dynamic volatility fees, `base_fee_power_factor <= 18` + `saturating_pow`, `status != 0` |
 | **PumpSwap** | `pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA` | Constant Product *(Valuation Only)* | *Excluded from Direct CPI* | **Non-eclipsing** (`SYN-H01`): never shadows routable edges |
 
-> Legacy `METEORA_POOLS_PROGRAM` (`Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB`) is deliberately unsubscribed; legacy OKX V1 router (`6m2CDdhR...`) is hard-rejected fail-closed.
+> Legacy `METEORA_POOLS_PROGRAM` (`Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB`) is deliberately unsubscribed; legacy OKX V1 router (`6m2CDdhR...`) is hard-rejected fail-closed (`dex_router_cpi` retains `canonical_plan_dex_name` estimation helpers only).
 
 ### 4.2 Atomic V0 Instruction Pipeline (`<= 1,232 B`, `<= 64` Locks)
 
 ```mermaid
 flowchart LR
     I0["0. ComputeUnitLimit"] --> I1["1. ComputeUnitPrice (Agave div_ceil)"]
-    I1 --> I2["2. Kamino::flash_borrow (borrowIxIndex=2)"]
-    I2 --> I3["3..N-2. dex_cpi Swaps (leg_amounts_raw, last min_return >= repay+fee+tip+min)"]
-    I3 --> I4["N-1. Kamino::flash_repay (symmetry = borrow_lamports)"]
-    I4 --> I5["N. Validator Tip (BlockRazor / Jito gross_pnl share)"]
+    I1 --> I2["2..1+K. CreateIdempotent ATAs"]
+    I2 --> I3["2+K. Kamino::flash_borrow (dynamic borrowIxIndex)"]
+    I3 --> I4["dex_cpi Swaps (q_raw, limit=0, last min_return >= repay+fee+tip+min)"]
+    I4 --> I5["Kamino::flash_repay (symmetry = borrow_lamports)"]
+    I5 --> I6["Static Tip (BlockRazor / Jito, never in ALT)"]
 ```
 
-- **Address Lookup Table (`AltManager`)**: Compresses transactions automatically above `ALT_USEFUL_THRESHOLD = 32` unique keys (`1,116 B <= 1,232 B` verified on 6-venue E2E cycles); enforces pre-flight `<= 56` / post-compile `<= 64` key caps (`ACCOUNT_LOCK_HEADROOM`), stays strictly **read-only in `dry_run`**, and enforces `active_from_slot = extend_slot + 1` in live execution.
+- **Address Lookup Table (`AltManager`)**: Uses byte-exact [`exact_v0_message_size`](crates/arb-executor/src/alt_manager.rs) (`104 B` base / `138 B` 1-ALT / `-31 B/key`, `0 B` diff vs `bincode`) paired with `exact_ixs_account_locks <= 64`; keeps signers, program IDs, `sysvar::instructions`, and all Jito/BlockRazor tip accounts strictly static; forwards full `&candidates` on `> 256` rollover; enforces `active_from_slot = extend_slot + 1` in live execution while synthesizing a deterministic in-memory ALT in `dry_run = true`.
 
 ### 4.3 Fail-Closed Freshness, Risk & Circuit-Breaker State Machine
 
@@ -255,8 +278,14 @@ stateDiagram-v2
     Ready --> Cooldown: 5 consecutive net losses (10 s monotonic Instant)
     Cooldown --> Ready: Instant >= cooldown_until
     Ready --> HardHalt: Rolling 20-TX revert rate > 40% (n >= 10) OR hub < min_hub_balance
-    Ready --> Ready: ConfirmedOk i128 delta credited (0 loss TXs under A4 invariant)
+    Ready --> Ready: ConfirmedOk ATA-neutral i128 delta + auto wSOL unwrap
 ```
+
+### 4.4 eRPC `1,000,000`-Credit Self-Limiting Economics (`[CREDIT-GUARD]`)
+
+- **Hard Hourly & Daily Breakers**: `[CREDIT-GUARD]` enforces an explicit daily quota cap (`1,000,000` credits/day default) and halts non-essential Edge RPC bursts cleanly before quota exhaustion triggers HTTP `401` outages.
+- **Method-Weighted Accounting**: `[RPC-METER]` weights high-cost batch calls accurately (`getMultipleAccounts = 420` credits).
+- **Zero Idle `dry_run` Burn**: Idle wait loops emit zero periodic `getLatestBlockhash` or redundant boot balance calls; `poll_slot_leaders = false` by default; `decimals` lookups coalesce under `processed` commitment; and `exact_fetch` enforces scoped exponential backoff.
 
 ---
 
@@ -317,7 +346,7 @@ Seeded vectorized simulation (`N = 100,000` trading days/regime $\times$ `5` com
 
 ---
 
-## 6. Workspace Cartography (`13` Packages, `4` Binaries, `8` E2E Suites)
+## 6. Workspace Cartography (`13` Packages, `4` Binaries, `39` Test Targets)
 
 <details>
 <summary><strong>Workspace Directory Tree (<code>crates/</code>, <code>src/</code>, <code>tests/</code>, <code>tools/</code>, <code>deploy/</code>, <code>calibration/</code>)</strong></summary>
@@ -325,32 +354,33 @@ Seeded vectorized simulation (`N = 100,000` trading days/regime $\times$ `5` com
 ```text
 solana-arb/
 ├── Cargo.toml                         Workspace manifest (12 library crates + root solana-arb)
-├── assets/                            Institutional vector schematics (hero, architecture, telemetry)
+├── CHANGELOG.md                       Reverse-chronological release & verification ledger
+├── assets/                            Institutional vector schematics (hero, architecture, telemetry, v0-alt-wire-anatomy)
 ├── src/
 │   ├── main.rs                        Pre-worker arb-rt isolation, 3-worker pinned Tokio runtime, validate_live_ready
-│   ├── hot_loop.rs                    HFT tick loop (Geyser -> graph -> DFS -> MILP -> q* -> gates -> V0 CPI -> V0 confirm)
+│   ├── hot_loop.rs                    HFT tick loop (Geyser -> graph -> DFS -> MILP -> q* -> gates -> V0/ALT -> confirm/unwrap)
 │   └── bin/
 │       ├── replay.rs                  Offline Substreams tape replay & calibration CLI (--exact, requires solana)
 │       ├── poc_fork.rs                Surfpool mainnet-fork flash-cycle PoC (genesis guard, requires solana)
 │       └── poc_cpmm_swap.rs           Surfpool single-leg direct-CPI swap PoC (genesis guard, requires solana)
 ├── crates/
 │   ├── arb-config/                    TOML strict schema, {VAR}/${VAR} expansion, validate_live_ready, redact_url, tokens
-│   ├── arb-dex-parsers/               6 subscribed DEX binary parsers + SPL vaults + tick/bin arrays (OnceLock safe)
+│   ├── arb-dex-parsers/               6 DEX decoders (CPMM vault_deduct, CLMM V2 168B, Orca DynamicTick, DLMM VolFee)
 │   ├── arb-math/                      Fast analytical CPMM / CLMM / DLMM pricing helpers
-│   ├── arb-network/                   eRPC Geyser gRPC (redacted), VaultTracker, MintDecimals, BlockRazor, Jito, TipOracle, Pallas
+│   ├── arb-network/                   eRPC Geyser, [CREDIT-GUARD], [RPC-METER], VaultTracker, coalesced MintDecimals, BlockRazor/Jito
 │   ├── arb-quote-exact/               Bit-exact integer quoters (5 venues, MAX_TX_ARRAYS=3), watermarked AccountStore, 63 fixtures
-│   ├── arb-graph/                     SnapshotService, routable log-rate matrix, check_cycle_joint_freshness, sizing bridge
+│   ├── arb-graph/                     SnapshotService, routable log-rate matrix, MILP tip linearization, synth pool dedup, q_raw sizing
 │   ├── arb-tropical/                  Max-plus semiring & branch-and-bound DFS simple-cycle oracle
-│   ├── arb-solver/                    HiGHS binary MILP (pnl_gross_sol, mip_rel_gap, fallback) & O(log Q) integer concave sizer
+│   ├── arb-solver/                    HiGHS binary MILP (pnl_gross_sol, mip_rel_gap, fallback) & O(log Q) concave sizer (q_raw)
 │   ├── arb-gate/                      PreTradeChecker (check_exact, fail-closed cold start) & atomic RiskManager
-│   ├── arb-executor/                  5-venue dex_cpi/, Kamino 0.1 bp u128 flash, Agave prio fee, min_return floor, AltManager, V0 confirm
+│   ├── arb-executor/                  5-venue dex_cpi/, Kamino 0.1 bp u128, exact V0/ALT (104B/138B/-31B), ATA-neutral confirm + unwrap
 │   ├── arb-metrics/                   Lock-free AtomicU64/AtomicI64 Prometheus metrics & 127.0.0.1:9091 HTTP exporter
 │   └── arb-rt/                        Linux RT syscalls (CPU affinity, SCHED_FIFO, mlockall, <=8 MiB prefault_stack; Windows no-op)
-├── tests/                             8 integration & E2E suites (incl. ultra_e2e_latency_emulation.rs)
+├── tests/                             9 integration & E2E suites (incl. quant_math_alt_audit.rs & ultra_e2e_latency_emulation.rs)
 ├── calibration/                       Optuna driver, VERDICT.txt, WINNER_params.json, part3_offline_verdict, e2e & Monte Carlo JSONs
 ├── deploy/pallas/                     Turnkey Ubuntu loopback installer, healthcheck.sh, t1_smoke_test.py (12/12), *.env.example
-├── docs/                              ARCHITECTURE.md, GO_PRODUCTION_VERDICT_2026-11-27.md, REAL_WORLD_TEST_PLAYBOOK.md, AUDIT_REPORT_2026-11-26.md, VIABILITY.md, INDEX.md
-├── tools/                             monte_carlo_production_sim.py (6/6), offline_forensics_and_phantom_eval.py, fork & quote tools
+├── docs/                              QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md, ARCHITECTURE.md, GO_PRODUCTION_VERDICT, REAL_WORLD_TEST_PLAYBOOK, INDEX.md
+├── tools/                             monte_carlo_production_sim.py (6/6), offline_forensics, preflight_linux_coloc.sh, fork & quote tools
 ├── config*.toml                       10 shipped profiles (+ local gitignored config_live5.toml); all 11 dry_run=true
 └── decimals_store.seed.tsv            250-mint cold-start decimals seed
 ```
@@ -387,12 +417,15 @@ Verified by `arb_config::tests::test_shipped_configs_parse`: every profile enfor
 # Release binary (--features solana REQUIRED for live V0 signing, ALT & confirmation)
 cargo build --release --features solana
 
-# Static check across all 13 packages, 4 binaries, 27 test targets & 2 examples (0 warnings)
+# Static check across all 13 packages, 4 binaries, 39 test targets & 2 examples (0 warnings)
 cargo check --workspace --bins --tests --examples --features solana
 
 # Full workspace verification (sole ignored test: paid live probe `erpc_probe_plain_vs_bidi_subscribe`)
-cargo test --workspace --features solana --no-fail-fast   # 811 passed, 0 failed, 1 ignored
-cargo test --workspace --no-fail-fast                     # 784 passed, 0 failed, 1 ignored
+cargo test --workspace --features solana --no-fail-fast   # 824 passed, 0 failed, 1 ignored
+cargo test --workspace --no-fail-fast                     # 795 passed, 0 failed, 1 ignored
+
+# Dedicated Triple-Verified Quant Math & V0/ALT Wire suite (0-byte match vs bincode)
+cargo test --test quant_math_alt_audit --features solana -- --nocapture   # 12 passed, 0 failed
 
 # Dedicated E2E mock-cluster & 1,000-tick latency emulation suite
 cargo test --workspace --test ultra_e2e_latency_emulation --features solana -- --nocapture
@@ -406,12 +439,12 @@ python tools/monte_carlo_production_sim.py                 # 100,000 days/regime
 
 ### Windows Local Toolchain (via `build_env.bat` + `CARGO_TARGET_DIR`)
 
-When developing inside OneDrive on Windows, set `CARGO_TARGET_DIR` outside OneDrive (e.g. `C:/arb-target`) and invoke Cargo through [`AGENTS.md`](AGENTS.md) toolchain setup (`build_env.bat` exposing portable Strawberry Perl + `libclang`):
+When developing inside OneDrive on Windows, set `CARGO_TARGET_DIR` outside OneDrive (e.g. `C:/arb-target`) with `CARGO_PROFILE_DEV_DEBUG=0` + `CARGO_INCREMENTAL=0` (prevents multi-GB MSVC `.pdb` exhaustion) and invoke Cargo through [`AGENTS.md`](AGENTS.md) toolchain setup:
 
 ```cmd
-cmd /c "set CARGO_TARGET_DIR=C:/arb-target&& build_env.bat cargo check --workspace --bins --tests --examples --features solana"
-cmd /c "set CARGO_TARGET_DIR=C:/arb-target&& build_env.bat cargo test --workspace --features solana --no-fail-fast"
-cmd /c "set CARGO_TARGET_DIR=C:/arb-target&& build_env.bat cargo test --workspace --no-fail-fast"
+cmd /c "set CARGO_TARGET_DIR=C:/arb-target&& set CARGO_PROFILE_DEV_DEBUG=0&& set CARGO_INCREMENTAL=0&& call build_env.bat cargo test --test quant_math_alt_audit --features solana"
+cmd /c "set CARGO_TARGET_DIR=C:/arb-target&& set CARGO_PROFILE_DEV_DEBUG=0&& set CARGO_INCREMENTAL=0&& call build_env.bat cargo test --workspace --features solana --no-fail-fast"
+cmd /c "set CARGO_TARGET_DIR=C:/arb-target&& set CARGO_PROFILE_DEV_DEBUG=0&& set CARGO_INCREMENTAL=0&& call build_env.bat cargo test --workspace --no-fail-fast"
 ```
 
 ---
@@ -432,15 +465,17 @@ Promotion from **Tier 1 (`0.50 SOL` Wallet / `2.00 SOL` Flash)** to **Tier 2 (`2
 
 ---
 
-## 10. Six Core Design Invariants
+## 10. Eight Core Design Invariants
 
 1. **Zero secrets in git, logs, or `Debug`**: `{ENV_VAR}` placeholders only; `redact_url` / `redact_rpc_str` scrub Geyser, RPC, BlockRazor, and confirmation logs; `AppConfig::validate_live_ready()` refuses live startup on missing or unexpanded credentials.
-2. **Coeval confirmed state only**: Stream-watermarked `AccountStore` (`exact_max_slot_lag = 2`, live `0` prohibited), `check_cycle_joint_freshness`, and non-eclipsing PumpSwap valuation eliminate mixed-vintage phantoms (`69.54%`).
-3. **Bit-exact concave integer sizing**: Piecewise `Q64.64`/`cp` quoters bounded to `MAX_TX_ARRAYS = 3` (`0`-lamport error across `63/63` mainnet fixtures) paired with `O(log Q)` `argmax_unimodal_int` eliminate MILP linear bang-bang over-sizing.
-4. **Loss-proof atomic `min_return`**: Gross-PnL tip bidding, Agave `div_ceil` priority fees, `u128` flash-fee parity, and `min_return_last_leg = repay + tx_fee + tip + min_profit` prevent native-SOL loss on every non-reverting transaction.
-5. **Dual-simulated dispatch & anti-double-submit**: Both primary BlockRazor and fallback Jito V0 transactions pass `simulateTransaction`; ambiguous transport failures (`502`/`timeout`) suppress fallback; `i128`-first V0 settlement credits PnL strictly after `ConfirmedOk`.
-6. **Pre-worker RT determinism**: `arb_rt::init_rt` (`mlockall`) precedes the 3-worker pinned Tokio runtime (`SCHED_FIFO` on `brain_cpu`, bounded stack prefaulting) with zero `std::sync` locks held across `.await`.
+2. **Coeval confirmed state & fee-accurate vaults**: Stream-watermarked `AccountStore` (`exact_max_slot_lag = 2`, live `0` prohibited), CPMM `protocol + fund + creator` vault deductions, V2 `168 B` CLMM + Orca `DynamicTickArray` parsing, DLMM dynamic volatility fees, and non-eclipsing PumpSwap valuation eliminate phantoms (`69.54%` mixed-vintage, `+34.8%` CPMM).
+3. **Bit-exact concave sizing & unbiased MILP**: Gross-tip linearization ($\alpha_o = \beta + (1-s)(\alpha-\beta)$), synthetic pool dedup (`poolA|poolB`), and `O(log Q)` `argmax_unimodal_int` over `Q64.64`/`cp` quoters (`0`-lamport error across `63/63` fixtures) with integer `q_raw` eliminate bang-bang over-sizing and `+50.85%` solver bias.
+4. **Byte-exact `V0`/`ALT` compilation & Agave `64`-lock parity**: `104 B` base / `138 B` 1-ALT / `-31 B/key` exact framing (`0 B` error vs `bincode`), `K_static + W + R <= 64`, static pinning of signers/programs/`sysvar::instructions`/tip recipients, full-candidate rollover, and deterministic `dry_run` in-memory ALT synthesis.
+5. **Loss-proof atomic `min_return` & zero-partial-fill CPI**: Gross-PnL tip bidding, Agave `div_ceil` priority fees, `u128` flash-fee parity, `sqrt_price_limit_x64 = 0` on CLMM, and `min_return_last_leg = repay + tx_fee + tip + min_profit` prevent native-SOL loss on every non-reverting transaction.
+6. **ATA-rent-neutral `i128` settlement & auto wSOL unwrap**: `realized_delta_sol_with_ata_rent` neutralizes `2,039,280` lamports/ATA rent immobilization while `maybe_unwrap_wsol_if_native_low` (`CloseAccount` tag `9`) recycles wSOL gains into native SOL gas reserves.
+7. **eRPC `1,000,000`-credit circuit breaker**: `[CREDIT-GUARD]` + method-weighted `[RPC-METER]` + zero idle `dry_run` burn + coalesced decimals cap infrastructure credit consumption safely under budget.
+8. **Pre-worker RT determinism & dual-simulated dispatch**: `arb_rt::init_rt` (`mlockall`) precedes the 3-worker pinned Tokio runtime (`SCHED_FIFO` on `brain_cpu`), with independent BlockRazor/Jito `simulateTransaction` verification and ambiguous-failure anti-double-submit hold.
 
 ---
 
-*Official Go-Production Verdict: [`docs/GO_PRODUCTION_VERDICT_2026-11-27.md`](docs/GO_PRODUCTION_VERDICT_2026-11-27.md) · Phase In-Simple Test Playbook: [`docs/REAL_WORLD_TEST_PLAYBOOK.md`](docs/REAL_WORLD_TEST_PLAYBOOK.md) · Crate & Protocol Internals: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · Audit Report: [`docs/AUDIT_REPORT_2026-11-26.md`](docs/AUDIT_REPORT_2026-11-26.md) · Viability Gates: [`docs/VIABILITY.md`](docs/VIABILITY.md) · Pallas Staging: [`docs/PALLAS_EXECUTION_MATRIX.md`](docs/PALLAS_EXECUTION_MATRIX.md) · Operations: [`RUNBOOK.md`](RUNBOOK.md) · Log: [`STATUS.md`](STATUS.md) · Index: [`docs/INDEX.md`](docs/INDEX.md)*
+*Quant & Triple-ALT Spec: [`docs/QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md`](docs/QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md) · Changelog: [`CHANGELOG.md`](CHANGELOG.md) · Official Go-Production Verdict: [`docs/GO_PRODUCTION_VERDICT_2026-11-27.md`](docs/GO_PRODUCTION_VERDICT_2026-11-27.md) · Phase In-Simple Test Playbook: [`docs/REAL_WORLD_TEST_PLAYBOOK.md`](docs/REAL_WORLD_TEST_PLAYBOOK.md) · Crate & Protocol Internals: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · Audit Report: [`docs/AUDIT_REPORT_2026-11-26.md`](docs/AUDIT_REPORT_2026-11-26.md) · Viability Gates: [`docs/VIABILITY.md`](docs/VIABILITY.md) · Operations: [`RUNBOOK.md`](RUNBOOK.md) · Log: [`STATUS.md`](STATUS.md) · Index: [`docs/INDEX.md`](docs/INDEX.md)*

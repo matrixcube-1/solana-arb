@@ -3,7 +3,28 @@
 
 ---
 
-### 🟢 3 décembre 2026 — **Green Light Colocation Linux gRPC & Phase In-Simple (Test A / B / C)** (`1d6c0bc`+)
+### 🟢 3 décembre 2026 — **Audit Quantitatif Spécialisé 5 Axes & Triple Vérification Multi-Agents des Formules Mathématiques ALT** (`ed333e0`)
+
+- **Convergence 3/3 sous-agents indépendants (`61fd1463`, `0400c7ae`, `5daf0497`) sur la sérialisation V0 + ALT & plafond Agave 64 locks ([`docs/QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md`](docs/QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md))** :
+  - **Équation V0 + ALT à `0` octet d'écart face à `bincode::serialize` ([`alt_manager.rs`](crates/arb-executor/src/alt_manager.rs))** : socle `V0_BASE_OVERHEAD_BYTES = 104 B` sans ALT, `+34 B` par table (`V0_ALT_TABLE_OVERHEAD_BYTES`), compression marginale `-31 B / clé` (rentable dès 2 clés), `short_u16_len` exact ; loi des verrous `K_static + W + R <= 64` (la table ALT ne consomme `0` lock).
+  - **Câblage V0/ALT dans [`src/hot_loop.rs`](src/hot_loop.rs) & [`dex_router_cpi.rs`](crates/arb-executor/src/dex_router_cpi.rs)** : suppression de `alt_addr_count` partiel (tueurs de ~85 % des cycles *après* `extend_alt`) et du faux blocage `ix_accounts + 8 > 64` (déblocage 3–4 legs DLMM/CLMM à `43–56 <= 64` locks) ; exclusion ALT stricte des comptes tip Jito/BlockRazor et de `sysvar::instructions` ; passage complet `&candidates` au rollover `> 256` ; synthèse ALT en mémoire déterministe sous `dry_run = true` ; canonisation `canonical_plan_dex_name("raydium_cpmm") -> "RaydiumCPMM"` (`10` comptes / `24 B`).
+- **Courbes AMM `Q64.64`, Direct-CPI, MILP & Bilan wSOL/SOL Neutre en Loyer ATA** :
+  - **Parsers & Direct-CPI** : déduction `protocol_fees + fund_fees + creator_fees` dans [`raydium_cpmm.rs`](crates/arb-dex-parsers/src/raydium_cpmm.rs) (suppression de `+34,8 %` d'inflation fantôme des vaults), gardes `rin == 0` / `creator_rate == 0` ([`cp.rs`](crates/arb-quote-exact/src/cp.rs)), frais variables de volatilité Meteora DLMM `1e9` (`@16`, `@40` dans [`meteora_dlmm.rs`](crates/arb-dex-parsers/src/meteora_dlmm.rs)) + borne `base_fee_power_factor <= 18` ([`dlmm.rs`](crates/arb-quote-exact/src/dlmm.rs)), support Orca `DynamicTickArray` ([`tick_array.rs`](crates/arb-dex-parsers/src/tick_array.rs)), constante `MAX_SQRT_PRICE_X64` Raydium + `sqrt_price_limit_x64 = 0` (anti-*partial fill*) + `bitmap_extension` read-only ([`raydium_clmm.rs`](crates/arb-executor/src/dex_cpi/raydium_clmm.rs)).
+  - **MILP & Sizing** : linéarisation exacte du tip sur brut $\alpha_o = \beta + (1 - s)(\alpha - \beta)$ éliminant le biais `+50,85 %` à $s = 0{,}580308$ ([`pipeline.rs`](crates/arb-graph/src/pipeline.rs)), découpage `poolA|poolB` dans `extract_cycle_pools`, `Sized.q_raw: Option<u64>` sans dérive flottante ([`arb-solver/sizing.rs`](crates/arb-solver/src/sizing.rs)), et garde `[ANCHOR]` WSOL.
+  - **Bilan wSOL / SOL ([`confirmation.rs`](crates/arb-executor/src/confirmation.rs))** : neutralisation des `2 039 280` lamports/ATA dans `realized_delta_sol_with_ata_rent` (anti-fausse-perte `RiskManager`) et désemballage automatique `close_wsol_ata_ix` (`tag = 9`, `maybe_unwrap_wsol_if_native_low` sous `0,05 SOL`).
+- **Validation certifiée (`ed333e0`)** : **`12 / 12 PASS`** sur la nouvelle suite interne [`tests/quant_math_alt_audit.rs`](tests/quant_math_alt_audit.rs) (`0.02s`), **`824 passed / 0 failed / 1 ignored`** (`--features solana`, `39` cibles), **`795 passed / 0 failed / 1 ignored`** (défaut, `36` cibles), **`0` warning `rustc`**.
+
+---
+
+### 🟢 3 décembre 2026 — **Protection Budget eRPC `1 000 000` Crédits (`[CREDIT-GUARD]` & `[RPC-METER]`)** (`62f5526`)
+
+- **Auto-limitation & sobriété Edge RPC** : ajout des disjoncteurs `[CREDIT-GUARD]` et du compteur pondéré par méthode `[RPC-METER]` (`getMultipleAccounts = 420` crédits) dans `arb-network` / `arb-config` / `hot_loop.rs`.
+- **Suppression du burn passif** : zéro appel `getLatestBlockhash` / polling redondant en attente `dry_run = true`, `poll_slot_leaders = false` par défaut, coalescence des requêtes `decimals` sous engagement `processed`, et backoff exponentiel scopé sur `exact_fetch`.
+- **Validation après edit** : **`812 passed / 0 failed / 1 ignored`** (`--features solana`), **`785 passed / 0 failed / 1 ignored`** (défaut), `0` warning `rustc`.
+
+---
+
+### 🟢 3 décembre 2026 — **Green Light Colocation Linux gRPC & Phase In-Simple (Test A / B / C)** (`577f060` ← base `1d6c0bc`)
 
 - **Audit atomique bout-en-bout (`2` sous-agents `research` parallèles sur 4 sauts : Wire → Parsers → Snapshot/AccountStore → Graph/MILP/Sizing → Hot-Loop/TX V0 → Relay/Settlement/Linux RT)** :
   - **Fix critique `parse_raydium_tick_array` ([`tick_array.rs`](crates/arb-dex-parsers/src/tick_array.rs))** : priorité corrigée vers le stride V2 (`168` octets, `≥ 10 124 B`) **avant** V1 (`120` octets) — les comptes mainnet v2 de `10 240 B` ne lisent plus d'octets corrompus sur les slots de tick `1..59`.

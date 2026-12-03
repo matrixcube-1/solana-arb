@@ -1,8 +1,15 @@
 # Verdict Officiel de Mise en Production — Audit Mathématique E2E, Émulation de Latence & Monte Carlo (`2026-11-27`)
 
-- **Date de certification** : `2026-11-27`
-- **Base Git auditée** : `origin/main @ aeae41f` (`aeae41f3c743c82d59484d9755be672fdf7cdecf`) + chirurgie mathématique/comptable Stream 1 (`13` fichiers Rust), banc d'émulation E2E Stream 2 ([`tests/ultra_e2e_latency_emulation.rs`](../tests/ultra_e2e_latency_emulation.rs), [`calibration/e2e_latency_emulation_report.json`](../calibration/e2e_latency_emulation_report.json)), moteur Monte Carlo quantitatif Stream 3 ([`tools/monte_carlo_production_sim.py`](../tools/monte_carlo_production_sim.py), [`calibration/monte_carlo_verdict.json`](../calibration/monte_carlo_verdict.json)), et **Addendum `2026-11-28` (« Phase In-Simple », [`REAL_WORLD_TEST_PLAYBOOK.md`](REAL_WORLD_TEST_PLAYBOOK.md))** portant la suite de tests à **`780 passed / 0 failed / 1 ignored`** (`--features solana`, `759 / 0 / 1` défaut, `0` warning `rustc`) sur **`11/11`** profils `config*.toml`.
-- **Périmètre vérifié de manière indépendante** : `13` packages Cargo (`12` crates + binaire racine `solana-arb`), `4` binaires, `2` exemples, `27` cibles de tests (`--features solana`), `10` profils `config*.toml`, `0` secret ou clé brute, `dry_run = true` et `simulate_before_send = true` sur 100 % des configurations.
+- **Date de certification** : `2026-11-27` *(Addendum institutionnel postérieur : `2026-12-03` — `main @ ed333e0`)*
+- **Base Git auditée** : `origin/main @ aeae41f` (`aeae41f3c743c82d59484d9755be672fdf7cdecf`) + Stream 1–4 (`8262bc1`) $\to$ prolongée par AUDIT-4 (`c0fe81c` / `1d6c0bc`), Green Light Linux Colocation (`577f060`), eRPC 1M-Credit Guard (`62f5526`), et **Audit Quantitatif 5 Axes + Triple Vérification V0/ALT (`ed333e0`)**.
+- **Périmètre vérifié de manière indépendante (`ed333e0`)** : `13` packages Cargo (`12` crates + binaire racine `solana-arb`), `4` binaires, `2` exemples, `39` cibles de tests (**`824 passed / 0 failed / 1 ignored`** sous `--features solana` ; **`795 / 0 / 1`** défaut ; **`12 / 12 PASS`** sur [`tests/quant_math_alt_audit.rs`](../tests/quant_math_alt_audit.rs) ; `0` warning `rustc`), `11` profils `config*.toml`, `0` secret ou clé brute, `dry_run = true` et `simulate_before_send = true` sur 100 % des configurations.
+
+> [!NOTE]
+> **Addendum de Certification Institutionnelle (`2026-12-03`, `main @ ed333e0`) — Synthèse des Campagnes `577f060` · `62f5526` · `ed333e0` :**
+> Toutes les conclusions `GO PRODUCTION VALIDÉ` (Code/Formules) et `GO CANARY SÉQUENCÉ` (Capital) du verdict `2026-11-27` ci-dessous demeurent en vigueur et sont **renforcées** par [`QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md`](QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md) :
+> 1. **Colocation Linux gRPC (`577f060`)** : priorité stride V2 `168 B` CLMM, conservation des `vault_deductions`, `5` `.spkg` + `47` `AmmConfig` + `tools/preflight_linux_coloc.sh` clé en main pour les Tests A/B/C.
+> 2. **Protection 1M Crédits eRPC (`62f5526`)** : `[CREDIT-GUARD]`, `[RPC-METER]` pondéré (`getMultipleAccounts = 420`), `0` burn `dry_run` passif, coalescence `decimals`.
+> 3. **Audit Quant 5 Axes & Triple-ALT (`ed333e0`)** : équation binaire V0 exacte (`104 B` / `138 B` / `-31 B/clé`, `0 B` d'écart vs `bincode`), cap Agave `64` locks exact, épinglage statique des tips/`sysvar::instructions`, déduction `vault_deduct` CPMM (`+34,8 %` fantôme purgé), `MAX_SQRT_PRICE_X64` + `limit = 0` CLMM, `DynamicTickArray` Orca, volatilité DLMM, linéarisation MILP exacte $\alpha_o = \beta + (1-s)(\alpha-\beta)$ (`+50,85 %` biais corrigé), `q_raw: Option<u64>`, et neutralité loyer ATA (`2 039 280` lamports/ATA) + unwrap wSOL automatique (`tag = 9`).
 
 ---
 

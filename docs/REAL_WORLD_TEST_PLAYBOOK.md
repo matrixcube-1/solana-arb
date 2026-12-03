@@ -2,15 +2,16 @@
 
 Ce guide regroupe les **3 tests réels séquencés** permettant de certifier le **calibrage marché**, l'**exécution on-chain SVM** et l'**exploitation colocalisée à Francfort (100 % Linux gRPC)** avant d'engager le moindre capital mainnet en `dry_run = false`.
 
-### Étape 0 — Pré-contrôle Colocation Linux Francfort
+### Étape 0 — Pré-contrôle Quantitatif & Colocation Linux Francfort
 
-Sur l'hôte Ubuntu 24.04 (une fois le dépôt cloné et les variables exportées), exécutez d'abord le vérificateur sans fuite de secrets :
+Avant tout test réseau, vérifiez sur Linux la parité mathématique exacte (`quant_math_alt_audit` `12/12` + suite complète `824/0/1`), puis exécutez le vérificateur sans fuite de secrets :
 
 ```bash
+cargo test --test quant_math_alt_audit --features solana -- --nocapture   # 12/12 PASS (0.02s)
 ./tools/preflight_linux_coloc.sh
 ```
 
-Ce script vérifie le noyau (`PREEMPT_RT` ou standard), les vCPUs, `ulimit -l`, les outils (`cargo`, `rustc`, `tmux`, `substreams`, `surfpool`), la présence des variables d'environnement (sans jamais afficher leurs valeurs), la latence TCP/TLS vers `grpc-far-point.erpc.global` / `edge.erpc.global` / Jito / BlockRazor Francfort, les graines (`decimals_store.seed.tsv`, `amm_configs.json`, `spkg/`), et lance `cargo check --workspace --bins --tests --examples --features solana` nativement sous Linux (validant `crates/arb-rt`).
+`preflight_linux_coloc.sh` vérifie le noyau (`PREEMPT_RT` ou standard), les vCPUs, `ulimit -l`, les outils (`cargo`, `rustc`, `tmux`, `substreams`, `surfpool`), la présence des variables d'environnement (sans jamais afficher leurs valeurs), la latence TCP/TLS vers `grpc-far-point.erpc.global` / `edge.erpc.global` / Jito / BlockRazor Francfort, les graines (`decimals_store.seed.tsv`, `amm_configs.json`, `spkg/`), et lance `cargo check --workspace --bins --tests --examples --features solana` nativement sous Linux (validant `crates/arb-rt`).
 
 ---
 
@@ -88,12 +89,16 @@ export ERPC_EDGE_KEY="VOTRE_CLE_EDGE"
 ### Contrôle de Santé & Arrêt Propre (1h–4h)
 ```bash
 curl -s http://127.0.0.1:9091/metrics | grep -E "arb_cycles_detected|arb_tick_latency|arb_tx_submitted"
-grep -E "\[(VAULT|BRAIN|SIZE|GATE|JX/M2c-DRY|DRY|RPC-METER|WATCHDOG|RISK|SHUTDOWN)\]" logs/soak_*.log | tail -n 60
+grep -E "\[(VAULT|BRAIN|SIZE|ANCHOR|GATE|TIP|ALT|JX/M2c-DRY|DRY-SIM|DRY|CREDIT-GUARD|RPC-METER|UNWRAP|WATCHDOG|RISK|SHUTDOWN)\]" logs/soak_*.log | tail -n 80
 
 # Test du kill-switch : arrêt propre et flush risk_state_shadow.json / decimals_store.tsv
 touch kill.txt
 ```
 
-**Critères PASS Test C** : `arb_tx_submitted_total == 0`, `arb_tick_latency_ms_avg < 50 ms`, `[RPC-METER]` montrant `grpc_msgs > 0` continu et `getMultipleAccounts` chutant vers `0/min` après warmup, `0` blocage sur `risk.balance()` même avec wallet à `0 SOL` en `dry_run`, projection crédits eRPC `< 500k/jour` (`< 270k` cible), et sortie propre sous `kill.txt`.
+**Critères PASS Test C** :
+- `arb_tx_submitted_total == 0`, `arb_tick_latency_ms_avg < 50 ms`, `0` blocage sur `risk.balance()` même avec wallet à `0 SOL` en `dry_run`.
+- `[ALT]` affiche une taille V0 compilée exacte (`<= 1 232 B`) grâce à la synthèse déterministe d'ALT en mémoire en mode `dry_run = true`.
+- `[RPC-METER]` & `[CREDIT-GUARD]` confirment `grpc_msgs > 0` continu, `0` burn Edge passif au repos, `getMultipleAccounts` chutant vers `0/min` après warmup, et projection strictement `< 500k/jour` (`< 270k` cible, plafond dur `1 000 000`).
+- Sortie coopérative propre sous `touch kill.txt`.
 
 *(En option pour tester aussi `simulateTransaction` à blanc sans aucun envoi on-chain : passez `simulate_in_dry_run = true` dans [`config_shadow_frankfurt.toml`](../config_shadow_frankfurt.toml) pour observer `[DRY-SIM] PASS/REVERT`.)*

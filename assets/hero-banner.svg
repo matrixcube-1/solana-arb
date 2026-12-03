@@ -33,7 +33,7 @@
   <g transform="translate(36, 26)">
     <rect x="0" y="0" width="248" height="24" rx="4" fill="#0F172A" stroke="#334155" stroke-width="1"/>
     <circle cx="14" cy="12" r="4" fill="#14F195"/>
-    <text x="26" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#94A3B8" letter-spacing="0.8">QUANTITATIVE SYSTEMS SPEC // 2026-11-27</text>
+    <text x="26" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#94A3B8" letter-spacing="0.8">QUANTITATIVE SYSTEMS SPEC // 2026-12-03</text>
 
     <rect x="858" y="0" width="270" height="24" rx="4" fill="#052E16" stroke="#166534" stroke-width="1"/>
     <text x="993" y="16" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#4ADE80" letter-spacing="0.6">CODE: GO PRODUCTION · CAPITAL: SEQUENCED CANARY</text>
@@ -45,8 +45,8 @@
     <rect x="258" y="-28" width="118" height="26" rx="13" fill="#172554" stroke="#3B82F6" stroke-width="1"/>
     <text x="317" y="-11" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#93C5FD">HFT RUST ENGINE</text>
 
-    <rect x="386" y="-28" width="174" height="26" rx="13" fill="#1E1B4B" stroke="#7C3AED" stroke-width="1"/>
-    <text x="473" y="-11" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#DDD6FE">MAIN @ AEAE41F + AUDIT</text>
+    <rect x="386" y="-28" width="196" height="26" rx="13" fill="#1E1B4B" stroke="#7C3AED" stroke-width="1"/>
+    <text x="484" y="-11" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#DDD6FE">MAIN @ ED333E0 · QUANT+ALT</text>
 
     <text x="0" y="31" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" font-weight="500" fill="#CBD5E1">Sub-Slot Atomic Multi-Venue DEX Arbitrage Pipeline · Max-Plus Tropical Graph Enumeration, HiGHS Binary MILP,</text>
     <text x="0" y="54" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" font-weight="500" fill="#94A3B8">Bit-Exact Piecewise Curve Sizing &amp; Loss-Proof 5-Venue Direct-CPI Execution over Kamino Lend Flashloans</text>
@@ -70,7 +70,7 @@
     <rect x="0" y="0" width="178" height="96" rx="8" fill="url(#cardGrad)" stroke="#1E293B" stroke-width="1.2"/>
     <rect x="0" y="0" width="178" height="3" rx="1.5" fill="#14F195"/>
     <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">VERIFICATION</text>
-    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">811 / 811</text>
+    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">824 / 824</text>
     <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#4ADE80">--features solana (0 fail)</text>
   </g>
 
@@ -78,9 +78,9 @@
   <g transform="translate(416, 184)">
     <rect x="0" y="0" width="178" height="96" rx="8" fill="url(#cardGrad)" stroke="#1E293B" stroke-width="1.2"/>
     <rect x="0" y="0" width="178" height="3" rx="1.5" fill="#A78BFA"/>
-    <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">EXACT QUOTING</text>
-    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">63 / 63 Swaps</text>
-    <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#C4B5FD">0-lamport error · MAX=3</text>
+    <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">QUANT &amp; ALT MATH</text>
+    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">0-Byte Parity</text>
+    <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#C4B5FD">63/63 Swaps · 12/12 Quant</text>
   </g>
 
   <!-- Card 4 -->
@@ -105,8 +105,8 @@
   <g transform="translate(986, 184)">
     <rect x="0" y="0" width="178" height="96" rx="8" fill="url(#cardGrad)" stroke="#1E293B" stroke-width="1.2"/>
     <rect x="0" y="0" width="178" height="3" rx="1.5" fill="#10B981"/>
-    <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">SAFETY POSTURE</text>
-    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">Fail-Closed</text>
+    <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">SAFETY &amp; CREDITS</text>
+    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">1M-Credit Cap</text>
     <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#34D399">11/11 dry_run · 0 secrets</text>
   </g>
 </svg>

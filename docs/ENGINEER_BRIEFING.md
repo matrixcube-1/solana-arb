@@ -1,6 +1,16 @@
-# Engineer Briefing — Weekend Scope
+# Engineer Briefing — Canonical Onboarding Reference
 
-> **UPDATE 2026-11-06 (evening).** Since this doc was written: the OKX
+> **STATUS UPDATE `2026-12-03` (`main @ ed333e0` — SUPERSEDES NOVEMBER 2026 SPRINT SCOPE):**
+> The weekend tasks below (**Task A** `AccountStore` raw bytes, **Task B** `arb-quote-exact` 5-venue integer quoters + `63/63` fixtures, and **Task C** `argmax_unimodal_int` concave resizing + E2E latency/Monte Carlo/Quant+ALT verification) are **100% COMPLETED AND CERTIFIED** (`824 passed / 0 failed` under `--features solana`, `795 / 0` default, `12/12` `quant_math_alt_audit`, `0` `rustc` warnings).
+> For current architecture, mathematics, and zero-risk Test A/B/C qualification, start here:
+> - Overview & invariants: [`../README.md`](../README.md)
+> - Latest 5-Axis Quant & Triple-ALT Spec (`ed333e0` / `62f5526`): [`QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md`](QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md)
+> - Release ledger: [`../CHANGELOG.md`](../CHANGELOG.md)
+> - Linux Colocation Test A/B/C Playbook: [`REAL_WORLD_TEST_PLAYBOOK.md`](REAL_WORLD_TEST_PLAYBOOK.md)
+>
+> *Historical 2026-11-06 engineering brief preserved below for design provenance.*
+
+> **HISTORICAL UPDATE 2026-11-06 (evening).** Since this doc was written: the OKX
 > router is **dead on mainnet** → replaced by `crates/arb-executor/src/dex_cpi/`
 > (direct per-venue CPI, **all 5 venues swap-proven on Surfpool fork**, full
 > borrow→swap→swap→repay cycle landed `5ZMiTZtFJ…`). Task A is largely done

@@ -1,13 +1,13 @@
 # Systems & Crate Architecture Reference (`solana-arb`)
 
-> **Canonical Reference — `2026-11-27` (`main @ aeae41f` + Stream 1–4 verified tree).**
-> High-level overview & quantitative proofs live in [`../README.md`](../README.md) and [`GO_PRODUCTION_VERDICT_2026-11-27.md`](GO_PRODUCTION_VERDICT_2026-11-27.md). This document provides the **crate-level software engineering & protocol internals reference** across all `13` Cargo workspace packages. All credentials use `{ENV_VAR}` placeholders and all prior Frankfurt server instances are decommissioned (`0` active remote hosts).
+> **Canonical Reference — `2026-12-03` (`main @ ed333e0` — Green Light Linux Coloc + eRPC 1M-Credit Guard + 5-Axis Quant & Triple-ALT Audit).**
+> High-level overview & quantitative proofs live in [`../README.md`](../README.md), [`QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md`](QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md), [`../CHANGELOG.md`](../CHANGELOG.md), and [`GO_PRODUCTION_VERDICT_2026-11-27.md`](GO_PRODUCTION_VERDICT_2026-11-27.md). This document provides the **crate-level software engineering & protocol internals reference** across all `13` Cargo workspace packages. All credentials use `{ENV_VAR}` placeholders and all prior Frankfurt server instances are decommissioned (`0` active remote hosts).
 
 ---
 
 ## 1. Workspace Package & Dependency Topology (`13` Packages)
 
-The workspace forms a strictly acyclic directed graph (`resolver = "2"`) compiling under both default features (`784` tests, lightweight local check) and `--features solana` (`811` tests, enabling `solana-sdk` V0 compilation, `solana-client` RPC, `AltManager`, direct 5-venue CPI, and real Kamino Lend execution).
+The workspace forms a strictly acyclic directed graph (`resolver = "2"`) compiling under both default features (`795 / 0 / 1` tests, lightweight local check) and `--features solana` (`824 / 0 / 1` tests across `39` test targets including `12 / 12` `quant_math_alt_audit`, `0` `rustc` warnings, enabling `solana-sdk` V0 compilation, `solana-client` RPC, `AltManager`, direct 5-venue CPI, and real Kamino Lend execution).
 
 ```mermaid
 flowchart BT
@@ -59,15 +59,15 @@ flowchart BT
 |---|---|---|---|
 | [`arb-config`](../crates/arb-config/src/lib.rs) | Strict TOML schema (`deny_unknown_fields`), `{VAR}`/`${VAR}` expansion, token registry, URL scrubbing | `AppConfig::load`, `validate_live_ready`, `redact_url`, `redact_rpc_str` | Live mode fails closed on `exact_max_slot_lag == 0`, unexpanded vars, or empty BlockRazor key; synthetic `z3z8` mints purged |
 | [`arb-rt`](../crates/arb-rt/src/lib.rs) | Linux RT OS isolation | `init_rt`, `pin_current_thread`, `elevate_current_thread_fifo`, `prefault_stack` | Executed before Tokio build; `mlockall`; stack prefault capped at `<= 8 MiB` + `2 MiB` margin; safe Windows no-op |
-| [`arb-dex-parsers`](../crates/arb-dex-parsers/src/lib.rs) | Zero-allocation binary decoders for `6` subscribed DEXs + SPL vaults + tick/bin arrays | `parse_account`, `all_program_ids` | Bit-4 CLMM swap guard; DLMM `10^power` fee factor; `METEORA_POOLS_PROGRAM` intentionally unsubscribed; parallel-safe `OnceLock` rejection metrics |
+| [`arb-dex-parsers`](../crates/arb-dex-parsers/src/lib.rs) | Zero-allocation binary decoders for `6` subscribed DEXs + SPL vaults + tick/bin arrays | `parse_account`, `all_program_ids`, `orca_tick_array_*` | CPMM `protocol + fund + creator` `vault_deduct`; CLMM V2 `168 B` stride priority & bit-4 guard; Orca `DynamicTickArray` sparse decoding; DLMM `1e9` volatility fee + `power_factor` |
 | [`arb-math`](../crates/arb-math/src/lib.rs) | Fast analytical CP / CLMM / DLMM pricing helpers | `constant_product_out`, `ln_rate` helpers | Denormalized reserve / extreme exponent guards; finite outputs guaranteed |
-| [`arb-network`](../crates/arb-network/src/lib.rs) | Yellowstone Geyser gRPC push, `VaultTracker`, `MintDecimals`, BlockRazor, Jito, `TipOracle`, Pallas HTTP client | `run_yellowstone_stream`, `BlockrazorClient`, `BlockrazorError::is_definitely_not_accepted`, `calculate_dynamic_tip`, `PallasClient` | `vault_rpc_poller = false` default; `redact_url` on all stream logs; `334 ms` (3 TPS) BlockRazor send pacing; tip calculated on `pnl_gross_sol` |
-| [`arb-quote-exact`](../crates/arb-quote-exact/src/lib.rs) | Protocol-exact integer swap quoting (`cp`, `clmm`, `whirlpool`, `dlmm`) & state store | `AccountStore`, `ExactPool`, `build_at_slot_bounded`, `MAX_TX_ARRAYS = 3` | **`63/63`** mainnet fixtures @ `0`-lamport error; **`8,520`** Orca ticks exact; separates `write_slot` vs monotone Geyser watermark |
+| [`arb-network`](../crates/arb-network/src/lib.rs) | Yellowstone Geyser gRPC push, `[CREDIT-GUARD]`, `[RPC-METER]`, `VaultTracker`, coalesced `MintDecimals`, BlockRazor/Jito, Pallas | `run_yellowstone_stream`, `BlockrazorClient`, `calculate_dynamic_tip`, `PallasClient` | `1,000,000`/day hard `[CREDIT-GUARD]`; method-weighted `[RPC-METER]`; `poll_slot_leaders = false` default; zero idle `dry_run` burn; `334 ms` BlockRazor pacing; gross-PnL tip calculation |
+| [`arb-quote-exact`](../crates/arb-quote-exact/src/lib.rs) | Protocol-exact integer swap quoting (`cp`, `clmm`, `whirlpool`, `dlmm`) & state store | `AccountStore`, `ExactPool`, `build_at_slot_bounded`, `MAX_TX_ARRAYS = 3` | **`63/63`** mainnet fixtures @ `0`-lamport error; **`8,520`** Orca ticks exact; CPMM `r0 == 0` / zero-fee guards; DLMM `base_fee_power_factor <= 18` + `saturating_pow`; `write_slot` vs Geyser watermark |
 | [`arb-tropical`](../crates/arb-tropical/src/lib.rs) | Max-plus semiring & DFS simple-cycle oracle | `find_simple_cycles`, branch-and-bound bounds | Hub-closed simple vertex paths ($l \in [l_{\min}, l_{\max}^{\text{CU}}]$), `alpha <= 0.20`, bounded by `max_candidates` |
-| [`arb-solver`](../crates/arb-solver/src/lib.rs) | HiGHS binary MILP portfolio selector & discrete concave optimizer | `solve_mip_with_timeout_and_gap`, `SelectedCycle` (`pnl_gross_sol`), `argmax_unimodal_int`, `repay_ceil_u128` | `mip_time_limit` + `mip_rel_gap` wired; deterministic `tropical_top1_fallback`; `O(log Q)` 3-region domain bracketing + plateau-safe golden section |
-| [`arb-graph`](../crates/arb-graph/src/lib.rs) | `SnapshotService`, routable log-rate matrix $W$, joint freshness, exact sizing bridge | `build_log_matrix_from_pools_routable`, `check_cycle_joint_freshness`, `plan_attempts_exact`, `size_legs_exact` | `PumpSwap` valuation-only non-eclipsing (`SYN-H01`); `scanner.dexes` intersection; propagates `pnl_gross_sol` & `leg_amounts_raw`; B2 16-attempt runner-up ranking |
+| [`arb-solver`](../crates/arb-solver/src/lib.rs) | HiGHS binary MILP portfolio selector & discrete concave optimizer | `solve_mip_with_timeout_and_gap`, `SelectedCycle`, `Sized` (`q_raw`), `argmax_unimodal_int`, `repay_ceil_u128` | `mip_time_limit` + `mip_rel_gap` wired; deterministic `tropical_top1_fallback`; `O(log Q)` 3-region domain bracketing + plateau-safe golden section + exact integer `q_raw: Option<u64>` |
+| [`arb-graph`](../crates/arb-graph/src/lib.rs) | `SnapshotService`, routable log-rate matrix $W$, MILP tip bridge, joint freshness, sizing bridge | `build_log_matrix_from_pools_routable`, `candidates_to_solver_inputs`, `extract_cycle_pools`, `size_legs_exact` | Exact gross-tip MILP linearization $\alpha_o = \beta + (1-s)(\alpha-\beta)$; `poolA\|poolB` synth dedup; `vault_deductions` preserved across empty-vault eviction; WSOL `[ANCHOR]` & `q_raw` propagation |
 | [`arb-gate`](../crates/arb-gate/src/lib.rs) | Pre-trade AMM sanity gate & post-trade persistent ledger | `PreTradeChecker::check_exact`, `RiskManager`, `RiskState` | Cold-start `ExactPnl = None` fail-closed; monotonic `Instant` `10 s` cooldown after `5` losses; atomic temp-rename `RiskState` persistence |
-| [`arb-executor`](../crates/arb-executor/src/lib.rs) | 5-venue `dex_cpi/`, Kamino `0.1 bp` flashloan, V0 compiler/ALT, V0 confirmation, Pallas Borsh inspector | `build_tx_plan_for_provider_with_dex`, `compute_flash_fee_lamports`, `compute_priority_fee_lamports`, `compute_min_last_leg_surplus_lamports`, `AltManager`, `pallas_tob` | `u128` ceiling Kamino parity; Agave `div_ceil` priority fee; loss-proof `min_return = repay + tx_fee + tip + min_profit`; `AltManager` `active_from_slot = extend_slot + 1`; integer `i128`-first V0 confirmation |
+| [`arb-executor`](../crates/arb-executor/src/lib.rs) | 5-venue `dex_cpi/`, Kamino `0.1 bp` flashloan, exact `V0`/`ALT` wire & ATA-neutral settlement | `exact_v0_wire_size_formula`, `exact_v0_message_size`, `exact_ixs_account_locks`, `canonical_plan_dex_name`, `realized_delta_sol_with_ata_rent`, `maybe_unwrap_wsol_if_native_low`, `AltManager` | `104 B` / `138 B` / `-31 B/key` exact (`0 B` diff vs `bincode`); `K_static + W + R <= 64`; CLMM `MAX_SQRT_PRICE_X64` + `sqrt_price_limit_x64 = 0`; `2,039,280 L/ATA` rent neutrality; auto wSOL `CloseAccount` (`tag 9`) |
 | [`arb-metrics`](../crates/arb-metrics/src/lib.rs) | Lock-free runtime telemetry & HTTP exporter | `RelayType::Blockrazor`, `AtomicI64` PnL, `:9091` exporter | Zero lock contention on hot loop; signed lamport PnL + Pallas / RPC method counters |
 
 ---
@@ -115,6 +115,24 @@ During cycle construction, `AccountStore::build_at_slot_bounded(venue, key, radi
 
 ---
 
-## 6. Staged OKX Pallas Sidecar Boundary
+## 6. Solana `V0` + `ALT` Wire Geometry & Deterministic `dry_run` Synthesis
+
+Exact transaction sizing and Agave lock accounting live in [`crates/arb-executor/src/alt_manager.rs`](../crates/arb-executor/src/alt_manager.rs) and [`src/hot_loop.rs`](../src/hot_loop.rs), verified at `0`-byte difference against `bincode::serialize` in [`tests/quant_math_alt_audit.rs`](../tests/quant_math_alt_audit.rs):
+- **Single-compile unified pipeline**: `hot_loop` constructs `ixs = plan_to_instructions(...)` once up front, gates strictly on `exact_ixs_account_locks(&payer, &ixs) <= 64` (counting unique pubkeys; the ALT table address adds `0` locks), compiles V0 using **`104 B` base / `138 B` 1-ALT / `-31 B/key`** framing, and checks `num_accounts <= max_accounts_per_tx` directly on compiled static keys.
+- **Exclusion & Rollover Rules**: `alt_candidates_from_ixs` keeps all signers, top-level program IDs, `sysvar::instructions`, and Jito/BlockRazor tip accounts strictly static in `account_keys`; table rollover beyond `256` entries passes full `&candidates` to `ensure_alt_or_create`.
+- **Deterministic `dry_run = true` In-Memory ALT**: When `dry_run = true`, `hot_loop` builds an ephemeral `AddressLookupTableAccount` in RAM (zero on-chain writes), proving real V0 size (`~680–990 B <= 1,232 B`) and static account count before committing capital.
+
+---
+
+## 7. eRPC `1,000,000`-Credit Budget Discipline (`[CREDIT-GUARD]` & `[RPC-METER]`)
+
+To ensure long-running qualification campaigns remain far inside `1,000,000` daily credits:
+- `[CREDIT-GUARD]` enforces hard hourly/daily weighted caps in `arb-network`.
+- `[RPC-METER]` tracks method-weighted costs (counting `getMultipleAccounts = 420` credits).
+- Idle `dry_run` loops omit periodic `getLatestBlockhash` and redundant boot balance RPCs; `poll_slot_leaders` defaults to `false`; `decimals` lookups coalesce under `processed` commitment; and `exact_fetch` uses bounded exponential backoff.
+
+---
+
+## 8. Staged OKX Pallas Sidecar Boundary
 
 Pallas integration ([`crates/arb-network/src/pallas.rs`](../crates/arb-network/src/pallas.rs), [`crates/arb-executor/src/pallas_tob.rs`](../crates/arb-executor/src/pallas_tob.rs), [`deploy/pallas/`](../deploy/pallas/README.md)) operates strictly on **loopback (`127.0.0.1:8080` API / `127.0.0.1:9100` Ops)** off the live hot loop until empirical **Gate T1** completes ([`PALLAS_EXECUTION_MATRIX.md`](PALLAS_EXECUTION_MATRIX.md)). Its `swap_tob_v3` Borsh parser verifies zero platform commission and rejects fee trimming, non-zero trim rates, or dead router addresses before any instruction enters V0 compilation.

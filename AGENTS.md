@@ -13,7 +13,14 @@
 - `build_env.bat` (gitignored) fournit Strawberry Perl + cmake +
   PROTOC + libclang sous `C:\Users\EVROSIS\tools\` (`strawberry\perl\bin`
   pour `openssl-sys` et `libclang\bin` pour `highs-sys` `bindgen`) :
-  `cmd /c "set CARGO_TARGET_DIR=C:/arb-target&& build_env.bat cargo test --workspace"`
+  toujours passer **`CARGO_PROFILE_DEV_DEBUG=0`** et **`CARGO_INCREMENTAL=0`**
+  sous Windows (évite la saturation PDB MSVC > 37 Go / erreur `LNK1318`) et
+  utiliser **`call build_env.bat ...`** en cas de chaînage `cmd /c` :
+  `cmd /c "set CARGO_TARGET_DIR=C:/arb-target&& set CARGO_PROFILE_DEV_DEBUG=0&& set CARGO_INCREMENTAL=0&& call build_env.bat cargo test --workspace --features solana --no-fail-fast"`
+- Baseline certifiée (`main @ ed333e0`, `2026-12-03`) :
+  - `cargo test --test quant_math_alt_audit --features solana` : **`12 / 12 PASS`**
+  - `cargo test --workspace --features solana --no-fail-fast` : **`824 passed / 0 failed / 1 ignored`** (`39` cibles, `0` warning `rustc`)
+  - `cargo test --workspace --no-fail-fast` : **`795 passed / 0 failed / 1 ignored`** (`36` cibles, `0` warning `rustc`)
 - Note historique : `test_program_ids_count` (`arb-dex-parsers`, 6
   programmes souscrits, `METEORA_POOLS_PROGRAM` exclu volontairement) a
   été corrigé dans le commit `d133011` (`crates/arb-dex-parsers/src/lib.rs:243-245`)

@@ -69,19 +69,19 @@
     <rect x="22" y="40" width="215" height="92" rx="8" fill="#07131E" stroke="#14F195" stroke-width="1.2"/>
     <text x="34" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#4ADE80">eRPC.global Frankfurt</text>
     <text x="34" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">• Yellowstone Geyser Push</text>
-    <text x="34" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">• p50 Wire-to-Bot: 2.37 ms</text>
-    <text x="34" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">• Zero RPC vault polling</text>
-    <text x="34" y="125" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#64748B">redact_url() scrubbed logs</text>
+    <text x="34" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#4ADE80">• [CREDIT-GUARD] 1M/day Cap</text>
+    <text x="34" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">• Weighted [RPC-METER]</text>
+    <text x="34" y="125" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#64748B">0 idle dry_run burn · redact</text>
 
     <line x1="237" y1="86" x2="263" y2="86" stroke="#14F195" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
 
     <!-- 6 DEX Parsers + VaultTracker -->
     <rect x="267" y="40" width="275" height="92" rx="8" fill="#111A2E" stroke="#334155" stroke-width="1.2"/>
     <text x="279" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#F8FAFC">6 DEX Parsers + VaultTracker</text>
-    <text x="279" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Raydium V4 | CLMM (bit-4) | CPMM</text>
-    <text x="279" y="94" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Orca Whirlpool | Meteora DLMM</text>
+    <text x="279" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">V4 | CPMM vault_deduct | CLMM V2</text>
+    <text x="279" y="94" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Orca DynamicTick | DLMM VolFee</text>
     <text x="279" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#FCD34D">PumpSwap: valuation-only non-eclipse</text>
-    <text x="279" y="124" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">SPL vaults + decimals_store.tsv (p50 0.60 ms)</text>
+    <text x="279" y="124" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">SPL vaults + coalesced decimals_store</text>
 
     <line x1="542" y1="86" x2="568" y2="86" stroke="#14F195" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
 
@@ -136,8 +136,8 @@
     <!-- Box 3: HiGHS MILP -->
     <rect x="574" y="40" width="260" height="98" rx="8" fill="#111A2E" stroke="#334155" stroke-width="1.2"/>
     <text x="586" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#F8FAFC">3. HiGHS Binary MILP</text>
-    <text x="586" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">max sum [(a_c - b_c)q_c - (g_c+e)z_c]</text>
-    <text x="586" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">sum(z_c) &lt;= 4 | sum(l_c z_c) &lt;= 151.8ms</text>
+    <text x="586" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">a_o = b + (1-s)(a-b) [Gross Tip]</text>
+    <text x="586" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Synth Pool Dedup (poolA|poolB)</text>
     <text x="586" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Timeout 55ms + mip_rel_gap</text>
     <text x="586" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">Deterministic tropical fallback | 2.53ms</text>
 
@@ -147,8 +147,8 @@
     <rect x="860" y="40" width="260" height="98" rx="8" fill="#16142C" stroke="#8B5CF6" stroke-width="1.4"/>
     <text x="872" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#DDD6FE">4. Integer Concave Sizer q*</text>
     <text x="872" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#E2E8F0">max_{q} [out_last(q) - repay(q)]</text>
-    <text x="872" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#4ADE80">Emits pnl_gross_sol + leg_amounts_raw</text>
-    <text x="872" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">O(log Q) 3-region + B2 16 runner-ups</text>
+    <text x="872" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#4ADE80">Exact q_raw: Option&lt;u64&gt; (0 drift)</text>
+    <text x="872" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">O(log Q) 3-region + [ANCHOR] WSOL</text>
     <text x="872" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">Solves Bang-Bang | p50 3.56 ms</text>
   </g>
 
@@ -173,11 +173,11 @@
 
     <!-- Box 2: V0 Atomic TX & min_return -->
     <rect x="302" y="40" width="286" height="106" rx="8" fill="#1C1510" stroke="#D97706" stroke-width="1.3"/>
-    <text x="314" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#FDE68A">6. Atomic Kamino + 5-Venue V0 TX</text>
-    <text x="314" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#F8FAFC">[CUx2, Borrow, Swap x N, Repay, Tip]</text>
-    <text x="314" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Flash fee: u128 ceil 0.1 bp == KLend</text>
-    <text x="314" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#4ADE80">min_return = repay+tx_fee+tip+min</text>
-    <text x="314" y="127" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">ALT (s&gt;s0) | 1116B&lt;=1232B | &lt;=64 locks</text>
+    <text x="314" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#FDE68A">6. Exact V0 Wire (104B/138B/-31B)</text>
+    <text x="314" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#F8FAFC">[CU, ATA, Borrow, Swap, Repay, Tip]</text>
+    <text x="314" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">K_static + W + R &lt;= 64 | CLMM limit=0</text>
+    <text x="314" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#4ADE80">Static Pin: payer, progs, sysvar, tip</text>
+    <text x="314" y="127" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">min_ret = repay+fee+tip+min | dry ALT</text>
 
     <line x1="588" y1="93" x2="608" y2="93" stroke="#F59E0B" stroke-width="1.8" marker-end="url(#arrowAmber)"/>
 
@@ -193,10 +193,10 @@
 
     <!-- Box 4: Confirmation & Settlement -->
     <rect x="892" y="40" width="228" height="106" rx="8" fill="#071915" stroke="#10B981" stroke-width="1.3"/>
-    <text x="904" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#6EE7B7">8. V0 Ledger &amp; Pallas Guard</text>
+    <text x="904" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#6EE7B7">8. ATA-Neutral V0 Settlement</text>
     <text x="904" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#F8FAFC">getTransaction(maxVersion: 0)</text>
-    <text x="904" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#4ADE80">i128 lamport + wSOL ATA delta</text>
-    <text x="904" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">RiskManager + Prom :9091</text>
+    <text x="904" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#4ADE80">i128 + 2,039,280 L/ATA neutrality</text>
+    <text x="904" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Auto wSOL Unwrap (tag 9) + Prom</text>
     <text x="904" y="127" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">Pallas :8080/:9100 staged (Gate T1)</text>
   </g>
 </svg>

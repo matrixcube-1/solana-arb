@@ -1,0 +1,68 @@
+# Changelog — `solana-arb` Engineering & Quantitative Release Ledger
+
+Format modeled on *Keep a Changelog* with strict verification ledger discipline: every test count reported below was executed on the repository tree after final edits under both `--features solana` and default features (`0` `rustc` warnings).
+
+| Milestone Commit | Date | Scope Summary | `--features solana` | Default Build |
+|---|---|---|---:|---:|
+| **`ed333e0`** | `2026-12-03` | 5-Axis Quant Trading Audit & Triple-Verified Solana V0/ALT Math | **`824 / 0 / 1`** (`39` targets) | **`795 / 0 / 1`** (`36` targets) |
+| **`62f5526`** | `2026-12-03` | eRPC `1,000,000`-Credit Protection (`[CREDIT-GUARD]` & `[RPC-METER]`) | `812 / 0 / 1` (`38` targets) | `785 / 0 / 1` (`35` targets) |
+| **`577f060`** | `2026-12-03` | Green Light Linux gRPC Colocation, Test A/B/C Turnkey & E2E Atomic Audit | `811 / 0 / 1` (`38` targets) | `784 / 0 / 1` (`35` targets) |
+| **`1d6c0bc`** / **`c0fe81c`** | `2026-11-29` | AUDIT-4 Surgical Fixes (P0–P2) & Default-Build Warning Cleanup | `808 / 0 / 1` (`38` targets) | `782 / 0 / 1` (`35` targets) |
+| **`6f27921`** | `2026-11-28` | 3D Protocol Verification & Phase In-Simple Hardening | `780 / 0 / 1` (`38` targets) | `759 / 0 / 1` (`35` targets) |
+| **`8262bc1`** | `2026-11-27` | Stream 1–4 Surgical Audit, E2E Mock Cluster (1k ticks), Monte Carlo (100k days) | `777 / 0 / 1` | `757 / 0 / 1` |
+| **`aeae41f`** | `2026-11-26` | Phase A/B Remediations (45 findings + Waves B0–B3 + Pallas staging) | `760 / 0 / 1` | — |
+| **`bda165c`** | `2026-11-06` | Direct-CPI 5-Venue Execution Replacing Legacy OKX V1 Router | — | — |
+
+---
+
+## `[2026-12-03]` — Commit `ed333e0`: 5-Axis Quant Audit & Triple-Verified Solana V0/ALT Math
+
+### Added
+- **Triple-Verified Solana V0 & ALT Wire Engine** ([`crates/arb-executor/src/alt_manager.rs`](crates/arb-executor/src/alt_manager.rs)): exported `V0_BASE_OVERHEAD_BYTES` (`104 B`), `V0_ALT_TABLE_OVERHEAD_BYTES` (`34 B`), `short_u16_len`, `exact_v0_wire_size_formula`, `exact_v0_message_size`, and `exact_ixs_account_locks` (agreeing with `bincode::serialize` to `0` bytes and matching Agave's `64` account lock cap).
+- **Dedicated Internal Quant & ALT Audit Suite** ([`tests/quant_math_alt_audit.rs`](tests/quant_math_alt_audit.rs)): `12 / 12` deterministic proofs covering V0 binary framing, Agave `64` locks across 2/3/4-hop CPIs, static tip/sysvar pinning, Raydium CPMM vault deductions & canonical plan naming, DLMM volatility fees & power-factor bounds, Orca `DynamicTickArray`, Raydium CLMM `MAX_SQRT_PRICE_X64` & zero price limit, MILP gross-tip linearization, synthetic pool dedup, `q_raw` precision, and ATA rent neutrality + wSOL unwrap.
+- **Deterministic `dry_run` In-Memory ALT Synthesis & Auto wSOL Unwrap** ([`src/hot_loop.rs`](src/hot_loop.rs), [`crates/arb-executor/src/confirmation.rs`](crates/arb-executor/src/confirmation.rs)): dry-run compiles real V0+ALT bundles in memory to surface true byte sizes and static account counts without spending SOL; `maybe_unwrap_wsol_if_native_low` emits SPL `CloseAccount` (`tag = 9`) when native gas balance drops below `0.05 SOL`.
+- **Canonical Plan Mapping & ATA Rent Neutrality** ([`crates/arb-executor/src/dex_router_cpi.rs`](crates/arb-executor/src/dex_router_cpi.rs), [`crates/arb-executor/src/confirmation.rs`](crates/arb-executor/src/confirmation.rs)): added `canonical_plan_dex_name` (`"raydium_cpmm"` -> `"RaydiumCPMM"`, `10` accts / `24 B`) and `realized_delta_sol_with_ata_rent` (neutralizing `2,039,280` lamports/ATA in `RiskManager` PnL tracking).
+
+### Fixed
+- **V0/ALT Hot-Loop Accounting (`src/hot_loop.rs`)**: replaced broken partial `alt_addr_count` check (which rejected ~85% of valid cycles *after* paying SOL for ALT extension), lifted false `ix_accounts + 8 > 64` rejection blocking 3- and 4-hop DLMM/CLMM cycles (`43–56 <= 64` true locks), excluded Jito/BlockRazor tip accounts & `sysvar::instructions` from `alt_candidates_from_ixs`, passed full `&candidates` on `> 256` ALT rollover, and enforced the `[ANCHOR]` WSOL cycle guard.
+- **AMM Curves & Direct-CPI Safety**: deducted `protocol_fees + fund_fees + creator_fees` (`@341..@413`) in [`raydium_cpmm.rs`](crates/arb-dex-parsers/src/raydium_cpmm.rs) (eliminating up to `+34.8%` phantom reserve inflation); hardened [`cp.rs`](crates/arb-quote-exact/src/cp.rs) (`rin == 0`, `swapped >= rout`, zero-fee pools); added dynamic volatility fee parsing (`@16`, `@40`) in [`meteora_dlmm.rs`](crates/arb-dex-parsers/src/meteora_dlmm.rs) and `base_fee_power_factor <= 18` in [`dlmm.rs`](crates/arb-quote-exact/src/dlmm.rs); added Orca `DynamicTickArray` decoding in [`tick_array.rs`](crates/arb-dex-parsers/src/tick_array.rs); corrected `MAX_SQRT_PRICE_X64` (`79_226_673_521_066_979_257_578_248_090`), forced `sqrt_price_limit_x64 = 0` (anti-partial-fill), and marked `bitmap_extension` read-only in [`raydium_clmm.rs`](crates/arb-executor/src/dex_cpi/raydium_clmm.rs).
+- **MILP Objective Linearization & Integer Precision** ([`pipeline.rs`](crates/arb-graph/src/pipeline.rs), [`arb-solver/src/sizing.rs`](crates/arb-solver/src/sizing.rs), [`arb-graph/src/sizing.rs`](crates/arb-graph/src/sizing.rs)): replaced biased `1 / (1 + s)` scaling (`+50.85%` overstatement at Optuna $s = 0.580308$) with exact $\alpha_o = \beta + (1 - s)(\alpha - \beta)$, split `poolA|poolB` in `extract_cycle_pools`, and added `Sized.q_raw: Option<u64>`.
+
+---
+
+## `[2026-12-03]` — Commit `62f5526`: eRPC `1,000,000`-Credit Guard (`[CREDIT-GUARD]`)
+
+- Added hourly and daily self-limiting credit breakers (`[CREDIT-GUARD]`) and method-weighted cost accounting (`[RPC-METER]`, notably `getMultipleAccounts = 420` credits).
+- Eliminated idle `dry_run` RPC burn (suppressed periodic `get_latest_blockhash` / boot balance polls), set `poll_slot_leaders = false` by default, coalesced `decimals` lookups under `processed` commitment, and bounded `exact_fetch` backoff.
+- **Verified**: `812 / 0 / 1` (`--features solana`), `785 / 0 / 1` (default).
+
+---
+
+## `[2026-12-03]` — Commit `577f060`: Green Light Linux Colocation & Tests A / B / C Turnkey
+
+- **Atomicity & State Fixes**: Prioritized Raydium CLMM V2 stride (`168 B`) ahead of V1 (`120 B`) in `parse_raydium_tick_array`; preserved `vault_deductions` across empty-vault eviction and rematerialization in `SnapshotService`; excluded all TX signers from ALT candidates.
+- **Turnkey Linux Phase In-Simple**: Committed `5` `.spkg` Substreams bundles and `47` mainnet `amm_configs.json` for zero-friction Test A (`replay --exact`); aligned `WatchRoute::ExactOnly` in `grpc_stream.rs` for `tick_array` & `AmmConfig` updates; added `tools/preflight_linux_coloc.sh`, secure `tmux` env injection in `tools/run_engine.sh` & `tools/run_poc.sh`, and `[1, 0, 0]` RT pinning in `config_mainnet_canary.toml`.
+- **Verified**: `811 / 0 / 1` (`--features solana`), `784 / 0 / 1` (default).
+
+---
+
+## `[2026-11-29]` — Commits `c0fe81c` & `1d6c0bc`: AUDIT-4 Surgical Fixes (Lots P0–P2)
+
+- Emitted `CreateIdempotent` ATAs prior to `FlashBorrow` with dynamic borrow index symmetry; enforced `StreamScope` & dynamic `AmmConfig`/tick/bin subscription in `pool_accounts` mode; moved post-dispatch accounting cleanly past known TX outcomes.
+- Preserved sub-bps Whirlpool `fee_ppm`; enabled `#[serde(deny_unknown_fields)]` across config profiles; restored `SCHED_OTHER` on non-brain Tokio workers; silenced all default-build `unused_mut` warnings.
+- **Verified**: `808 / 0 / 1` (`--features solana`), `782 / 0 / 1` (default).
+
+---
+
+## `[2026-11-27 .. 2026-11-28]` — Commits `8262bc1` & `6f27921`: Stream 1–4 Mathematical Certification & Phase In-Simple
+
+- **Bug Class A (A1–A4)**: Propagated `pnl_gross_sol` into `SelectedCycle`, corrected dynamic tip bidding from net (`24.35%`) to gross (`58.03%`), wired Agave `div_ceil` priority fees, fixed inverted `[TIP]` net profit gate, and raised final swap `min_return = repay + tx_fee + dynamic_tip + ceil(min_profit * 1e9)` — eliminating all negative `ConfirmedOk` transactions (`14.7x` uplift in Monte Carlo `R3 Prod`: `+0.15767 SOL/day`, `0` loss TXs across `1,000,000` regime-days).
+- **Bug Class B & C**: Unified `u128` ceiling Kamino `0.1 bp` fee math (`compute_flash_fee_lamports` == `repay_ceil_u128`); fixed `old_f1` & 3-region `O(log Q)` domain bracketing in `argmax_unimodal_int`; prioritized `i128` delta in V0 `confirmation.rs`; replaced synchronous hot-loop `get_slot_leaders` RPC with non-blocking async `leader_cache` (`6f27921`).
+- **Institutional Telemetry & Docs**: Built `tests/ultra_e2e_latency_emulation.rs` (`1,000` ticks, `p50 = 30.13 ms`, `p99 = 50.05 ms < 151.8 ms`), `tools/monte_carlo_production_sim.py` (`100,000` days/regime), SVG blueprints, and `docs/GO_PRODUCTION_VERDICT_2026-11-27.md`.
+
+---
+
+## `[2026-11-06 .. 2026-11-26]` — Commits `bda165c` through `aeae41f`: Direct CPI & Phase A/B Consolidation
+
+- Discovered OKX V1 router mainnet shutdown (`bda165c`); engineered and Surfpool-fork-proved native Direct CPI across all 5 routable DEX venues (`raydium_v4`, `raydium_cpmm`, `raydium_clmm`, `orca_whirlpool`, `meteora_dlmm`) + atomic Kamino `0.1 bp` borrow→swap→repay cycle (`5ZMiTZtFJ…`).
+- Remediated all `45` Phase A/B audit findings (`aeae41f`), added `AccountStore` stream watermarking (`69.54%` mixed-vintage phantom elimination), `VaultTracker`, persistent `decimals_store.tsv`, and staged OKX Pallas loopback contract validation (`12/12`).

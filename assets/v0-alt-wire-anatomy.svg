@@ -1,0 +1,168 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" role="img" aria-label="SOLANA-ARB Triple-Verified V0 Wire Formula, Agave 64-Lock Budget &amp; Dual-Ledger Atomic Settlement">
+  <defs>
+    <linearGradient id="bgV0" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#060A12"/>
+      <stop offset="100%" stop-color="#0B1324"/>
+    </linearGradient>
+    <pattern id="gridV0" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1E293B" stroke-width="0.5" stroke-opacity="0.38"/>
+    </pattern>
+    <marker id="arrowV0Green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#14F195"/>
+    </marker>
+    <marker id="arrowV0Amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#F59E0B"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1200" height="560" rx="14" fill="url(#bgV0)"/>
+  <rect x="0" y="0" width="1200" height="560" rx="14" fill="url(#gridV0)"/>
+  <rect x="1" y="1" width="1198" height="558" rx="13" fill="none" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="36" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#14F195" letter-spacing="1.1">FIG 3. TRIPLE-VERIFIED SOLANA V0 WIRE EQUATION, AGAVE 64-LOCK CAP &amp; DUAL-LEDGER ATOMIC SETTLEMENT</text>
+  <rect x="932" y="18" width="236" height="28" rx="5" fill="#052E16" stroke="#166534" stroke-width="1"/>
+  <text x="1050" y="36" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#4ADE80">0-BYTE ERR VS BINCODE (12/12 PASS)</text>
+
+  <!-- ==================== PANEL A: EXACT V0 + ALT BINARY WIRE LAYOUT ==================== -->
+  <g transform="translate(32, 56)">
+    <rect x="0" y="0" width="556" height="264" rx="10" fill="#0F172A" fill-opacity="0.92" stroke="#334155" stroke-width="1.2"/>
+    <text x="20" y="28" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="15" font-weight="700" fill="#F8FAFC">A. Exact VersionedTransaction(V0) Wire Anatomy</text>
+    <text x="20" y="47" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#94A3B8">Triple-converged bincode exact formula (S=1 single signer)</text>
+
+    <!-- Wire Segmented Bar -->
+    <rect x="20" y="64" width="90" height="44" rx="4" fill="#172554" stroke="#3B82F6" stroke-width="1"/>
+    <text x="65" y="83" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#93C5FD">Sigs+Hdr</text>
+    <text x="65" y="99" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#CBD5E1">65+4 B</text>
+
+    <rect x="114" y="64" width="110" height="44" rx="4" fill="#1E1B4B" stroke="#8B5CF6" stroke-width="1"/>
+    <text x="169" y="83" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#DDD6FE">Static Keys</text>
+    <text x="169" y="99" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#CBD5E1">1 + 32*K_s</text>
+
+    <rect x="228" y="64" width="66" height="44" rx="4" fill="#0F172A" stroke="#64748B" stroke-width="1"/>
+    <text x="261" y="83" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#E2E8F0">Hash</text>
+    <text x="261" y="99" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#94A3B8">32 B</text>
+
+    <rect x="298" y="64" width="120" height="44" rx="4" fill="#112A24" stroke="#14F195" stroke-width="1"/>
+    <text x="358" y="83" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#4ADE80">M Compiled Ixs</text>
+    <text x="358" y="99" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#CBD5E1">3M+sum(A_m+D_m)</text>
+
+    <rect x="422" y="64" width="114" height="44" rx="4" fill="#1F160A" stroke="#F59E0B" stroke-width="1"/>
+    <text x="479" y="83" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#FDE68A">T ALT Lookups</text>
+    <text x="479" y="99" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#CBD5E1">34T+sum(W+R)</text>
+
+    <!-- Constants & Compression Economics -->
+    <rect x="20" y="122" width="250" height="58" rx="6" fill="#0B1221" stroke="#334155" stroke-width="1"/>
+    <text x="32" y="142" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#38BDF8">No-ALT Base  = 104 B</text>
+    <text x="32" y="159" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#4ADE80">1-ALT Base   = 138 B</text>
+    <text x="32" y="174" font-family="ui-monospace, monospace" font-size="9.5" fill="#94A3B8">short_u16 framing exact (&lt;128 =&gt; 1 B)</text>
+
+    <rect x="284" y="122" width="252" height="58" rx="6" fill="#0B1221" stroke="#334155" stroke-width="1"/>
+    <text x="296" y="142" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#FCD34D">Marginal Delta = -31 B / key</text>
+    <text x="296" y="159" font-family="ui-monospace, monospace" font-size="10" fill="#E2E8F0">Break-even at 2 keys: 34 - 62 = -28 B</text>
+    <text x="296" y="174" font-family="ui-monospace, monospace" font-size="9.5" fill="#94A3B8">Fixes +68..137 B legacy underestimate</text>
+
+    <!-- Formula Footer -->
+    <rect x="20" y="192" width="516" height="56" rx="6" fill="#07131E" stroke="#1E3A5F" stroke-width="1"/>
+    <text x="32" y="212" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#93C5FD">EXACT EQUATION (V0_BASE_OVERHEAD_BYTES=104, V0_ALT_TABLE=34):</text>
+    <text x="32" y="232" font-family="ui-monospace, monospace" font-size="10.5" fill="#F8FAFC">Bytes = 104 + 32*K_s + 3*M + sum(A_m + D_m) + 34*T + sum(W_t + R_t)</text>
+  </g>
+
+  <!-- ==================== PANEL B: AGAVE 64-LOCK CAP & STATIC PINNING ==================== -->
+  <g transform="translate(612, 56)">
+    <rect x="0" y="0" width="556" height="264" rx="10" fill="#0F172A" fill-opacity="0.92" stroke="#334155" stroke-width="1.2"/>
+    <text x="20" y="28" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="15" font-weight="700" fill="#F8FAFC">B. Agave 64-Lock Cap, MTU &amp; Static Pinning Rules</text>
+    <text x="20" y="47" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#94A3B8">K_static + sum(W_t + R_t) &lt;= 64 locks (ALT table key costs 0 locks)</text>
+
+    <!-- 2-Hop Bar -->
+    <text x="20" y="80" font-family="ui-monospace, monospace" font-size="11" fill="#CBD5E1">2-Hop CPI (~34 locks)</text>
+    <rect x="200" y="67" width="160" height="16" rx="3" fill="#38BDF8"/>
+    <text x="368" y="80" font-family="ui-monospace, monospace" font-size="10.5" fill="#93C5FD">~680 B &lt; 1,232 B</text>
+
+    <!-- 3-Hop Bar -->
+    <text x="20" y="109" font-family="ui-monospace, monospace" font-size="11" fill="#CBD5E1">3-Hop DLMM/CLMM (~45 locks)</text>
+    <rect x="200" y="96" width="212" height="16" rx="3" fill="#14F195"/>
+    <text x="420" y="109" font-family="ui-monospace, monospace" font-size="10.5" fill="#4ADE80">~835 B &lt; 1,232 B</text>
+
+    <!-- 4-Hop Bar -->
+    <text x="20" y="138" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#4ADE80">4-Hop Full Mix (~56 locks)</text>
+    <rect x="200" y="125" width="262" height="16" rx="3" fill="#A78BFA"/>
+    <text x="470" y="138" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#DDD6FE">~990 B &lt; 1,232 B</text>
+
+    <!-- 64-lock ceiling marker -->
+    <line x1="502" y1="62" x2="502" y2="148" stroke="#EF4444" stroke-width="1.5" stroke-dasharray="4 3"/>
+    <text x="507" y="72" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700" fill="#F87171">MAX=64</text>
+
+    <!-- Static Pinning + Rollover Guard Cards -->
+    <rect x="20" y="160" width="252" height="88" rx="6" fill="#1C1510" stroke="#D97706" stroke-width="1.1"/>
+    <text x="32" y="179" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#FDE68A">MUST STAY IN K_static (NEVER ALT)</text>
+    <text x="32" y="197" font-family="ui-monospace, monospace" font-size="10" fill="#F8FAFC">• Signer (payer) &amp; program_ids</text>
+    <text x="32" y="213" font-family="ui-monospace, monospace" font-size="10" fill="#F8FAFC">• sysvar::instructions (Kamino)</text>
+    <text x="32" y="229" font-family="ui-monospace, monospace" font-size="10" fill="#4ADE80">• All Jito &amp; BlockRazor tip accts</text>
+
+    <rect x="284" y="160" width="252" height="88" rx="6" fill="#0B1221" stroke="#334155" stroke-width="1.1"/>
+    <text x="296" y="179" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#C4B5FD">ALT LIFECYCLE GUARANTEES</text>
+    <text x="296" y="197" font-family="ui-monospace, monospace" font-size="10" fill="#CBD5E1">• active_from_slot = extend + 1</text>
+    <text x="296" y="213" font-family="ui-monospace, monospace" font-size="10" fill="#CBD5E1">• Rollover (&gt;256): full candidates</text>
+    <text x="296" y="229" font-family="ui-monospace, monospace" font-size="10" fill="#38BDF8">• dry_run=true: in-memory ALT sim</text>
+  </g>
+
+  <!-- ==================== PANEL C: ATOMIC INSTRUCTION SEQUENCE & DUAL-LEDGER SETTLEMENT ==================== -->
+  <g transform="translate(32, 336)">
+    <rect x="0" y="0" width="1136" height="196" rx="10" fill="#0F172A" fill-opacity="0.92" stroke="#334155" stroke-width="1.2"/>
+    <rect x="0" y="0" width="8" height="196" rx="4" fill="#14F195"/>
+    <text x="22" y="26" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#14F195">C. ATOMIC INSTRUCTION SEQUENCE (borrow_ix = 2 + K_ata) &amp; DUAL-LEDGER BALANCE SHEET CONSERVATION</text>
+
+    <!-- Instruction Chain -->
+    <rect x="22" y="42" width="150" height="54" rx="6" fill="#1E293B" stroke="#475569" stroke-width="1"/>
+    <text x="97" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#F8FAFC">0..1 ComputeBudget</text>
+    <text x="97" y="81" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#94A3B8">Limit + Price div_ceil</text>
+
+    <line x1="172" y1="69" x2="188" y2="69" stroke="#14F195" stroke-width="1.6" marker-end="url(#arrowV0Green)"/>
+
+    <rect x="192" y="42" width="175" height="54" rx="6" fill="#1E293B" stroke="#38BDF8" stroke-width="1"/>
+    <text x="279" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#93C5FD">2..1+K CreateIdemp ATA</text>
+    <text x="279" y="81" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#CBD5E1">2,039,280 lamports rent</text>
+
+    <line x1="367" y1="69" x2="383" y2="69" stroke="#14F195" stroke-width="1.6" marker-end="url(#arrowV0Green)"/>
+
+    <rect x="387" y="42" width="180" height="54" rx="6" fill="#172554" stroke="#3B82F6" stroke-width="1"/>
+    <text x="477" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#BFDBFE">2+K Kamino::Borrow</text>
+    <text x="477" y="81" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#CBD5E1">u128 ceil 0.1 bp into wSOL</text>
+
+    <line x1="567" y1="69" x2="583" y2="69" stroke="#14F195" stroke-width="1.6" marker-end="url(#arrowV0Green)"/>
+
+    <rect x="587" y="42" width="230" height="54" rx="6" fill="#16142C" stroke="#8B5CF6" stroke-width="1.2"/>
+    <text x="702" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#DDD6FE">L x Direct-CPI Swaps</text>
+    <text x="702" y="81" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#4ADE80">q_raw · CLMM limit=0 · min_ret floor</text>
+
+    <line x1="817" y1="69" x2="833" y2="69" stroke="#F59E0B" stroke-width="1.6" marker-end="url(#arrowV0Amber)"/>
+
+    <rect x="837" y="42" width="150" height="54" rx="6" fill="#172554" stroke="#3B82F6" stroke-width="1"/>
+    <text x="912" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#BFDBFE">Kamino::Repay</text>
+    <text x="912" y="81" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#CBD5E1">repay = borrow + F_flash</text>
+
+    <line x1="987" y1="69" x2="1003" y2="69" stroke="#F59E0B" stroke-width="1.6" marker-end="url(#arrowV0Amber)"/>
+
+    <rect x="1007" y="42" width="110" height="54" rx="6" fill="#1C1510" stroke="#F59E0B" stroke-width="1.1"/>
+    <text x="1062" y="63" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#FDE68A">Static Tip</text>
+    <text x="1062" y="81" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#CBD5E1">58.03% gross</text>
+
+    <!-- Bottom Ledger Boxes -->
+    <rect x="22" y="112" width="354" height="68" rx="6" fill="#071915" stroke="#10B981" stroke-width="1"/>
+    <text x="34" y="132" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#6EE7B7">LOSS-PROOF LAST-LEG FLOOR (AXIS 4)</text>
+    <text x="34" y="150" font-family="ui-monospace, monospace" font-size="10" fill="#F8FAFC">min_return = repay + tx_fee + tip + min_profit</text>
+    <text x="34" y="167" font-family="ui-monospace, monospace" font-size="9.5" fill="#86EFAC">Slip below floor -&gt; CPI swap reverts atomically</text>
+
+    <rect x="390" y="112" width="358" height="68" rx="6" fill="#111A2E" stroke="#38BDF8" stroke-width="1"/>
+    <text x="402" y="132" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#93C5FD">ATA RENT NEUTRALITY (realized_delta_sol)</text>
+    <text x="402" y="150" font-family="ui-monospace, monospace" font-size="10" fill="#F8FAFC">Delta = (SOL_post - SOL_pre) + rent_ata + wSOL_delta</text>
+    <text x="402" y="167" font-family="ui-monospace, monospace" font-size="9.5" fill="#CBD5E1">Prevents 2,039,280 L/ATA fake losses in RiskManager</text>
+
+    <rect x="762" y="112" width="355" height="68" rx="6" fill="#111A2E" stroke="#A78BFA" stroke-width="1"/>
+    <text x="774" y="132" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#DDD6FE">AUTO WSOL UNWRAP (close_wsol_ata_ix tag 9)</text>
+    <text x="774" y="150" font-family="ui-monospace, monospace" font-size="10" fill="#F8FAFC">maybe_unwrap_wsol_if_native_low(&lt; 0.05 SOL)</text>
+    <text x="774" y="167" font-family="ui-monospace, monospace" font-size="9.5" fill="#CBD5E1">Recycles wSOL swap profits -&gt; Native SOL gas/tips</text>
+  </g>
+</svg>
