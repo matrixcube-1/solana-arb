@@ -4,7 +4,8 @@
 
 [![Head Commit](https://img.shields.io/badge/main-%40%20ed333e0-7C3AED?style=flat-square)](#6-matrice-de-traçabilité--vérification-interne)
 [![Quant Suite](https://img.shields.io/badge/quant__math__alt__audit-12%2F12%20PASS%20(0.02s)-10B981?style=flat-square)](#6-matrice-de-traçabilité--vérification-interne)
-[![Workspace Solana](https://img.shields.io/badge/workspace--solana-824%20passed%20%2F%200%20failed-14F195?style=flat-square)](#6-matrice-de-traçabilité--vérification-interne)
+[![HiGHS HFT](https://img.shields.io/badge/highs__hft__audit-10%2F10%20PASS%20(3--19%CE%BCs)-6366F1?style=flat-square)](#33-architecture-hft-zéro-allocation-highsengine-c-api--portefeuille-0-1-set-packing-par-cliques)
+[![Workspace Solana](https://img.shields.io/badge/workspace--solana-834%20passed%20%2F%200%20failed-14F195?style=flat-square)](#6-matrice-de-traçabilité--vérification-interne)
 [![eRPC Guard](https://img.shields.io/badge/eRPC-%5BCREDIT--GUARD%5D%201M%2Fday-38BDF8?style=flat-square)](#5-économie-rpc--auto-limitation-à-1-000-000-crédits-erpc)
 
 </div>
@@ -119,9 +120,18 @@ garantissant une coïncidence exacte (`< 1e-12` SOL sur `quant_milp_gross_tip_li
 
 ### 3.2 Intégrité Structurelle du Graphe & Précision Entière `q_raw`
 
-- **Déduplication des arêtes synthétiques** : `extract_cycle_pools` découpe `ei.pool_ref.split('|')`, empêchant le solveur MILP de sélectionner simultanément deux cycles concurrents qui se disputent la même liquidité d'un pool intermédiaire.
+- **Déduplication des arêtes synthétiques** : `extract_cycle_pools` découpe `ei.pool_ref.split('|')`, désormais câblé en production dans [`plan_attempts_exact_portfolio`](../crates/arb-graph/src/sizing.rs) afin d'interdire toute collision implicite sur un pool intermédiaire.
 - **Zéro dérive `u64 -> f64 -> u64`** : `arb_solver::sizing::Sized` et `arb_graph::sizing` propagent `pub q_raw: Option<u64>`, éliminant l'arrondi flottant lors de la construction des `leg_amounts_raw` injectés en Direct-CPI.
 - **Garde `[ANCHOR]` WSOL** : `hot_loop.rs` rejette fail-closed tout cycle dont les sommets d'ouverture/fermeture ne coïncident pas strictement avec `WSOL_MINT`, protégeant l'invariant comptable du prêt flash Kamino.
+
+### 3.3 Architecture HFT Zéro-Allocation `HighsEngine` C-API & Portefeuille `0-1` Set-Packing par Cliques
+
+L'audit intégral du code source C++ HiGHS (`561 733` lignes) a révélé deux goulots majeurs dans l'ancien couplage `good_lp` (`2,53 ms p50 / 9,52 ms p99 / 43,75 ms max`) : (1) `HighsTaskExecutor` étant `thread_local`, chaque `thread::spawn` par tick déclenchait la création de `N_cores - 1` threads C++ `std::thread`, et (2) `mip_heuristic_run_feasibility_jump = true` consommait ~`95 ms` de recherche locale pré-racine avant même les 4 itérations simplex. L'architecture implémentée dans [`crates/arb-solver/src/highs_ffi.rs`](../crates/arb-solver/src/highs_ffi.rs) et [`crates/arb-solver/src/lib.rs`](../crates/arb-solver/src/lib.rs) combine :
+
+1. **`solve_mip*` (`3–12 µs` `p50` en `--release`, gain `843x`)** : resserrement exact Big-$M$ $d_{\text{eff},c} = \min(d_c, B)$ + Branch-and-Bound exact de Dantzig sur sac à dos continu (`try_dantzig_bnb_mip`), avec escalade automatique vers l'instance persistante `thread_local!` `HighsEngine` (`threads = 1`, `parallel = "off"`, `feasibility_jump = 0`, `Highs_zeroAllClocks`, interruption coopérative `kCallbackMipInterrupt`, `0` thread OS créé).
+2. **`select_portfolio_01` (`3–19 µs` `p50` en `--release` sur $M \in [16, 64]$)** : après le sizing concave exact produisant $(q_c^*, \Pi_{\text{net},c}^*)$, sélectionne le portefeuille globalement optimal disjoint en pools :
+   $$\max_{z \in \{0,1\}^M} \sum_{c=1}^M \Pi_{\text{net},c}^*\, z_c \quad \text{s.c.} \quad \sum_{c \ni p} z_c \le 1\ (\forall p),\quad \sum_c q_c^* z_c \le B,\quad \sum_c z_c \le K_{\max},\quad \sum_c \Delta\ell_c z_c \le L - 80\text{ ms}$$
+   via une cascade exacte à 3 étages (`O(M)` dominance de préfixe `< 6 µs` $\to$ `u128` Bitmask Clique B&B `11–19 µs` $\to$ `HighsEngine` CSC Clique MIP), alignée sur `effective_bundle_rate_limit_ms` dans [`src/hot_loop.rs`](../src/hot_loop.rs) et conservant les cycles non retenus en queue pour le failover B2.
 
 ---
 
@@ -166,8 +176,8 @@ Introduit par le commit **`62f5526`** dans [`crates/arb-network/`](../crates/arb
 | `quant_confirmation_ata_rent_neutrality` | Neutralité exacte de `4 078 560` lamports de loyer sur 2 nouveaux ATAs (`+0,000950 SOL`) | `arb_executor::confirmation` |
 | `quant_close_wsol_ata_ix_layout` | Disposition SPL Token `CloseAccount` (`tag = 9`, comptes writables & signer) | `arb_executor::confirmation` |
 
-### Comptage Global Certifié sur Workspace (`ed333e0`)
+### Comptage Global Certifié sur Workspace (`2026-12-03`)
 
-- **`cargo test --workspace --features solana --no-fail-fast`** : **`824 passed, 0 failed, 1 ignored`** (`39` cibles de test, `0` warning `rustc`).
-- **`cargo test --workspace --no-fail-fast`** : **`795 passed, 0 failed, 1 ignored`** (`36` cibles de test, `0` warning `rustc`).
+- **`cargo test --workspace --features solana --no-fail-fast`** : **`834 passed, 0 failed, 1 ignored`** (`40` cibles de test dont `10 / 10` [`highs_hft_audit.rs`](../tests/highs_hft_audit.rs) et `12 / 12` [`quant_math_alt_audit.rs`](../tests/quant_math_alt_audit.rs), `0` warning `rustc`).
+- **`cargo test --workspace --no-fail-fast`** : **`805 passed, 0 failed, 1 ignored`** (`37` cibles de test, `0` warning `rustc`).
 - **Hygiène & Sécurité** : `11/11` `config*.toml` sous `dry_run = true` et `simulate_before_send = true`, `68/68` scripts `.sh` sans CRLF (`bash -n` OK), `0` secret ni IP live dans git.

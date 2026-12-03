@@ -23,7 +23,10 @@
 //! No-degradation guarantee: this example is dev-only. It never runs in
 //! production and never touches the pipeline's submission path.
 
-use arb_solver::{solve_mip, solve_mip_with_timeout, tropical_top1_fallback, CycleInput};
+use arb_solver::{
+    select_portfolio_01, solve_mip, solve_mip_with_timeout, tropical_top1_fallback, CycleInput,
+    PortfolioCandidate,
+};
 use std::time::Instant;
 
 // ──────────────────────────────────────────────────────────────
@@ -200,6 +203,55 @@ fn main() {
             let _ = tropical_top1_fallback(&candidates, BUDGET, MIN_PROFIT);
         });
         print_row(&format!("tropical_top1_fallback N={}", n), &s);
+    }
+    println!();
+
+    // 5) Post-sizing pure 0-1 Set-Packing Clique Portfolio Optimizer
+    //    (`select_portfolio_01`) — both contended pool-clique MIP and O(M) fast-path.
+    println!("═══ 5) select_portfolio_01 (0-1 Set-Packing Clique MIP & fast-path) ═══");
+    for &m in &[16usize, 32, 64, 128] {
+        let mut state: u64 = 0xD1B5_4A32_D192_ED03 ^ (m as u64);
+        let mut next_u64 = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        let n_pools = (m / 2).max(4);
+        let contended: Vec<PortfolioCandidate> = (0..m)
+            .map(|i| {
+                let u1 = (next_u64() as f64) / (u64::MAX as f64);
+                let u2 = (next_u64() as f64) / (u64::MAX as f64);
+                let p_a = (next_u64() as usize) % n_pools;
+                let p_b = (p_a + 1 + ((next_u64() as usize) % (n_pools - 1))) % n_pools;
+                PortfolioCandidate {
+                    index: i,
+                    id: i,
+                    q_sol: 1.5 + u1 * 6.5,
+                    pnl_net_sol: 0.0005 + u2 * 0.025,
+                    latency_ms: 80.0 + ((i % 4) as f64) * 10.0,
+                    pools: vec![format!("pool_{p_a}"), format!("pool_{p_b}")],
+                }
+            })
+            .collect();
+        let s = bench(5, 100, || {
+            let _ = select_portfolio_01(&contended, 25.0, 4, 200.0, 50.0, 0.0);
+        });
+        print_row(&format!("select_portfolio_01(contended) M={}", m), &s);
+
+        let disjoint: Vec<PortfolioCandidate> = contended
+            .iter()
+            .enumerate()
+            .map(|(i, c)| PortfolioCandidate {
+                pools: vec![format!("uniq_pool_{i}")],
+                q_sol: 2.0,
+                ..c.clone()
+            })
+            .collect();
+        let s_fast = bench(5, 100, || {
+            let _ = select_portfolio_01(&disjoint, 25.0, 4, 200.0, 50.0, 0.0);
+        });
+        print_row(&format!("select_portfolio_01(fast_path) M={}", m), &s_fast);
     }
     println!();
 

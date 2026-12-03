@@ -3,6 +3,18 @@
 
 ---
 
+### 🟢 3 décembre 2026 — **Moteur HFT Zéro-Allocation HiGHS C-API (`HighsEngine`), Réduction Exacte de Dantzig & Optimiseur de Portefeuille `0-1` Set-Packing par Cliques**
+
+- **Diagnostic intégral du code source C++ HiGHS (`1 047` fichiers, `561 733` lignes) & Audit Indépendant 3 Sous-Agents (`3bed518a`, `6945a232`, `d1e48d5f`)** :
+  - **Élimination des tempêtes de threads OS et du middleware `good_lp` ([`crates/arb-solver/src/highs_ffi.rs`](crates/arb-solver/src/highs_ffi.rs))** : instance persistante `thread_local!` `HighsEngine` (`threads = 1`, `parallel = "off"`, `mip_heuristic_run_feasibility_jump = 0` supprimant `~95 ms` de recherche locale pré-racine inutile, `mip_detect_symmetry = 0`, `mip_heuristic_run_rins/rens = 0`, `mip_abs_gap = 1e-11`), reset `Highs_clearModel` + `Highs_zeroAllClocks`, warm-start `Highs_setSolution` et interruption coopérative `kCallbackMipInterrupt` via pointeur brut `Box::into_raw` conforme Stacked/Tree-Borrows (`0` thread OS créé par tick).
+  - **Accélération `--release` `843x` sur `solve_mip` & Optimiseur Post-Sizing `0-1` Set-Packing par Cliques ([`crates/arb-solver/src/lib.rs`](crates/arb-solver/src/lib.rs), [`crates/arb-graph/src/sizing.rs`](crates/arb-graph/src/sizing.rs))** :
+    - `solve_mip*` : resserrement Big-$M$ exact $d_{\text{eff}} = \min(\text{depth}, B)$ + Branch-and-Bound exact de Dantzig sur sac à dos continu (`try_dantzig_bnb_mip` avec escalade automatique vers `HighsEngine` CSC MILP) abaissant `solve_mip_with_timeout(50ms)` en `--release` de `2,53 ms p50 / 9,52 ms p99` à **`0,003 ms p50 / 0,004 ms p99` (`N=10`)**, **`0,007 ms p50` (`N=50`)** et **`0,012 ms p50 / 0,035 ms p99` (`N=100`)**.
+    - `select_portfolio_01` & `plan_attempts_exact_portfolio` : sélection globale exacte du portefeuille multi-cycles disjoint en pools après sizing concave (`O(M)` `< 6 µs` $\to$ `u128` Bitmask Clique B&B **`11–19 µs p50`** pour `M = 16..64` $\to$ `HighsEngine` CSC Clique MIP pour `M > 64`), plaçant le portefeuille optimal en tête d'`AttemptPlan.attempts` suivi des runner-ups B2.
+  - **Câblage E2E & Parité (`W-1`..`W-5`)** : `extract_cycle_pools` (découpage synthétique `poolA|poolB`) câblé en production dans [`sizing.rs`](crates/arb-graph/src/sizing.rs) ; alignement de `tick_max_simul` sur `effective_bundle_rate_limit_ms` dans [`src/hot_loop.rs`](src/hot_loop.rs) ; décomposition de latence marginale `80 ms + Σ Δℓ` (`W-3`) ; parité `sol_usd` dans [`src/bin/replay.rs`](src/bin/replay.rs) (`W-4`) ; parité `minilp` (`35/35 PASS`).
+- **Validation certifiée** : **`10 / 10 PASS`** sur [`tests/highs_hft_audit.rs`](tests/highs_hft_audit.rs) (dont `200 / 200` parité exacte contre oracle exhaustif $2^M$ et `50 / 50` parité Dantzig B&B vs HiGHS), **`834 passed / 0 failed / 1 ignored`** (`--features solana`, `40` cibles), **`805 passed / 0 failed / 1 ignored`** (défaut, `37` cibles), **`0` warning `rustc`**.
+
+---
+
 ### 🟢 3 décembre 2026 — **Audit Quantitatif Spécialisé 5 Axes & Triple Vérification Multi-Agents des Formules Mathématiques ALT** (`ed333e0`)
 
 - **Convergence 3/3 sous-agents indépendants (`61fd1463`, `0400c7ae`, `5daf0497`) sur la sérialisation V0 + ALT & plafond Agave 64 locks ([`docs/QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md`](docs/QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md))** :

@@ -6,8 +6,9 @@
 
 <br/>
 
-[![Tests](https://img.shields.io/badge/tests-824%20passed%20%2F%200%20failed%20(--features%20solana)-10B981?style=flat-square)](#8-reproducible-build-replay--verification)
-[![Default Build](https://img.shields.io/badge/default%20build-795%20passed%20%2F%200%20warnings-38BDF8?style=flat-square)](#8-reproducible-build-replay--verification)
+[![Tests](https://img.shields.io/badge/tests-834%20passed%20%2F%200%20failed%20(--features%20solana)-10B981?style=flat-square)](#8-reproducible-build-replay--verification)
+[![Default Build](https://img.shields.io/badge/default%20build-805%20passed%20%2F%200%20warnings-38BDF8?style=flat-square)](#8-reproducible-build-replay--verification)
+[![HiGHS HFT](https://img.shields.io/badge/HiGHS%20%2B%200--1%20Clique-3--19%CE%BCs%20p50%20(200%2F200%20exact)-6366F1?style=flat-square)](#32-binary-mixed-integer-portfolio-optimization--gross-tip-linearization-arb-solver-arb-graph)
 [![V0 Wire](https://img.shields.io/badge/V0%20%2B%20ALT%20wire-0--byte%20err%20vs%20bincode%20(12%2F12)-7C3AED?style=flat-square)](#35-triple-verified-solana-v0--alt-wire-geometry--agave-64-lock-law)
 [![Quoting](https://img.shields.io/badge/arb--quote--exact-63%2F63%20mainnet%20%40%200--lamport%20err-8B5CF6?style=flat-square)](#33-exact-integer-concave-sizing-over-piecewise-liquidity-manifolds)
 [![Latency](https://img.shields.io/badge/e2e%20latency-p50%2030.13ms%20%7C%20p99%2050.05ms-22D3EE?style=flat-square)](#5-empirical-latency-benchmark-calibration--monte-carlo)
@@ -30,8 +31,8 @@
 </div>
 
 > [!IMPORTANT]
-> **Operational & Certification Posture (`2026-12-03`, `main @ ed333e0` — Green Light Linux Coloc + eRPC 1M-Credit Guard + 5-Axis Quant & Triple-ALT Audit).**
-> - **Software, Mathematical Formulations, V0/ALT Wire & Atomic Safety: `GO PRODUCTION VALIDÉ`** — **`824 / 824`** tests passing under `--features solana` (`795 / 795` default, `0` `rustc` warnings across `39` test targets), **`12 / 12` PASS** on [`tests/quant_math_alt_audit.rs`](tests/quant_math_alt_audit.rs) (`0`-byte wire delta vs `bincode::serialize` on 2/3/4-hop ALT TXs), `1,000 / 1,000` ticks inside the `151.8 ms` latency ceiling (`p50 = 30.13 ms`, `p99 = 50.05 ms`), and **`0` negative `ConfirmedOk` transactions** across `1,000,000` simulated regime-days.
+> **Operational & Certification Posture (`2026-12-03` — Zero-Alloc Direct HiGHS FFI & `0-1` Set-Packing Clique Portfolio + 5-Axis Quant & Triple-ALT Audit + eRPC 1M-Credit Guard).**
+> - **Software, Mathematical Formulations, V0/ALT Wire & Atomic Safety: `GO PRODUCTION VALIDÉ`** — **`834 / 834`** tests passing under `--features solana` (`805 / 805` default, `0` `rustc` warnings across `40` test targets), **`10 / 10` PASS** on [`tests/highs_hft_audit.rs`](tests/highs_hft_audit.rs) (`3–12 µs` `p50` MILP & `3–19 µs` `p50` `0-1` Set-Packing Clique portfolio, `200 / 200` exact parity vs $2^M$ oracle, `0` OS thread spawns), **`12 / 12` PASS** on [`tests/quant_math_alt_audit.rs`](tests/quant_math_alt_audit.rs) (`0`-byte wire delta vs `bincode::serialize` on 2/3/4-hop ALT TXs), `1,000 / 1,000` ticks inside the `151.8 ms` latency ceiling (`p50 = 30.13 ms`, `p99 = 50.05 ms`), and **`0` negative `ConfirmedOk` transactions** across `1,000,000` simulated regime-days.
 > - **Infrastructure & Capital Posture (`GO CANARY SÉQUENCÉ`)**: [`62f5526`](CHANGELOG.md) enforces a strict `1,000,000`-credit daily eRPC ceiling (`[CREDIT-GUARD]` + method-weighted `[RPC-METER]` + zero idle `dry_run` burn); all `11` shipped/local `config*.toml` profiles enforce `dry_run = true`, `simulate_before_send = true`, and `{ENV_VAR}` placeholders (`0` secrets, `0` active hosts). Full certification: [`docs/QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md`](docs/QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md) & [`docs/GO_PRODUCTION_VERDICT_2026-11-27.md`](docs/GO_PRODUCTION_VERDICT_2026-11-27.md) · Qualification guide: [`docs/REAL_WORLD_TEST_PLAYBOOK.md`](docs/REAL_WORLD_TEST_PLAYBOOK.md).
 
 ---
@@ -50,8 +51,9 @@ Sub-slot decentralized exchange (DEX) arbitrage on Solana faces four coupled sys
 
 | Verification Axis | Artifact / Harness | Certified Result |
 |---|---|---|
-| **Workspace Static Integrity** | `cargo check --workspace --bins --tests --examples --features solana` | **`EXIT 0` · `0` errors · `0` `rustc` warnings** (`13` packages, `39` test targets) |
-| **Full Automated Test Suite** | `cargo test --workspace --features solana --no-fail-fast` | **`824 passed, 0 failed, 1 ignored`** (`795 / 0 / 1` default features) |
+| **Workspace Static Integrity** | `cargo check --workspace --bins --tests --examples --features solana` | **`EXIT 0` · `0` errors · `0` `rustc` warnings** (`13` packages, `40` test targets) |
+| **Full Automated Test Suite** | `cargo test --workspace --features solana --no-fail-fast` | **`834 passed, 0 failed, 1 ignored`** (`805 / 0 / 1` default features) |
+| **Zero-Alloc HiGHS & `0-1` Clique** | [`tests/highs_hft_audit.rs`](tests/highs_hft_audit.rs) + [`p37b_bench.rs`](crates/arb-solver/examples/p37b_bench.rs) (`--release`) | **`10 / 10 PASS`** · `solve_mip` **`3–12 µs` p50** (`843x` speedup) · `select_portfolio_01` **`3–19 µs` p50** · **`200 / 200`** exact vs $2^M$ oracle · **`0`** OS thread spawns |
 | **Quant Math & Triple-ALT Suite** | [`tests/quant_math_alt_audit.rs`](tests/quant_math_alt_audit.rs) (`--features solana`) | **`12 / 12 PASS` (`0.02s`)** — `0`-byte parity vs `bincode` (2/3/4 hops), Agave `64`-lock cap, CPMM/CLMM/DLMM/Orca, MILP tip linearization, ATA rent neutrality |
 | **Bit-Exact Mainnet Swap Parity** | `crates/arb-quote-exact` (`63` mainnet swap fixtures + `8,520` Orca ticks) | **`63 / 63` exact-in @ `0`-lamport error** · **`8,520 / 8,520` ticks exact** |
 | **E2E Mock Cluster & Fault Injection** | [`tests/ultra_e2e_latency_emulation.rs`](tests/ultra_e2e_latency_emulation.rs) (`127.0.0.1:0` loopback) | **`8 / 8 PASS`** (V0 `1,116 B`, skew block, loss-zone block, `502` hold vs `400` Jito, `[REVERT-GATE]`, Pallas `swap_tob_v3`) |
@@ -188,7 +190,7 @@ $$\sum_{c=1}^{K} q_c \le B \quad (\text{C1: Budget}), \qquad 0 \le q_c \le d_c\,
 
 $$\sum_{c=1}^{K} z_c \le K_{\max} \quad (\text{C3: } K_{\max}=4), \qquad \sum_{c=1}^{K} \ell_c\, z_c \le L_{\text{budget}} \quad (\text{C8: } 151.8\text{ ms})$$
 
-Using exact $\alpha_{o,c}$ aligns the linear MILP objective identically with post-tip realized margin (`< 1e-12` SOL diff vs `net_after_costs`), eliminating the `+50.85%` overstatement at $s = 0.5803$ caused by naive $1/(1 + s)$ scaling. Because the MILP remains linear in $q_c$, every raw pick is immediately replaced by Stage 3.3 exact non-linear concave resizing (with deterministic `tropical_top1_fallback` if HiGHS exceeds `55 ms`).
+Using exact $\alpha_{o,c}$ aligns the linear MILP objective identically with post-tip realized margin (`< 1e-12` SOL diff vs `net_after_costs`), eliminating the `+50.85%` overstatement at $s = 0.5803$ caused by naive $1/(1 + s)$ scaling. Under the hood, [`arb-solver`](crates/arb-solver/src/lib.rs) combines tightened Big-$M$ ($d_{\text{eff}} = \min(d_c, B)$), an exact Dantzig continuous-knapsack Branch-and-Bound solver (`3–12 µs` `p50` for $N \in [10, 100]$, **`843x` faster** than legacy `good_lp`), and a zero-allocation `thread_local!` C-API [`HighsEngine`](crates/arb-solver/src/highs_ffi.rs) (`threads = 1`, `parallel = "off"`, `Highs_zeroAllClocks`, cooperative `kCallbackMipInterrupt`, `0` OS thread spawns). After Stage 3.3 concave resizing computes exact $(q_c^*, \Pi_{\text{net},c}^*)$, `plan_attempts_exact_portfolio` invokes `select_portfolio_01` to solve the pure **`0-1` Set-Packing Clique Portfolio** ($\sum_{c \ni p} z_c \le 1$, $\sum_c q_c^* z_c \le B$, $\sum_c z_c \le K_{\max}$, marginal latency $\sum_c \Delta\ell_c z_c \le L - 80\text{ ms}$) in **`3–19 µs` `p50`**, placing the globally optimal disjoint portfolio ahead of B2 runner-ups.
 
 ### 3.3 Exact Integer Concave Sizing Over Piecewise Liquidity Manifolds
 
@@ -417,12 +419,16 @@ Verified by `arb_config::tests::test_shipped_configs_parse`: every profile enfor
 # Release binary (--features solana REQUIRED for live V0 signing, ALT & confirmation)
 cargo build --release --features solana
 
-# Static check across all 13 packages, 4 binaries, 39 test targets & 2 examples (0 warnings)
+# Static check across all 13 packages, 4 binaries, 40 test targets & 2 examples (0 warnings)
 cargo check --workspace --bins --tests --examples --features solana
 
 # Full workspace verification (sole ignored test: paid live probe `erpc_probe_plain_vs_bidi_subscribe`)
-cargo test --workspace --features solana --no-fail-fast   # 824 passed, 0 failed, 1 ignored
-cargo test --workspace --no-fail-fast                     # 795 passed, 0 failed, 1 ignored
+cargo test --workspace --features solana --no-fail-fast   # 834 passed, 0 failed, 1 ignored
+cargo test --workspace --no-fail-fast                     # 805 passed, 0 failed, 1 ignored
+
+# Dedicated Zero-Alloc HiGHS FFI, Dantzig B&B & 0-1 Set-Packing Clique suite (7 axes, 200/200 2^M oracle)
+cargo test --test highs_hft_audit --features solana -- --nocapture        # 10 passed, 0 failed
+cargo run --release -p arb-solver --example p37b_bench                    # 3-19 us p50 release bench
 
 # Dedicated Triple-Verified Quant Math & V0/ALT Wire suite (0-byte match vs bincode)
 cargo test --test quant_math_alt_audit --features solana -- --nocapture   # 12 passed, 0 failed

@@ -1322,7 +1322,22 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             exact_cache.borrow_mut().insert(p.pool_address.clone(), built.clone());
             built
         };
-        let attempt_plan = arb_graph::sizing::plan_attempts_exact(
+        // Align portfolio cardinality `max_simul` with physical intra-tick bundle
+        // dispatch capacity: when `bundle_rate_limit_ms > 0` (e.g. BlockRazor 334 ms
+        // 3-TPS plan floor or Jito 200 ms), `hot_loop` can dispatch at most 1 TX per
+        // tick, so `tick_max_simul = 1` selects the exact single-cycle global optimum
+        // in O(M) (< 1 µs); when `bundle_rate_limit_ms == 0`, full multi-cycle 0-1
+        // Set-Packing Clique optimization (`max_simultaneous_cycles`) activates.
+        let tick_max_simul = if config
+            .execution
+            .effective_bundle_rate_limit_ms(config.blockrazor.enabled)
+            > 0
+        {
+            1
+        } else {
+            config.brain.max_simultaneous_cycles.max(1)
+        };
+        let attempt_plan = arb_graph::sizing::plan_attempts_exact_portfolio(
             &result.cycles,
             &latency_ok,
             mints_view,
@@ -1331,11 +1346,17 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             exact_of,
             &cost_model,
             arb_solver::sizing::DEFAULT_MAX_ATTEMPTS_PER_TICK,
+            tick_max_simul,
+            config.solver.latency_budget_ms,
+            config.solver.mip_time_limit * 1_000.0,
+            config.solver.mip_rel_gap,
         );
         info!(
-            "[SIZE] attempts={} exact={} (milp_selected={:?}) unsizable={} unprofitable_at_q*={} top={}",
+            "[SIZE] attempts={} exact={} portfolio={:?}({}) (milp_selected={:?}) unsizable={} unprofitable_at_q*={} top={}",
             attempt_plan.attempts.len(),
             attempt_plan.exact_ids.len(),
+            attempt_plan.portfolio_ids,
+            attempt_plan.portfolio_status,
             attempt_plan.milp_ids,
             attempt_plan.unsizable.len(),
             attempt_plan.unprofitable,

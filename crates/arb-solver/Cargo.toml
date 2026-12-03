@@ -4,13 +4,15 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-# [AUDIT #1] Default to HiGHS: real MIP backend with binary-variable support.
-# `minilp` (microlp, pure-Rust LP) is kept as an opt-in fallback for builds
-# where a C++ toolchain (cmake + cl/g++) is unavailable; it cannot solve the
-# binary z variables and silently relaxes them to [0,1].
+# [AUDIT #1 + HFT-HIGHS] Default to direct `highs-sys` C-API engine: zero-alloc
+# persistent thread_local Highs instance (`threads=1`, `parallel="off"`,
+# native `time_limit` + `kCallbackMipInterrupt`, `Highs_setSolution` warm-start).
+# `minilp` (microlp via `good_lp`) is kept as an opt-in pure-Rust fallback for
+# environments without a C++ toolchain.
 default = ["highs"]
-minilp = ["good_lp/minilp"]
-highs = ["good_lp/highs"]
+highs = ["dep:highs-sys"]
+minilp = ["dep:good_lp", "good_lp/minilp"]
 
 [dependencies]
-good_lp = { version = "1.8", default-features = false }
+highs-sys = { version = "1.14", optional = true }
+good_lp = { version = "1.8", default-features = false, optional = true }

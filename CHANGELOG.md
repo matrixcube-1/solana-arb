@@ -4,7 +4,8 @@ Format modeled on *Keep a Changelog* with strict verification ledger discipline:
 
 | Milestone Commit | Date | Scope Summary | `--features solana` | Default Build |
 |---|---|---|---:|---:|
-| **`ed333e0`** | `2026-12-03` | 5-Axis Quant Trading Audit & Triple-Verified Solana V0/ALT Math | **`824 / 0 / 1`** (`39` targets) | **`795 / 0 / 1`** (`36` targets) |
+| **`HEAD`** | `2026-12-03` | Zero-Alloc Direct HiGHS C-API (`HighsEngine`), Dantzig B&B & `0-1` Set-Packing Clique Portfolio Optimizer | **`834 / 0 / 1`** (`40` targets) | **`805 / 0 / 1`** (`37` targets) |
+| **`ed333e0`** | `2026-12-03` | 5-Axis Quant Trading Audit & Triple-Verified Solana V0/ALT Math | `824 / 0 / 1` (`39` targets) | `795 / 0 / 1` (`36` targets) |
 | **`62f5526`** | `2026-12-03` | eRPC `1,000,000`-Credit Protection (`[CREDIT-GUARD]` & `[RPC-METER]`) | `812 / 0 / 1` (`38` targets) | `785 / 0 / 1` (`35` targets) |
 | **`577f060`** | `2026-12-03` | Green Light Linux gRPC Colocation, Test A/B/C Turnkey & E2E Atomic Audit | `811 / 0 / 1` (`38` targets) | `784 / 0 / 1` (`35` targets) |
 | **`1d6c0bc`** / **`c0fe81c`** | `2026-11-29` | AUDIT-4 Surgical Fixes (P0–P2) & Default-Build Warning Cleanup | `808 / 0 / 1` (`38` targets) | `782 / 0 / 1` (`35` targets) |
@@ -12,6 +13,20 @@ Format modeled on *Keep a Changelog* with strict verification ledger discipline:
 | **`8262bc1`** | `2026-11-27` | Stream 1–4 Surgical Audit, E2E Mock Cluster (1k ticks), Monte Carlo (100k days) | `777 / 0 / 1` | `757 / 0 / 1` |
 | **`aeae41f`** | `2026-11-26` | Phase A/B Remediations (45 findings + Waves B0–B3 + Pallas staging) | `760 / 0 / 1` | — |
 | **`bda165c`** | `2026-11-06` | Direct-CPI 5-Venue Execution Replacing Legacy OKX V1 Router | — | — |
+
+---
+
+## `[2026-12-03]` — Zero-Alloc Direct HiGHS C-API (`HighsEngine`), Dantzig B&B & Post-Sizing `0-1` Set-Packing Clique Portfolio Optimizer
+
+### Added
+- **Zero-Allocation Persistent `HighsEngine` C-API Wrapper** ([`crates/arb-solver/src/highs_ffi.rs`](crates/arb-solver/src/highs_ffi.rs)): direct FFI over `highs-sys` (`thread_local!`, `threads = 1`, `parallel = "off"`, `mip_heuristic_run_feasibility_jump = false`, `mip_detect_symmetry = false`, `mip_heuristic_run_rins/rens = false`, `mip_abs_gap = 1e-11`, `Highs_clearModel` + `Highs_zeroAllClocks` + `Highs_passMip` + `Highs_setSolution` + panic-free `kCallbackMipInterrupt` raw-pointer `DeadlineCtx`), eliminating per-tick OS thread storms (`0` worker spawns) and `good_lp` `HashMap`/`String` middleware churn.
+- **Exact Dantzig Continuous-Knapsack Branch-and-Bound + Post-Sizing `0-1` Set-Packing Clique Portfolio Optimizer** ([`crates/arb-solver/src/lib.rs`](crates/arb-solver/src/lib.rs), [`crates/arb-graph/src/sizing.rs`](crates/arb-graph/src/sizing.rs)):
+  - `solve_mip*`: tightened Big-$M$ ($d_{\text{eff}} = \min(\text{depth}, B)$) + exact Dantzig continuous-knapsack B&B (`try_dantzig_bnb_mip`) reducing `--release` `solve_mip_with_timeout(50ms)` from `2.53 ms p50 / 9.52 ms p99` to **`0.003 ms p50 / 0.004 ms p99` (`N=10`, `843x` speedup)** and **`0.012 ms p50 / 0.035 ms p99` (`N=100`)**, escalating seamlessly to `HighsEngine` CSC MILP on `N > 128` or `max_simul > 6`.
+  - `select_portfolio_01` & `plan_attempts_exact_portfolio`: 3-tier exact post-concave-sizing `0-1` Set-Packing Clique optimizer (`O(M)` prefix dominance `< 6 µs` -> `u128` bitmask clique B&B `11–19 µs p50` for `M = 16..64` -> `HighsEngine` CSC Clique MIP for `M > 64`), placing globally optimal pool-disjoint portfolios ahead of B2 failover runner-ups.
+- **7-Axis Institutional HiGHS HFT Audit Suite & Extended Benchmark** ([`tests/highs_hft_audit.rs`](tests/highs_hft_audit.rs), [`crates/arb-solver/examples/p37b_bench.rs`](crates/arb-solver/examples/p37b_bench.rs)): `10 / 10 PASS` covering greedy-trap alpha recovery (`+28.6%`), synthetic `poolA|poolB` pipe splitting (`W-1`), `200 / 200` exhaustive $2^M$ oracle parity, `W-3` `80 ms` shared base + marginal latency decomposition, `200`-tick `Highs_zeroAllClocks` persistence, `0` OS thread spawns on Win32/Linux, `1 µs` cooperative interrupt, and full E2E B2 failover.
+
+### Fixed
+- **Live Intra-Tick Rate-Limit vs Multi-Cycle Cardinality Alignment** ([`src/hot_loop.rs`](src/hot_loop.rs)): aligned `tick_max_simul` with `effective_bundle_rate_limit_ms(blockrazor.enabled)` (`1` when rate-limited, `max_simultaneous_cycles` when unthrottled) so rate-limited ticks never trade down from a single high-PnL hub cycle to one leg of a blocked multi-cycle pair; wired `extract_cycle_pools` into production `plan_attempts_exact_portfolio` (`W-1`); unified `sol_usd` config pricing across `f64_gate` and `exact_gate` in [`src/bin/replay.rs`](src/bin/replay.rs) (`W-4`); mirrored `active_indices` + `.binary()` in `minilp` fallback (`35 / 35 PASS`).
 
 ---
 

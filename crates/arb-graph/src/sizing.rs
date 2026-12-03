@@ -425,15 +425,23 @@ pub struct AttemptPlan {
     /// every leg (`SizingMethod::ExactInteger`) — the gate checks their
     /// PnL directly instead of the √ slippage proxy.
     pub exact_ids: Vec<usize>,
+    /// Cycle IDs selected by the post-sizing pure `0-1` Set-Packing Clique
+    /// portfolio optimizer (`arb_solver::select_portfolio_01`). Placed at the
+    /// front of `attempts`, followed by remaining runner-ups for B2 failover.
+    pub portfolio_ids: Vec<usize>,
+    /// Diagnostic status of `select_portfolio_01`
+    /// (`"fast_path_optimal"`, `"highs_01_optimal"`, `"greedy_timeout_fallback"`, `"empty"`).
+    pub portfolio_status: &'static str,
 }
 
-/// B1 + B2 in one place.
+/// B1 + B2 + post-sizing `0-1` Set-Packing Clique portfolio ordering.
 ///
 /// Every solver input (MILP-selected **and** runner-ups) is re-sized on
-/// its pool curves; candidates are then ordered by resized net PnL
-/// (desc) and capped at `max_attempts`. The caller walks the list
-/// through its gate stack, so a rejected argmax falls through to the
-/// next candidate instead of ending the tick.
+/// its pool curves; `select_portfolio_01` then picks the globally optimal
+/// pool-disjoint multi-cycle portfolio `(z_c ∈ {0,1})` under `cost.budget`,
+/// `max_simul`, and marginal latency, placing that optimal portfolio FIRST
+/// in `attempts` and ordering unselected profitable cycles right behind it
+/// (`pnl_net_sol` desc) so a simulation/gate revert falls through cleanly.
 ///
 /// Paths in the returned `SelectedCycle`s are the *original* (possibly
 /// synthetic) paths — callers keep their existing expansion logic.
@@ -450,6 +458,41 @@ where
     F: Fn(&str) -> Option<&'a PoolReserves>,
 {
     plan_attempts_exact(milp_selected, solver_inputs, mints, edge_info, pool_of, |_| None, cost, max_attempts)
+}
+
+/// [`plan_attempts`] with explicit `max_simul`, `latency_budget_ms`,
+/// `mip_time_limit_ms`, and `mip_rel_gap` forwarded to `select_portfolio_01`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_attempts_portfolio<'a, F>(
+    milp_selected: &[arb_solver::SelectedCycle],
+    solver_inputs: &[arb_solver::CycleInput],
+    mints: &[String],
+    edge_info: &HashMap<(usize, usize), EdgeInfo>,
+    pool_of: F,
+    cost: &CostModel,
+    max_attempts: usize,
+    max_simul: usize,
+    latency_budget_ms: f64,
+    mip_time_limit_ms: f64,
+    mip_rel_gap: f64,
+) -> AttemptPlan
+where
+    F: Fn(&str) -> Option<&'a PoolReserves>,
+{
+    plan_attempts_exact_portfolio(
+        milp_selected,
+        solver_inputs,
+        mints,
+        edge_info,
+        pool_of,
+        |_| None,
+        cost,
+        max_attempts,
+        max_simul,
+        latency_budget_ms,
+        mip_time_limit_ms,
+        mip_rel_gap,
+    )
 }
 
 /// [`plan_attempts`] with bit-exact quoters where the live
@@ -469,6 +512,44 @@ where
     F: Fn(&str) -> Option<&'a PoolReserves>,
     E: Fn(&PoolReserves) -> Option<Arc<ExactPool>>,
 {
+    let default_simul = max_attempts.clamp(1, 4);
+    plan_attempts_exact_portfolio(
+        milp_selected,
+        solver_inputs,
+        mints,
+        edge_info,
+        pool_of,
+        exact_of,
+        cost,
+        max_attempts,
+        default_simul,
+        0.0,
+        50.0,
+        0.0,
+    )
+}
+
+/// [`plan_attempts_exact`] coupled with post-sizing pure `0-1` Set-Packing
+/// Clique portfolio optimization (`arb_solver::select_portfolio_01`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_attempts_exact_portfolio<'a, F, E>(
+    milp_selected: &[arb_solver::SelectedCycle],
+    solver_inputs: &[arb_solver::CycleInput],
+    mints: &[String],
+    edge_info: &HashMap<(usize, usize), EdgeInfo>,
+    pool_of: F,
+    exact_of: E,
+    cost: &CostModel,
+    max_attempts: usize,
+    max_simul: usize,
+    latency_budget_ms: f64,
+    mip_time_limit_ms: f64,
+    mip_rel_gap: f64,
+) -> AttemptPlan
+where
+    F: Fn(&str) -> Option<&'a PoolReserves>,
+    E: Fn(&PoolReserves) -> Option<Arc<ExactPool>>,
+{
     let mut plan = AttemptPlan { milp_ids: milp_selected.iter().map(|c| c.id).collect(), ..Default::default() };
     // MILP picks first so a stable sort keeps them ahead on ties.
     let mut order: Vec<&arb_solver::CycleInput> = Vec::with_capacity(solver_inputs.len());
@@ -483,6 +564,7 @@ where
         }
     }
     let mut sized: Vec<arb_solver::SelectedCycle> = Vec::with_capacity(order.len());
+    let mut portfolio_inputs: Vec<arb_solver::PortfolioCandidate> = Vec::with_capacity(order.len());
     for c in order {
         let expanded = crate::expand_synthetic_path(&c.path, edge_info);
         let legs = match cycle_curves_exact(&expanded, mints, edge_info, &pool_of, &exact_of) {
@@ -531,6 +613,16 @@ where
         } else {
             None
         };
+        let idx = sized.len();
+        let pools = crate::pipeline::extract_cycle_pools(c, edge_info);
+        portfolio_inputs.push(arb_solver::PortfolioCandidate {
+            index: idx,
+            id: c.id,
+            q_sol: r.sized.q,
+            pnl_net_sol: r.pnl_net,
+            latency_ms: c.latency_ms,
+            pools,
+        });
         sized.push(arb_solver::SelectedCycle {
             id: c.id,
             quantity_sol: r.sized.q,
@@ -540,7 +632,48 @@ where
             leg_amounts_raw,
         });
     }
-    plan.attempts = sizing::rank_attempts(sized, |s| s.pnl_net_sol, max_attempts);
+
+    if sized.is_empty() || max_attempts == 0 {
+        plan.portfolio_status = "empty";
+        return plan;
+    }
+
+    let sel = arb_solver::select_portfolio_01(
+        &portfolio_inputs,
+        cost.budget,
+        max_simul.max(1),
+        latency_budget_ms,
+        mip_time_limit_ms,
+        mip_rel_gap,
+    );
+    plan.portfolio_status = sel.status;
+    plan.portfolio_ids = sel.selected_indices.iter().map(|&i| sized[i].id).collect();
+
+    let mut is_picked = vec![false; sized.len()];
+    for &i in &sel.selected_indices {
+        if i < is_picked.len() {
+            is_picked[i] = true;
+        }
+    }
+
+    // Place optimal disjoint 0-1 portfolio FIRST (`pnl_net_sol` desc), followed by
+    // remaining runner-ups (`pnl_net_sol` desc, stable tie-break preserving MILP priority).
+    let mut runner_indices: Vec<usize> = (0..sized.len()).filter(|&i| !is_picked[i]).collect();
+    runner_indices.sort_by(|&a, &b| {
+        sized[b]
+            .pnl_net_sol
+            .partial_cmp(&sized[a].pnl_net_sol)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut attempts = Vec::with_capacity(sized.len().min(max_attempts));
+    for &i in sel.selected_indices.iter().chain(runner_indices.iter()) {
+        if attempts.len() >= max_attempts {
+            break;
+        }
+        attempts.push(sized[i].clone());
+    }
+    plan.attempts = attempts;
     plan
 }
 

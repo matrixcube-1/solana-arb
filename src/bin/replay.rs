@@ -1302,9 +1302,14 @@ fn eval_block(
         tip_share: cfg.fees.tip_profit_share_pct / 100.0,
         min_profit: cfg.solver.min_profit_threshold_solver,
     };
+    let sol_usd = if cfg.scanner.sol_usd_price > 0.0 {
+        cfg.scanner.sol_usd_price
+    } else {
+        150.0
+    };
     let plan = {
         let svc = &ds.svc;
-        arb_graph::sizing::plan_attempts(
+        arb_graph::sizing::plan_attempts_portfolio(
             &result.cycles,
             &latency_ok,
             mints_view,
@@ -1312,6 +1317,10 @@ fn eval_block(
             |a| svc.get_pool_reserves(a),
             &cost,
             arb_solver::sizing::DEFAULT_MAX_ATTEMPTS_PER_TICK,
+            cfg.brain.max_simultaneous_cycles,
+            cfg.solver.latency_budget_ms,
+            cfg.solver.mip_time_limit * 1_000.0,
+            cfg.solver.mip_rel_gap,
         )
     };
     // Non-exact f64 comparison gate explicitly evaluates the √ slippage proxy
@@ -1377,9 +1386,9 @@ fn eval_block(
         let flash_risk_sol = tip_sol + tx_fee_sol * 10.0;
         let g = f64_gate.check(
             cand.quantity_sol,
-            flash_risk_sol * 150.0,
+            flash_risk_sol * sol_usd,
             0.0,
-            cfg.brain.budget_sol.max(1.0) * 150.0,
+            cfg.brain.budget_sol.max(1.0) * sol_usd,
             1.0,
             1.0,
             Some(&[]),
@@ -1413,6 +1422,7 @@ fn eval_block(
             "pnl_gross": cand.pnl_gross_sol, "pnl": real_net_sol,
             "tip_sol": tip_sol, "tx_fee_sol": tx_fee_sol,
             "milp_pick": plan.milp_ids.contains(&cand.id),
+            "portfolio_pick": plan.portfolio_ids.contains(&cand.id),
             "verdict": verdict,
         }));
         if verdict != "PASSED" {
@@ -1478,7 +1488,7 @@ fn eval_block(
             built
         };
         let svc_ref = &ds.svc;
-        let exact_plan = arb_graph::sizing::plan_attempts_exact(
+        let exact_plan = arb_graph::sizing::plan_attempts_exact_portfolio(
             &result.cycles,
             &latency_ok,
             mints_view,
@@ -1487,6 +1497,10 @@ fn eval_block(
             exact_of,
             &cost,
             arb_solver::sizing::DEFAULT_MAX_ATTEMPTS_PER_TICK,
+            cfg.brain.max_simultaneous_cycles,
+            cfg.solver.latency_budget_ms,
+            cfg.solver.mip_time_limit * 1_000.0,
+            cfg.solver.mip_rel_gap,
         );
         ds.stats.exact_attempts += exact_plan.attempts.len() as u64;
         ds.stats.exact_unsizable += exact_plan.unsizable.len() as u64;
@@ -1536,9 +1550,9 @@ fn eval_block(
                 });
             let g = exact_gate.check_exact(
                 cand.quantity_sol,
-                flash_risk_sol * 150.0,
+                flash_risk_sol * sol_usd,
                 0.0,
-                cfg.brain.budget_sol.max(1.0) * 150.0,
+                cfg.brain.budget_sol.max(1.0) * sol_usd,
                 1.0,
                 1.0,
                 Some(&[]),
@@ -1573,6 +1587,7 @@ fn eval_block(
                 "pnl_gross": cand.pnl_gross_sol, "pnl": real_net_sol,
                 "tip_sol": tip_sol, "tx_fee_sol": tx_fee_sol,
                 "exact": exact_plan.exact_ids.contains(&cand.id),
+                "portfolio_pick": exact_plan.portfolio_ids.contains(&cand.id),
                 "verdict": verdict,
             }));
             if verdict != "PASSED" {
