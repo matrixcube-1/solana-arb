@@ -135,6 +135,17 @@ impl WhirlpoolPool {
         tick.div_euclid(n) * n
     }
 
+    pub fn valid_array_start_bounds(tick_spacing: u16) -> (i32, i32) {
+        let n = TICKS_PER_ARRAY * i32::from(tick_spacing);
+        if n <= 0 {
+            return (0, 0);
+        }
+        (
+            owc::MIN_TICK_INDEX.div_euclid(n) * n,
+            owc::MAX_TICK_INDEX.div_euclid(n) * n,
+        )
+    }
+
     pub fn is_adaptive_fee(&self) -> bool {
         self.fee_tier_index != self.tick_spacing
     }
@@ -155,10 +166,17 @@ impl WhirlpoolPool {
     ) -> ([Option<owc::TickArrayFacade>; MAX_ARRAYS], bool) {
         let cap = budget.min(MAX_ARRAYS);
         let n = TICKS_PER_ARRAY * i32::from(self.tick_spacing);
+        if n <= 0 {
+            return ([None; MAX_ARRAYS], false);
+        }
+        let (min_start, max_start) = Self::valid_array_start_bounds(self.tick_spacing);
         let mut start = Self::array_start_index(self.tick_current_index, self.tick_spacing);
         let mut out: [Option<owc::TickArrayFacade>; MAX_ARRAYS] = [None; MAX_ARRAYS];
         let mut count = 0usize;
         for slot in out.iter_mut().take(cap) {
+            if start < min_start || start > max_start {
+                break;
+            }
             *slot = if let Some(a) = self.arrays.get(&start) {
                 Some(*a)
             } else if self.empty_arrays.contains(&start) {
@@ -170,7 +188,7 @@ impl WhirlpoolPool {
                 return (out, false);
             };
             count += 1;
-            start += if a_to_b { -n } else { n };
+            start = start.saturating_add(if a_to_b { -n } else { n });
         }
         let capped_by_budget = count == cap && budget < MAX_ARRAYS;
         (out, capped_by_budget)

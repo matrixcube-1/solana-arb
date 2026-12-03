@@ -979,6 +979,9 @@ pub struct RiskConfig {
     pub state_path: String,
     #[serde(default = "default_max_revert_rate_pct")]
     pub max_revert_rate_pct: f64,
+    /// Optional cumulative realized loss breaker in SOL (`0.0` = disabled).
+    #[serde(default)]
+    pub max_daily_loss_sol: f64,
 }
 
 fn default_max_revert_rate_pct() -> f64 {
@@ -1016,6 +1019,10 @@ pub struct YellowstoneConfig {
     pub http_timeout_ms: u64,
     #[serde(default)]
     pub pool_accounts: Vec<String>,
+    /// Runtime-forwarded `scanner.dexes` allowlist so Geyser owner subscriptions
+    /// skip unrequested high-churn valuation venues (`pumpswap`).
+    #[serde(skip)]
+    pub allowed_dexes: Vec<String>,
 }
 
 impl fmt::Debug for YellowstoneConfig {

@@ -364,32 +364,56 @@ impl AccountStore {
         Some(k)
     }
 
-    /// [AUDIT-4 P2.2] Nearest initialized array index below and above
-    /// `cur_idx` in a 16×u64 in-account bitmap (bit p ↔ array index
-    /// `p − 512`; CLMM tick arrays and DLMM bin arrays share the
-    /// convention).
-    fn nearest_bitmap_array_indices(bitmap: &[u64; 16], cur_idx: i64) -> (Option<i64>, Option<i64>) {
-        let mut below: Option<i64> = None;
-        let mut above: Option<i64> = None;
+    /// [AUDIT-4 P2.2 + F-06] Up to `max_per_side` nearest initialized array
+    /// indices strictly below and strictly above `cur_idx` in a 16×u64
+    /// in-account bitmap (bit p ↔ array index `p − 512`; CLMM tick arrays
+    /// and DLMM bin arrays share the convention). Fetching `MAX_TX_ARRAYS`
+    /// (`3`) per side prevents a single in-radius array from shadowing the
+    /// 2nd and 3rd initialized arrays beyond `±radius`.
+    fn bitmap_array_indices_per_side(
+        bitmap: &[u64; 16],
+        cur_idx: i64,
+        max_per_side: usize,
+    ) -> (Vec<i64>, Vec<i64>) {
+        let mut below: Vec<i64> = Vec::new();
+        let mut above: Vec<i64> = Vec::new();
         for (w_i, w) in bitmap.iter().enumerate() {
             let mut bits = *w;
             while bits != 0 {
                 let bit = bits.trailing_zeros() as i64;
                 let idx = (w_i as i64) * 64 + bit - 512;
                 if idx < cur_idx {
-                    below = Some(below.map_or(idx, |b| b.max(idx)));
-                } else if idx > cur_idx {
-                    above = Some(above.map_or(idx, |a| a.min(idx)));
+                    below.push(idx);
+                } else if idx > cur_idx && above.len() < max_per_side {
+                    above.push(idx);
                 }
                 bits &= bits - 1;
             }
         }
+        // `below` was collected in ascending order; keep the `max_per_side` closest to `cur_idx`.
+        if below.len() > max_per_side {
+            below.drain(..below.len() - max_per_side);
+        }
+        below.reverse();
         (below, above)
     }
 
     /// Array identifiers (CLMM/Orca start tick, DLMM array index) within
-    /// `radius` arrays of the current price.
+    /// `radius` arrays of the current price (+ 1 nearest out-of-radius bitmap
+    /// array per side for offline fixture back-compat).
     fn array_ids(&self, venue: Venue, pool_data: &[u8], radius: i32) -> Option<Vec<i64>> {
+        self.array_ids_with_depth(venue, pool_data, radius, 1)
+    }
+
+    /// Array identifiers within `radius` plus up to `bitmap_per_side` nearest
+    /// initialized non-contiguous arrays on each side from the in-account bitmap.
+    fn array_ids_with_depth(
+        &self,
+        venue: Venue,
+        pool_data: &[u8],
+        radius: i32,
+        bitmap_per_side: usize,
+    ) -> Option<Vec<i64>> {
         /// Read the 16×u64 bitmap words at `off`; short accounts decode
         /// to all-zeros (fail-closed to the plain ±radius behaviour).
         fn bitmap_words(d: &[u8], off: usize) -> [u64; 16] {
@@ -400,6 +424,7 @@ impl AccountStore {
             bm
         }
 
+        let mut whirlpool_bounds: Option<(i64, i64)> = None;
         let (cur, step) = match venue {
             Venue::RaydiumClmm => {
                 let ts = crate::bytes::u16_at(pool_data, raydium_clmm::off::TICK_SPACING)?;
@@ -412,6 +437,8 @@ impl AccountStore {
             Venue::Whirlpool => {
                 let ts = crate::bytes::u16_at(pool_data, whirlpool::off::TICK_SPACING)?;
                 let t = crate::bytes::i32_at(pool_data, whirlpool::off::TICK_CURRENT)?;
+                let (lo_b, hi_b) = whirlpool::WhirlpoolPool::valid_array_start_bounds(ts);
+                whirlpool_bounds = Some((i64::from(lo_b), i64::from(hi_b)));
                 (
                     i64::from(whirlpool::WhirlpoolPool::array_start_index(t, ts)),
                     i64::from(whirlpool::TICKS_PER_ARRAY) * i64::from(ts),
@@ -426,24 +453,33 @@ impl AccountStore {
         if step == 0 {
             return None;
         }
-        let mut ids: Vec<i64> = (-radius..=radius).map(|k| cur + i64::from(k) * step).collect();
-        // [AUDIT-4 P2.2] Beyond the contiguous ±radius, also subscribe the
-        // nearest initialized array on each side found in the in-account
-        // bitmap (CLMM tick_array_bitmap / DLMM bin_array_bitmap, both
-        // 16×u64 with bit p ↔ array index p − 512). Whirlpool has no
-        // in-account bitmap and stays radius-only.
-        let extras: Vec<i64> = match venue {
-            Venue::RaydiumClmm => {
-                let bm = bitmap_words(pool_data, raydium_clmm::off::TICK_ARRAY_BITMAP);
-                let (lo, hi) = Self::nearest_bitmap_array_indices(&bm, cur / step);
-                [lo, hi].into_iter().flatten().map(|i| i * step).collect()
+        let mut ids: Vec<i64> = (-radius..=radius)
+            .map(|k| cur + i64::from(k) * step)
+            .filter(|idx| {
+                whirlpool_bounds.map_or(true, |(lo, hi)| *idx >= lo && *idx <= hi)
+            })
+            .collect();
+        // [AUDIT-4 P2.2 + F-06] Beyond the contiguous ±radius, also subscribe up
+        // to `MAX_TX_ARRAYS` (`3`) nearest initialized arrays on each side found
+        // in the in-account bitmap so Direct-CPI's 3-array bitmap traversal never
+        // misses the 2nd or 3rd non-contiguous array.
+        let extras: Vec<i64> = if bitmap_per_side == 0 {
+            Vec::new()
+        } else {
+            match venue {
+                Venue::RaydiumClmm => {
+                    let bm = bitmap_words(pool_data, raydium_clmm::off::TICK_ARRAY_BITMAP);
+                    let (lo, hi) =
+                        Self::bitmap_array_indices_per_side(&bm, cur / step, bitmap_per_side);
+                    lo.into_iter().chain(hi).map(|i| i * step).collect()
+                }
+                Venue::MeteoraDlmm => {
+                    let bm = bitmap_words(pool_data, dlmm::off::BIN_ARRAY_BITMAP);
+                    let (lo, hi) = Self::bitmap_array_indices_per_side(&bm, cur, bitmap_per_side);
+                    lo.into_iter().chain(hi).collect()
+                }
+                _ => Vec::new(),
             }
-            Venue::MeteoraDlmm => {
-                let bm = bitmap_words(pool_data, dlmm::off::BIN_ARRAY_BITMAP);
-                let (lo, hi) = Self::nearest_bitmap_array_indices(&bm, cur);
-                [lo, hi].into_iter().flatten().collect()
-            }
-            _ => Vec::new(),
         };
         for e in extras {
             if !ids.contains(&e) {
@@ -472,12 +508,28 @@ impl AccountStore {
     /// Every dependency (held or not) is marked tracked so the live feed
     /// keeps it fresh.
     pub fn wanted_keys(&mut self, venue: Venue, pool: &Pubkey, radius: i32) -> Vec<Pubkey> {
+        self.wanted_keys_with_bitmap_depth(venue, pool, radius, 1)
+    }
+
+    /// Live-engine variant of [`Self::wanted_keys`] subscribing up to
+    /// `bitmap_per_side` (e.g. [`crate::MAX_TX_ARRAYS`] = `3`) non-contiguous
+    /// initialized bitmap arrays on each side of the active price.
+    pub fn wanted_keys_with_bitmap_depth(
+        &mut self,
+        venue: Venue,
+        pool: &Pubkey,
+        radius: i32,
+        bitmap_per_side: usize,
+    ) -> Vec<Pubkey> {
         self.tracked.insert(*pool);
         let Some(d) = self.get(pool).map(<[u8]>::to_vec) else {
             return vec![*pool];
         };
         let mut keys = Self::static_deps(venue, pool, &d);
-        for id in self.array_ids(venue, &d, radius).unwrap_or_default() {
+        for id in self
+            .array_ids_with_depth(venue, &d, radius, bitmap_per_side)
+            .unwrap_or_default()
+        {
             if let Some(k) = self.array_key(venue, pool, id) {
                 keys.push(k);
             }
@@ -690,7 +742,10 @@ impl AccountStore {
         max_lag: u64,
     ) -> Vec<Vec<u8>> {
         let mut out = vec![];
-        for id in self.array_ids(venue, d, radius).unwrap_or_default() {
+        for id in self
+            .array_ids_with_depth(venue, d, radius, crate::MAX_TX_ARRAYS)
+            .unwrap_or_default()
+        {
             if let Some(k) = self.array_key(venue, pool, id) {
                 if let Some(a) = self.get_at_slot(&k, now_slot, max_lag) {
                     out.push(a.to_vec());

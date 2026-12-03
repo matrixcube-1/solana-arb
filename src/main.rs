@@ -153,6 +153,16 @@ fn main() -> Result<()> {
 fn resolve_boot_keypair_path(config: &AppConfig) -> Result<Option<String>> {
     match arb_executor::load_keypair_path(&config.wallet.keypair_path) {
         Ok(p) => {
+            if !Path::new(&p).exists() {
+                if config.execution.dry_run {
+                    warn!(
+                        "[KEYPAIR] dry_run=true and resolved keypair '{}' not found on disk — continuing in observation dry-run without keypair",
+                        p
+                    );
+                    return Ok(None);
+                }
+                anyhow::bail!("keypair file not found at '{}'", p);
+            }
             info!("Keypair:   {}", p);
             Ok(Some(p))
         }
@@ -292,9 +302,13 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
         std::sync::Arc::new(tokio::sync::RwLock::new(arb_executor::AltManager::new()));
     #[cfg(feature = "solana")]
     let rpc_client_arc: std::sync::Arc<solana_client::nonblocking::rpc_client::RpcClient> =
-        std::sync::Arc::new(solana_client::nonblocking::rpc_client::RpcClient::new(
-            config.effective_rpc_url(),
-        ));
+        std::sync::Arc::new(
+            solana_client::nonblocking::rpc_client::RpcClient::new_with_timeout_and_commitment(
+                config.effective_rpc_url(),
+                std::time::Duration::from_millis(config.execution.timeout_ms.max(2_000)),
+                solana_sdk::commitment_config::CommitmentConfig::confirmed(),
+            ),
+        );
     #[cfg(feature = "solana")]
     info!(
         "[JX/M3] AltManager empty, NonblockingRpcClient ready, keypair_loaded={} \
@@ -306,6 +320,19 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
     // ── 3. Initialize components ──
     let (ys_tx, ys_rx) = mpsc::channel::<PoolUpdate>(config.yellowstone.buffer_capacity);
     let mut snapshot_svc = SnapshotService::new(config.scanner.max_tokens);
+    let exclude_valuation_only = !config
+        .scanner
+        .dexes
+        .iter()
+        .any(|d| d == "pumpswap" || d == "meteora_pools");
+    snapshot_svc.set_exclude_valuation_only_vaults(exclude_valuation_only);
+    if config.scanner.max_tokens >= 64 {
+        let seeded = snapshot_svc.seed_curated_spl_tokens();
+        info!(
+            "[TOKENS] pre-seeded {} curated SPL mints (max_tokens={}, exclude_valuation_only={})",
+            seeded, config.scanner.max_tokens, exclude_valuation_only
+        );
+    }
     // [AUDIT-FIX DEC-PERSIST] Reload persisted mint decimals before the
     // first update — resolved values never hit the priced RPC again.
     snapshot_svc.attach_decimals_store(std::path::Path::new(
@@ -338,7 +365,7 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
     // counters and any armed cooldown so a restart (deploy, crash, or
     // kill-switch fire drill) can't silently reset the risk gates.
     // Missing/corrupt file → fresh manager (fail-closed).
-    let risk = if config.risk.state_path.is_empty() {
+    let mut risk = if config.risk.state_path.is_empty() {
         arb_gate::RiskManager::new(
             config.brain.budget_sol,
             config.risk.min_hub_balance_sol,
@@ -368,6 +395,7 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
             ),
         }
     };
+    risk.set_max_daily_loss(config.risk.max_daily_loss_sol);
 
     // [AUDIT-FIX E] Seed the risk ledger from the wallet's REAL on-chain
     // hub balance (native lamports + wSOL ATAs) when the solana feature,
@@ -416,7 +444,17 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
         risk
     };
 
-    let http_client = arb_network::build_router_client(config.yellowstone.http_timeout_ms);
+    // Separate HTTP timeout budgets: JSON-RPC batch fetches (`getMultipleAccounts`
+    // up to 100 accounts) and Jito `tip_floor` need >= 1500ms, while BlockRazor
+    // relay calls stay bounded by `execution.timeout_ms` clamped to [500ms, 2000ms].
+    let rpc_http_timeout_ms = config
+        .execution
+        .timeout_ms
+        .max(config.yellowstone.http_timeout_ms)
+        .max(1_500);
+    let http_client = arb_network::build_router_client(rpc_http_timeout_ms);
+    let br_http_client =
+        arb_network::build_router_client(config.execution.timeout_ms.clamp(500, 2_000));
 
     // [JX/M5 PROD 2026-04-27] M5 fix: hoist AMM gate construction OUT of the
     // hot loop. PreTradeChecker is a stateless config struct — building it
@@ -470,14 +508,15 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
     // keeps behaviour identical to pre-BlockRazor builds.
     let blockrazor: Option<arb_network::BlockrazorClient> =
         if config.blockrazor.enabled {
-            match arb_network::BlockrazorClient::new(&http_client, &config.blockrazor) {
+            match arb_network::BlockrazorClient::new(&br_http_client, &config.blockrazor) {
                 Ok(c) => {
                     info!(
                         "[BLOCKRAZOR] enabled: endpoint={} mode={} safe_window={} revert_protection={}",
                         arb_config::redact_url(&config.blockrazor.endpoint),
                         config.blockrazor.mode,
                         config.blockrazor.safe_window,
-                        config.blockrazor.revert_protection
+                        config.blockrazor.mode == "sandwichMitigation"
+                            && config.blockrazor.revert_protection
                     );
                     Some(c)
                 }
@@ -492,7 +531,7 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
         } else {
             None
         };
-    let blockrazor_tip_accounts: Vec<String> = match &blockrazor {
+    let initial_br_tips: Vec<String> = match &blockrazor {
         Some(c) => match c.get_tip_accounts().await {
             Ok(accts) => {
                 info!("[BLOCKRAZOR] {} tip accounts loaded", accts.len());
@@ -500,7 +539,7 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
             }
             Err(e) => {
                 warn!(
-                    "[BLOCKRAZOR] getTipAccounts failed ({}), using Jito tip list",
+                    "[BLOCKRAZOR] getTipAccounts failed ({}), using Jito tip list until next refresh",
                     hot_loop::redact_rpc_str(&e.to_string())
                 );
                 Vec::new()
@@ -508,6 +547,8 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
         },
         None => Vec::new(),
     };
+    let blockrazor_tip_accounts: std::sync::Arc<std::sync::RwLock<Vec<String>>> =
+        std::sync::Arc::new(std::sync::RwLock::new(initial_br_tips));
     if let Some(br) = &blockrazor {
         let effective = config.execution.effective_bundle_rate_limit_ms(true);
         if effective != config.execution.bundle_rate_limit_ms {
@@ -517,8 +558,10 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
             );
         }
         // BlockRazor recommends a ~30 s /health ping to keep the
-        // connection warm for low-frequency clients.
+        // connection warm for low-frequency clients; also retries
+        // `getTipAccounts` if the initial boot fetch failed transiently.
         let br = br.clone();
+        let br_tips_bg = std::sync::Arc::clone(&blockrazor_tip_accounts);
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(std::time::Duration::from_secs(30));
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -530,6 +573,20 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
                         "[BLOCKRAZOR] health ping failed: {}",
                         hot_loop::redact_rpc_str(&e.to_string())
                     ),
+                }
+                let need_tips = br_tips_bg.read().map(|g| g.is_empty()).unwrap_or(false);
+                if need_tips {
+                    if let Ok(accts) = br.get_tip_accounts().await {
+                        if !accts.is_empty() {
+                            info!(
+                                "[BLOCKRAZOR] recovered {} tip accounts on background retry",
+                                accts.len()
+                            );
+                            if let Ok(mut w) = br_tips_bg.write() {
+                                *w = accts;
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -543,6 +600,7 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
         arb_network::grpc_stream::resolve_endpoint(&config.yellowstone, &config.erpc);
     let mut ys_config = config.yellowstone.clone();
     ys_config.endpoint = ep_active;
+    ys_config.allowed_dexes = config.scanner.dexes.clone();
     match provider_token {
         // Provider token (eRPC api_key) — must be carried into the stream
         // config, it was previously dropped on the floor.
@@ -733,6 +791,21 @@ mod tests {
         assert!(
             resolve_boot_keypair_path(&cfg).is_err(),
             "dry_run=false must fail closed on missing keypair file"
+        );
+
+        // Also prove SOLANA_KEYPAIR env override validates disk existence:
+        std::env::set_var("SOLANA_KEYPAIR", "/nonexistent/audit_env_override_kp.json");
+        cfg.execution.dry_run = true;
+        let dry_res = resolve_boot_keypair_path(&cfg);
+        cfg.execution.dry_run = false;
+        let live_res = resolve_boot_keypair_path(&cfg);
+        std::env::remove_var("SOLANA_KEYPAIR");
+        assert!(
+            dry_res.expect("dry_run=true must tolerate missing SOLANA_KEYPAIR").is_none()
+        );
+        assert!(
+            live_res.is_err(),
+            "dry_run=false must fail closed when SOLANA_KEYPAIR points to missing file"
         );
     }
 }

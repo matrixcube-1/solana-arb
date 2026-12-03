@@ -117,6 +117,11 @@ pub struct SnapshotService {
     /// Overrides the heuristic `fee_rate` on every pool referencing the
     /// config; pools inserted later pick the cached value up at ingest.
     amm_config_fees: HashMap<String, u32>,
+    /// When `true`, valuation-only venues (`pumpswap`, `meteora_pools`) are
+    /// ignored before vault registration or token-slot allocation so memecoin
+    /// churn cannot starve Geyser's 4096-vault watch cap or `max_tokens`.
+    /// Defaults to `false` for unit/integration back-compat.
+    exclude_valuation_only_vaults: bool,
 }
 
 impl SnapshotService {
@@ -148,12 +153,57 @@ impl SnapshotService {
             decimals_store_path: None,
             decimals_store_dirty: false,
             amm_config_fees: HashMap::with_capacity(64),
+            exclude_valuation_only_vaults: false,
         };
         // Hub SOL always index 0
         s.get_or_create_index(arb_config::SOL_MINT, "SOL");
         // USDC always index 1
         s.get_or_create_index(arb_config::USDC_MINT, "USDC");
         s
+    }
+
+    /// Configure whether valuation-only venues (`pumpswap`, `meteora_pools`)
+    /// are excluded before vault subscription and token-index allocation.
+    pub fn set_exclude_valuation_only_vaults(&mut self, exclude: bool) {
+        self.exclude_valuation_only_vaults = exclude;
+    }
+
+    /// Evict a deactivated, paused, or zero-liquidity pool from live routing.
+    pub fn evict_pool(&mut self, pool_address: &str) {
+        self.pending_vault_pools.remove(pool_address);
+        self.remove_live_pool(pool_address);
+    }
+
+    /// Pre-seed curated classic SPL tokens from `arb_config::tokens::all_tokens()`
+    /// (excluding known Token-2022 mints and capping at `max_tokens / 2` so dynamic
+    /// discovery retains headroom) so Geyser memecoin bursts cannot evict core
+    /// BlueChip / LST / Hub liquidity pairs before their first update arrives.
+    pub fn seed_curated_spl_tokens(&mut self) -> usize {
+        let cap = (self.max_tokens / 2).max(2);
+        let mut seeded = 0usize;
+        for entry in arb_config::tokens::all_tokens() {
+            if self.tokens.len() >= cap {
+                break;
+            }
+            if matches!(
+                entry.mint,
+                "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo"
+                    | "2zMMhcVQEXDtdE6vsFS7S7D5oUodfJHE8vd1gnBouauv"
+                    | "CKfatsPMUf8SkiURsDXs7eK6GWb4Jsd6UDbs7twMCWxo"
+                    | "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH"
+                    | "HeLp6NuQkmYB4pYWo2zYs22mESHXPQYzXbB8n4V98jwC"
+            ) {
+                continue;
+            }
+            let before = self.tokens.len();
+            if self.get_or_create_index(entry.mint, entry.symbol).is_some() {
+                self.decimals_cache.insert(entry.mint.to_string(), entry.decimals);
+                if self.tokens.len() > before {
+                    seeded += 1;
+                }
+            }
+        }
+        seeded
     }
 
     pub fn set_sol_price(&mut self, price: f64) {
@@ -213,10 +263,29 @@ impl SnapshotService {
 
     /// Apply a single PoolUpdate to the internal state.
     pub fn apply_update(&mut self, update: &PoolUpdate) {
+        // Tombstone envelope emitted when an active pool transitions to a
+        // paused, deactivated, or zero-liquidity state on-chain.
+        if update.dex == "pool-evict" {
+            if update.slot > self.last_slot {
+                self.last_slot = update.slot;
+            }
+            self.evict_pool(&update.pool_address);
+            return;
+        }
         // [AUDIT-4 P1.1b] AmmConfig-fee envelope: `pool_address` is the
         // config account key — route before validity checks.
         if let Some(ppm) = update.amm_config_fee_ppm {
             self.apply_amm_config_fee(&update.pool_address, ppm);
+            return;
+        }
+        // When configured at boot (default when `pumpswap` is omitted from
+        // `scanner.dexes`), drop valuation-only venues before vault registration
+        // or token-index allocation so memecoin churn cannot exhaust the 4096
+        // Geyser vault watch set or `max_tokens`.
+        if self.exclude_valuation_only_vaults && crate::is_valuation_only_dex(&update.dex) {
+            if update.slot > self.last_slot {
+                self.last_slot = update.slot;
+            }
             return;
         }
         if !update.is_valid() {

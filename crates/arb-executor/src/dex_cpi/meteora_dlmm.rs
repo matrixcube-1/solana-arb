@@ -135,6 +135,65 @@ pub fn resolve_bin_indexes_from_bitmap(
     [resolved[0], resolved[1], resolved[2]]
 }
 
+/// Resolve estritamente os `1..=3` índices de `BinArray` inicializados no bitmap
+/// interno do `LbPair` (`[-512, +511]`) na direção do swap, **sem** preencher slots
+/// faltantes com PDAs não inicializados (evita `AccountNotInitialized` `0xbc4` on-chain).
+pub fn resolve_initialized_bin_indexes_from_bitmap(
+    pool_data: &[u8],
+    active_id: i32,
+    swap_for_y: bool,
+) -> Vec<i32> {
+    let start = bin_array_index(active_id);
+    let Some(bm_bytes) = pool_data.get(off::BIN_ARRAY_BITMAP..off::BIN_ARRAY_BITMAP + 128) else {
+        return Vec::new();
+    };
+
+    let mut bitmap = [0u64; 16];
+    for (i, word) in bitmap.iter_mut().enumerate() {
+        let o = i * 8;
+        *word = u64::from_le_bytes([
+            bm_bytes[o],
+            bm_bytes[o + 1],
+            bm_bytes[o + 2],
+            bm_bytes[o + 3],
+            bm_bytes[o + 4],
+            bm_bytes[o + 5],
+            bm_bytes[o + 6],
+            bm_bytes[o + 7],
+        ]);
+    }
+
+    let is_set = |idx: i32| -> bool {
+        if !(-BIN_ARRAY_BITMAP_SIZE..BIN_ARRAY_BITMAP_SIZE).contains(&idx) {
+            return false;
+        }
+        let bit_pos = (idx + BIN_ARRAY_BITMAP_SIZE) as usize;
+        ((bitmap[bit_pos / 64] >> (bit_pos % 64)) & 1) != 0
+    };
+
+    let mut resolved = Vec::with_capacity(3);
+    if (-BIN_ARRAY_BITMAP_SIZE..BIN_ARRAY_BITMAP_SIZE).contains(&start) {
+        if swap_for_y {
+            let mut idx = start;
+            while idx >= -BIN_ARRAY_BITMAP_SIZE && resolved.len() < 3 {
+                if is_set(idx) {
+                    resolved.push(idx);
+                }
+                idx -= 1;
+            }
+        } else {
+            let mut idx = start;
+            while idx < BIN_ARRAY_BITMAP_SIZE && resolved.len() < 3 {
+                if is_set(idx) {
+                    resolved.push(idx);
+                }
+                idx += 1;
+            }
+        }
+    }
+    resolved
+}
+
 #[cfg(feature = "solana")]
 pub mod real {
     use super::*;
@@ -271,6 +330,130 @@ pub mod real {
             AccountMeta::new_readonly(parse_pk(MEMO_PROGRAM)?, false),
             AccountMeta::new_readonly(event_authority_pda(), false),
             AccountMeta::new_readonly(dlmm_pk, false), // program
+        ];
+        for i in indexes {
+            accounts.push(AccountMeta::new(bin_array_pda(pool, i), false));
+        }
+
+        Ok(Instruction {
+            program_id: program,
+            accounts,
+            data: swap2_data(amount_in, min_amount_out),
+        })
+    }
+
+    /// Monta `swap2` DLMM incluindo em `remaining_accounts` **apenas** os `BinArray`s
+    /// efetivamente inicializados quando `strict_initialized == true` (sem padding de
+    /// PDAs vazios que reverteriam com Anchor `AccountNotInitialized` `0xbc4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn swap2_ix_bounded(
+        pool: &Pubkey,
+        pool_data: &[u8],
+        payer: &Pubkey,
+        input_mint: &Pubkey,
+        output_mint: &Pubkey,
+        input_ata: &Pubkey,
+        output_ata: &Pubkey,
+        amount_in: u64,
+        min_amount_out: u64,
+        bitmap_ext: Option<Pubkey>,
+        token_x_program: &Pubkey,
+        token_y_program: &Pubkey,
+        strict_initialized: bool,
+    ) -> Result<Instruction, DexCpiError> {
+        if !strict_initialized {
+            return swap2_ix(
+                pool,
+                pool_data,
+                payer,
+                input_mint,
+                output_mint,
+                input_ata,
+                output_ata,
+                amount_in,
+                min_amount_out,
+                bitmap_ext,
+                token_x_program,
+                token_y_program,
+            );
+        }
+        if amount_in == 0 {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "dlmm swap2 amount_in=0 on pool {pool}"
+            )));
+        }
+        if pool_data.len() < off::POOL_LEN {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "dlmm LbPair len {} < {}",
+                pool_data.len(),
+                off::POOL_LEN
+            )));
+        }
+        if input_mint == output_mint {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        }
+
+        let program = parse_pk(DLMM_PROGRAM)?;
+        let mint_x = pk_at(pool_data, off::MINT_X)?;
+        let mint_y = pk_at(pool_data, off::MINT_Y)?;
+        let swap_for_y = if input_mint == &mint_x && output_mint == &mint_y {
+            true
+        } else if input_mint == &mint_y && output_mint == &mint_x {
+            false
+        } else if input_mint != &mint_x && input_mint != &mint_y {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        } else {
+            return Err(DexCpiError::MintMismatch(
+                output_mint.to_string(),
+                pool.to_string(),
+            ));
+        };
+
+        let active_id = i32_at(pool_data, off::ACTIVE_ID)?;
+        let mut indexes = resolve_initialized_bin_indexes_from_bitmap(pool_data, active_id, swap_for_y);
+        if indexes.is_empty()
+            && bitmap_ext.is_some()
+            && !(-BIN_ARRAY_BITMAP_SIZE..BIN_ARRAY_BITMAP_SIZE).contains(&bin_array_index(active_id))
+        {
+            indexes.push(bin_array_index(active_id));
+        }
+        if indexes.is_empty() {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "dlmm pool {pool} has zero initialized bin arrays in direction swap_for_y={swap_for_y}"
+            )));
+        }
+
+        let dlmm_pk: Pubkey = DLMM_PROGRAM
+            .parse()
+            .map_err(|_| DexCpiError::InvalidPubkey(DLMM_PROGRAM.into()))?;
+        let bitmap_ext_meta = match bitmap_ext {
+            Some(ext) => AccountMeta::new(ext, false),
+            None => AccountMeta::new_readonly(dlmm_pk, false),
+        };
+
+        let mut accounts = vec![
+            AccountMeta::new(*pool, false),
+            bitmap_ext_meta,
+            AccountMeta::new(pk_at(pool_data, off::RESERVE_X)?, false),
+            AccountMeta::new(pk_at(pool_data, off::RESERVE_Y)?, false),
+            AccountMeta::new(*input_ata, false),
+            AccountMeta::new(*output_ata, false),
+            AccountMeta::new_readonly(mint_x, false),
+            AccountMeta::new_readonly(mint_y, false),
+            AccountMeta::new(oracle_pda(pool), false),
+            AccountMeta::new_readonly(dlmm_pk, false),
+            AccountMeta::new(*payer, true),
+            AccountMeta::new_readonly(*token_x_program, false),
+            AccountMeta::new_readonly(*token_y_program, false),
+            AccountMeta::new_readonly(parse_pk(MEMO_PROGRAM)?, false),
+            AccountMeta::new_readonly(event_authority_pda(), false),
+            AccountMeta::new_readonly(dlmm_pk, false),
         ];
         for i in indexes {
             accounts.push(AccountMeta::new(bin_array_pda(pool, i), false));

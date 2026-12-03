@@ -159,6 +159,70 @@ pub fn resolve_array_starts_from_bitmap(
     [resolved[0], resolved[1], resolved[2]]
 }
 
+/// Resolve estritamente os `1..=3` `start_index` inicializados no `tick_array_bitmap`
+/// interno do `PoolState`, **sem** preencher slots restantes com `TickArray`s não
+/// inicializados (evita `AccountNotInitialized` `0xbc4` em pools com 1 ou 2 ranges).
+pub fn resolve_initialized_array_starts_from_bitmap(
+    pool_data: &[u8],
+    tick_current: i32,
+    tick_spacing: i32,
+    zero_for_one: bool,
+) -> Vec<i32> {
+    if tick_spacing <= 0 {
+        return Vec::new();
+    }
+    let stride = TICKS_PER_ARRAY * tick_spacing;
+    let Some(bm_bytes) = pool_data.get(off::TICK_ARRAY_BITMAP..off::TICK_ARRAY_BITMAP + 128) else {
+        return Vec::new();
+    };
+
+    let mut bitmap = [0u64; 16];
+    for (i, word) in bitmap.iter_mut().enumerate() {
+        let o = i * 8;
+        *word = u64::from_le_bytes([
+            bm_bytes[o],
+            bm_bytes[o + 1],
+            bm_bytes[o + 2],
+            bm_bytes[o + 3],
+            bm_bytes[o + 4],
+            bm_bytes[o + 5],
+            bm_bytes[o + 6],
+            bm_bytes[o + 7],
+        ]);
+    }
+
+    let is_set = |compressed: i32| -> bool {
+        if !(0..1024).contains(&compressed) {
+            return false;
+        }
+        let bit_pos = compressed as usize;
+        ((bitmap[bit_pos / 64] >> (bit_pos % 64)) & 1) != 0
+    };
+
+    let start_compressed = tick_current.div_euclid(stride) + TICK_ARRAY_BITMAP_SIZE;
+    let mut resolved = Vec::with_capacity(3);
+    if (0..1024).contains(&start_compressed) {
+        if zero_for_one {
+            let mut c = start_compressed;
+            while c >= 0 && resolved.len() < 3 {
+                if is_set(c) {
+                    resolved.push((c - TICK_ARRAY_BITMAP_SIZE) * stride);
+                }
+                c -= 1;
+            }
+        } else {
+            let mut c = start_compressed;
+            while c < 1024 && resolved.len() < 3 {
+                if is_set(c) {
+                    resolved.push((c - TICK_ARRAY_BITMAP_SIZE) * stride);
+                }
+                c += 1;
+            }
+        }
+    }
+    resolved
+}
+
 #[cfg(feature = "solana")]
 pub mod real {
     use super::*;
@@ -305,6 +369,122 @@ pub mod real {
             remaining.push(AccountMeta::new(tick_array_pda(pool, *s), false));
         }
         accounts.extend(remaining);
+
+        Ok(Instruction {
+            program_id: parse_pk(CLMM_PROGRAM)?,
+            accounts,
+            data: swap_data(amount_in, minimum_amount_out, sqrt_price_limit, true),
+        })
+    }
+
+    /// Monta `swap` CLMM incluindo apenas `TickArray`s inicializados e omitindo
+    /// `TickArrayBitmapExtension` quando `bitmap_ext.is_none()` (evita `AccountNotInitialized`
+    /// `0xbc4` em pools sem PDA de extensão ou com menos de 3 `TickArray`s inicializados).
+    #[allow(clippy::too_many_arguments)]
+    pub fn swap_ix_bounded(
+        pool: &Pubkey,
+        pool_data: &[u8],
+        payer: &Pubkey,
+        input_mint: &Pubkey,
+        output_mint: &Pubkey,
+        input_ata: &Pubkey,
+        output_ata: &Pubkey,
+        amount_in: u64,
+        minimum_amount_out: u64,
+        bitmap_ext: Option<Pubkey>,
+    ) -> Result<Instruction, DexCpiError> {
+        if amount_in == 0 {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "clmm swap amount_in=0 on pool {pool}"
+            )));
+        }
+        if pool_data.len() < off::POOL_LEN {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "clmm PoolState len {} < {}",
+                pool_data.len(),
+                off::POOL_LEN
+            )));
+        }
+        if input_mint == output_mint {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        }
+
+        let mint_0 = pk_at(pool_data, off::MINT_0)?;
+        let mint_1 = pk_at(pool_data, off::MINT_1)?;
+        let zero_for_one = if input_mint == &mint_0 && output_mint == &mint_1 {
+            true
+        } else if input_mint == &mint_1 && output_mint == &mint_0 {
+            false
+        } else if input_mint != &mint_0 && input_mint != &mint_1 {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        } else {
+            return Err(DexCpiError::MintMismatch(
+                output_mint.to_string(),
+                pool.to_string(),
+            ));
+        };
+
+        let tick_spacing_u16 = u16_at(pool_data, off::TICK_SPACING)?;
+        if tick_spacing_u16 == 0 {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "clmm tick_spacing == 0 on pool {pool}"
+            )));
+        }
+        let tick_spacing = i32::from(tick_spacing_u16);
+        let tick_current = i32_at(pool_data, off::TICK_CURRENT)?;
+        let stride = TICKS_PER_ARRAY * tick_spacing;
+
+        let (in_vault, out_vault) = if zero_for_one {
+            (pk_at(pool_data, off::VAULT_0)?, pk_at(pool_data, off::VAULT_1)?)
+        } else {
+            (pk_at(pool_data, off::VAULT_1)?, pk_at(pool_data, off::VAULT_0)?)
+        };
+
+        let mut starts = resolve_initialized_array_starts_from_bitmap(
+            pool_data,
+            tick_current,
+            tick_spacing,
+            zero_for_one,
+        );
+        if starts.is_empty()
+            && bitmap_ext.is_some()
+            && !(0..1024).contains(&(tick_current.div_euclid(stride) + TICK_ARRAY_BITMAP_SIZE))
+        {
+            starts.push(array_start_index(tick_current, tick_spacing));
+        }
+        if starts.is_empty() {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "clmm pool {pool} has zero initialized tick arrays in direction zero_for_one={zero_for_one}"
+            )));
+        }
+
+        let sqrt_price_limit = 0u128;
+        let token_program = parse_pk("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")?;
+
+        let mut accounts = vec![
+            AccountMeta::new_readonly(*payer, true),
+            AccountMeta::new_readonly(pk_at(pool_data, off::AMM_CONFIG)?, false),
+            AccountMeta::new(*pool, false),
+            AccountMeta::new(*input_ata, false),
+            AccountMeta::new(*output_ata, false),
+            AccountMeta::new(in_vault, false),
+            AccountMeta::new(out_vault, false),
+            AccountMeta::new(observation_pda(pool), false),
+            AccountMeta::new_readonly(token_program, false),
+            AccountMeta::new(tick_array_pda(pool, starts[0]), false),
+        ];
+        if let Some(ext) = bitmap_ext {
+            accounts.push(AccountMeta::new_readonly(ext, false));
+        }
+        for s in &starts[1..] {
+            accounts.push(AccountMeta::new(tick_array_pda(pool, *s), false));
+        }
 
         Ok(Instruction {
             program_id: parse_pk(CLMM_PROGRAM)?,

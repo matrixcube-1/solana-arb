@@ -185,10 +185,12 @@ pub fn resolve_cycle_accounts(
             src_vault, dst_vault, &pi.pool_authority,
             pi.fee_account.as_deref(),
         )?;
-        // [DEX-CPI] Raw pool bytes + DLMM bitmap-ext PDA propagated to the
+        // [DEX-CPI] Raw pool bytes + CLMM/DLMM bitmap-ext PDAs propagated to the
         // direct-swap builders. Empty pool_data fails closed at compile.
         accts.pool_data = pi.pool_data.clone();
         accts.dlmm_bitmap_ext = pi.dlmm_bitmap_ext.clone();
+        accts.clmm_bitmap_ext = pi.clmm_bitmap_ext.clone();
+        accts.strict_initialized_arrays = pi.strict_initialized_arrays;
         swap_legs.push(accts);
     }
 
@@ -223,6 +225,11 @@ pub struct PoolInfo {
     /// DLMM `bin_array_bitmap_extension` PDA if the account exists
     /// on-chain (None → placeholder convention).
     pub dlmm_bitmap_ext: Option<String>,
+    /// CLMM `pool_tick_array_bitmap_extension` PDA if the account exists
+    /// on-chain (`None` → omitted in `swap_ix_bounded`).
+    pub clmm_bitmap_ext: Option<String>,
+    /// Enforce strictly initialized `TickArray`/`BinArray` PDAs on CLMM/DLMM.
+    pub strict_initialized_arrays: bool,
 }
 
 // ════════════════════════════════════════════════════════════
@@ -513,6 +520,8 @@ pub fn pool_info_from_pool_data(
         fee_account: None,
         pool_data: Vec::new(),
         dlmm_bitmap_ext: None,
+        clmm_bitmap_ext: None,
+        strict_initialized_arrays: false,
     }
 }
 

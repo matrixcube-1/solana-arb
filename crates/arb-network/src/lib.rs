@@ -24,7 +24,8 @@ pub use http_client::{build_router_client, fetch_router_quote};
 pub use jito_submitter::{send_transaction, submit_bundle, JitoSubmitError};
 pub use mint_decimals::{
     fetch_account_datas, fetch_accounts_with_nulls, fetch_mint_decimals, spl_mint_decimals,
-    spl_mint_decimals_checked, try_fetch_mint_decimals, MINTS_PER_RPC_BATCH,
+    spl_mint_decimals_checked, try_fetch_mint_decimals, try_fetch_mint_info, ResolvedMintInfo,
+    MINTS_PER_RPC_BATCH,
 };
 pub use pallas::{
     bps_to_slippage_percent, compute_fee_diff_bps, validate_slot_coherence, ExecutionMode,

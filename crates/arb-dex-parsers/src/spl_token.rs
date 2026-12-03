@@ -4,10 +4,12 @@
 use crate::helpers::*;
 
 /// Parse balance from an SPL Token account (offset 64, 8 bytes LE).
+/// Requires `AccountState::Initialized == 1` at byte 108 (rejecting both
+/// `0 = Uninitialized` and `2 = Frozen`, since frozen vaults revert swaps).
 pub fn parse_balance(data: &[u8]) -> Option<u64> {
-    if data.len() < 72 { return None; }
-    let state = *data.get(108).unwrap_or(&0);
-    if state == 0 { return None; } // uninitialized
+    if data.len() < 109 { return None; }
+    let state = data[108];
+    if state != 1 { return None; } // 0 = uninitialized, 2 = frozen
     read_u64_le(data, 64)
 }
 

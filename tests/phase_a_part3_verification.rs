@@ -468,6 +468,7 @@ fn verify_syn_f01_scoped_route_mapper_and_cycle_account_resolver_guards() {
             fee_account: None,
             pool_data: vec![1; 653],
             dlmm_bitmap_ext: None,
+            ..Default::default()
         },
         PoolInfo {
             pool_address: "3ucNos4NbumPLZNWztqGHNFFgkHeRMBQAVemeeomsUxv".into(),
@@ -480,6 +481,7 @@ fn verify_syn_f01_scoped_route_mapper_and_cycle_account_resolver_guards() {
             fee_account: None,
             pool_data: vec![1; 1544],
             dlmm_bitmap_ext: None,
+            ..Default::default()
         },
         PoolInfo {
             pool_address: "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2".into(),
@@ -492,6 +494,7 @@ fn verify_syn_f01_scoped_route_mapper_and_cycle_account_resolver_guards() {
             fee_account: None,
             pool_data: vec![1; 752],
             dlmm_bitmap_ext: None,
+            ..Default::default()
         },
     ];
 
@@ -1128,6 +1131,7 @@ mod solana_real_verification {
             pool_fee_account: None,
             pool_data,
             dlmm_bitmap_ext,
+            ..Default::default()
         };
         (leg, accts)
     }

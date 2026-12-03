@@ -137,6 +137,14 @@ pub struct DexRouterSwapAccounts {
     /// DLMM `bin_array_bitmap_extension` PDA when the account exists
     /// on-chain (None → DLMM program id placeholder, per IDL convention).
     pub dlmm_bitmap_ext: Option<String>,
+    /// CLMM `pool_tick_array_bitmap_extension` PDA when the account exists
+    /// on-chain (`None` → omitted in `swap_ix_bounded` so Anchor never fails
+    /// `AccountNotInitialized` `0xbc4`).
+    pub clmm_bitmap_ext: Option<String>,
+    /// When `true` (live `AccountStore` resolution), CLMM/DLMM Direct-CPI
+    /// builders pass strictly the initialized `TickArray`/`BinArray` PDAs
+    /// without padding uninitialized neighbours.
+    pub strict_initialized_arrays: bool,
 }
 
 // ════════════════════════════════════════════════════════════

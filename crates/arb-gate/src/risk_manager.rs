@@ -26,6 +26,10 @@ pub struct RiskManager {
     /// and — worst — simulated losses could arm a *real* cooldown.
     sim_pnl_sol: f64,
     sim_cycles: u64,
+    /// Optional cumulative realized loss cap in SOL (`0.0` = disabled).
+    /// When `> 0.0` and `total_pnl_sol <= -max_daily_loss_sol`, `can_trade()`
+    /// trips hard `"MAX_DAILY_LOSS_REACHED"` without auto-resetting on cooldown.
+    max_daily_loss_sol: f64,
 }
 
 /// Serializable view of the live risk state.
@@ -61,11 +65,24 @@ impl RiskManager {
             cooldown_duration_ms: cooldown_ms,
             sim_pnl_sol: 0.0,
             sim_cycles: 0,
+            max_daily_loss_sol: 0.0,
         }
+    }
+
+    /// Configure an optional hard cumulative loss cap in SOL (`<= 0.0` disables).
+    pub fn set_max_daily_loss(&mut self, max_loss_sol: f64) {
+        self.max_daily_loss_sol = if max_loss_sol.is_finite() && max_loss_sol > 0.0 {
+            max_loss_sol
+        } else {
+            0.0
+        };
     }
 
     /// Check if we can trade right now.
     pub fn can_trade(&self) -> (bool, &'static str) {
+        if self.max_daily_loss_sol > 0.0 && self.total_pnl_sol <= -self.max_daily_loss_sol {
+            return (false, "MAX_DAILY_LOSS_REACHED");
+        }
         if self
             .cooldown_until
             .is_some_and(|until| std::time::Instant::now() < until)
@@ -188,6 +205,7 @@ impl RiskManager {
             cooldown_duration_ms: cooldown_ms,
             sim_pnl_sol: 0.0,
             sim_cycles: 0,
+            max_daily_loss_sol: 0.0,
         }
     }
 

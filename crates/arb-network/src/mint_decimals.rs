@@ -79,16 +79,33 @@ struct RpcAccount {
     owner: Option<String>,  // token program that owns the account
 }
 
-/// Fetch decimals for a batch of mints, distinguishing transport/RPC errors
-/// (`None`) from a valid JSON-RPC response (`Some(entries)` where individual
-/// accounts that are missing on-chain or not valid mints carry `None`).
-pub async fn try_fetch_mint_decimals(
+/// Resolved mint metadata from a single `getMultipleAccounts` lookup:
+/// `decimals` (`Some` when valid SPL/Token-2022 mint) and `is_classic_spl_82b`
+/// (`Some(true)` for 82-byte `Tokenkeg` SPL mints, `Some(false)` for Token-2022
+/// or extended mints, `None` if missing on-chain). Eliminates blocking per-mint
+/// `get_account` RPC calls on the live execution hot path (`F-09`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMintInfo {
+    pub mint: String,
+    pub decimals: Option<u8>,
+    pub is_classic_spl_82b: Option<bool>,
+}
+
+/// Fetch decimals AND classic-SPL vs Token-2022 owner classification in a single
+/// `getMultipleAccounts` batch (`None` on transport/HTTP/RPC error).
+pub async fn try_fetch_mint_info(
     client: &Client,
     rpc_url: &str,
     mints: &[String],
-) -> Option<Vec<(String, Option<u8>)>> {
-    let mut out: Vec<(String, Option<u8>)> =
-        mints.iter().map(|m| (m.clone(), None)).collect();
+) -> Option<Vec<ResolvedMintInfo>> {
+    let mut out: Vec<ResolvedMintInfo> = mints
+        .iter()
+        .map(|m| ResolvedMintInfo {
+            mint: m.clone(),
+            decimals: None,
+            is_classic_spl_82b: None,
+        })
+        .collect();
     if mints.is_empty() {
         return Some(out);
     }
@@ -108,28 +125,47 @@ pub async fn try_fetch_mint_decimals(
         .await
         .and_then(|r| r.error_for_status());
     let Ok(res) = res else {
-        return None; // transport/HTTP failure
+        return None;
     };
     let Ok(rpc) = res.json::<RpcResponse>().await else {
-        return None; // malformed body
+        return None;
     };
     let Some(values) = rpc.result.map(|r| r.value) else {
-        return None; // RPC error object
+        return None;
     };
 
     for (i, acct) in values.iter().enumerate() {
         let Some(entry) = out.get_mut(i) else { break };
-        let Some(acct) = acct else { continue }; // missing → stays None
+        let Some(acct) = acct else { continue };
         let Some(b64) = acct.data.first() else { continue };
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
             continue;
         };
-        entry.1 = match acct.owner.as_deref() {
-            Some(owner) => spl_mint_decimals_checked(&bytes, owner),
+        entry.decimals = match acct.owner.as_deref() {
+            Some(owner) => {
+                let is_classic = owner == SPL_TOKEN_PROGRAM
+                    && bytes.len() == 82
+                    && bytes.get(SPL_MINT_INITIALIZED_OFFSET) == Some(&1u8);
+                entry.is_classic_spl_82b = Some(is_classic);
+                spl_mint_decimals_checked(&bytes, owner)
+            }
             None => spl_mint_decimals(&bytes),
         };
     }
     Some(out)
+}
+
+/// Fetch decimals for a batch of mints, distinguishing transport/RPC errors
+/// (`None`) from a valid JSON-RPC response (`Some(entries)` where individual
+/// accounts that are missing on-chain or not valid mints carry `None`).
+pub async fn try_fetch_mint_decimals(
+    client: &Client,
+    rpc_url: &str,
+    mints: &[String],
+) -> Option<Vec<(String, Option<u8>)>> {
+    try_fetch_mint_info(client, rpc_url, mints)
+        .await
+        .map(|infos| infos.into_iter().map(|i| (i.mint, i.decimals)).collect())
 }
 
 /// Fetch decimals for a batch of mints. Returns one entry per input

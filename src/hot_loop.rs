@@ -42,8 +42,38 @@ pub(crate) fn evaluate_credit_guard(used_credits: u64, max_credits: u64) -> Cred
 
 #[derive(Debug)]
 enum DecimalsWorkerMsg {
-    Resolved(Vec<(String, Option<u8>)>),
+    Resolved(Vec<arb_network::ResolvedMintInfo>),
     TransportErr(Vec<String>),
+}
+
+/// Minimum BlockRazor protocol tip (`100_000` lamports = `0.0001` SOL).
+const BLOCKRAZOR_MIN_TIP_SOL: f64 = 0.000_100;
+
+/// Pure settlement classification for landed transactions so transient
+/// `Processed` -> `getTransaction(confirmed)` indexing lag never orphans
+/// winning arbitrage PnL or skips wSOL unwrap.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SettlementAction {
+    RequeueForMeta,
+    FinalizeRealized(f64),
+    FinalizeRevertFallbackFee(f64),
+    FinalizeExpiredUnknown,
+}
+
+#[cfg_attr(not(any(feature = "solana", test)), allow(dead_code))]
+pub(crate) fn classify_settlement_attempt(
+    failed: bool,
+    expired: bool,
+    has_payer: bool,
+    realized: Result<f64, &str>,
+    base_tx_fee_sol: f64,
+) -> SettlementAction {
+    match realized {
+        Ok(delta) => SettlementAction::FinalizeRealized(delta),
+        Err(_) if failed => SettlementAction::FinalizeRevertFallbackFee(-base_tx_fee_sol),
+        Err(_) if has_payer && !expired => SettlementAction::RequeueForMeta,
+        Err(_) => SettlementAction::FinalizeExpiredUnknown,
+    }
 }
 
 #[inline]
@@ -154,9 +184,9 @@ pub struct HotLoopCtx {
     /// BlockRazor submission backend (`None` when `[blockrazor]` disabled
     /// or the config failed validation at boot).
     pub blockrazor: Option<arb_network::BlockrazorClient>,
-    /// Tip accounts fetched from `/getTipAccounts` at boot. Empty => the
-    /// configured Jito tip list applies unchanged.
-    pub blockrazor_tip_accounts: Vec<String>,
+    /// Tip accounts fetched from `/getTipAccounts` at boot (and retried in
+    /// the background if boot failed). Empty => Jito tip list applies.
+    pub blockrazor_tip_accounts: std::sync::Arc<std::sync::RwLock<Vec<String>>>,
     pub last_grpc_event_ms: std::sync::Arc<std::sync::atomic::AtomicI64>,
     /// Vault addresses discovered by the snapshot — forwarded to the
     /// Geyser stream's dynamic resubscribe (replaces the RPC poller).
@@ -283,9 +313,10 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     // selected cycles could share a pool, submit together, and the
     // second reverts on reserves the first already consumed — paying
     // base fee + tip for a guaranteed failure.
-    //   pool_tracker  : pools used by recently-submitted cycles (30 s)
+    //   pool_tracker  : pools used by recently-submitted in-flight cycles (2 s)
     //   claimed_pools : pools reserved this tick (per-iteration reset)
-    let mut pool_tracker = arb_graph::RecentPoolTracker::new(30, 512);
+    let mut pool_tracker = arb_graph::RecentPoolTracker::new(2, 512);
+    let mut tip_rotation_cursor: usize = 0;
 
     // [JX/M4 KILL_SWITCH 2026-04-26] Operator-controlled graceful shutdown.
     // Touch `/opt/solana-arb/stop.txt` (or whatever path is configured) to
@@ -418,23 +449,26 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     // [`SYN-H02`] Runtime mint classification caches for Direct-CPI Token-2022 /
     // transfer-fee fail-closed gating. Classic 82-byte `Tokenkeg` SPL mints are
     // cached positive; Token-2022 or extension mints are cached rejected.
-    #[cfg(feature = "solana")]
-    let mut verified_classic_spl_mints: std::collections::HashSet<String> = [
-        arb_config::SOL_MINT.to_string(),
-        arb_config::USDC_MINT.to_string(),
-        "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB".to_string(), // USDT
-    ]
-    .into_iter()
-    .collect();
-    #[cfg(feature = "solana")]
+    #[cfg_attr(not(feature = "solana"), allow(unused_mut, unused_variables))]
+    let mut verified_classic_spl_mints: std::collections::HashSet<String> =
+        arb_config::tokens::all_tokens()
+            .into_iter()
+            .filter(|t| !is_known_token2022_or_transfer_fee_mint(t.mint))
+            .map(|t| t.mint.to_string())
+            .collect();
     let mut rejected_token2022_mints: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+
+    // Side-channel carrying cold-start `AmmConfig` fee rates (including CPMM
+    // `creator_fee_rate`) discovered by `exact_fetch` back to `SnapshotService`.
+    let (amm_cfg_fee_tx, mut amm_cfg_fee_rx) = mpsc::channel::<(String, u32)>(64);
 
     // [AUDIT] Decimals oracle worker: `apply_update` queues mints whose
     // decimals are unknown (non-registry); this background task batches
     // `getMultipleAccounts` RPC calls off the hot path and the results
     // are applied to the snapshot on the next tick — reserves then
-    // switch from raw base units to human units.
+    // switch from raw base units to human units, and mint owner/length
+    // pre-populates the classic-SPL vs Token-2022 caches asynchronously.
     let (dec_req_tx, mut dec_req_rx) = mpsc::channel::<Vec<String>>(8);
     let (dec_res_tx, mut dec_res_rx) = mpsc::channel::<DecimalsWorkerMsg>(8);
     {
@@ -444,7 +478,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             let mut backoff_ms: u64 = 2000;
             while let Some(mints) = dec_req_rx.recv().await {
                 for chunk in mints.chunks(arb_network::MINTS_PER_RPC_BATCH) {
-                    match arb_network::try_fetch_mint_decimals(&client, &rpc_url, chunk).await {
+                    match arb_network::try_fetch_mint_info(&client, &rpc_url, chunk).await {
                         Some(res) => {
                             backoff_ms = 2000;
                             if dec_res_tx.send(DecimalsWorkerMsg::Resolved(res)).await.is_err() {
@@ -609,11 +643,14 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             .await;
         }
 
-        // 5a. Drain Yellowstone updates (non-blocking)
+        // 5a. Drain Yellowstone updates (non-blocking) + cold-start AmmConfig fees
         let mut updates_this_tick = 0u32;
         while let Ok(update) = ys_rx.try_recv() {
             snapshot_svc.apply_update(&update);
             updates_this_tick += 1;
+        }
+        while let Ok((cfg_key, ppm)) = amm_cfg_fee_rx.try_recv() {
+            snapshot_svc.apply_amm_config_fee(&cfg_key, ppm);
         }
         // [`SYN-F04` / `SYN-H09`] Advance `AccountStore` stream watermark on
         // Geyser slot progression so tracked `AmmConfig` & quiet arrays/vaults
@@ -653,16 +690,27 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         while let Ok(msg) = dec_res_rx.try_recv() {
             match msg {
                 DecimalsWorkerMsg::Resolved(results) => {
-                    for (mint, dec) in results {
-                        match dec {
-                            Some(d) => snapshot_svc.set_decimals(&mint, d),
+                    for info in results {
+                        match info.decimals {
+                            Some(d) => {
+                                snapshot_svc.set_decimals(&info.mint, d);
+                                match info.is_classic_spl_82b {
+                                    Some(true) => {
+                                        verified_classic_spl_mints.insert(info.mint);
+                                    }
+                                    Some(false) => {
+                                        rejected_token2022_mints.insert(info.mint);
+                                    }
+                                    None => {}
+                                }
+                            }
                             None => {
-                                if snapshot_svc.mark_decimals_failed(&mint) {
+                                if snapshot_svc.mark_decimals_failed(&info.mint) {
                                     warn!(
                                         "[DECIMALS] mint {} permanently unresolved \
                                          after {} RPC attempts — its pools keep raw \
                                          base-unit reserves for this session",
-                                        mint,
+                                        info.mint,
                                         SnapshotService::MAX_DECIMALS_RETRIES
                                     );
                                 }
@@ -753,7 +801,16 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         // overstate net whenever the real floor bound at q* (overstatement
         // bounded by floor_real − jito_tip_sol).
         // Replay keeps the static proxy — no live floor exists on tape.
-        let channel_min_tip_sol = config.fees.jito_tip_sol;
+        let br_has_tip_wallets = blockrazor.is_some()
+            && blockrazor_tip_accounts
+                .read()
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+        let channel_min_tip_sol = if br_has_tip_wallets {
+            config.fees.jito_tip_sol.max(BLOCKRAZOR_MIN_TIP_SOL)
+        } else {
+            config.fees.jito_tip_sol
+        };
         let effective_floor_sol = config
             .fees
             .jito_tip_sol
@@ -1208,7 +1265,16 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                         ) else {
                             continue;
                         };
-                        want.extend(st.wanted_keys(v, &k, exact_radius).iter().map(arb_quote_exact::pda::b58));
+                        want.extend(
+                            st.wanted_keys_with_bitmap_depth(
+                                v,
+                                &k,
+                                exact_radius,
+                                arb_quote_exact::MAX_TX_ARRAYS,
+                            )
+                            .iter()
+                            .map(arb_quote_exact::pda::b58),
+                        );
                     }
                 }
                 // [AUDIT-4 P0.2] Allowlist mode (`StreamScope` set): keys
@@ -1236,6 +1302,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 let (store, flag, client) = (store.clone(), exact_fetch_inflight.clone(), http_client.clone());
                 let backoff_until = exact_fetch_backoff_until_ms.clone();
                 let fail_streak = exact_fetch_fail_streak.clone();
+                let fee_tx = amm_cfg_fee_tx.clone();
                 let url = config.effective_rpc_url();
                 want.sort();
                 want.dedup();
@@ -1249,7 +1316,23 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     for (k, d) in accts {
                                         let Some(key) = arb_quote_exact::pda::from_b58(&k) else { continue };
                                         match d {
-                                            Some(d) => st.upsert(key, slot, &d),
+                                            Some(d) => {
+                                                if let Some(ppm) =
+                                                    arb_dex_parsers::parse_amm_config_fee_ppm(
+                                                        arb_dex_parsers::RAYDIUM_CPMM_PROGRAM,
+                                                        &d,
+                                                    )
+                                                    .or_else(|| {
+                                                        arb_dex_parsers::parse_amm_config_fee_ppm(
+                                                            arb_dex_parsers::RAYDIUM_CLMM_PROGRAM,
+                                                            &d,
+                                                        )
+                                                    })
+                                                {
+                                                    let _ = fee_tx.try_send((k, ppm));
+                                                }
+                                                st.upsert(key, slot, &d);
+                                            }
                                             None => st.mark_absent(key),
                                         }
                                     }
@@ -1432,7 +1515,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // undercounting worst-case outlay by 10×+ in congestion.
             // flash_risk_sol is now the true revert cost.
             let min_tip_lamports =
-                (config.fees.jito_tip_sol.max(0.0) * 1_000_000_000.0).round() as u64;
+                (channel_min_tip_sol.max(0.0) * 1_000_000_000.0).round() as u64;
             let dynamic_tip = arb_network::calculate_dynamic_tip(
                 selected.pnl_gross_sol.max(0.0),
                 config.fees.tip_profit_share_pct,
@@ -1728,7 +1811,10 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             if let Some(bad_mint) = swap_pairs
                 .iter()
                 .flat_map(|(a, b)| [a.as_str(), b.as_str()])
-                .find(|m| is_known_token2022_or_transfer_fee_mint(m))
+                .find(|m| {
+                    is_known_token2022_or_transfer_fee_mint(m)
+                        || rejected_token2022_mints.contains(*m)
+                })
             {
                 warn!(
                     "[TOKEN-2022] skip cycle {}: mint {} is Token-2022 / transfer-fee enabled (unsupported on Direct-CPI)",
@@ -1854,11 +1940,14 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // For the BlockRazor path the pick must remain owned (the
             // rotation is per-cycle). For the Jito path we borrow directly
             // from the config Vec — zero clone.
-            let tip_account_owned: Option<String> = if !blockrazor_tip_accounts.is_empty() {
-                Some(
-                    blockrazor_tip_accounts[tick_count as usize % blockrazor_tip_accounts.len()]
-                        .clone(),
-                )
+            let cur_tip_slot = tip_rotation_cursor;
+            tip_rotation_cursor = tip_rotation_cursor.wrapping_add(1);
+            let tip_account_owned: Option<String> = if blockrazor.is_some() {
+                blockrazor_tip_accounts
+                    .read()
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v[cur_tip_slot % v.len()].clone())
             } else {
                 None
             };
@@ -1867,7 +1956,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 None => match config
                     .network
                     .jito_tip_accounts
-                    .get(tick_count as usize % config.network.jito_tip_accounts.len().max(1))
+                    .get(cur_tip_slot % config.network.jito_tip_accounts.len().max(1))
                 {
                     Some(t) => t.as_str(),
                     // [AUDIT H1] Empty tip-account list → skip the cycle:
@@ -1884,21 +1973,26 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // configurable share are applied there; reuse below.
 
             // J2-M: let the FlashloanRouter pick the provider for this loan.
-            // Today only Kamino is registered, so `pick` can only return Kamino
-            // when reserves allow. If the router can't find a candidate (empty
-            // or all disabled) we fall back to Kamino defaults with a WARN so
-            // operations are visible, and we NEVER default to an unwired backend.
+            // Fail closed when no provider is eligible (`reserve_available_lamports`
+            // insufficient or provider disabled) instead of bypassing the router,
+            // and honour `config.fees.kamino_flash_fee_bps` so the TxPlan repay
+            // matches `solver_inputs` and `cost_model.beta` bit-for-bit.
             let (flash_provider_name, flash_fee_bps) = match flash_router.pick(borrow_lamports) {
-                Some(p) => (p.name().to_string(), p.fee_bps()),
+                Some(p) => {
+                    let name = p.name().to_string();
+                    let bps = if name == arb_executor::KAMINO_PROVIDER_NAME {
+                        config.fees.kamino_flash_fee_bps
+                    } else {
+                        p.fee_bps()
+                    };
+                    (name, bps)
+                }
                 None => {
                     warn!(
-                        "[FLASH] Router returned no provider for {} lamports; defaulting to Kamino {} bps",
-                        borrow_lamports, arb_executor::KAMINO_FEE_BPS
+                        "[FLASH] Router returned no eligible provider for {} lamports — skipping cycle fail-closed",
+                        borrow_lamports
                     );
-                    (
-                        arb_executor::KAMINO_PROVIDER_NAME.to_string(),
-                        arb_executor::KAMINO_FEE_BPS,
-                    )
+                    continue;
                 }
             };
 
@@ -2104,6 +2198,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                         break;
                                     }
                                     pi.pool_data = d;
+                                    pi.strict_initialized_arrays = true;
                                 }
                                 None => {
                                     warn!(
@@ -2114,10 +2209,26 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     break;
                                 }
                             }
-                            // [DEX-CPI] DLMM bitmap extension: pass the PDA
-                            // only when the account exists in the store —
-                            // otherwise the IDL placeholder is used.
-                            if pi.pool_program == arb_executor::dex_cpi::meteora_dlmm::DLMM_PROGRAM {
+                            // [DEX-CPI] CLMM / DLMM bitmap extensions: pass the PDA
+                            // ONLY when the account actually exists in `exact_store`
+                            // so Anchor never reverts with `AccountNotInitialized` (`0xbc4`).
+                            if pi.pool_program == arb_executor::dex_cpi::raydium_clmm::CLMM_PROGRAM {
+                                if let Ok(sdk_pk) = pr.pool_address.parse() {
+                                    let ext = arb_executor::dex_cpi::raydium_clmm::real::bitmap_extension_pda(&sdk_pk);
+                                    let ext_key = arb_quote_exact::pda::from_b58(&ext.to_string());
+                                    let exists = ext_key
+                                        .map(|k| {
+                                            exact_store
+                                                .as_ref()
+                                                .and_then(|st| st.read().ok().map(|st| st.get(&k).is_some()))
+                                                .unwrap_or(false)
+                                        })
+                                        .unwrap_or(false);
+                                    if exists {
+                                        pi.clmm_bitmap_ext = Some(ext.to_string());
+                                    }
+                                }
+                            } else if pi.pool_program == arb_executor::dex_cpi::meteora_dlmm::DLMM_PROGRAM {
                                 if let Ok(sdk_pk) = pr.pool_address.parse() {
                                     let ext = arb_executor::dex_cpi::meteora_dlmm::real::bitmap_extension_pda(&sdk_pk);
                                     let ext_key = arb_quote_exact::pda::from_b58(&ext.to_string());
@@ -2232,14 +2343,16 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             if let Ok(tpk) = tip_account.parse::<Pubkey>() {
                                 excluded_static_pks.insert(tpk);
                             }
-                            for t in config
-                                .network
-                                .jito_tip_accounts
-                                .iter()
-                                .chain(blockrazor_tip_accounts.iter())
-                            {
+                            for t in &config.network.jito_tip_accounts {
                                 if let Ok(tpk) = t.parse::<Pubkey>() {
                                     excluded_static_pks.insert(tpk);
+                                }
+                            }
+                            if let Ok(br_tips) = blockrazor_tip_accounts.read() {
+                                for t in br_tips.iter() {
+                                    if let Ok(tpk) = t.parse::<Pubkey>() {
+                                        excluded_static_pks.insert(tpk);
+                                    }
                                 }
                             }
                             let candidates = alt_candidates_from_ixs(&ixs, &excluded_static_pks);
@@ -2325,13 +2438,21 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 .await
                                 {
                                     Ok(updated) => {
+                                        let cache_hit = to_extend.is_empty();
                                         {
                                             let mut w = alt_manager.write().await;
                                             w.insert(updated.clone());
                                         }
+                                        if !cache_hit && !config.execution.dry_run {
+                                            info!(
+                                                "[JX/M3] ALT provisioned/extended on-chain (table={}, +{} addrs) — deferring arb TX to next fresh Geyser tick (avoids stale post-confirmation reserves & 1-slot ALT activation lag)",
+                                                updated.table_pubkey,
+                                                extend_slice.len(),
+                                            );
+                                            continue;
+                                        }
                                         match updated.to_lookup_account() {
                                             Ok(acct) => {
-                                                let cache_hit = to_extend.is_empty();
                                                 info!(
                                                     "[JX/M3] ALT ready: table={} len={} candidates={} extended_by={} cache_hit={} full_rollover={}",
                                                     updated.table_pubkey,
@@ -2424,8 +2545,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     if tip_account_owned.is_some()
                                         && !config.network.jito_tip_accounts.is_empty()
                                     {
-                                        let fb_tip = &config.network.jito_tip_accounts[tick_count
-                                            as usize
+                                        let fb_tip = &config.network.jito_tip_accounts[cur_tip_slot
                                             % config.network.jito_tip_accounts.len()];
                                         let ctx_fb = arb_executor::tx_compiler::real::SignContext {
                                             kamino_accounts: &resolved.kamino,
@@ -2537,15 +2657,15 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                         }
                     }
                 }
-                // [`SYN-M04`] Claim pools and count gate acceptance ONLY once the
-                // candidate actually completes its execution / dry-run pipeline.
+                // [`SYN-M04`] Claim pools intra-tick (`claimed_pools`) in dry-run,
+                // without locking out hub pools across future ticks (`pool_tracker`
+                // is reserved for real wire dispatches).
                 let acct = dispatch_accounting(DispatchOutcome::DryRunCompleted);
                 if acct.claim_pools {
                     gate_passed_this_tick += 1;
                     for p in &cycle_pools {
                         claimed_pools.insert(p.clone());
                     }
-                    pool_tracker.mark_many_used(cycle_pools.clone());
                 }
                 count_this_cycle = acct.count_executed;
                 risk.record_simulated(real_net_sol);
@@ -2594,16 +2714,21 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     }
                                     Err(e) => {
                                         // Primary TX was provably NOT accepted by BlockRazor;
-                                        // only fall back to Jito when a distinct Jito-tipped TX
-                                        // (`real_signed_fallback`) was compiled and passes simulation.
-                                        match real_signed_fallback.as_ref() {
+                                        // fall back to Jito using either the distinct Jito-tipped
+                                        // `real_signed_fallback` OR `&result` itself when
+                                        // `tip_account_owned.is_none()` (already Jito-tipped!).
+                                        let jito_fb_tx = real_signed_fallback
+                                            .as_ref()
+                                            .or_else(|| tip_account_owned.is_none().then_some(&result));
+                                        let need_fb_sim = real_signed_fallback.is_some();
+                                        match jito_fb_tx {
                                             Some(rfb) => {
                                                 warn!(
                                                     "[BLOCKRAZOR] submit rejected ({}) — falling back to Jito-tipped TX",
                                                     redact_rpc_str(&e.to_string())
                                                 );
                                                 #[cfg(feature = "solana")]
-                                                let fb_sim_ok = if config.execution.simulate_before_send {
+                                                let fb_sim_ok = if need_fb_sim && config.execution.simulate_before_send {
                                                     match simulate_signed_b64(
                                                         &rpc_client_arc,
                                                         &rfb.base64_tx,
@@ -2623,7 +2748,10 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                                     true
                                                 };
                                                 #[cfg(not(feature = "solana"))]
-                                                let fb_sim_ok = true;
+                                                let fb_sim_ok = {
+                                                    let _ = need_fb_sim;
+                                                    true
+                                                };
 
                                                 if !fb_sim_ok {
                                                     continue;
@@ -3089,11 +3217,6 @@ async fn settle_pending_txs_once(
             }
             v @ (SigVerdict::ConfirmedOk | SigVerdict::ConfirmedErr(_)) => {
                 let failed = matches!(v, SigVerdict::ConfirmedErr(_));
-                arb_metrics::METRICS.record_tx_confirmed(failed);
-                revert_window.push_back(failed);
-                if revert_window.len() > 20 {
-                    revert_window.pop_front();
-                }
                 let realized = match payer_pk {
                     Some(pk) => {
                         fetch_realized_delta_sol(
@@ -3106,8 +3229,28 @@ async fn settle_pending_txs_once(
                     }
                     None => Err("no keypair — cannot attribute delta".into()),
                 };
-                match realized {
-                    Ok(delta) => {
+                let action = classify_settlement_attempt(
+                    failed,
+                    tx.expired(),
+                    payer_pk.is_some(),
+                    realized.as_ref().copied().map_err(String::as_str),
+                    base_tx_fee_sol,
+                );
+                if matches!(action, SettlementAction::RequeueForMeta) {
+                    tracing::debug!(
+                        "[CONFIRM] tx {} status ok at Processed before confirmed meta indexed — requeuing",
+                        tx.sig_str
+                    );
+                    still_open.push(tx);
+                    continue;
+                }
+                arb_metrics::METRICS.record_tx_confirmed(failed);
+                revert_window.push_back(failed);
+                if revert_window.len() > 20 {
+                    revert_window.pop_front();
+                }
+                match action {
+                    SettlementAction::FinalizeRealized(delta) => {
                         info!(
                             "[CONFIRM] tx {} settled: realized={:+.6} SOL (expected={:+.6})",
                             tx.sig_str, delta, tx.expected_pnl
@@ -3116,25 +3259,27 @@ async fn settle_pending_txs_once(
                         risk.record_cycle(delta, risk.balance() + delta);
                         save_risk_state(risk, risk_state_path);
                     }
-                    Err(e) if failed => {
-                        let loss = -base_tx_fee_sol;
+                    SettlementAction::FinalizeRevertFallbackFee(loss) => {
+                        let err_msg = realized.err().unwrap_or_default();
                         warn!(
                             "[CONFIRM] tx {} reverted, meta unread ({}); recording -base_fee {} SOL",
                             tx.sig_str,
-                            redact_rpc_str(&e),
+                            redact_rpc_str(&err_msg),
                             base_tx_fee_sol
                         );
                         arb_metrics::record_profit((loss * 1_000_000_000.0).round() as i64);
                         risk.record_cycle(loss, risk.balance() + loss);
                         save_risk_state(risk, risk_state_path);
                     }
-                    Err(e) => {
+                    SettlementAction::FinalizeExpiredUnknown => {
+                        let err_msg = realized.err().unwrap_or_default();
                         warn!(
-                            "[CONFIRM] tx {} confirmed but meta unread: {} — realized PnL unknown",
+                            "[CONFIRM] tx {} confirmed but meta unread after TTL: {} — realized PnL unknown",
                             tx.sig_str,
-                            redact_rpc_str(&e)
+                            redact_rpc_str(&err_msg)
                         );
                     }
+                    SettlementAction::RequeueForMeta => unreachable!(),
                 }
                 if !failed && !unwrap_checked {
                     unwrap_checked = true;
@@ -3449,5 +3594,30 @@ mod tests {
         assert_eq!(evaluate_credit_guard(999_999, 1_000_000), CreditGuardVerdict::SoftThrottle);
         assert_eq!(evaluate_credit_guard(1_000_000, 1_000_000), CreditGuardVerdict::HardStop);
         assert_eq!(evaluate_credit_guard(1_200_000, 1_000_000), CreditGuardVerdict::HardStop);
+    }
+
+    #[test]
+    fn settlement_requeues_confirmed_ok_when_meta_not_yet_indexed() {
+        // Processed status arrives before getTransaction(confirmed) indexes meta:
+        // MUST requeue instead of orphaning PnL + wSOL unwrap!
+        assert_eq!(
+            classify_settlement_attempt(false, false, true, Err("tx not found"), 0.000_005),
+            SettlementAction::RequeueForMeta
+        );
+        // Once getTransaction(confirmed) returns meta, finalize exact realized delta:
+        assert_eq!(
+            classify_settlement_attempt(false, false, true, Ok(0.021_500), 0.000_005),
+            SettlementAction::FinalizeRealized(0.021_500)
+        );
+        // Reverted TX with unread meta records -base_tx_fee_sol immediately:
+        assert_eq!(
+            classify_settlement_attempt(true, false, true, Err("tx not found"), 0.000_005),
+            SettlementAction::FinalizeRevertFallbackFee(-0.000_005)
+        );
+        // Expired TX with unread meta stops polling cleanly:
+        assert_eq!(
+            classify_settlement_attempt(false, true, true, Err("tx not found"), 0.000_005),
+            SettlementAction::FinalizeExpiredUnknown
+        );
     }
 }

@@ -252,7 +252,8 @@ pub fn parse_amm_config_fee_ppm(owner_program: &str, data: &[u8]) -> Option<u32>
             if data.len() < 116 {
                 return None;
             }
-            u64::from_le_bytes(data[12..20].try_into().ok()?).try_into().ok()
+            let trade_rate = u64::from_le_bytes(data[12..20].try_into().ok()?);
+            trade_rate.try_into().ok()
         }
         RAYDIUM_CLMM_PROGRAM => {
             if data.len() < 57 {
@@ -261,6 +262,75 @@ pub fn parse_amm_config_fee_ppm(owner_program: &str, data: &[u8]) -> Option<u32>
             Some(u32::from_le_bytes(data[47..51].try_into().ok()?))
         }
         _ => None,
+    }
+}
+
+/// Effective fee rate (`1e-6` ppm) for a Raydium CPMM pool given its `AmmConfig`
+/// bytes and `PoolState.enable_creator_fee` (`pool[390] != 0`): matches on-chain
+/// `raydium-cp-swap` (`arb_quote_exact::cp::CpmmPool`), adding `creator_fee_rate`
+/// (`u64 @108`) ONLY when `enable_creator_fee` is enabled on the pool.
+pub fn parse_cpmm_effective_fee_ppm(amm_config_data: &[u8], enable_creator_fee: bool) -> Option<u32> {
+    if amm_config_data.len() < 116 || amm_config_data[..8] != AMM_CONFIG_DISC {
+        return None;
+    }
+    let trade_rate = u64::from_le_bytes(amm_config_data[12..20].try_into().ok()?);
+    let creator_rate = if enable_creator_fee {
+        u64::from_le_bytes(amm_config_data[108..116].try_into().ok()?)
+    } else {
+        0
+    };
+    trade_rate.saturating_add(creator_rate).try_into().ok()
+}
+
+/// Detect when an on-chain pool account belonging to one of the 5 Direct-CPI
+/// DEX programs carries a valid pool layout/discriminator that has transitioned
+/// into a non-swappable state (`liquidity == 0` on CLMM/Whirlpool, or disabled
+/// status bits on V4/CPMM/CLMM/DLMM). Used by Geyser ingestion to evict stale
+/// pre-swap pool entries immediately instead of keeping stale prices for 60s.
+pub fn is_deactivated_or_zero_liquidity_pool(owner: &str, data: &[u8]) -> bool {
+    const CLMM_CPMM_POOL_DISC: [u8; 8] = [0xf7, 0xed, 0xe3, 0xf5, 0xd7, 0xc3, 0xde, 0x46];
+    const WHIRLPOOL_DISC: [u8; 8] = [0x3f, 0x95, 0xd1, 0x0c, 0xe1, 0x80, 0x63, 0x09];
+    const LBPAIR_DISC: [u8; 8] = [0x21, 0x0b, 0x31, 0x62, 0xb5, 0x65, 0xb1, 0x0d];
+
+    match owner {
+        RAYDIUM_CLMM_PROGRAM => {
+            if data.len() < 390 || data[..8] != CLMM_CPMM_POOL_DISC {
+                return false;
+            }
+            let swap_disabled = (data[389] & (1 << 4)) != 0;
+            let liq = helpers::read_u128_le(data, 237).unwrap_or(0);
+            let sp = helpers::read_u128_le(data, 253).unwrap_or(0);
+            swap_disabled || liq == 0 || sp == 0
+        }
+        ORCA_WHIRLPOOL_PROGRAM => {
+            if data.len() < 245 || data[..8] != WHIRLPOOL_DISC {
+                return false;
+            }
+            let liq = helpers::read_u128_le(data, 49).unwrap_or(0);
+            let sp = helpers::read_u128_le(data, 65).unwrap_or(0);
+            liq == 0 || sp == 0
+        }
+        METEORA_DLMM_PROGRAM => {
+            if data.len() < 232 || data[..8] != LBPAIR_DISC {
+                return false;
+            }
+            data[82] != 0
+        }
+        RAYDIUM_CPMM_PROGRAM => {
+            if data.len() < 637 || data[..8] != CLMM_CPMM_POOL_DISC {
+                return false;
+            }
+            (data[329] & 0b0000_0100) != 0
+        }
+        RAYDIUM_V4_PROGRAM => {
+            if data.len() != raydium_v4::AMM_INFO_LEN {
+                return false;
+            }
+            let status = helpers::read_u64_le(data, raydium_v4::OFF_STATUS).unwrap_or(0);
+            let state = helpers::read_u64_le(data, raydium_v4::OFF_STATE).unwrap_or(0);
+            state == 0 || (status != 1 && status != 6)
+        }
+        _ => false,
     }
 }
 
@@ -286,6 +356,38 @@ pub fn all_program_ids() -> Vec<&'static str> {
         METEORA_DLMM_PROGRAM,
         PUMPSWAP_PROGRAM,
     ]
+}
+
+/// Program IDs scoped to `scanner.dexes` when non-empty (falling back to
+/// [`all_program_ids`] when `dexes` is empty or matches no supported parser).
+/// Prevents unrequested high-churn valuation venues (`pumpswap`) from flooding
+/// Geyser stream windows and exhausting `MAX_VAULT_WATCH_ACCOUNTS`.
+pub fn program_ids_for_dexes(dexes: &[String]) -> Vec<&'static str> {
+    if dexes.is_empty() {
+        return all_program_ids();
+    }
+    let mut out: Vec<&'static str> = Vec::with_capacity(6);
+    for d in dexes {
+        let prog = match d.as_str() {
+            "raydium_v4" => Some(RAYDIUM_V4_PROGRAM),
+            "raydium_clmm" => Some(RAYDIUM_CLMM_PROGRAM),
+            "raydium_cpmm" => Some(RAYDIUM_CPMM_PROGRAM),
+            "orca_whirlpool" => Some(ORCA_WHIRLPOOL_PROGRAM),
+            "meteora_dlmm" => Some(METEORA_DLMM_PROGRAM),
+            "pumpswap" => Some(PUMPSWAP_PROGRAM),
+            _ => None,
+        };
+        if let Some(p) = prog {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    if out.is_empty() {
+        all_program_ids()
+    } else {
+        out
+    }
 }
 
 #[cfg(test)]

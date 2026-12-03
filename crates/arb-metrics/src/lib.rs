@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 #[derive(Debug)]
 pub struct Metrics {
     /// Total cycles detected (by length)
+    pub cycles_detected_l2: AtomicU64,
     pub cycles_detected_l3: AtomicU64,
     pub cycles_detected_l4: AtomicU64,
     pub cycles_detected_l5: AtomicU64,
@@ -67,6 +68,7 @@ impl Metrics {
     /// Create a new metrics instance (usually called once globally).
     pub const fn new() -> Self {
         Self {
+            cycles_detected_l2: AtomicU64::new(0),
             cycles_detected_l3: AtomicU64::new(0),
             cycles_detected_l4: AtomicU64::new(0),
             cycles_detected_l5: AtomicU64::new(0),
@@ -115,6 +117,7 @@ impl Metrics {
             return;
         }
         match length {
+            2 => self.cycles_detected_l2.fetch_add(n, Ordering::Relaxed),
             3 => self.cycles_detected_l3.fetch_add(n, Ordering::Relaxed),
             4 => self.cycles_detected_l4.fetch_add(n, Ordering::Relaxed),
             5 => self.cycles_detected_l5.fetch_add(n, Ordering::Relaxed),
@@ -265,6 +268,10 @@ impl Metrics {
 
         // Counters
         output.push_str("# TYPE arb_cycles_detected_total counter\n");
+        output.push_str(&format!(
+            "arb_cycles_detected_total{{length=\"2\"}} {}\n",
+            self.cycles_detected_l2.load(Ordering::Relaxed)
+        ));
         output.push_str(&format!(
             "arb_cycles_detected_total{{length=\"3\"}} {}\n",
             self.cycles_detected_l3.load(Ordering::Relaxed)

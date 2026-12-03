@@ -21,6 +21,10 @@ pub const MAX_SQRT_PRICE_X64: u128 = 79_226_673_515_401_279_992_447_579_055;
 /// Ticks por tick-array (88) — combinado com `tick_spacing` define o stride.
 pub const TICKS_PER_ARRAY: i32 = 88;
 
+/// Limites globais de tick do Whirlpool (`orca_whirlpools_core::{MIN_TICK_INDEX, MAX_TICK_INDEX}`).
+pub const MIN_TICK_INDEX: i32 = -443_636;
+pub const MAX_TICK_INDEX: i32 = 443_636;
+
 /// Offsets Whirlpool (Anchor, 653 bytes) — espelha `arb_dex_parsers::orca_whirlpool`.
 pub mod off {
     pub const TICK_SPACING: usize = 41;
@@ -65,14 +69,24 @@ pub fn array_start_index(tick: i32, tick_spacing: i32) -> i32 {
 
 /// Os 3 start_indexes na direção do swap: a_to_b desce o preço
 /// (arrays para baixo); b_to_a sobe (arrays para cima).
+/// Clamped em `[min_start, max_start]` derivados de `MIN_TICK_INDEX..=MAX_TICK_INDEX`
+/// para que Splash Pools (`tick_spacing = 32_896`, `stride = 2_894_848`) e pools na
+/// fronteira repitam o array limite válido em vez de derivar PDAs fora do protocolo.
 pub fn traversed_array_starts(tick_current: i32, tick_spacing: i32, a_to_b: bool) -> [i32; 3] {
     if tick_spacing <= 0 {
         return [0, 0, 0];
     }
-    let stride = TICKS_PER_ARRAY * tick_spacing;
-    let first = array_start_index(tick_current, tick_spacing);
+    let stride = TICKS_PER_ARRAY.saturating_mul(tick_spacing);
+    if stride <= 0 {
+        return [0, 0, 0];
+    }
+    let min_start = MIN_TICK_INDEX.div_euclid(stride).saturating_mul(stride);
+    let max_start = MAX_TICK_INDEX.div_euclid(stride).saturating_mul(stride);
+    let first = array_start_index(tick_current, tick_spacing).clamp(min_start, max_start);
     let step = if a_to_b { -stride } else { stride };
-    [first, first + step, first + 2 * step]
+    let second = first.saturating_add(step).clamp(min_start, max_start);
+    let third = second.saturating_add(step).clamp(min_start, max_start);
+    [first, second, third]
 }
 
 #[cfg(feature = "solana")]

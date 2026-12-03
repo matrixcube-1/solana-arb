@@ -4,7 +4,8 @@ Format modeled on *Keep a Changelog* with strict verification ledger discipline:
 
 | Milestone Commit | Date | Scope Summary | `--features solana` | Default Build |
 |---|---|---|---:|---:|
-| **`HEAD`** | `2026-12-03` | Zero-Alloc Direct HiGHS C-API (`HighsEngine`), Dantzig B&B & `0-1` Set-Packing Clique Portfolio Optimizer | **`834 / 0 / 1`** (`40` targets) | **`805 / 0 / 1`** (`37` targets) |
+| **`HEAD`** | `2026-12-03` | Live-Execution Hardening (Strict CLMM/DLMM CPI, Splash Bounds, Geyser Eviction/Scoping, BlockRazor, Settlement & Risk) | **`844 / 0 / 1`** (`41` targets) | **`814 / 0 / 1`** (`38` targets) |
+| **`74f68d8`** | `2026-12-03` | Zero-Alloc Direct HiGHS C-API (`HighsEngine`), Dantzig B&B & `0-1` Set-Packing Clique Portfolio Optimizer | `834 / 0 / 1` (`40` targets) | `805 / 0 / 1` (`37` targets) |
 | **`ed333e0`** | `2026-12-03` | 5-Axis Quant Trading Audit & Triple-Verified Solana V0/ALT Math | `824 / 0 / 1` (`39` targets) | `795 / 0 / 1` (`36` targets) |
 | **`62f5526`** | `2026-12-03` | eRPC `1,000,000`-Credit Protection (`[CREDIT-GUARD]` & `[RPC-METER]`) | `812 / 0 / 1` (`38` targets) | `785 / 0 / 1` (`35` targets) |
 | **`577f060`** | `2026-12-03` | Green Light Linux gRPC Colocation, Test A/B/C Turnkey & E2E Atomic Audit | `811 / 0 / 1` (`38` targets) | `784 / 0 / 1` (`35` targets) |
@@ -16,7 +17,26 @@ Format modeled on *Keep a Changelog* with strict verification ledger discipline:
 
 ---
 
-## `[2026-12-03]` — Zero-Alloc Direct HiGHS C-API (`HighsEngine`), Dantzig B&B & Post-Sizing `0-1` Set-Packing Clique Portfolio Optimizer
+## `[2026-12-03]` — Live-Execution Hardening: Direct-CPI Array Bounds, Geyser Eviction & Scoping, BlockRazor Wire Hygiene, Settlement & Risk Breakers
+
+### Added
+- **Proof-of-Fix Live-Readiness Regression Suite** ([`tests/quant_live_readiness_audit.rs`](tests/quant_live_readiness_audit.rs)): `9` integration proof tests (`+2` binary unit tests in `src/main.rs` & `src/hot_loop.rs`) formally proving every remediated P0/P1 live-execution, AMM, Geyser, BlockRazor, JSON-RPC, and risk-management failure mode with zero degradation across all `64` frozen mainnet swap fixtures.
+- **Hard Cumulative Loss Breaker (`max_daily_loss_sol`) & `L=2` Prometheus Telemetry** ([`crates/arb-gate/src/risk_manager.rs`](crates/arb-gate/src/risk_manager.rs), [`crates/arb-config/src/lib.rs`](crates/arb-config/src/lib.rs), [`crates/arb-metrics/src/lib.rs`](crates/arb-metrics/src/lib.rs)): added `RiskManager::set_max_daily_loss` (`MAX_DAILY_LOSS_REACHED` circuit breaker halting live dispatch when `total_pnl_sol <= -max_daily_loss_sol` even if interspersed wins reset `consecutive_failures`) and `arb_cycles_detected_total{length="2"}` export.
+
+### Fixed
+- **Direct-CPI Initialized Array Enforcement & Orca Splash Pool Bounds** ([`raydium_clmm.rs`](crates/arb-executor/src/dex_cpi/raydium_clmm.rs), [`meteora_dlmm.rs`](crates/arb-executor/src/dex_cpi/meteora_dlmm.rs), [`orca_whirlpool.rs`](crates/arb-executor/src/dex_cpi/orca_whirlpool.rs), [`whirlpool.rs`](crates/arb-quote-exact/src/whirlpool.rs), [`store.rs`](crates/arb-quote-exact/src/store.rs)):
+  - Added `resolve_initialized_array_starts_from_bitmap` + `swap_ix_bounded` (CLMM) and `resolve_initialized_bin_indexes_from_bitmap` + `swap2_ix_bounded` (DLMM), passing strictly initialized `TickArray`/`BinArray` PDAs and omitting `TickArrayBitmapExtension` when absent in `AccountStore` (eliminating Anchor `AccountNotInitialized` `0xbc4` reverts on sparse pools).
+  - Bounded Orca Whirlpool array starts to `valid_array_start_bounds` (`MIN_TICK_INDEX..=MAX_TICK_INDEX`) in both `arb-quote-exact` and Direct-CPI `traversed_array_starts` so Splash Pools (`tick_spacing = 32_896`, `stride = 2_894_848`) never fail with `MissingArrays` or out-of-range PDAs; added `wanted_keys_with_bitmap_depth(..., MAX_TX_ARRAYS)` (`3` non-contiguous bitmap arrays per side in live mode while preserving `1`-per-side parity on offline fixtures).
+- **SPL Frozen-Vault Rejection, Live Pool Deactivation Eviction & PumpSwap Scoping** ([`spl_token.rs`](crates/arb-dex-parsers/src/spl_token.rs), [`arb-dex-parsers/src/lib.rs`](crates/arb-dex-parsers/src/lib.rs), [`arb-quote-exact/src/lib.rs`](crates/arb-quote-exact/src/lib.rs), [`grpc_stream.rs`](crates/arb-network/src/grpc_stream.rs), [`snapshot.rs`](crates/arb-graph/src/snapshot.rs)):
+  - Enforced `state == 1` (`AccountState::Initialized`) in both `spl_token::parse_balance` and `arb_quote_exact::spl_token_amount`, failing closed on frozen (`state == 2`) or uninitialized (`state == 0`) vaults.
+  - Added `is_deactivated_or_zero_liquidity_pool` across all 5 Direct-CPI programs + `"pool-evict"` Geyser tombstones (`SnapshotService::evict_pool`), `program_ids_for_dexes` (`scanner.dexes` Geyser owner-filter scoping), `set_exclude_valuation_only_vaults`, `seed_curated_spl_tokens`, and `parse_cpmm_effective_fee_ppm`.
+- **BlockRazor Fast-Mode Payload, Settlement Metadata Requeue, RPC Timeouts & Hot-Loop Hygiene** ([`blockrazor.rs`](crates/arb-network/src/blockrazor.rs), [`mint_decimals.rs`](crates/arb-network/src/mint_decimals.rs), [`src/main.rs`](src/main.rs), [`src/hot_loop.rs`](src/hot_loop.rs)):
+  - Stripped unsupported `"revertProtection"` from BlockRazor `"fast"` SWQoS JSON payloads, enforced `BLOCKRAZOR_MIN_TIP_SOL = 0.0001` (`100_000` lamports), retried `getTipAccounts` in background `/health` loop, rotated tip wallets per-cycle (`tip_rotation_cursor`), and enabled Jito fallback reuse when `tip_account_owned.is_none()`.
+  - Added `classify_settlement_attempt` (`SettlementAction::RequeueForMeta`) so `ConfirmedOk` TXs caught at `Processed` before `getTransaction(confirmed)` indexing requeue cleanly without losing PnL or wSOL unwrap; decoupled RPC batch (`>= 1500 ms`) vs BlockRazor (`500..2000 ms`) HTTP timeouts and `NonblockingRpcClient` confirmed commitment; pre-classified classic 82B SPL vs Token-2022 mints off the hot path (`try_fetch_mint_info`); deferred live TX submission by 1 tick after on-chain ALT creation/extension; failed closed on `FlashloanRouter::pick == None`; shortened `RecentPoolTracker` to `2 s` (wire-only).
+
+---
+
+## `[2026-12-03]` — Commit `74f68d8`: Zero-Alloc Direct HiGHS C-API (`HighsEngine`), Dantzig B&B & Post-Sizing `0-1` Set-Packing Clique Portfolio Optimizer
 
 ### Added
 - **Zero-Allocation Persistent `HighsEngine` C-API Wrapper** ([`crates/arb-solver/src/highs_ffi.rs`](crates/arb-solver/src/highs_ffi.rs)): direct FFI over `highs-sys` (`thread_local!`, `threads = 1`, `parallel = "off"`, `mip_heuristic_run_feasibility_jump = false`, `mip_detect_symmetry = false`, `mip_heuristic_run_rins/rens = false`, `mip_abs_gap = 1e-11`, `Highs_clearModel` + `Highs_zeroAllClocks` + `Highs_passMip` + `Highs_setSolution` + panic-free `kCallbackMipInterrupt` raw-pointer `DeadlineCtx`), eliminating per-tick OS thread storms (`0` worker spawns) and `good_lp` `HashMap`/`String` middleware churn.

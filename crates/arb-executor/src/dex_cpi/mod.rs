@@ -154,22 +154,40 @@ pub mod real {
                     leg.min_return,
                 )
             }
-            DexVenue::RaydiumClmm => raydium_clmm::real::swap_ix(
-                &pool,
-                &accts.pool_data,
-                payer,
-                &input_mint,
-                &output_mint,
-                &input_ata,
-                &output_ata,
-                leg.amount_in,
-                leg.min_return,
-            ),
+            DexVenue::RaydiumClmm => {
+                if accts.strict_initialized_arrays {
+                    let ext = accts.clmm_bitmap_ext.as_deref().map(pk).transpose()?;
+                    raydium_clmm::real::swap_ix_bounded(
+                        &pool,
+                        &accts.pool_data,
+                        payer,
+                        &input_mint,
+                        &output_mint,
+                        &input_ata,
+                        &output_ata,
+                        leg.amount_in,
+                        leg.min_return,
+                        ext,
+                    )
+                } else {
+                    raydium_clmm::real::swap_ix(
+                        &pool,
+                        &accts.pool_data,
+                        payer,
+                        &input_mint,
+                        &output_mint,
+                        &input_ata,
+                        &output_ata,
+                        leg.amount_in,
+                        leg.min_return,
+                    )
+                }
+            }
             DexVenue::MeteoraDlmm => {
                 let ext = accts.dlmm_bitmap_ext.as_deref().map(pk).transpose()?;
                 let spl = Pubkey::from_str("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
                     .map_err(|_| DexCpiError::InvalidPubkey("spl token const".into()))?;
-                meteora_dlmm::real::swap2_ix(
+                meteora_dlmm::real::swap2_ix_bounded(
                     &pool,
                     &accts.pool_data,
                     payer,
@@ -182,6 +200,7 @@ pub mod real {
                     ext,
                     &spl,
                     &spl,
+                    accts.strict_initialized_arrays,
                 )
             }
         }

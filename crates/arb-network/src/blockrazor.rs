@@ -112,20 +112,22 @@ impl BlockrazorClient {
                 )))
             }
         }
-        // safeWindow only applies to sandwichMitigation; clamp into the
-        // documented 3-13 range when the mode needs it.
+        // safeWindow and revertProtection only apply to sandwichMitigation;
+        // clamp safeWindow into [3, 13] and strip revertProtection in "fast" mode
+        // so SWQoS "fast" requests never serialize unsupported bundle fields.
         let safe_window = if cfg.mode == "sandwichMitigation" {
             Some(cfg.safe_window.clamp(3, 13))
         } else {
             None
         };
+        let revert_protection = cfg.mode == "sandwichMitigation" && cfg.revert_protection;
         Ok(Self {
             client: client.clone(),
             endpoint,
             api_key,
             mode: cfg.mode.clone(),
             safe_window,
-            revert_protection: cfg.revert_protection,
+            revert_protection,
         })
     }
 

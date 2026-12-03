@@ -396,10 +396,10 @@ async fn connect_and_stream(
         arb_config::redact_url(&config.endpoint)
     );
 
-    // 2. Build subscription: all DEX program accounts, plus every SPL
-    //    vault account discovered so far (survives reconnect — the watch
-    //    set persists in `vault_feed` outside this function's lifetime).
-    let program_ids: Vec<String> = arb_dex_parsers::all_program_ids()
+    // 2. Build subscription: configured DEX program accounts (skipping
+    //    high-churn valuation-only venues like PumpSwap unless requested),
+    //    plus every SPL vault account discovered so far.
+    let program_ids: Vec<String> = arb_dex_parsers::program_ids_for_dexes(&config.allowed_dexes)
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -803,6 +803,47 @@ async fn connect_and_stream(
                                 return Err(GrpcStreamError::ConsumerDisconnected);
                             }
                         }
+                    } else if arb_dex_parsers::is_deactivated_or_zero_liquidity_pool(
+                        &owner,
+                        &account_info.data,
+                    ) {
+                        // Evict pools that transitioned to paused/deactivated/zero-liquidity
+                        // on-chain so SnapshotService never keeps routing stale pre-pause state.
+                        let evict = PoolUpdate {
+                            pool_address: pubkey.clone(),
+                            dex: "pool-evict".to_string(),
+                            token_a_mint: String::new(),
+                            token_b_mint: String::new(),
+                            reserve_a: 0,
+                            reserve_b: 0,
+                            fee_rate: 0.0,
+                            slot,
+                            timestamp_ms: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis() as i64,
+                            sqrt_price_x64: None,
+                            liquidity: None,
+                            pool_type: 0,
+                            pool_program: owner.clone(),
+                            vault_a: None,
+                            vault_b: None,
+                            clmm_tick_data: None,
+                            active_id: None,
+                            bin_step: None,
+                            vault_deduct: (0, 0),
+                            amm_config: None,
+                            amm_config_fee_ppm: None,
+                        };
+                        match sender.try_send(evict) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                dropped_updates += 1;
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                return Err(GrpcStreamError::ConsumerDisconnected);
+                            }
+                        }
                     }
                 }
             }
@@ -849,6 +890,7 @@ mod tests {
             grpc_timeout_ms: 5000,
             http_timeout_ms: 200,
             pool_accounts: vec![],
+            allowed_dexes: vec![],
         }
     }
 

@@ -151,6 +151,11 @@ impl ExactQuote for ExactPool {
 }
 
 /// SPL token account `amount` (offset 64) — vault balances.
+/// On full SPL token accounts (`>= 109` bytes), requires `AccountState::Initialized`
+/// (`data[108] == 1`) so uninitialized (`0`) and frozen (`2`) vaults fail closed.
 pub fn spl_token_amount(data: &[u8]) -> Option<u64> {
+    if data.len() >= 109 && data[108] != 1 {
+        return None;
+    }
     bytes::u64_at(data, 64)
 }
