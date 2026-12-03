@@ -135,21 +135,21 @@
 
     <!-- Box 3: HiGHS MILP -->
     <rect x="574" y="40" width="260" height="98" rx="8" fill="#111A2E" stroke="#334155" stroke-width="1.2"/>
-    <text x="586" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#F8FAFC">3. HiGHS Binary MILP</text>
+    <text x="586" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#F8FAFC">3. Zero-Alloc HiGHS C-API</text>
     <text x="586" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">a_o = b + (1-s)(a-b) [Gross Tip]</text>
-    <text x="586" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Synth Pool Dedup (poolA|poolB)</text>
-    <text x="586" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Timeout 55ms + mip_rel_gap</text>
-    <text x="586" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">Deterministic tropical fallback | 2.53ms</text>
+    <text x="586" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Dantzig B&amp;B + HighsEngine FFI</text>
+    <text x="586" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">kCallbackMipInterrupt | 0 threads</text>
+    <text x="586" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#4ADE80">843x speedup | p50 3–12 µs</text>
 
     <line x1="834" y1="89" x2="856" y2="89" stroke="#A78BFA" stroke-width="1.8" marker-end="url(#arrowPurple)"/>
 
     <!-- Box 4: Integer Concave Sizer -->
     <rect x="860" y="40" width="260" height="98" rx="8" fill="#16142C" stroke="#8B5CF6" stroke-width="1.4"/>
-    <text x="872" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#DDD6FE">4. Integer Concave Sizer q*</text>
+    <text x="872" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#DDD6FE">4. Concave q* + 0-1 Clique</text>
     <text x="872" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#E2E8F0">max_{q} [out_last(q) - repay(q)]</text>
-    <text x="872" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#4ADE80">Exact q_raw: Option&lt;u64&gt; (0 drift)</text>
-    <text x="872" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">O(log Q) 3-region + [ANCHOR] WSOL</text>
-    <text x="872" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">Solves Bang-Bang | p50 3.56 ms</text>
+    <text x="872" y="95" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#4ADE80">0-1 Set-Packing (3–19 µs p50)</text>
+    <text x="872" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#CBD5E1">Exact q_raw: u64 + [ANCHOR] WSOL</text>
+    <text x="872" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">200/200 vs 2^M | Size p50 3.56 ms</text>
   </g>
 
   <!-- Vertical Connector Plane III -> Plane IV -->

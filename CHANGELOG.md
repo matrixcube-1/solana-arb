@@ -4,7 +4,7 @@ Format modeled on *Keep a Changelog* with strict verification ledger discipline:
 
 | Milestone Commit | Date | Scope Summary | `--features solana` | Default Build |
 |---|---|---|---:|---:|
-| **`HEAD`** | `2026-12-03` | Live-Execution Hardening (Strict CLMM/DLMM CPI, Splash Bounds, Geyser Eviction/Scoping, BlockRazor, Settlement & Risk) | **`844 / 0 / 1`** (`41` targets) | **`814 / 0 / 1`** (`38` targets) |
+| **`2687cb7`** | `2026-12-03` | Live-Execution Hardening (Strict CLMM/DLMM CPI, Splash Bounds, Geyser Eviction/Scoping, BlockRazor, Settlement & Risk) | **`844 / 0 / 1`** (`41` targets) | **`814 / 0 / 1`** (`38` targets) |
 | **`74f68d8`** | `2026-12-03` | Zero-Alloc Direct HiGHS C-API (`HighsEngine`), Dantzig B&B & `0-1` Set-Packing Clique Portfolio Optimizer | `834 / 0 / 1` (`40` targets) | `805 / 0 / 1` (`37` targets) |
 | **`ed333e0`** | `2026-12-03` | 5-Axis Quant Trading Audit & Triple-Verified Solana V0/ALT Math | `824 / 0 / 1` (`39` targets) | `795 / 0 / 1` (`36` targets) |
 | **`62f5526`** | `2026-12-03` | eRPC `1,000,000`-Credit Protection (`[CREDIT-GUARD]` & `[RPC-METER]`) | `812 / 0 / 1` (`38` targets) | `785 / 0 / 1` (`35` targets) |

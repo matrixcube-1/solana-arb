@@ -43,11 +43,11 @@
     <rect x="168" y="84" width="6" height="14" rx="2" fill="#38BDF8"/>
     <text x="182" y="96" font-family="ui-monospace, monospace" font-size="10.5" fill="#93C5FD">p50 0.99 ms | p99 1.75 ms</text>
 
-    <!-- Row 2: HiGHS MILP (2.53 ms p50, 9.52 p99) -->
-    <text x="20" y="128" font-family="ui-monospace, monospace" font-size="11" fill="#CBD5E1">HiGHS Binary MILP</text>
+    <!-- Row 2: HiGHS C-API + 0-1 Clique (3-19 us rel; 2.53 ms debug baseline) -->
+    <text x="20" y="128" font-family="ui-monospace, monospace" font-size="11" fill="#CBD5E1">HiGHS + 0-1 Clique</text>
     <rect x="168" y="116" width="38" height="14" rx="2" fill="#3B82F6" fill-opacity="0.35"/>
     <rect x="168" y="116" width="10" height="14" rx="2" fill="#60A5FA"/>
-    <text x="214" y="128" font-family="ui-monospace, monospace" font-size="10.5" fill="#93C5FD">p50 2.53 ms | p99 9.52 ms</text>
+    <text x="214" y="128" font-family="ui-monospace, monospace" font-size="10.5" fill="#93C5FD">3–19 µs rel (2.53 ms dbg)</text>
 
     <!-- Row 3: Exact Concave Size (3.56 ms p50, 7.78 p99) -->
     <text x="20" y="160" font-family="ui-monospace, monospace" font-size="11" fill="#CBD5E1">Exact Size (3-array)</text>

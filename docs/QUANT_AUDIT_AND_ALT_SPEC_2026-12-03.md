@@ -2,20 +2,23 @@
 
 <div align="center">
 
-[![Head Commit](https://img.shields.io/badge/main-%40%20ed333e0-7C3AED?style=flat-square)](#6-matrice-de-traçabilité--vérification-interne)
+[![Head Commit](https://img.shields.io/badge/main-%40%202687cb7-7C3AED?style=flat-square)](#6-matrice-de-traçabilité--vérification-interne)
+[![Live Readiness](https://img.shields.io/badge/quant__live__readiness-9%2F9%20%2B%202%2F2%20PASS-06B6D4?style=flat-square)](#6-matrice-de-traçabilité--vérification-interne)
 [![Quant Suite](https://img.shields.io/badge/quant__math__alt__audit-12%2F12%20PASS%20(0.02s)-10B981?style=flat-square)](#6-matrice-de-traçabilité--vérification-interne)
 [![HiGHS HFT](https://img.shields.io/badge/highs__hft__audit-10%2F10%20PASS%20(3--19%CE%BCs)-6366F1?style=flat-square)](#33-architecture-hft-zéro-allocation-highsengine-c-api--portefeuille-0-1-set-packing-par-cliques)
-[![Workspace Solana](https://img.shields.io/badge/workspace--solana-834%20passed%20%2F%200%20failed-14F195?style=flat-square)](#6-matrice-de-traçabilité--vérification-interne)
+[![Workspace Solana](https://img.shields.io/badge/workspace--solana-844%20passed%20%2F%200%20failed-14F195?style=flat-square)](#6-matrice-de-traçabilité--vérification-interne)
 [![eRPC Guard](https://img.shields.io/badge/eRPC-%5BCREDIT--GUARD%5D%201M%2Fday-38BDF8?style=flat-square)](#5-économie-rpc--auto-limitation-à-1-000-000-crédits-erpc)
 
 </div>
 
 > [!IMPORTANT]
-> **Statut de Certification (`2026-12-03`, Base `origin/main @ ed333e0`).**
-> Ce document complète [`GO_PRODUCTION_VERDICT_2026-11-27.md`](GO_PRODUCTION_VERDICT_2026-11-27.md) en formalisant la synthèse des trois campagnes postérieures au verdict initial :
+> **Statut de Certification (`2026-12-03`, Base `origin/main @ 2687cb7`).**
+> Ce document complète [`GO_PRODUCTION_VERDICT_2026-11-27.md`](GO_PRODUCTION_VERDICT_2026-11-27.md) en formalisant la synthèse des cinq campagnes postérieures au verdict initial :
 > 1. **`577f060`** — Colocation Linux 100 % gRPC & Phase In-Simple Tests A / B / C clé en main ([`REAL_WORLD_TEST_PLAYBOOK.md`](REAL_WORLD_TEST_PLAYBOOK.md)).
 > 2. **`62f5526`** — Discipline budgétaire eRPC (`1 000 000` tokens/jour : `[CREDIT-GUARD]`, `[RPC-METER]` pondéré, `0` burn `dry_run` passif).
-> 3. **`ed333e0`** — Audit Quantitatif Spécialisé sur **5 axes** + **Triple Vérification Multi-Agents (3/3)** des formules binaires Solana `VersionedMessage::V0` / `AddressLookupTable`, des variétés AMM `Q64.64`, de la linéarisation MILP et du bilan dual `wSOL` / `SOL` neutre en loyer ATA (`824 / 0 / 1` `--features solana`, `795 / 0 / 1` défaut, `12 / 12` [`quant_math_alt_audit.rs`](../tests/quant_math_alt_audit.rs), `0` warning `rustc`).
+> 3. **`ed333e0`** — Audit Quantitatif Spécialisé sur **5 axes** + **Triple Vérification Multi-Agents (3/3)** des formules binaires Solana `VersionedMessage::V0` / `AddressLookupTable`, des variétés AMM `Q64.64`, de la linéarisation MILP et du bilan dual `wSOL` / `SOL` neutre en loyer ATA (`12 / 12` [`quant_math_alt_audit.rs`](../tests/quant_math_alt_audit.rs)).
+> 4. **`74f68d8`** — Moteur C-API persistant zéro-allocation `HighsEngine` (`0` thread OS), Branch-and-Bound exact de Dantzig (`3–12 µs p50`, `843x` speedup) et Optimiseur Post-Sizing `0-1` Set-Packing par Cliques (`3–19 µs p50`, `10 / 10` [`highs_hft_audit.rs`](../tests/highs_hft_audit.rs)).
+> 5. **`2687cb7`** — Durcissement Pré-Live Grandeur Nature : Direct-CPI borné aux seuls arrays initialisés (`swap_ix_bounded` / `swap2_ix_bounded`), clamp Orca Splash (`32 896`), éviction Geyser des pools désactivés, rejet SPL `state == 2` gelé, isolation PumpSwap, BlockRazor `"fast"` sans `"revertProtection"`, requeue `Processed -> Confirmed` et coupe-circuit `max_daily_loss_sol` (`9 / 9` [`quant_live_readiness_audit.rs`](../tests/quant_live_readiness_audit.rs), **`844 / 0 / 1`** `--features solana`, **`814 / 0 / 1`** défaut, `0` warning `rustc`).
 
 ---
 
@@ -176,8 +179,9 @@ Introduit par le commit **`62f5526`** dans [`crates/arb-network/`](../crates/arb
 | `quant_confirmation_ata_rent_neutrality` | Neutralité exacte de `4 078 560` lamports de loyer sur 2 nouveaux ATAs (`+0,000950 SOL`) | `arb_executor::confirmation` |
 | `quant_close_wsol_ata_ix_layout` | Disposition SPL Token `CloseAccount` (`tag = 9`, comptes writables & signer) | `arb_executor::confirmation` |
 
-### Comptage Global Certifié sur Workspace (`2026-12-03`)
+### Comptage Global Certifié sur Workspace (`2026-12-03`, `main @ 2687cb7`)
 
-- **`cargo test --workspace --features solana --no-fail-fast`** : **`834 passed, 0 failed, 1 ignored`** (`40` cibles de test dont `10 / 10` [`highs_hft_audit.rs`](../tests/highs_hft_audit.rs) et `12 / 12` [`quant_math_alt_audit.rs`](../tests/quant_math_alt_audit.rs), `0` warning `rustc`).
-- **`cargo test --workspace --no-fail-fast`** : **`805 passed, 0 failed, 1 ignored`** (`37` cibles de test, `0` warning `rustc`).
+- **`cargo test --workspace --features solana --no-fail-fast`** : **`844 passed, 0 failed, 1 ignored`** (`41` cibles de test dont `9 / 9` [`quant_live_readiness_audit.rs`](../tests/quant_live_readiness_audit.rs), `10 / 10` [`highs_hft_audit.rs`](../tests/highs_hft_audit.rs) et `12 / 12` [`quant_math_alt_audit.rs`](../tests/quant_math_alt_audit.rs), `0` warning `rustc`).
+- **`cargo test --workspace --no-fail-fast`** : **`814 passed, 0 failed, 1 ignored`** (`38` cibles de test, `0` warning `rustc`).
+- **`cargo test -p arb-solver --no-default-features --features minilp`** : **`35 passed, 0 failed`**.
 - **Hygiène & Sécurité** : `11/11` `config*.toml` sous `dry_run = true` et `simulate_before_send = true`, `68/68` scripts `.sh` sans CRLF (`bash -n` OK), `0` secret ni IP live dans git.

@@ -1,13 +1,13 @@
 # Systems & Crate Architecture Reference (`solana-arb`)
 
-> **Canonical Reference — `2026-12-03` (Zero-Alloc Direct HiGHS FFI & `0-1` Set-Packing Clique Portfolio + Green Light Linux Coloc + eRPC 1M-Credit Guard + 5-Axis Quant & Triple-ALT Audit).**
+> **Canonical Reference — `2026-12-03` (`main @ 2687cb7` — Live Direct-CPI & Settlement Hardening + Zero-Alloc Direct HiGHS FFI & `0-1` Set-Packing Clique Portfolio + eRPC 1M-Credit Guard + 5-Axis Quant & Triple-ALT Audit).**
 > High-level overview & quantitative proofs live in [`../README.md`](../README.md), [`QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md`](QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md), [`../CHANGELOG.md`](../CHANGELOG.md), and [`GO_PRODUCTION_VERDICT_2026-11-27.md`](GO_PRODUCTION_VERDICT_2026-11-27.md). This document provides the **crate-level software engineering & protocol internals reference** across all `13` Cargo workspace packages. All credentials use `{ENV_VAR}` placeholders and all prior Frankfurt server instances are decommissioned (`0` active remote hosts).
 
 ---
 
 ## 1. Workspace Package & Dependency Topology (`13` Packages)
 
-The workspace forms a strictly acyclic directed graph (`resolver = "2"`) compiling under both default features (`805 / 0 / 1` tests across `37` targets, lightweight local check) and `--features solana` (`834 / 0 / 1` tests across `40` test targets including `10 / 10` `highs_hft_audit` and `12 / 12` `quant_math_alt_audit`, `0` `rustc` warnings, enabling `solana-sdk` V0 compilation, `solana-client` RPC, `AltManager`, direct 5-venue CPI, and real Kamino Lend execution).
+The workspace forms a strictly acyclic directed graph (`resolver = "2"`) compiling under both default features (`814 / 0 / 1` tests across `38` targets, lightweight local check) and `--features solana` (`844 / 0 / 1` tests across `41` test targets including `9 / 9` `quant_live_readiness_audit`, `10 / 10` `highs_hft_audit`, and `12 / 12` `quant_math_alt_audit`, `0` `rustc` warnings, enabling `solana-sdk` V0 compilation, `solana-client` RPC, `AltManager`, direct 5-venue CPI, and real Kamino Lend execution).
 
 ```mermaid
 flowchart BT

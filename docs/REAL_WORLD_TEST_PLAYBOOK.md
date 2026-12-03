@@ -4,10 +4,12 @@ Ce guide regroupe les **3 tests réels séquencés** permettant de certifier le 
 
 ### Étape 0 — Pré-contrôle Quantitatif & Colocation Linux Francfort
 
-Avant tout test réseau, vérifiez sur Linux la parité mathématique exacte (`quant_math_alt_audit` `12/12` + suite complète `824/0/1`), puis exécutez le vérificateur sans fuite de secrets :
+Avant tout test réseau, vérifiez sur Linux la parité mathématique, HiGHS HFT et pré-production live (`quant_math_alt_audit` `12/12`, `highs_hft_audit` `10/10`, `quant_live_readiness_audit` `9/9` + suite complète `844/0/1`), puis exécutez le vérificateur sans fuite de secrets :
 
 ```bash
-cargo test --test quant_math_alt_audit --features solana -- --nocapture   # 12/12 PASS (0.02s)
+cargo test --test quant_math_alt_audit --features solana -- --nocapture         # 12/12 PASS (0.02s)
+cargo test --test highs_hft_audit --features solana -- --nocapture              # 10/10 PASS (3-19 us p50)
+cargo test --test quant_live_readiness_audit --features solana -- --nocapture   # 9/9 PASS (0.03s)
 ./tools/preflight_linux_coloc.sh
 ```
 

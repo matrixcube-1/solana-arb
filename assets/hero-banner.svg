@@ -48,7 +48,7 @@
     <rect x="386" y="-28" width="196" height="26" rx="13" fill="#1E1B4B" stroke="#7C3AED" stroke-width="1"/>
     <text x="484" y="-11" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#DDD6FE">MAIN @ ED333E0 · QUANT+ALT</text>
 
-    <text x="0" y="31" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" font-weight="500" fill="#CBD5E1">Sub-Slot Atomic Multi-Venue DEX Arbitrage Pipeline · Max-Plus Tropical Graph Enumeration, HiGHS Binary MILP,</text>
+    <text x="0" y="31" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" font-weight="500" fill="#CBD5E1">Sub-Slot Atomic Multi-Venue DEX Arbitrage Pipeline · Max-Plus Tropical DFS, Zero-Alloc HiGHS C-API &amp; 0-1 Clique Portfolio,</text>
     <text x="0" y="54" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" font-weight="500" fill="#94A3B8">Bit-Exact Piecewise Curve Sizing &amp; Loss-Proof 5-Venue Direct-CPI Execution over Kamino Lend Flashloans</text>
   </g>
 
@@ -70,17 +70,17 @@
     <rect x="0" y="0" width="178" height="96" rx="8" fill="url(#cardGrad)" stroke="#1E293B" stroke-width="1.2"/>
     <rect x="0" y="0" width="178" height="3" rx="1.5" fill="#14F195"/>
     <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">VERIFICATION</text>
-    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">824 / 824</text>
-    <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#4ADE80">--features solana (0 fail)</text>
+    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">844 / 844</text>
+    <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#4ADE80">41 targets · 0 failures</text>
   </g>
 
   <!-- Card 3 -->
   <g transform="translate(416, 184)">
     <rect x="0" y="0" width="178" height="96" rx="8" fill="url(#cardGrad)" stroke="#1E293B" stroke-width="1.2"/>
     <rect x="0" y="0" width="178" height="3" rx="1.5" fill="#A78BFA"/>
-    <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">QUANT &amp; ALT MATH</text>
-    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">0-Byte Parity</text>
-    <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#C4B5FD">63/63 Swaps · 12/12 Quant</text>
+    <text x="14" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">HFT SOLVER &amp; WIRE</text>
+    <text x="14" y="54" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC">3–19 µs p50</text>
+    <text x="14" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#C4B5FD">0-Byte V0 · 63/63 Swaps</text>
   </g>
 
   <!-- Card 4 -->

@@ -1,7 +1,7 @@
-# Documentation Index (`solana-arb` — `2026-12-03`, `main @ ed333e0`)
+# Documentation Index (`solana-arb` — `2026-12-03`, `main @ 2687cb7`)
 
-> **Current Posture (`2026-12-03`):** **`GO PRODUCTION VALIDÉ` (Code, Formulas, Triple-Verified V0/ALT Wire & eRPC 1M-Credit Guard) · `GO CANARY SÉQUENCÉ` (`0.50 SOL` Wallet / `2.00 SOL` Flash $\to$ `2.00 SOL` / `28.48 SOL` Flash).**
-> Canonical GitHub showcase: [`../README.md`](../README.md) · **Latest Quant & ALT Spec (`ed333e0`)**: [`QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md`](QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md) · Crate/runtime internals: [`ARCHITECTURE.md`](ARCHITECTURE.md) · Release ledger: [`../CHANGELOG.md`](../CHANGELOG.md) · E2E certification & Monte Carlo sign-off: [`GO_PRODUCTION_VERDICT_2026-11-27.md`](GO_PRODUCTION_VERDICT_2026-11-27.md). Prior Frankfurt hosts are decommissioned (`0` active processes, `11/11` profiles enforce `dry_run = true`).
+> **Current Posture (`2026-12-03`):** **`GO PRODUCTION VALIDÉ` (Code, Zero-Alloc HiGHS C-API `3–19 µs`, Live Direct-CPI Hardening, Triple-Verified V0/ALT Wire & eRPC 1M-Credit Guard) · `GO CANARY SÉQUENCÉ` (`0.50 SOL` Wallet / `2.00 SOL` Flash $\to$ `2.00 SOL` / `28.48 SOL` Flash).**
+> Canonical GitHub showcase: [`../README.md`](../README.md) · **Latest Quant, HiGHS & Live-Hardening Spec (`2687cb7`)**: [`QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md`](QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md) · Crate/runtime internals: [`ARCHITECTURE.md`](ARCHITECTURE.md) · Release ledger: [`../CHANGELOG.md`](../CHANGELOG.md) · E2E certification & Monte Carlo sign-off: [`GO_PRODUCTION_VERDICT_2026-11-27.md`](GO_PRODUCTION_VERDICT_2026-11-27.md). Prior Frankfurt hosts are decommissioned (`0` active processes, `11/11` profiles enforce `dry_run = true`).
 
 ---
 
@@ -9,11 +9,11 @@
 
 | Document | Scope | Audience |
 |---|---|---|
-| [`../README.md`](../README.md) | Tier-1 institutional showcase: SVG blueprints (`hero`, `architecture`, `latency/MC`, `v0-alt-wire`), KaTeX math, V0/ALT formula, `[CREDIT-GUARD]`, DEX matrix, `824 / 795` suite & Canary governance | Institutional reviewers, quant & Rust engineers |
-| [`QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md`](QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md) | **Canonical `ed333e0` + `62f5526` + `577f060` Spec (FR)**: 5-Axis Quant Audit, 3/3 Triple-Agent V0/ALT `0`-byte wire derivation (`104B` / `138B` / `-31B`), Agave `64` locks, AMM `Q64.64` / Direct-CPI fixes, MILP tip linearization, ATA-rent neutrality & eRPC `1M`-credit guard | Quant traders, Rust execution & protocol engineers |
+| [`../README.md`](../README.md) | Tier-1 institutional showcase: SVG blueprints (`hero`, `architecture`, `latency/MC`, `v0-alt-wire`), KaTeX math, Zero-Alloc HiGHS + `0-1` Clique (`3–19 µs`), V0/ALT formula, `[CREDIT-GUARD]`, DEX matrix, `844 / 814` suite & Canary governance | Institutional reviewers, quant & Rust engineers |
+| [`QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md`](QUANT_AUDIT_AND_ALT_SPEC_2026-12-03.md) | **Canonical `2687cb7` + `74f68d8` + `ed333e0` Spec (FR)**: Live-Readiness Proof Suite (`9/9`), Zero-Alloc `HighsEngine` C-API + `0-1` Set-Packing Clique (`10/10`), 5-Axis Quant & Triple-Agent V0/ALT `0`-byte wire derivation (`12/12`), Agave `64` locks & eRPC `1M`-credit guard | Quant traders, Rust execution & protocol engineers |
 | [`GO_PRODUCTION_VERDICT_2026-11-27.md`](GO_PRODUCTION_VERDICT_2026-11-27.md) | Foundational Stream 1–4 audit (`+ 2026-12-03 Addendum`): Bug Class A/B/C surgical fixes, `1,000`-tick E2E latency (`p99 = 50.05 ms`), `100,000`-day Monte Carlo & 7 Canary promotion gates | Release gatekeepers, capital allocators, operators |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | `13`-package workspace DAG, 12-crate internals, Linux `arb-rt` boot isolation, watermarked `AccountStore`, V0/ALT wire engine, eRPC `1M`-credit guard & Direct-CPI contracts | Core Rust contributors |
-| [`../CHANGELOG.md`](../CHANGELOG.md) | Reverse-chronological release engineering ledger (`bda165c` $\to$ `ed333e0`) with verified test score progression (`623` $\to$ `824`) | Maintainers & release auditors |
+| [`../CHANGELOG.md`](../CHANGELOG.md) | Reverse-chronological release engineering ledger (`bda165c` $\to$ `2687cb7`) with verified test score progression (`623` $\to$ `844`) | Maintainers & release auditors |
 | [`REAL_WORLD_TEST_PLAYBOOK.md`](REAL_WORLD_TEST_PLAYBOOK.md) | Turnkey **Phase In-Simple** Linux colocation playbook: Quant pre-check, Test A (`10k`-slot Substreams + `replay --exact`), Test B (`Surfpool` + `min_return` revert), Test C (`config_shadow_frankfurt.toml` + `[CREDIT-GUARD]`) | Operators running zero-risk real-world qualification |
 | [`VIABILITY.md`](VIABILITY.md) | Economic viability methodology, phantom-mechanism taxonomy (Type-I bang-bang & Type-II mixed-vintage) & honest limits of single-tape Optuna bounds | Quant researchers & risk oversight |
 | [`PALLAS_EXECUTION_MATRIX.md`](PALLAS_EXECUTION_MATRIX.md) | OKX Pallas `:8080`/`:9100` staging architecture, `swap_tob_v3` Borsh audit & empirical Gate T1 checklist | Execution & infra engineers |
