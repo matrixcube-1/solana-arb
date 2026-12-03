@@ -26,6 +26,7 @@ use crate::helpers::*;
 /// arrays, positions and configs on one filter, so account-type checks
 /// are mandatory before parsing (verified: sha256("account:X")[0..8]).
 const ORCA_TICK_ARRAY_DISC: [u8; 8] = [0x45, 0x61, 0xbd, 0xbe, 0x6e, 0x07, 0x42, 0xbb];
+const ORCA_DYNAMIC_TICK_ARRAY_DISC: [u8; 8] = [17, 216, 246, 142, 225, 199, 218, 56];
 const RAYDIUM_TICK_ARRAY_DISC: [u8; 8] = [0xc0, 0x9b, 0x55, 0xcd, 0x31, 0xf9, 0x81, 0x2a];
 
 /// Orca: 88 physical tick slots per array, 113-byte entries.
@@ -34,6 +35,8 @@ const ORCA_TICK_STRIDE: usize = 113;
 const ORCA_TICKS_OFFSET: usize = 12; // 8 disc + 4 start_tick_index
 /// Minimum account size: full array + trailing whirlpool pubkey.
 const ORCA_ACCOUNT_LEN: usize = ORCA_TICKS_OFFSET + ORCA_TICKS_PER_ARRAY * ORCA_TICK_STRIDE + 32;
+/// DynamicTickArray header (8 disc + 4 start + 32 whirlpool + 16 bitmap) + 88 × 1-byte zero tags.
+const ORCA_DYNAMIC_MIN_LEN: usize = 60 + ORCA_TICKS_PER_ARRAY;
 
 /// Raydium: 60 tick slots; two on-chain layouts share the same head.
 pub const RAYDIUM_TICKS_PER_ARRAY: usize = 60;
@@ -64,32 +67,48 @@ const RAYDIUM_TICKS_OFFSET: usize = 44; // 8 disc + 32 pool_id + 4 start
 /// behaviour; an `warn!`-level log is emitted on the `None` path so a
 /// misconfiguration shows up in metrics.
 pub fn parse_orca_tick_array(data: &[u8], tick_spacing: Option<i32>) -> Option<Vec<(i32, i128)>> {
-    if data.len() < ORCA_ACCOUNT_LEN || data[..8] != ORCA_TICK_ARRAY_DISC {
+    if data.len() < 12 {
         return None;
     }
     let start = read_i32_le(data, 8)?;
-    // [issue #4] Orca tick indices are derived from `start + i *
-    // tick_spacing`. When `tick_spacing` is `None` (caller doesn't have
-    // the parent Whirlpool pool in hand — e.g. the live stream sees the
-    // tick-array account before the pool), we fall back to slot index
-    // `i` as the tick value. This preserves cycle detection (ordering
-    // by position within the array) but produces wrong absolute tick
-    // indices for the slippage math — the exact quote path has its own
-    // parser and is unaffected.
     let spacing = tick_spacing.unwrap_or(1);
     let mut out = Vec::with_capacity(ORCA_TICKS_PER_ARRAY);
-    for i in 0..ORCA_TICKS_PER_ARRAY {
-        let base = ORCA_TICKS_OFFSET + i * ORCA_TICK_STRIDE;
-        if data[base] == 0 {
-            continue; // !initialized
+    if data[..8] == ORCA_TICK_ARRAY_DISC {
+        if data.len() < ORCA_ACCOUNT_LEN {
+            return None;
         }
-        // FixedTick layout: u8 initialized @0, i128 liquidity_net @1,
-        // u128 liquidity_gross @17, … (no per-tick tick field stored).
-        let liquidity_net = read_i128_le(data, base + 1)?;
-        let tick = start + (i as i32) * spacing;
-        out.push((tick, liquidity_net));
+        for i in 0..ORCA_TICKS_PER_ARRAY {
+            let base = ORCA_TICKS_OFFSET + i * ORCA_TICK_STRIDE;
+            if data[base] == 0 {
+                continue; // !initialized
+            }
+            let liquidity_net = read_i128_le(data, base + 1)?;
+            let tick = start + (i as i32) * spacing;
+            out.push((tick, liquidity_net));
+        }
+        Some(out)
+    } else if data[..8] == ORCA_DYNAMIC_TICK_ARRAY_DISC {
+        if data.len() < ORCA_DYNAMIC_MIN_LEN {
+            return None;
+        }
+        // DynamicTickArray: 8 disc + 4 start + 32 whirlpool + 16 tick_bitmap, variable ticks @60
+        let mut p = 60usize;
+        for i in 0..ORCA_TICKS_PER_ARRAY {
+            match *data.get(p)? {
+                0 => p += 1,
+                1 => {
+                    let liquidity_net = read_i128_le(data, p + 1)?;
+                    let tick = start + (i as i32) * spacing;
+                    out.push((tick, liquidity_net));
+                    p += 113;
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    } else {
+        None
     }
-    Some(out)
 }
 
 /// Parse a Raydium CLMM `TickArrayState` account. Handles both the v1
@@ -129,6 +148,9 @@ pub fn raydium_tick_array_pool(data: &[u8]) -> Option<String> {
 }
 
 pub fn orca_tick_array_pool(data: &[u8]) -> Option<String> {
+    if data.len() >= ORCA_DYNAMIC_MIN_LEN && data[..8] == ORCA_DYNAMIC_TICK_ARRAY_DISC {
+        return read_pubkey_bs58(data, 12);
+    }
     if data.len() < ORCA_ACCOUNT_LEN {
         return None;
     }

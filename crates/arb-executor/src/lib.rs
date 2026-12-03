@@ -37,7 +37,9 @@ pub use solana_tx::{
 };
 pub use kamino_flash::KaminoFlashAccounts;
 pub use solend_flash::{SolendFlashAccounts, SolendError, SOLEND_PROGRAM};
-pub use dex_router_cpi::{DexType, SwapLeg, DexRouterSwapAccounts, dex_name_to_router_type};
+pub use dex_router_cpi::{
+    DexType, SwapLeg, DexRouterSwapAccounts, dex_name_to_router_type, canonical_plan_dex_name,
+};
 pub use pallas_tob::{
     SWAP_TOB_V3_DISCRIMINATOR, DEAD_OKX_V1_ROUTER_PROGRAM, FIXED_ACCOUNTS_LEN, MAX_IN_AMOUNT,
     PallasTobError, PallasAccountMeta, Route as PallasRoute, SwapArgs as PallasSwapArgs,
@@ -51,13 +53,18 @@ pub use account_resolver::{
     extract_swap_bundles_from_plan, parse_dex_type, pool_info_from_pool_data,
     pool_authority_for_dex, RAYDIUM_V4_AUTHORITY, RAYDIUM_CPMM_PROGRAM, PUMP_PROGRAM,
 };
+#[cfg(feature = "solana")]
+pub use alt_manager::{exact_ixs_account_locks, exact_v0_message_size};
 pub use alt_manager::{
     AltManager, AltRecord, AltError, should_use_alt, estimate_tx_size_no_alt,
-    estimate_tx_size_with_alt, exceeds_account_lock_limit,
+    estimate_tx_size_with_alt, exceeds_account_lock_limit, short_u16_len,
+    exact_v0_wire_size_formula, V0_BASE_OVERHEAD_BYTES, V0_ALT_TABLE_OVERHEAD_BYTES,
     ADDRESS_LOOKUP_TABLE_PROGRAM_ID, ALT_MAX_ADDRESSES,
     EXTEND_BATCH_LIMIT, MAX_TX_SIZE, MAX_TX_ACCOUNT_LOCKS,
 };
-pub use confirmation::{realized_delta_sol, OwnedTokenDelta, CONFIRM_TIMEOUT};
+pub use confirmation::{
+    realized_delta_sol, realized_delta_sol_with_ata_rent, OwnedTokenDelta, CONFIRM_TIMEOUT,
+};
 pub use flashloan::{
     FlashloanError, FlashloanProvider, FlashloanRouter, KaminoProvider,
     ProviderStats, ScoreWeights, SolendProvider,

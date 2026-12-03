@@ -226,6 +226,9 @@ impl ExactQuote for CpmmPool {
             return Err(QuoteError::ZeroAmount);
         }
         let (r0, r1) = self.swap_reserves()?;
+        if r0 == 0 || r1 == 0 {
+            return Err(QuoteError::InsufficientLiquidity);
+        }
         let (rin, rout) = if a_to_b { (r0, r1) } else { (r1, r0) };
         // CreatorFeeOn: 0 BothToken, 1 OnlyToken0, 2 OnlyToken1
         let creator_on_input = match self.creator_fee_on {
@@ -238,10 +241,15 @@ impl ExactQuote for CpmmPool {
         let d = CPMM_FEE_DENOMINATOR as u128;
         let input = amount_in as u128;
         let (in_less_fees, trade_fee) = if creator_on_input {
-            let total =
-                ceil_div(input, (self.trade_fee_rate + creator_rate) as u128, d).ok_or(QuoteError::Math)?;
-            let creator = floor_div(total, creator_rate as u128, (self.trade_fee_rate + creator_rate) as u128)
+            let total_rate = (self.trade_fee_rate as u128)
+                .checked_add(creator_rate as u128)
                 .ok_or(QuoteError::Math)?;
+            let total = ceil_div(input, total_rate, d).ok_or(QuoteError::Math)?;
+            let creator = if creator_rate == 0 {
+                0
+            } else {
+                floor_div(total, creator_rate as u128, total_rate).ok_or(QuoteError::Math)?
+            };
             (input.checked_sub(total).ok_or(QuoteError::Math)?, total - creator)
         } else {
             let t = ceil_div(input, self.trade_fee_rate as u128, d).ok_or(QuoteError::Math)?;
@@ -258,8 +266,10 @@ impl ExactQuote for CpmmPool {
             let c = ceil_div(swapped, creator_rate as u128, d).ok_or(QuoteError::Math)?;
             swapped.checked_sub(c).ok_or(QuoteError::Math)?
         };
-        // new_output_vault_amount = rout - swapped must not underflow
-        (rout as u128).checked_sub(swapped).ok_or(QuoteError::InsufficientLiquidity)?;
+        // new_output_vault_amount = rout - swapped must stay strictly > 0
+        if swapped >= rout as u128 {
+            return Err(QuoteError::InsufficientLiquidity);
+        }
         if out == 0 {
             return Err(QuoteError::ZeroAmount); // require_gt!(amount_received, 0)
         }

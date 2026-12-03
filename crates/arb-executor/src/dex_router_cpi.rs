@@ -96,6 +96,17 @@ pub fn dex_name_to_router_type(dex_name: &str) -> Option<DexType> {
     }
 }
 
+/// Canonical `TxInstruction::DexRouterSwap::dex_type` label preserving distinct
+/// Direct-CPI venue sizing/account counts (`"RaydiumCPMM"` = 10 accts / 24 B vs
+/// `"RaydiumSwap"` = 7 accts / 17 B) while remaining round-trippable through
+/// `DexType::from_str_name`.
+pub fn canonical_plan_dex_name(dex_name: &str) -> Option<&'static str> {
+    if dex_name == "raydium_cpmm" {
+        return Some("RaydiumCPMM");
+    }
+    dex_name_to_router_type(dex_name).map(|dt| dt.router_name())
+}
+
 /// A single swap leg within a route.
 #[derive(Debug, Clone)]
 pub struct SwapLeg {

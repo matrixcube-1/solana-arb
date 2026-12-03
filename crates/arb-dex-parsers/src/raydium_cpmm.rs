@@ -34,6 +34,15 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
     let mint_a = read_pubkey_bs58(data, 168)?;
     let mint_b = read_pubkey_bs58(data, 200)?;
 
+    let proto_0 = read_u64_le(data, 341).unwrap_or(0);
+    let proto_1 = read_u64_le(data, 349).unwrap_or(0);
+    let fund_0 = read_u64_le(data, 357).unwrap_or(0);
+    let fund_1 = read_u64_le(data, 365).unwrap_or(0);
+    let creator_0 = read_u64_le(data, 397).unwrap_or(0);
+    let creator_1 = read_u64_le(data, 405).unwrap_or(0);
+    let deduct_0 = proto_0.saturating_add(fund_0).saturating_add(creator_0);
+    let deduct_1 = proto_1.saturating_add(fund_1).saturating_add(creator_1);
+
     Some(ParsedPool {
         pool_address: pubkey.to_string(),
         dex_name: "raydium_cpmm",
@@ -53,7 +62,7 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
         sqrt_price_x64: None, liquidity: None,
         clmm_tick_data: None,
         active_id: None, bin_step: None,
-        vault_deduct: (0, 0),
+        vault_deduct: (deduct_0, deduct_1),
     })
 }
 

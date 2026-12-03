@@ -35,16 +35,28 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
     let vault_a = read_pubkey_bs58(data, 152)?;
     let vault_b = read_pubkey_bs58(data, 184)?;
 
-    // [FEE-AUDIT 2026-11-04 — D2 FIX + SYN-M09] Exact Meteora base fee:
-    // on-chain `base_fee` (precision 1e9) = base_factor * bin_step * 10 * 10^base_fee_power_factor,
-    // so in basis points (precision 1e4): `ceil(base_factor * bin_step * 10^power_factor / 10_000)`
-    // capped at MAX_FEE_RATE = 10% (1_000 bps). Including `base_fee_power_factor` (u8 @ 34)
-    // prevents 10×–100× fee undercharging on high-tier launch pools.
+    // [FEE-AUDIT 2026-11-04 — D2 FIX + SYN-M09 + V1 QUANT] Exact Meteora base + variable fee
+    // in `1e9` precision:
+    //   base_fee_1e9 = base_factor(@8) * bin_step(@80) * 10 * 10^base_fee_power_factor(@34)
+    //   var_fee_1e9  = ceil(variable_fee_control(@16) * (volatility_accumulator(@40) * bin_step)^2 / 1e11)
+    // Capped at MAX_FEE_RATE = 1e8 (10% = 100_000 ppm = 1_000 bps).
     let base_factor = read_u16_le(data, 8)?;
+    let variable_fee_control = read_u32_le(data, 16)?;
     let power_factor = *data.get(34)?;
+    let volatility_accumulator = read_u32_le(data, 40)?;
     let mult = 10u128.checked_pow(u32::from(power_factor)).unwrap_or(u128::MAX);
-    let num = (u128::from(base_factor) * u128::from(bin_step)).saturating_mul(mult);
-    let fee_bps = num.div_ceil(10_000).clamp(1, 1_000) as u16;
+    let base_fee_1e9 = (u128::from(base_factor) * u128::from(bin_step) * 10).saturating_mul(mult);
+    let var_fee_1e9 = if variable_fee_control == 0 {
+        0
+    } else {
+        let sq = (u128::from(volatility_accumulator) * u128::from(bin_step)).saturating_pow(2);
+        u128::from(variable_fee_control)
+            .saturating_mul(sq)
+            .div_ceil(100_000_000_000)
+    };
+    let total_fee_1e9 = base_fee_1e9.saturating_add(var_fee_1e9).min(100_000_000);
+    let fee_ppm = total_fee_1e9.div_ceil(1_000).clamp(1, 100_000) as u32;
+    let fee_bps = fee_ppm.div_ceil(100).clamp(1, 1_000) as u16;
 
     Some(ParsedPool {
         pool_address: pubkey.to_string(),
@@ -52,7 +64,7 @@ pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {
         token_a_mint: mint_a, token_b_mint: mint_b,
         reserve_a: 0, reserve_b: 0, // filled by vault tracker
         fee_rate_bps: fee_bps,
-        fee_ppm: u32::from(fee_bps) * 100,
+        fee_ppm,
         amm_config: None,
         pool_type: PoolType::BinLiquidity,
         vault_a: Some(vault_a), vault_b: Some(vault_b), slot,

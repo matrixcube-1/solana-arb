@@ -271,6 +271,7 @@ pub fn size_legs_exact(legs: &[LegCurve<'_>], beta: f64, q_max: f64) -> Option<S
         ChainQuote::TooSmall if q_max_raw == 1 => {
             return Some(Sized {
                 q: 0.0,
+                q_raw: None,
                 out: 0.0,
                 gross: 0.0,
                 evals: pre_evals,
@@ -291,6 +292,7 @@ pub fn size_legs_exact(legs: &[LegCurve<'_>], beta: f64, q_max: f64) -> Option<S
                 if cand == q_max_raw {
                     return Some(Sized {
                         q: 0.0,
+                        q_raw: None,
                         out: 0.0,
                         gross: 0.0,
                         evals: pre_evals,
@@ -319,6 +321,7 @@ pub fn size_legs_exact(legs: &[LegCurve<'_>], beta: f64, q_max: f64) -> Option<S
     if !matches!(lo_cls, ChainQuote::Valid(_)) {
         return Some(Sized {
             q: 0.0,
+            q_raw: None,
             out: 0.0,
             gross: 0.0,
             evals: pre_evals,
@@ -509,7 +512,10 @@ where
                     _ => return None,
                 };
                 let scale = 10f64.powi(dec0 as i32);
-                let mut cur = (r.sized.q * scale).round() as u64;
+                let mut cur = r
+                    .sized
+                    .q_raw
+                    .unwrap_or_else(|| (r.sized.q * scale).round() as u64);
                 let mut amts = Vec::with_capacity(legs.len());
                 for l in &legs {
                     amts.push(cur);

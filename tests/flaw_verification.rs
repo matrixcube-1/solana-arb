@@ -22,23 +22,18 @@ fn flaw_f1_gamma_includes_tip_estimate() {
         &candidates, &ei, &vec![1u8; 9], 3, 0.003, 0.000005, 0.00004, 30, 0.0009, &[], 800_000, 0.5);
     let gamma = inputs[0].gamma;
     let alpha = inputs[0].alpha;
-    // [FEE-AUDIT T1b] Share-tip regime: the tip is encoded in alpha'
-    // (α' = (α−β)/k + β, k=1.5), and gamma carries ONE signature fee
-    // divided by k — not n_txs signatures, not the old JX/M4
-    // [tip, 100×tip] clamp this test used to assert. With α≈0.0513,
-    // β=0.0009, depth=100 SOL the share branch binds (estimated tip
-    // ~1.68 SOL >> 0.00004 floor), so gamma = base/k.
-    let k = 1.5f64;
+    // [FEE-AUDIT T1b + QUANT F-1.6a] Gross share-tip regime: the tip is
+    // `tip_share * gross` on `(alpha - beta)`, so net = `(1-s)*(alpha-beta)*q - base`
+    // (`alpha' = beta + (1 - share)*(alpha - beta)`, `gamma = base`).
     assert!(
-        (gamma - 0.000005 / k).abs() < 1e-9,
-        "gamma = one signature / 1.5 under share regime, got {gamma}"
+        (gamma - 0.000005).abs() < 1e-12,
+        "gamma = one signature base fee under gross share regime, got {gamma}"
     );
-    // alpha' carries the share scaling: (α−β)/k + β.
     let raw_alpha = 0.05f64.exp() - 1.0;
-    let expected_alpha = (raw_alpha - 0.0009) / k + 0.0009;
+    let expected_alpha = 0.0009 + 0.5 * (raw_alpha - 0.0009);
     assert!(
-        (alpha - expected_alpha).abs() < 1e-9,
-        "alpha' = (α−β)/1.5 + β, got {alpha} expected {expected_alpha}"
+        (alpha - expected_alpha).abs() < 1e-12,
+        "alpha' = beta + (1-0.5)*(alpha - beta), got {alpha} expected {expected_alpha}"
     );
 }
 

@@ -46,7 +46,9 @@ pub fn extract_cycle_pools(
         let i = cycle.path[k] as usize;
         let j = cycle.path[k + 1] as usize;
         if let Some(ei) = edge_info.get(&(i, j)) {
-            pools.push(ei.pool_ref.clone());
+            for part in ei.pool_ref.split('|').filter(|s| !s.is_empty()) {
+                pools.push(part.to_string());
+            }
         }
     }
 
@@ -226,27 +228,18 @@ pub fn candidates_to_solver_inputs(
             // receives the same value the TX builder will charge, so
             // changing the config no longer desynchronises selection.
             let tip_share = tip_share.clamp(0.0, 0.95);
-            // [FEE-AUDIT — T1b FIX] Exact share-tip via rate encoding.
-            // Real settlement: net = (α−β)q − base − tip,
-            // tip = max(share·net, floor). When the share binds:
-            //   net = ((α−β)q − base) / (1+share)
-            // which is EXACTLY a cycle with α'=α/k, β'=β/k, γ'=base/k —
-            // the solver's (α'−β')q − γ' reproduces the true net at ANY
-            // q it chooses (no q estimate needed — fixes the depth-vs-
-            // budget overestimation that was rejecting profitable cycles).
-            // Branch check uses q_ref = depth (upper bound): if share only
-            // binds at depth but the solver picks smaller q where floor
-            // binds, the scaled model slightly understates net —
-            // conservative direction, never phantom profit.
-            // Semantic-preserving encoding: β keeps its meaning (Kamino
-            // flash fee). The share scaling is folded into α':
-            //   α'−β = (α−β)/k  →  solver (α'−β)q − γ' = true shared net.
-            // The clamp above keeps k ∈ [1, 1.95]; a share of 100%+
-            // would flip the closed form's sign and fabricate profit.
-            let k = 1.0 + tip_share;
-            let share_binds = tip_share * (((alpha - beta) * depth - base) / k) > jito_tip_sol;
+            // [QUANT AUDIT F-1.6a] Exact gross-tip-share linearization matching
+            // `arb_solver::sizing::net_after_costs` and `hot_loop`:
+            //   gross = (α−β)q,  tip = max(share · gross, jito_tip_sol),
+            //   net   = gross - base - tip
+            // When the proportional share binds (`share · gross > floor`),
+            // `net = (1 - share)(α−β)q - base` (eliminating the pre-A2 `1/(1+s)` drift).
+            // Test at `q_ref = depth.min(1.0)` so small trades don't assume
+            // share-regime over optimistic `floor` deductions.
+            let q_ref = depth.min(1.0);
+            let share_binds = tip_share * ((alpha - beta) * q_ref) > jito_tip_sol;
             let (alpha_o, gamma) = if share_binds {
-                ((alpha - beta) / k + beta, base / k)
+                (beta + (1.0 - tip_share) * (alpha - beta), base)
             } else {
                 (alpha, base + jito_tip_sol)
             };
@@ -358,15 +351,15 @@ mod tests {
 
         assert_eq!(inputs.len(), 1);
         let inp = &inputs[0];
-        // [T1b] Share-tip regime: alpha' = (α−β)/1.5 + β = 0.0491/1.5+0.0009.
-        assert!((inp.alpha - 0.03363).abs() < 1e-4,
-            "alpha = share-adjusted rate ~0.0336, got {}", inp.alpha);
+        // [T1b + Quant F-1.6a] Gross share-tip regime: alpha' = beta + (1 - 0.5)*(0.05 - 0.0009) = 0.02545.
+        assert!((inp.alpha - 0.02545).abs() < 1e-9,
+            "alpha = gross share-adjusted rate 0.02545, got {}", inp.alpha);
         // A7 FIX: pool fees are already inside log_rate — beta is flash fee only.
         assert!((inp.beta - 0.0009).abs() < 1e-9, "beta = kamino flash fee only, got {}", inp.beta);
         assert!((inp.depth - 50.0).abs() < 0.01, "depth = min(100, 50, 200) = 50");
-        // Share regime: gamma = base/1.5 = 5e-6/1.5 (tip encoded in rate).
-        assert!((inp.gamma - 0.000005 / 1.5).abs() < 1e-9,
-            "gamma = base_tx_fee/1.5, got {}", inp.gamma);
+        // Gross share regime: gamma = base (tip scales linearly with gross spread).
+        assert!((inp.gamma - 0.000005).abs() < 1e-12,
+            "gamma = base_tx_fee, got {}", inp.gamma);
     }
 
     #[test]
@@ -425,8 +418,8 @@ mod tests {
             &[mk(0.15_f64.ln_1p())], &edge_info, &et, args.0, args.1,
             args.2, args.3, args.4, args.5, &[], 800_000, 0.5);
         assert_eq!(sane.len(), 1, "alpha≈15% cycle must survive");
-        // [T1b] Share-adjusted: (0.15−0.0009)/1.5 + 0.0009 ≈ 0.1003.
-        assert!((sane[0].alpha - 0.1003).abs() < 1e-4);
+        // [T1b + Quant F-1.6a] Gross share-adjusted: 0.0009 + 0.5*(0.15 - 0.0009) = 0.07545.
+        assert!((sane[0].alpha - 0.07545).abs() < 1e-6);
 
         // Just under the cap stays eligible (alpha≈0.19 is legitimate;
         // strictly-above-0.20 is the artifact).
@@ -597,17 +590,16 @@ mod tests {
             });
         }
 
-        // Post-A7/T2: beta is flash-fee only; gamma carries ONE signature
-        // (atomic TX) regardless of leg count — n_txs no longer charges
-        // base fee per leg. Share-tip regime divides base by 1.5.
+        // Post-A7/T2 + Quant F-1.6a: beta is flash-fee only; gamma carries ONE signature
+        // (atomic TX) regardless of leg count. Gross share-tip regime folds `(1 - share)`
+        // into alpha' while keeping `gamma = base` (share=0.5 @ q_ref=1.0 binds vs 0.001 floor).
         let inputs = candidates_to_solver_inputs(
             &candidates, &edge_info, &et, 3, 0.003, 0.01, 0.001, 30, 0.0009, &[], 800_000, 0.5);
 
         assert!((inputs[0].beta - 0.0009).abs() < 1e-9,
             "beta should be flash fee only: beta={}", inputs[0].beta);
-        // share binds at depth=100 → gamma = base/1.5 = 0.01/1.5
-        assert!((inputs[0].gamma - 0.01 / 1.5).abs() < 1e-9,
-            "gamma = one signature / 1.5 (share regime), got {}", inputs[0].gamma);
+        assert!((inputs[0].gamma - 0.01).abs() < 1e-9,
+            "gamma = one signature base fee (gross share regime), got {}", inputs[0].gamma);
     }
 
     // ═══════════════════════════════════════════════════════
@@ -872,8 +864,9 @@ mod tests {
         assert_eq!(cu_max_swaps(0), 0);
     }
 
-    /// [TIP-SHARE FIX] The share parameter must actually reach the
-    /// encoding — a 90% share divides net by k=1.9, not 1.5.
+    /// [TIP-SHARE FIX + QUANT F-1.6a] The share parameter flows as `(1 - share)`
+    /// on gross spread (`alpha' = beta + (1 - share)*(alpha - beta)`, `gamma = base`),
+    /// matching `net_after_costs` and execution exactly.
     #[test]
     fn test_tip_share_param_flows_to_encoding() {
         let candidates = vec![CycleCandidate {
@@ -896,10 +889,14 @@ mod tests {
         let at = |share: f64| candidates_to_solver_inputs(
             &candidates, &edge_info, &et, 3, 0.003, base, 0.001,
             30, 0.0009, &[], 800_000, share)[0]
-            .gamma;
-        let g50 = at(0.5);
-        let g90 = at(0.9);
-        assert!((g50 - base / 1.5).abs() < 1e-9, "share .5 → gamma=base/1.5, got {g50}");
-        assert!((g90 - base / 1.9).abs() < 1e-9, "share .9 → gamma=base/1.9, got {g90}");
+            .clone();
+        let c50 = at(0.5);
+        let c90 = at(0.9);
+        let exp50 = 0.0009 + 0.5 * (0.05 - 0.0009);
+        let exp90 = 0.0009 + 0.1 * (0.05 - 0.0009);
+        assert!((c50.gamma - base).abs() < 1e-12, "gamma=base, got {}", c50.gamma);
+        assert!((c90.gamma - base).abs() < 1e-12, "gamma=base, got {}", c90.gamma);
+        assert!((c50.alpha - exp50).abs() < 1e-12, "share .5 → alpha={exp50}, got {}", c50.alpha);
+        assert!((c90.alpha - exp90).abs() < 1e-12, "share .9 → alpha={exp90}, got {}", c90.alpha);
     }
 }

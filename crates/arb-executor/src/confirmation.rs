@@ -94,7 +94,23 @@ pub fn realized_delta_sol(
     payer: &str,
     wsol_mint: &str,
 ) -> f64 {
-    let lamport_delta = lamports_post as i128 - lamports_pre as i128;
+    realized_delta_sol_with_ata_rent(lamports_pre, lamports_post, 0, token_deltas, payer, wsol_mint)
+}
+
+/// Realized hub-balance delta neutralizing recoverable rent (`2,039,280`
+/// lamports/ATA) transferred out of `payer` into newly initialized
+/// payer-owned ATAs (`CreateIdempotent`), preventing `RiskManager` from
+/// booking first-seen ATA creation rent as a fake trading loss.
+pub fn realized_delta_sol_with_ata_rent(
+    lamports_pre: u64,
+    lamports_post: u64,
+    newly_funded_payer_ata_rent_lamports: u64,
+    token_deltas: &[OwnedTokenDelta],
+    payer: &str,
+    wsol_mint: &str,
+) -> f64 {
+    let lamport_delta = (lamports_post as i128 + newly_funded_payer_ata_rent_lamports as i128)
+        - lamports_pre as i128;
     let wsol_delta: f64 = token_deltas
         .iter()
         .filter(|d| d.mint == wsol_mint && d.owner.as_deref() == Some(payer))
@@ -272,13 +288,113 @@ pub mod real {
             }
         }
 
-        Ok(super::realized_delta_sol(
+        let payer_str = payer.to_string();
+        let mut newly_funded_ata_rent_lamports: u64 = 0;
+        for (idx, post_tb) in &post_by_idx {
+            let idx_usize = usize::from(*idx);
+            if idx_usize == payer_idx {
+                continue;
+            }
+            if post_tb.owner.as_ref().map(|o| o.as_str()) != Some(payer_str.as_str()) {
+                continue;
+            }
+            if meta.pre_balances.get(idx_usize).copied() == Some(0) {
+                let post_lam = meta.post_balances.get(idx_usize).copied().unwrap_or(0);
+                let rent_only = if post_tb.mint == wsol_mint {
+                    let wsol_raw = post_tb.ui_token_amount.amount.trim().parse::<u64>().unwrap_or(0);
+                    post_lam.saturating_sub(wsol_raw)
+                } else {
+                    post_lam
+                };
+                newly_funded_ata_rent_lamports =
+                    newly_funded_ata_rent_lamports.saturating_add(rent_only);
+            }
+        }
+
+        Ok(super::realized_delta_sol_with_ata_rent(
             lamports_pre,
             lamports_post,
+            newly_funded_ata_rent_lamports,
             &deltas,
-            &payer.to_string(),
+            &payer_str,
             wsol_mint,
         ))
+    }
+
+    /// Build an SPL Token `CloseAccount` instruction sweeping `wsol_ata`'s wrapped
+    /// SOL + rent lamports directly into `payer`'s Native SOL balance.
+    pub fn close_wsol_ata_ix(
+        payer: &Pubkey,
+        wsol_ata: &Pubkey,
+    ) -> solana_sdk::instruction::Instruction {
+        use solana_sdk::instruction::{AccountMeta, Instruction};
+        let token_program: Pubkey = crate::solana_tx::TOKEN_PROGRAM
+            .parse()
+            .expect("valid SPL Token program constant");
+        Instruction {
+            program_id: token_program,
+            accounts: vec![
+                AccountMeta::new(*wsol_ata, false),
+                AccountMeta::new(*payer, false),
+                AccountMeta::new_readonly(*payer, true),
+            ],
+            data: vec![9u8], // spl_token::instruction::TokenInstruction::CloseAccount
+        }
+    }
+
+    /// Auto-unwrap accumulated wSOL back to Native SOL whenever Native SOL drops
+    /// below `min_native_sol` and `user_wsol_ata` holds at least 0.05 SOL,
+    /// preventing Native SOL starvation while flashloan profits compound in wSOL.
+    pub async fn maybe_unwrap_wsol_if_native_low(
+        rpc: &RpcClient,
+        payer_kp: &solana_sdk::signer::keypair::Keypair,
+        min_native_sol: f64,
+    ) -> Result<Option<String>, String> {
+        use solana_sdk::signer::Signer;
+        let payer = payer_kp.pubkey();
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::GetBalance);
+        let native_lamports = rpc
+            .get_balance(&payer)
+            .await
+            .map_err(|e| format!("getBalance (unwrap): {}", arb_config::redact_url(&e.to_string())))?;
+        if (native_lamports as f64 / 1e9) >= min_native_sol {
+            return Ok(None);
+        }
+        let wsol_ata: Pubkey = crate::account_resolver::real::derive_ata_real(
+            &payer.to_string(),
+            crate::solana_tx::WSOL_MINT,
+        )
+        .map_err(|e| format!("derive wsol ata: {e}"))?
+        .parse()
+        .map_err(|e| format!("parse wsol ata: {e}"))?;
+
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
+        let Ok(bal) = rpc.get_token_account_balance(&wsol_ata).await else {
+            return Ok(None);
+        };
+        let raw_wsol = bal.amount.trim().parse::<u64>().unwrap_or(0);
+        if raw_wsol < 50_000_000 {
+            return Ok(None);
+        }
+
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
+        let bh = rpc
+            .get_latest_blockhash()
+            .await
+            .map_err(|e| format!("getLatestBlockhash (unwrap): {}", arb_config::redact_url(&e.to_string())))?;
+        let ix = close_wsol_ata_ix(&payer, &wsol_ata);
+        let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
+            &[ix],
+            Some(&payer),
+            &[payer_kp],
+            bh,
+        );
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
+        let sig = rpc
+            .send_and_confirm_transaction(&tx)
+            .await
+            .map_err(|e| format!("close wsol ata tx: {}", arb_config::redact_url(&e.to_string())))?;
+        Ok(Some(sig.to_string()))
     }
 
     /// On-chain hub balance of `payer`: native lamports + every wSOL

@@ -17,9 +17,9 @@ pub const TOKEN_2022_PROGRAM: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuE
 /// sha256("global:swap")[0..8].
 pub const SWAP_DISC: [u8; 8] = [0xf8, 0xc6, 0x9e, 0x91, 0xe1, 0x75, 0x87, 0xc8];
 
-/// Limites Q64.64 do CLMM ("sem limite" por direção).
+/// Limites Q64.64 do CLMM (`tick_math::{MIN_SQRT_PRICE_X64+1, MAX_SQRT_PRICE_X64-1}`).
 pub const MIN_SQRT_PRICE_X64: u128 = 4_295_048_017;
-pub const MAX_SQRT_PRICE_X64: u128 = 79_226_673_515_401_279_992_447_579_054;
+pub const MAX_SQRT_PRICE_X64: u128 = 79_226_673_521_066_979_257_578_248_090;
 
 /// Ticks por tick-array CLMM.
 pub const TICKS_PER_ARRAY: i32 = 60;
@@ -281,11 +281,9 @@ pub mod real {
 
         let starts =
             resolve_array_starts_from_bitmap(pool_data, tick_current, tick_spacing, zero_for_one);
-        let sqrt_price_limit = if zero_for_one {
-            MIN_SQRT_PRICE_X64
-        } else {
-            MAX_SQRT_PRICE_X64
-        };
+        // Passing `sqrt_price_limit_x64 = 0` matches `arb-quote-exact` (Raydium CLMM maps 0 to
+        // MIN+1/MAX-1 AND enforces `amount_remaining == 0`, blocking partial fills).
+        let sqrt_price_limit = 0u128;
         let token_program = parse_pk("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")?;
 
         let mut accounts = vec![
@@ -301,7 +299,7 @@ pub mod real {
         ];
         let mut remaining = vec![
             AccountMeta::new(tick_array_pda(pool, starts[0]), false),
-            AccountMeta::new(bitmap_extension_pda(pool), false),
+            AccountMeta::new_readonly(bitmap_extension_pda(pool), false),
         ];
         for s in &starts[1..] {
             remaining.push(AccountMeta::new(tick_array_pda(pool, *s), false));

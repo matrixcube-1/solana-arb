@@ -90,6 +90,95 @@ pub const MAX_TX_ACCOUNT_LOCKS: usize = 64;
 /// the estimate. Gating at 64−8 keeps borderline cycles honest.
 pub const ACCOUNT_LOCK_HEADROOM: usize = 8;
 
+/// Exact V0 wire-format base overhead for a single-signer transaction with no ALTs
+/// (and `< 128` items per short_vec):
+/// `1 (sig_count) + 64 (sig) + 1 (0x80 v0 prefix) + 3 (header) + 1 (keys_len)`
+/// `+ 32 (recent_blockhash) + 1 (ix_len) + 1 (lut_len) = 104 B`.
+pub const V0_BASE_OVERHEAD_BYTES: usize = 104;
+
+/// Exact per-ALT section header overhead in `VersionedMessage::V0`:
+/// `32 (table_pubkey) + 1 (writable_len) + 1 (readonly_len) = 34 B` (`len < 128`).
+pub const V0_ALT_TABLE_OVERHEAD_BYTES: usize = 34;
+
+/// Compact-u16 byte length (`solana_short_vec`) for a collection/payload length `n`.
+#[inline]
+pub const fn short_u16_len(n: usize) -> usize {
+    if n < 0x80 {
+        1
+    } else if n < 0x4000 {
+        2
+    } else {
+        3
+    }
+}
+
+/// First-principles exact serialized byte length of a `VersionedTransaction`
+/// wrapping `VersionedMessage::V0`: matches `bincode::serialize(&tx)` to 0 bytes.
+pub fn exact_v0_wire_size_formula(
+    num_signers: usize,
+    static_keys: usize,
+    ix_account_lens: &[usize],
+    ix_data_lens: &[usize],
+    alt_table_counts: &[(usize, usize)],
+) -> usize {
+    let sig_bytes = short_u16_len(num_signers) + 64 * num_signers;
+    let header_and_bh = 1 + 3 + 32; // 0x80 prefix + MessageHeader(3) + recent_blockhash(32)
+    let static_bytes = short_u16_len(static_keys) + 32 * static_keys;
+    let ix_bytes: usize = short_u16_len(ix_account_lens.len())
+        + ix_account_lens
+            .iter()
+            .zip(ix_data_lens.iter())
+            .map(|(&accts, &dlen)| {
+                1 + short_u16_len(accts) + accts + short_u16_len(dlen) + dlen
+            })
+            .sum::<usize>();
+    let lut_bytes: usize = short_u16_len(alt_table_counts.len())
+        + alt_table_counts
+            .iter()
+            .filter(|&&(w, r)| w + r > 0)
+            .map(|&(w, r)| 32 + short_u16_len(w) + w + short_u16_len(r) + r)
+            .sum::<usize>();
+    sig_bytes + header_and_bh + static_bytes + ix_bytes + lut_bytes
+}
+
+/// Exact serialized byte length of a `VersionedTransaction` wrapping `msg`
+/// (with `num_required_signatures` signatures), to 0 bytes vs `bincode::serialize`.
+#[cfg(feature = "solana")]
+pub fn exact_v0_message_size(msg: &solana_sdk::message::v0::Message) -> usize {
+    let ix_account_lens: Vec<usize> = msg.instructions.iter().map(|ci| ci.accounts.len()).collect();
+    let ix_data_lens: Vec<usize> = msg.instructions.iter().map(|ci| ci.data.len()).collect();
+    let alt_counts: Vec<(usize, usize)> = msg
+        .address_table_lookups
+        .iter()
+        .map(|l| (l.writable_indexes.len(), l.readonly_indexes.len()))
+        .collect();
+    exact_v0_wire_size_formula(
+        usize::from(msg.header.num_required_signatures),
+        msg.account_keys.len(),
+        &ix_account_lens,
+        &ix_data_lens,
+        &alt_counts,
+    )
+}
+
+/// Exact Agave account-lock count (`static + ALT-loaded`) for a compiled list
+/// of instructions and payer. The ALT table pubkey itself does NOT count.
+#[cfg(feature = "solana")]
+pub fn exact_ixs_account_locks(
+    payer: &solana_sdk::pubkey::Pubkey,
+    ixs: &[solana_sdk::instruction::Instruction],
+) -> usize {
+    let mut keys = std::collections::HashSet::with_capacity(64);
+    keys.insert(*payer);
+    for ix in ixs {
+        keys.insert(ix.program_id);
+        for meta in &ix.accounts {
+            keys.insert(meta.pubkey);
+        }
+    }
+    keys.len()
+}
+
 /// True when `unique_accounts` (which already includes payer/tip/etc
 /// via `estimate_unique_accounts`) leaves too little lock headroom to
 /// compile safely under the cluster's 64-key cap.

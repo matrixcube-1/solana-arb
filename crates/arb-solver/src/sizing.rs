@@ -60,6 +60,7 @@ pub enum SizingMethod {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sized {
     pub q: f64,
+    pub q_raw: Option<u64>,
     pub out: f64,
     pub gross: f64,
     pub evals: u32,
@@ -131,9 +132,9 @@ impl CpChain {
         let out = self.out(q);
         let gross = out - (1.0 + linear_cost_rate) * q;
         if q <= 0.0 || !(gross > 0.0) {
-            return Sized { q: 0.0, out: 0.0, gross: 0.0, evals: 1, method: SizingMethod::NoProfitableSize };
+            return Sized { q: 0.0, q_raw: None, out: 0.0, gross: 0.0, evals: 1, method: SizingMethod::NoProfitableSize };
         }
-        Sized { q, out, gross, evals: 1, method: SizingMethod::ClosedFormCp }
+        Sized { q, q_raw: None, out, gross, evals: 1, method: SizingMethod::ClosedFormCp }
     }
 }
 
@@ -220,7 +221,7 @@ pub fn size_on_curve<F: FnMut(f64) -> Option<f64>>(
     linear_cost_rate: f64,
     q_max: f64,
 ) -> Sized {
-    let none = |evals| Sized { q: 0.0, out: 0.0, gross: 0.0, evals, method: SizingMethod::NoProfitableSize };
+    let none = |evals| Sized { q: 0.0, q_raw: None, out: 0.0, gross: 0.0, evals, method: SizingMethod::NoProfitableSize };
     if !(q_max > 0.0) || !q_max.is_finite() {
         return none(0);
     }
@@ -231,7 +232,7 @@ pub fn size_on_curve<F: FnMut(f64) -> Option<f64>>(
     match res {
         Some((q, g, evals)) if q > 0.0 && g > 0.0 => {
             let o = out(q).unwrap_or(0.0);
-            Sized { q, out: o, gross: g, evals: evals + 1, method: SizingMethod::GoldenSection }
+            Sized { q, q_raw: None, out: o, gross: g, evals: evals + 1, method: SizingMethod::GoldenSection }
         }
         Some((_, _, evals)) => none(evals),
         None => none(0),
@@ -595,7 +596,7 @@ pub fn size_on_int_curve_range<F: FnMut(u64) -> Option<u64>>(
     q_max: u64,
     scale: f64,
 ) -> Sized {
-    let none = |evals| Sized { q: 0.0, out: 0.0, gross: 0.0, evals, method: SizingMethod::NoProfitableSize };
+    let none = |evals| Sized { q: 0.0, q_raw: None, out: 0.0, gross: 0.0, evals, method: SizingMethod::NoProfitableSize };
     let lo = q_min.max(1);
     if q_max < lo || !(scale > 0.0) {
         return none(0);
@@ -607,6 +608,7 @@ pub fn size_on_int_curve_range<F: FnMut(u64) -> Option<u64>>(
             let o = out(q).unwrap_or(0);
             Sized {
                 q: q as f64 / scale,
+                q_raw: Some(q),
                 out: o as f64 / scale,
                 gross: g as f64 / scale,
                 evals: evals + 1,

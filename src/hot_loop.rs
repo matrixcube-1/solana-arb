@@ -109,7 +109,10 @@ fn dispatch_accounting(o: DispatchOutcome) -> DispatchAccounting {
 /// state, oracle, tick/bin arrays, mints, token programs passed as
 /// accounts, the new ATA accounts — is a valid candidate.
 #[cfg(feature = "solana")]
-fn alt_candidates_from_ixs(ixs: &[solana_sdk::instruction::Instruction]) -> Vec<solana_sdk::pubkey::Pubkey> {
+fn alt_candidates_from_ixs(
+    ixs: &[solana_sdk::instruction::Instruction],
+    excluded: &std::collections::HashSet<solana_sdk::pubkey::Pubkey>,
+) -> Vec<solana_sdk::pubkey::Pubkey> {
     use solana_sdk::pubkey::Pubkey;
     use std::collections::HashSet;
     let program_ids: HashSet<Pubkey> = ixs.iter().map(|ix| ix.program_id).collect();
@@ -123,7 +126,11 @@ fn alt_candidates_from_ixs(ixs: &[solana_sdk::instruction::Instruction]) -> Vec<
     let mut out = Vec::new();
     for ix in ixs {
         for meta in &ix.accounts {
-            if meta.is_signer || signers.contains(&meta.pubkey) || program_ids.contains(&meta.pubkey) {
+            if meta.is_signer
+                || signers.contains(&meta.pubkey)
+                || program_ids.contains(&meta.pubkey)
+                || excluded.contains(&meta.pubkey)
+            {
                 continue;
             }
             if seen.insert(meta.pubkey) {
@@ -592,6 +599,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 &mut pending_txs,
                 &rpc_client_arc,
                 payer_pk.as_ref(),
+                keypair_arc.as_deref(),
+                config.risk.min_hub_balance_sol,
                 &mut revert_window,
                 risk,
                 tx_fee_sol,
@@ -1775,8 +1784,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 let key = (expanded_path[i] as usize, expanded_path[i + 1] as usize);
                 let ei = graph.edge_info.get(&key);
                 match ei
-                    .and_then(|e| arb_executor::dex_name_to_router_type(&e.dex))
-                    .map(|dt| dt.router_name())
+                    .and_then(|e| arb_executor::canonical_plan_dex_name(&e.dex))
                 {
                     Some(name) => leg_dex_types.push(name.to_string()),
                     None => {
@@ -1800,21 +1808,27 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // at boot, the tip SystemTransfer MUST target a BlockRazor tip
             // account — that's what buys priority inclusion on their path.
             // Otherwise we keep the existing Jito tip-accounts rotation.
-            let borrow_lamports = if swap_pairs
-                .first()
-                .map(|(m, _)| m.as_str() == arb_executor::solana_tx::WSOL_MINT)
-                .unwrap_or(false)
+            // [QUANT AUDIT F-1.7a] Enforce WSOL flash-loan anchoring: Kamino borrows
+            // and repays WSOL, and `min_return` guards the closing leg's WSOL output.
+            // Reject any cycle whose first input or final output mint is not WSOL.
+            if swap_pairs.first().map(|(m, _)| m.as_str()) != Some(arb_executor::solana_tx::WSOL_MINT)
+                || swap_pairs.last().map(|(_, m)| m.as_str()) != Some(arb_executor::solana_tx::WSOL_MINT)
             {
-                selected
-                    .leg_amounts_raw
-                    .as_ref()
-                    .and_then(|v| v.first().copied())
-                    .unwrap_or_else(|| {
-                        (selected.quantity_sol.max(0.0) * 1_000_000_000.0).round() as u64
-                    })
-            } else {
-                (selected.quantity_sol.max(0.0) * 1_000_000_000.0).round() as u64
-            };
+                warn!(
+                    "[ANCHOR] skip cycle {}: non-wSOL anchor ({:?} -> {:?}) unsupported by wSOL flashloan",
+                    selected.id,
+                    swap_pairs.first().map(|(m, _)| m.as_str()),
+                    swap_pairs.last().map(|(_, m)| m.as_str()),
+                );
+                continue;
+            }
+            let borrow_lamports = selected
+                .leg_amounts_raw
+                .as_ref()
+                .and_then(|v| v.first().copied())
+                .unwrap_or_else(|| {
+                    (selected.quantity_sol.max(0.0) * 1_000_000_000.0).round() as u64
+                });
             // [JX/M5 PROD 2026-04-27] M11 fix: minimize String allocations.
             // For the BlockRazor path the pick must remain owned (the
             // rotation is per-cycle). For the Jito path we borrow directly
@@ -1970,10 +1984,14 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // pools for the rest of the tick and for ~30 s cross-tick.
             #[allow(unused_mut)]
             let mut real_signed: Option<arb_executor::SignedTxResult> = None;
-            // [AUDIT-4 P2.1] Number of ALT-coverable accounts derived from
-            // the compiled instructions; feeds the dry-run size estimate.
             #[allow(unused_mut)]
             let mut alt_candidate_count: Option<usize> = None;
+            #[allow(unused_mut)]
+            let mut dry_synthetic_alt_used = false;
+            #[allow(unused_mut)]
+            let mut dry_exact_no_alt_size: Option<usize> = None;
+            #[allow(unused_mut)]
+            let mut dry_exact_with_alt_size: Option<usize> = None;
             #[allow(unused_mut)]
             let mut real_signed_fallback: Option<arb_executor::SignedTxResult> = None;
 
@@ -2132,96 +2150,181 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             .map(|(legs, accts)| (r, legs, accts))
                     }) {
                         Ok((resolved, swap_legs, swap_accts)) => {
-                            // [AUDIT-FIX G] Account-lock gate FIRST — before
-                            // any ALT work. The check only needs `ix_accounts`,
-                            // so running it after `ensure_alt_or_create` wasted
-                            // RPC round-trips (and, pre-fix, on-chain writes)
-                            // on cycles already condemned by the 64-key cap.
-                            if arb_executor::exceeds_account_lock_limit(ix_accounts) {
+                            use solana_sdk::address_lookup_table::AddressLookupTableAccount;
+                            use solana_sdk::message::v0;
+                            use solana_sdk::pubkey::Pubkey;
+                            use std::collections::HashSet;
+
+                            let fallback_kp_owned = if keypair_arc.is_none() && !kp_path.is_empty() {
+                                solana_sdk::signer::keypair::read_keypair_file(kp_path)
+                                    .map_err(|e| format!("keypair load: {e}"))
+                                    .ok()
+                            } else {
+                                None
+                            };
+                            let kp_opt = keypair_arc.as_deref().or(fallback_kp_owned.as_ref());
+                            let Some(kp_ref) = kp_opt else {
+                                warn!("[JX/M2c-DRY] compile skipped: no valid keypair loaded");
+                                continue;
+                            };
+                            let payer_pk = kp_ref.pubkey();
+                            let payer_str = payer_pk.to_string();
+
+                            // Compile Direct-CPI instructions ONCE up front for both dry_run & live
+                            // so lock counts, ALT candidates, and exact V0 wire bytes are 100% real.
+                            let ixs = match arb_executor::tx_compiler::real::plan_to_instructions(
+                                &tx_plan,
+                                &resolved.kamino,
+                                None,
+                                &swap_legs,
+                                &swap_accts,
+                                tip_account,
+                                &payer_pk,
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    warn!(
+                                        "[JX/M2c-DRY] plan_to_instructions failed: {}",
+                                        redact_rpc_str(&e.to_string())
+                                    );
+                                    continue;
+                                }
+                            };
+
+                            // Exact Agave cluster account-lock cap (`static + ALT-loaded <= 64`)
+                            // before any on-chain ALT write (fixes P2-05 / V3-F06 false rejections).
+                            let exact_locks = arb_executor::exact_ixs_account_locks(&payer_pk, &ixs);
+                            if exact_locks > arb_executor::MAX_TX_ACCOUNT_LOCKS {
                                 warn!(
-                                    "[H-5] skip cycle {}: {} unique accounts + {} headroom > \
-                                     {}-key account-lock cap — unexecutable on mainnet regardless \
-                                     of ALT (TooManyAccountLocks). Wait for shorter cycles.",
+                                    "[H-5] skip cycle {}: {} exact account locks > {}-key cluster cap (TooManyAccountLocks)",
                                     selected.id,
-                                    ix_accounts,
-                                    arb_executor::alt_manager::ACCOUNT_LOCK_HEADROOM,
+                                    exact_locks,
                                     arb_executor::MAX_TX_ACCOUNT_LOCKS,
                                 );
                                 continue;
                             }
 
-                            // ── JX/M3 (2026-04-26) — ALT provisioning ──
-                            //
-                            // When `should_use_alt(...)` flags this plan,
-                            // collect read-only candidate pubkeys from
-                            // the resolved cycle, diff against the
-                            // cached AltRecord, then call
-                            // `ensure_alt_or_create` to create/extend the
-                            // on-chain ALT before V0 message compile.
-                            //
-                            // Pure observation mode: any failure (RPC,
-                            // pubkey parse, keypair) falls back to an
-                            // empty `alts_vec` → SignContext.alts: &[]
-                            // → bit-identical to JX/M2c-hot-loop.
-                            // JX/M3 observability (2026-04-26): emit a summary
-                            // line per cycle indicating whether we entered the
-                            // ALT path and, if not, why. The hot loop is
-                            // expected to be very chatty here during the
-                            // localnet dry-run; downstream tooling parses
-                            // these lines to compute cache-hit ratios and
-                            // bytes-saved histograms.
-                            let alts_vec: Vec<
-                                solana_sdk::address_lookup_table::AddressLookupTableAccount,
-                            > = if arb_executor::should_use_alt(ix_accounts, ix_data_bytes)
+                            // Exclude signers, invoked programs, Instructions Sysvar, and ALL tip recipients
+                            // so Jito/BlockRazor tip transfers always remain inline in static `account_keys`.
+                            let mut excluded_static_pks: HashSet<Pubkey> = HashSet::new();
+                            excluded_static_pks.insert(solana_sdk::sysvar::instructions::id());
+                            if let Ok(tpk) = tip_account.parse::<Pubkey>() {
+                                excluded_static_pks.insert(tpk);
+                            }
+                            for t in config
+                                .network
+                                .jito_tip_accounts
+                                .iter()
+                                .chain(blockrazor_tip_accounts.iter())
+                            {
+                                if let Ok(tpk) = t.parse::<Pubkey>() {
+                                    excluded_static_pks.insert(tpk);
+                                }
+                            }
+                            let candidates = alt_candidates_from_ixs(&ixs, &excluded_static_pks);
+                            alt_candidate_count = Some(candidates.len());
+
+                            let (exact_no_alt_size, exact_no_alt_static) =
+                                match v0::Message::try_compile(
+                                    &payer_pk,
+                                    &ixs,
+                                    &[],
+                                    solana_sdk::hash::Hash::default(),
+                                ) {
+                                    Ok(msg) => (
+                                        arb_executor::exact_v0_message_size(&msg),
+                                        msg.account_keys.len(),
+                                    ),
+                                    Err(e) => {
+                                        warn!(
+                                            "[JX/M2c-DRY] no-ALT v0 probe failed: {}",
+                                            redact_rpc_str(&e.to_string())
+                                        );
+                                        continue;
+                                    }
+                                };
+                            dry_exact_no_alt_size = Some(exact_no_alt_size);
+
+                            let use_alt = exact_no_alt_size > arb_executor::MAX_TX_SIZE
+                                || (config.execution.max_accounts_per_tx > 0
+                                    && exact_no_alt_static > config.execution.max_accounts_per_tx)
+                                || exact_locks >= arb_executor::alt_manager::ALT_USEFUL_THRESHOLD;
+
+                            let alts_vec: Vec<AddressLookupTableAccount> = if use_alt
                                 && config.execution.dry_run
                             {
-                                // [AUDIT-FIX B] dry_run must never write
-                                // on-chain. `ensure_alt_or_create` issues
-                                // `send_and_confirm_transaction` — running
-                                // it here let a soak spend real SOL. In
-                                // dry-run we only *read* the cached
-                                // AltRecord (created by an earlier live
-                                // run) so the size estimate and the V0
-                                // compile still see a realistic ALT.
-                                let payer_str = &kamino_arc.user_authority;
+                                let cand_set: HashSet<Pubkey> =
+                                    candidates.iter().copied().collect();
                                 let cached = {
                                     let mgr = alt_manager.read().await;
-                                    mgr.get(payer_str).and_then(|r| r.to_lookup_account().ok())
+                                    mgr.get(&payer_str)
+                                        .and_then(|r| r.to_lookup_account().ok())
+                                        .filter(|acct| {
+                                            let tbl: HashSet<Pubkey> =
+                                                acct.addresses.iter().copied().collect();
+                                            cand_set.iter().all(|pk| tbl.contains(pk))
+                                        })
                                 };
                                 match cached {
                                     Some(acct) => vec![acct],
-                                    None => Vec::new(),
+                                    None => {
+                                        dry_synthetic_alt_used = true;
+                                        vec![AddressLookupTableAccount {
+                                            key: Pubkey::from([0xA1u8; 32]),
+                                            addresses: candidates.clone(),
+                                        }]
+                                    }
                                 }
-                            } else if arb_executor::should_use_alt(ix_accounts, ix_data_bytes) {
-                                use solana_sdk::pubkey::Pubkey;
-                                use std::collections::HashSet;
-
-                                // 1. [AUDIT-4 P2.1] ALT candidates are derived from the
-                                //    actually compiled instructions — the order-stable
-                                //    union of non-signer metas that are not used as any
-                                //    instruction's program id. This covers AmmConfig /
-                                //    observation / oracle / tick/bin arrays / mints /
-                                //    token programs / the new ATA accounts automatically
-                                //    and drops pool_authority where the venue ix doesn't
-                                //    use it.
-                                let candidates: Vec<Pubkey> = match kamino_arc
-                                    .user_authority
-                                    .parse::<Pubkey>()
+                            } else if use_alt {
+                                let (to_extend, has_room): (Vec<Pubkey>, bool) = {
+                                    let mgr = alt_manager.read().await;
+                                    let cached: HashSet<String> = mgr
+                                        .get(&payer_str)
+                                        .map(|r| r.addresses.iter().cloned().collect())
+                                        .unwrap_or_default();
+                                    let diff: Vec<Pubkey> = candidates
+                                        .iter()
+                                        .filter(|pk| !cached.contains(&pk.to_string()))
+                                        .copied()
+                                        .collect();
+                                    let room = mgr.has_room(&payer_str, diff.len());
+                                    (diff, room)
+                                };
+                                // On full-ALT rollover (>256 entries), pass FULL `candidates` so the
+                                // fresh table keeps all shared accounts (fixes V3-F03 / P2-02).
+                                let extend_slice: &[Pubkey] =
+                                    if has_room { &to_extend } else { &candidates };
+                                let mgr_snapshot = { alt_manager.read().await.clone() };
+                                match arb_executor::alt_manager::real::ensure_alt_or_create(
+                                    &rpc_client_arc,
+                                    &mgr_snapshot,
+                                    kp_ref,
+                                    extend_slice,
+                                )
+                                .await
                                 {
-                                    Ok(payer) => {
-                                        match arb_executor::tx_compiler::real::plan_to_instructions(
-                                            &tx_plan,
-                                            &resolved.kamino,
-                                            None,
-                                            &swap_legs,
-                                            &swap_accts,
-                                            tip_account,
-                                            &payer,
-                                        ) {
-                                            Ok(ixs) => alt_candidates_from_ixs(&ixs),
+                                    Ok(updated) => {
+                                        {
+                                            let mut w = alt_manager.write().await;
+                                            w.insert(updated.clone());
+                                        }
+                                        match updated.to_lookup_account() {
+                                            Ok(acct) => {
+                                                let cache_hit = to_extend.is_empty();
+                                                info!(
+                                                    "[JX/M3] ALT ready: table={} len={} candidates={} extended_by={} cache_hit={} full_rollover={}",
+                                                    updated.table_pubkey,
+                                                    updated.len,
+                                                    candidates.len(),
+                                                    extend_slice.len(),
+                                                    cache_hit,
+                                                    !has_room,
+                                                );
+                                                vec![acct]
+                                            }
                                             Err(e) => {
                                                 warn!(
-                                                    "[JX/M3] plan_to_instructions for ALT candidates failed: {}",
+                                                    "[JX/M3] to_lookup_account failed: {}",
                                                     redact_rpc_str(&e.to_string())
                                                 );
                                                 Vec::new()
@@ -2230,259 +2333,23 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     }
                                     Err(e) => {
                                         warn!(
-                                            "[JX/M3] payer pubkey parse failed for ALT candidates: {}",
-                                            e
+                                            "[JX/M3] ensure_alt_or_create failed: {}",
+                                            redact_rpc_str(&e.to_string())
                                         );
                                         Vec::new()
                                     }
-                                };
-                                alt_candidate_count = Some(candidates.len());
-
-                                // 2. Diff against cached ALT addresses
-                                //    (per-payer key) so we only extend
-                                //    on-chain with brand-new pubkeys.
-                                let payer_str = &kamino_arc.user_authority;
-                                let to_extend: Vec<Pubkey> = {
-                                    let mgr = alt_manager.read().await;
-                                    let cached: HashSet<String> = mgr
-                                        .get(payer_str)
-                                        .map(|r| r.addresses.iter().cloned().collect())
-                                        .unwrap_or_default();
-                                    candidates
-                                        .iter()
-                                        .filter(|pk| !cached.contains(&pk.to_string()))
-                                        .copied()
-                                        .collect()
-                                };
-
-                                // 3. Reuse the boot-loaded shared keypair
-                                //    (no per-cycle disk read).
-                                match keypair_arc.as_ref() {
-                                    Some(kp_arc) => {
-                                        let mgr_snapshot = { alt_manager.read().await.clone() };
-                                        let provision =
-                                            arb_executor::alt_manager::real::ensure_alt_or_create(
-                                                &rpc_client_arc,
-                                                &mgr_snapshot,
-                                                kp_arc.as_ref(),
-                                                &to_extend,
-                                            )
-                                            .await;
-                                        match provision {
-                                            Ok(updated) => {
-                                                {
-                                                    let mut w = alt_manager.write().await;
-                                                    w.insert(updated.clone());
-                                                }
-                                                match updated.to_lookup_account() {
-                                                    Ok(acct) => {
-                                                        // JX/M3 observability:
-                                                        // estimate the bytes
-                                                        // we save vs the
-                                                        // no-ALT layout.
-                                                        // `accounts_via_alt`
-                                                        // is clamped to the
-                                                        // total unique
-                                                        // accounts inside
-                                                        // estimate_tx_size_with_alt,
-                                                        // so passing the
-                                                        // full ALT len is
-                                                        // safe.
-                                                        let bytes_no_alt =
-                                                            arb_executor::estimate_tx_size_no_alt(
-                                                                ix_accounts,
-                                                                ix_data_bytes,
-                                                            );
-                                                        let bytes_with_alt =
-                                                            arb_executor::estimate_tx_size_with_alt(
-                                                                ix_accounts,
-                                                                updated.len,
-                                                                ix_data_bytes,
-                                                            );
-                                                        let bytes_saved = bytes_no_alt
-                                                            .saturating_sub(bytes_with_alt);
-                                                        let cache_hit = to_extend.is_empty();
-                                                        info!(
-                                                                "[JX/M3] ALT ready: table={} len={} candidates={} extended_by={} cache_hit={} bytes_no_alt={} bytes_with_alt={} bytes_saved={}",
-                                                                updated.table_pubkey,
-                                                                updated.len,
-                                                                candidates.len(),
-                                                                to_extend.len(),
-                                                                cache_hit,
-                                                                bytes_no_alt,
-                                                                bytes_with_alt,
-                                                                bytes_saved,
-                                                            );
-                                                        vec![acct]
-                                                    }
-                                                    Err(e) => {
-                                                        warn!(
-                                                            "[JX/M3] to_lookup_account failed: {}",
-                                                            redact_rpc_str(&e.to_string())
-                                                        );
-                                                        Vec::new()
-                                                    }
-                                                }
-                                            }
-                                            Err(e) => {
-                                                warn!(
-                                                    "[JX/M3] ensure_alt_or_create failed: {}",
-                                                    redact_rpc_str(&e.to_string())
-                                                );
-                                                Vec::new()
-                                            }
-                                        }
-                                    }
-                                    None => {
-                                        // Boot-time keypair load failed —
-                                        // warning was already emitted.
-                                        Vec::new()
-                                    }
                                 }
                             } else {
-                                // JX/M3 observability: log the no-ALT
-                                // path so the dry-run analysis can
-                                // confirm the heuristic threshold is
-                                // calibrated correctly. Demoted to
-                                // `debug!` so production runs stay
-                                // quiet at INFO level.
                                 tracing::debug!(
-                                        "[JX/M3] no-alt path: ix_accounts={} ix_data_bytes={} (should_use_alt=false)",
-                                        ix_accounts,
-                                        ix_data_bytes,
-                                    );
+                                    "[JX/M3] no-alt path: locks={} exact_no_alt={}B",
+                                    exact_locks,
+                                    exact_no_alt_size,
+                                );
                                 Vec::new()
                             };
 
-                            // [JX/M5 PROD 2026-04-27 PHASE H — H-5 fallback]
-                            // When `ensure_alt_or_create` fails (e.g. unfunded
-                            // payer wallet, RPC -32002 "no record of a prior
-                            // credit"), `alts_vec` is empty. Compiling a long
-                            // cycle (≥ 5 ixs) without an ALT inevitably busts
-                            // the 1232 B legacy-tx ceiling and surfaces as a
-                            // `tx_size N exceeds Solana 1232 B cap` warn that
-                            // pollutes the compile_failed counter without
-                            // adding signal — the cycle was *known* to be too
-                            // big. Pre-flight the estimated size; if we cannot
-                            // make it fit (with or without ALT), skip with a
-                            // dedicated `[H-5]` warn so ops can distinguish
-                            // "we can't build a legal TX" from "we tried and
-                            // the SDK rejected". Short cycles (path_len = 3-4)
-                            // still compile fine without an ALT — that's the
-                            // whole point of this fallback.
-                            // [AUDIT-FIX ALT-COUNT] Count ALT addresses
-                            // *actually referenced by this TX*, not the
-                            // whole table length. `alts_vec[0].addresses`
-                            // grows with every provisioned cycle — using
-                            // its raw len both underestimated the tx size
-                            // estimate and broke the max_accounts_per_tx
-                            // gate (explicit = ix_accounts - table_len
-                            // could go ~0 even when few accounts were
-                            // covered). The ALT only ever contains the
-                            // candidate set: per-leg pool_program +
-                            // pool_authority + the three Kamino fields.
-                            let alt_addr_count = alts_vec
-                                .first()
-                                .map(|a| {
-                                    use solana_sdk::pubkey::Pubkey;
-                                    let table: std::collections::HashSet<Pubkey> =
-                                        a.addresses.iter().copied().collect();
-                                    let mut used: std::collections::HashSet<&str> =
-                                        std::collections::HashSet::new();
-                                    for leg in swap_accts.iter() {
-                                        used.insert(leg.pool_program.as_str());
-                                        used.insert(leg.pool_authority.as_str());
-                                        used.insert(leg.pool_account.as_str());
-                                        used.insert(leg.pool_source_vault.as_str());
-                                        used.insert(leg.pool_destination_vault.as_str());
-                                        if let Some(ref ext) = leg.dlmm_bitmap_ext {
-                                            used.insert(ext.as_str());
-                                        }
-                                        if let Some(ref fee_acct) = leg.pool_fee_account {
-                                            used.insert(fee_acct.as_str());
-                                        }
-                                    }
-                                    used.insert(resolved.kamino.lending_market_authority.as_str());
-                                    used.insert(resolved.kamino.lending_market.as_str());
-                                    used.insert(resolved.kamino.reserve.as_str());
-                                    used.insert(resolved.kamino.reserve_liquidity_mint.as_str());
-                                    used.insert(resolved.kamino.reserve_source_liquidity.as_str());
-                                    used.insert(
-                                        resolved.kamino.reserve_liquidity_fee_receiver.as_str(),
-                                    );
-                                    used.iter()
-                                        .filter(|s| {
-                                            s.parse::<Pubkey>()
-                                                .map(|pk| table.contains(&pk))
-                                                .unwrap_or(false)
-                                        })
-                                        .count()
-                                })
-                                .unwrap_or(0);
-                            let estimated_size = if alt_addr_count > 0 {
-                                arb_executor::estimate_tx_size_with_alt(
-                                    ix_accounts,
-                                    alt_addr_count,
-                                    ix_data_bytes,
-                                )
-                            } else {
-                                arb_executor::estimate_tx_size_no_alt(ix_accounts, ix_data_bytes)
-                            };
-                            if estimated_size > 1232 {
-                                warn!(
-                                    "[H-5] skip cycle {}: tx_size estimated at {}B > 1232B cap \
-                                     (ix_accounts={}, ix_data_bytes={}, alt_len={}). \
-                                     Either fund the payer wallet so an ALT can be created, \
-                                     or wait for shorter cycles.",
-                                    selected.id,
-                                    estimated_size,
-                                    ix_accounts,
-                                    ix_data_bytes,
-                                    alt_addr_count,
-                                );
-                                continue;
-                            }
-
-                            // [F6] max_accounts_per_tx gate — the TOML cap on
-                            // explicitly-addressed (non-ALT) accounts, silently
-                            // dropped before. Accounts covered by the ALT are
-                            // exempt: they cost 1 lookup-index byte each.
-                            if config.execution.max_accounts_per_tx > 0 {
-                                let explicit = ix_accounts.saturating_sub(alt_addr_count);
-                                if explicit > config.execution.max_accounts_per_tx {
-                                    warn!(
-                                        "[ACCOUNTS] skip cycle {}: {} explicit accounts > max_accounts_per_tx={} (alt covers {})",
-                                        selected.id,
-                                        explicit,
-                                        config.execution.max_accounts_per_tx,
-                                        alt_addr_count,
-                                    );
-                                    continue;
-                                }
-                            }
-
-                            let ctx = arb_executor::tx_compiler::real::SignContext {
-                                kamino_accounts: &resolved.kamino,
-                                solend_accounts: None,
-                                swap_legs: &swap_legs,
-                                swap_accts: &swap_accts,
-                                jito_tip_account: tip_account,
-                                alts: &alts_vec,
-                            };
-                            // [`SYN-H04`] Compile & sign using the boot-loaded Keypair and
-                            // async cached recent blockhash (zero blocking RPC on Tokio workers).
-                            let fallback_kp_owned = if keypair_arc.is_none() {
-                                solana_sdk::signer::keypair::read_keypair_file(kp_path)
-                                    .map_err(|e| format!("keypair load: {e}"))
-                                    .ok()
-                            } else {
-                                None
-                            };
-                            let kp_opt = keypair_arc
-                                .as_deref()
-                                .or(fallback_kp_owned.as_ref());
-                            let bh_opt = if config.execution.dry_run {
-                                Some(solana_sdk::hash::Hash::default())
+                            let recent_blockhash = if config.execution.dry_run {
+                                solana_sdk::hash::Hash::default()
                             } else {
                                 match get_cached_or_fresh_blockhash(
                                     &blockhash_cache,
@@ -2490,79 +2357,86 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 )
                                 .await
                                 {
-                                    Ok(h) => Some(h),
+                                    Ok(h) => h,
                                     Err(e) => {
                                         warn!(
                                             "[JX/M2c-DRY] blockhash fetch failed: {}",
                                             redact_rpc_str(&e)
                                         );
-                                        None
+                                        continue;
                                     }
                                 }
                             };
-                            if let (Some(kp_ref), Some(recent_blockhash)) = (kp_opt, bh_opt) {
-                                let compile_result =
-                                    arb_executor::tx_compiler::real::compile_and_sign_real_with_blockhash(
-                                        &tx_plan,
-                                        kp_ref,
-                                        recent_blockhash,
-                                        &ctx,
-                                    );
-                                match compile_result {
-                                    Ok(r) => {
-                                        info!(
-                                            "[JX/M2c-DRY] real TX compiled: \
-                                             {} bytes, {} ixs, sig={} (alts={})",
-                                            r.tx_size_bytes,
-                                            r.num_instructions,
-                                            &r.signature[..r.signature.len().min(16)],
+
+                            match arb_executor::tx_compiler::real::compile_sign_encode_with_blockhash_and_alts(
+                                ixs,
+                                kp_ref,
+                                recent_blockhash,
+                                &alts_vec,
+                            ) {
+                                Ok(r) => {
+                                    dry_exact_with_alt_size = Some(r.tx_size_bytes);
+                                    if config.execution.max_accounts_per_tx > 0
+                                        && r.num_accounts > config.execution.max_accounts_per_tx
+                                    {
+                                        warn!(
+                                            "[ACCOUNTS] skip cycle {}: {} static explicit accounts > max_accounts_per_tx={} (total locks={}, alts={})",
+                                            selected.id,
+                                            r.num_accounts,
+                                            config.execution.max_accounts_per_tx,
+                                            exact_locks,
                                             alts_vec.len(),
                                         );
-                                        // [AUDIT-FIX A] Keep the real signed tx —
-                                        // the live branch submits THESE bytes.
-                                        real_signed = Some(r);
-                                        // [F1] Pre-sign the Jito-tipped variant
-                                        // when the primary relay is BlockRazor
-                                        // (tip_account_owned set), reusing the
-                                        // same async-cached `recent_blockhash`.
-                                        if tip_account_owned.is_some()
-                                            && !config.network.jito_tip_accounts.is_empty()
-                                        {
-                                            let fb_tip = &config.network.jito_tip_accounts[tick_count
-                                                as usize
-                                                % config.network.jito_tip_accounts.len()];
-                                            let ctx_fb = arb_executor::tx_compiler::real::SignContext {
-                                                kamino_accounts: &resolved.kamino,
-                                                solend_accounts: None,
-                                                swap_legs: &swap_legs,
-                                                swap_accts: &swap_accts,
-                                                jito_tip_account: fb_tip,
-                                                alts: &alts_vec,
-                                            };
-                                            match arb_executor::tx_compiler::real::compile_and_sign_real_with_blockhash(
-                                                &tx_plan,
-                                                kp_ref,
-                                                recent_blockhash,
-                                                &ctx_fb,
-                                            ) {
-                                                Ok(rfb) => real_signed_fallback = Some(rfb),
-                                                Err(e) => warn!(
-                                                    "[F1] fallback-tip compile failed ({}): \
-                                                     Jito fallback will use primary-tipped TX",
-                                                    redact_rpc_str(&e.to_string())
-                                                ),
-                                            }
+                                        continue;
+                                    }
+                                    info!(
+                                        "[JX/M2c-DRY] real TX compiled: {} bytes, {} ixs, static_accts={}, locks={}, sig={} (alts={})",
+                                        r.tx_size_bytes,
+                                        r.num_instructions,
+                                        r.num_accounts,
+                                        exact_locks,
+                                        &r.signature[..r.signature.len().min(16)],
+                                        alts_vec.len(),
+                                    );
+                                    real_signed = Some(r);
+
+                                    if tip_account_owned.is_some()
+                                        && !config.network.jito_tip_accounts.is_empty()
+                                    {
+                                        let fb_tip = &config.network.jito_tip_accounts[tick_count
+                                            as usize
+                                            % config.network.jito_tip_accounts.len()];
+                                        let ctx_fb = arb_executor::tx_compiler::real::SignContext {
+                                            kamino_accounts: &resolved.kamino,
+                                            solend_accounts: None,
+                                            swap_legs: &swap_legs,
+                                            swap_accts: &swap_accts,
+                                            jito_tip_account: fb_tip,
+                                            alts: &alts_vec,
+                                        };
+                                        match arb_executor::tx_compiler::real::compile_and_sign_real_with_blockhash(
+                                            &tx_plan,
+                                            kp_ref,
+                                            recent_blockhash,
+                                            &ctx_fb,
+                                        ) {
+                                            Ok(rfb) => real_signed_fallback = Some(rfb),
+                                            Err(e) => warn!(
+                                                "[F1] fallback-tip compile failed ({}): Jito fallback will use primary-tipped TX",
+                                                redact_rpc_str(&e.to_string())
+                                            ),
                                         }
                                     }
-                                    Err(e) => warn!(
-                                        "[JX/M2c-DRY] compile_and_sign_real failed: {}",
-                                        redact_rpc_str(&e.to_string())
-                                    ),
                                 }
-                            } else if kp_opt.is_none() {
-                                warn!(
-                                    "[JX/M2c-DRY] compile skipped: no valid keypair loaded"
-                                );
+                                Err(e) => {
+                                    warn!(
+                                        "[JX/M2c-DRY] compile_sign_encode failed: {}",
+                                        redact_rpc_str(&e.to_string())
+                                    );
+                                    if !config.execution.dry_run {
+                                        continue;
+                                    }
+                                }
                             }
                         }
                         Err(e) => warn!(
@@ -2584,16 +2458,18 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // dispatch accounting says the cycle provably executed.
             let count_this_cycle: bool;
             if config.execution.dry_run {
-                let dry_no_alt = arb_executor::estimate_tx_size_no_alt(ix_accounts, ix_data_bytes);
-                // [AUDIT-4 P2.1] Use the compiled-instruction ALT candidate
-                // count when available; fall back to the old estimate.
+                let dry_no_alt = dry_exact_no_alt_size.unwrap_or_else(|| {
+                    arb_executor::estimate_tx_size_no_alt(ix_accounts, ix_data_bytes)
+                });
                 let alt_coverable =
                     alt_candidate_count.unwrap_or_else(|| ix_accounts.saturating_sub(4));
-                let dry_with_alt = arb_executor::estimate_tx_size_with_alt(
-                    ix_accounts,
-                    alt_coverable,
-                    ix_data_bytes,
-                );
+                let dry_with_alt = dry_exact_with_alt_size.unwrap_or_else(|| {
+                    arb_executor::estimate_tx_size_with_alt(
+                        ix_accounts,
+                        alt_coverable,
+                        ix_data_bytes,
+                    )
+                });
                 info!(
                     "[DRY] L={} | q={:.4} SOL | pnl={:+.6} SOL | gross={:+.6} SOL | ixs={} | accounts={} | \
                      flash_fee={} lamports | tip={} lamports | tx_fee={} lamports | \
@@ -2616,17 +2492,27 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 #[cfg(feature = "solana")]
                 if config.execution.simulate_in_dry_run {
                     if let Some(ref r) = real_signed {
-                        match simulate_dry_run_b64(&rpc_client_arc, &r.base64_tx).await {
-                            Ok(()) => info!(
-                                "[DRY-SIM] PASS sig={} ({} B)",
-                                &r.signature[..r.signature.len().min(16)],
-                                r.tx_size_bytes
-                            ),
-                            Err(e) => warn!(
-                                "[DRY-SIM] REVERT sig={}: {}",
-                                &r.signature[..r.signature.len().min(16)],
-                                redact_rpc_str(&e)
-                            ),
+                        if dry_synthetic_alt_used
+                            && dry_exact_no_alt_size.unwrap_or(usize::MAX)
+                                > arb_executor::MAX_TX_SIZE
+                        {
+                            info!(
+                                "[DRY-SIM] skipped RPC sim for synthetic-ALT dry-run TX ({} B -> {} B with ALT; no on-chain ALT in dry_run)",
+                                dry_no_alt, r.tx_size_bytes
+                            );
+                        } else {
+                            match simulate_dry_run_b64(&rpc_client_arc, &r.base64_tx).await {
+                                Ok(()) => info!(
+                                    "[DRY-SIM] PASS sig={} ({} B)",
+                                    &r.signature[..r.signature.len().min(16)],
+                                    r.tx_size_bytes
+                                ),
+                                Err(e) => warn!(
+                                    "[DRY-SIM] REVERT sig={}: {}",
+                                    &r.signature[..r.signature.len().min(16)],
+                                    redact_rpc_str(&e)
+                                ),
+                            }
                         }
                     }
                 }
@@ -2893,6 +2779,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 &mut pending_txs,
                 &rpc_client_arc,
                 payer_pk.as_ref(),
+                keypair_arc.as_deref(),
+                config.risk.min_hub_balance_sol,
                 &mut revert_window,
                 risk,
                 shutdown_tx_fee_sol,
@@ -3154,14 +3042,19 @@ async fn settle_pending_txs_once(
     pending_txs: &mut Vec<arb_executor::confirmation::real::PendingTx>,
     rpc_client_arc: &solana_client::nonblocking::rpc_client::RpcClient,
     payer_pk: Option<&solana_sdk::pubkey::Pubkey>,
+    payer_kp: Option<&solana_sdk::signer::keypair::Keypair>,
+    min_hub_balance_sol: f64,
     revert_window: &mut std::collections::VecDeque<bool>,
     risk: &mut arb_gate::RiskManager,
     base_tx_fee_sol: f64,
     risk_state_path: &str,
 ) {
-    use arb_executor::confirmation::real::{fetch_realized_delta_sol, probe_status, SigVerdict};
+    use arb_executor::confirmation::real::{
+        fetch_realized_delta_sol, maybe_unwrap_wsol_if_native_low, probe_status, SigVerdict,
+    };
     let mut still_open: Vec<arb_executor::confirmation::real::PendingTx> =
         Vec::with_capacity(pending_txs.len());
+    let mut unwrap_checked = false;
     for tx in pending_txs.drain(..) {
         let verdict = probe_status(rpc_client_arc, &tx.sig).await;
         match verdict {
@@ -3220,6 +3113,25 @@ async fn settle_pending_txs_once(
                             tx.sig_str,
                             redact_rpc_str(&e)
                         );
+                    }
+                }
+                if !failed && !unwrap_checked {
+                    unwrap_checked = true;
+                    if let Some(kp) = payer_kp {
+                        match maybe_unwrap_wsol_if_native_low(
+                            rpc_client_arc,
+                            kp,
+                            min_hub_balance_sol.max(0.15),
+                        )
+                        .await
+                        {
+                            Ok(Some(sig)) => info!(
+                                "[UNWRAP] Swept accumulated wSOL back to Native SOL: sig={}",
+                                sig
+                            ),
+                            Ok(None) => {}
+                            Err(e) => warn!("[UNWRAP] failed: {}", redact_rpc_str(&e)),
+                        }
                     }
                 }
             }
@@ -3456,6 +3368,9 @@ mod tests {
         let plain = Pubkey::new_unique();
         let dup = Pubkey::new_unique();
         let token_program_meta = Pubkey::new_unique(); // meta-only program
+        let excluded_tip = Pubkey::new_unique();
+        let mut excluded = std::collections::HashSet::new();
+        excluded.insert(excluded_tip);
         let ixs = vec![
             Instruction {
                 program_id: prog_a,
@@ -3465,6 +3380,7 @@ mod tests {
                     AccountMeta::new(dup, false),
                     AccountMeta::new_readonly(token_program_meta, false),
                     AccountMeta::new_readonly(prog_b, false), // prog_b as meta
+                    AccountMeta::new(excluded_tip, false),
                 ],
                 data: vec![],
             },
@@ -3478,10 +3394,11 @@ mod tests {
                 data: vec![],
             },
         ];
-        let cands = alt_candidates_from_ixs(&ixs);
+        let cands = alt_candidates_from_ixs(&ixs, &excluded);
         assert!(cands.contains(&plain));
         assert!(cands.contains(&dup));
         assert!(cands.contains(&token_program_meta));
+        assert!(!cands.contains(&excluded_tip));
         assert!(!cands.contains(&signer));
         assert!(!cands.contains(&prog_a));
         assert!(!cands.contains(&prog_b));

@@ -276,6 +276,10 @@ impl DlmmPool {
             let (idx, bins) = parse_bin_array(a)?;
             arrays.insert(idx, bins);
         }
+        let base_fee_power_factor = u8_at(d, off::BASE_FEE_POWER_FACTOR).ok_or(e)?;
+        if base_fee_power_factor > 18 {
+            return Err(QuoteError::BadAccount("dlmm base_fee_power_factor"));
+        }
         let reward_mint = |i: usize| key_at(d, off::REWARD_INFOS + i * 144);
         Ok(Self {
             base_factor: u16_at(d, off::BASE_FACTOR).ok_or(e)?,
@@ -285,7 +289,7 @@ impl DlmmPool {
             variable_fee_control: u32_at(d, off::VARIABLE_FEE_CONTROL).ok_or(e)?,
             max_volatility_accumulator: u32_at(d, off::MAX_VOLATILITY_ACCUMULATOR).ok_or(e)?,
             protocol_share: u16_at(d, off::PROTOCOL_SHARE).ok_or(e)?,
-            base_fee_power_factor: u8_at(d, off::BASE_FEE_POWER_FACTOR).ok_or(e)?,
+            base_fee_power_factor,
             function_type: u8_at(d, off::FUNCTION_TYPE).ok_or(e)?,
             collect_fee_mode: u8_at(d, off::COLLECT_FEE_MODE).ok_or(e)?,
             volatility_accumulator: u32_at(d, off::VOLATILITY_ACCUMULATOR).ok_or(e)?,
@@ -329,10 +333,8 @@ impl DlmmPool {
         }
     }
     pub fn base_fee(&self) -> u128 {
-        u128::from(self.base_factor)
-            * u128::from(self.bin_step)
-            * 10
-            * 10u128.pow(u32::from(self.base_fee_power_factor))
+        let pow10 = 10u128.saturating_pow(u32::from(self.base_fee_power_factor));
+        (u128::from(self.base_factor) * u128::from(self.bin_step) * 10).saturating_mul(pow10)
     }
     fn variable_fee(&self, va: u32) -> u128 {
         if self.variable_fee_control == 0 {
