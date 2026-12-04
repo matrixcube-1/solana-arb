@@ -16,20 +16,23 @@
 
 #![cfg(feature = "solana")]
 
+use std::collections::HashSet;
 use std::process::exit;
 use std::str::FromStr;
 
 use solana_client::rpc_client::RpcClient;
+use solana_sdk::address_lookup_table::AddressLookupTableAccount;
 use solana_sdk::commitment_config::CommitmentConfig;
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::{Keypair, Signer};
-use solana_sdk::transaction::VersionedTransaction;
+use solana_sdk::transaction::{Transaction, VersionedTransaction};
 
 use arb_executor::account_resolver::{pool_info_from_pool_data, resolve_cycle_accounts, PoolInfo};
+use arb_executor::alt_manager;
 use arb_executor::kamino_flash;
 use arb_executor::tx_builder;
 use arb_executor::tx_compiler::real::{
-    compile_and_sign_real_with_keypair_and_rpc, load_keypair, SignContext,
+    compile_and_sign_real_with_keypair_and_rpc, load_keypair, plan_to_instructions, SignContext,
 };
 
 const WSOL: &str = "So11111111111111111111111111111111111111112";
@@ -107,6 +110,97 @@ fn try_airdrop(rpc: &RpcClient, wallet: &Pubkey, lamports: u64) -> bool {
     false
 }
 
+fn wait_next_slot(rpc: &RpcClient, prev_slot: u64) -> u64 {
+    for _ in 0..20 {
+        if let Ok(cur) = rpc.get_slot() {
+            if cur > prev_slot {
+                return cur;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    rpc.get_slot().unwrap_or(prev_slot)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn provision_fork_alt(
+    rpc: &RpcClient,
+    keypair: &Keypair,
+    plan: &tx_builder::TxPlan,
+    kamino: &kamino_flash::KaminoFlashAccounts,
+    swap_legs: &[arb_executor::dex_router_cpi::SwapLeg],
+    swap_accts: &[arb_executor::dex_router_cpi::DexRouterSwapAccounts],
+    tip: &str,
+) -> AddressLookupTableAccount {
+    let wallet = keypair.pubkey();
+    let ixs = plan_to_instructions(plan, kamino, None, swap_legs, swap_accts, tip, &wallet)
+        .expect("plan_to_instructions for ALT extraction");
+    let tip_pk = Pubkey::from_str(tip).expect("tip pubkey");
+    let sysvar_ix = solana_sdk::sysvar::instructions::id();
+    let sys_prog = solana_sdk::system_program::id();
+    let cb_prog = solana_sdk::compute_budget::id();
+
+    let mut seen: HashSet<Pubkey> = HashSet::new();
+    let mut addresses: Vec<Pubkey> = Vec::new();
+    for ix in &ixs {
+        for meta in &ix.accounts {
+            let pk = meta.pubkey;
+            if pk == wallet
+                || meta.is_signer
+                || pk == tip_pk
+                || pk == sysvar_ix
+                || pk == sys_prog
+                || pk == cb_prog
+            {
+                continue;
+            }
+            if seen.insert(pk) {
+                addresses.push(pk);
+            }
+        }
+    }
+
+    let recent_slot = rpc.get_slot().expect("get_slot for ALT");
+    let (create_ix, table_pk) =
+        alt_manager::real::create_lookup_table_ix(&wallet, &wallet, recent_slot);
+    let create_tx = Transaction::new_signed_with_payer(
+        &[create_ix],
+        Some(&wallet),
+        &[keypair],
+        rpc.get_latest_blockhash().expect("blockhash for ALT create"),
+    );
+    rpc.send_and_confirm_transaction(&create_tx)
+        .expect("create ALT on fork");
+    let create_slot = rpc.get_slot().unwrap_or(recent_slot);
+    let _ = wait_next_slot(rpc, create_slot);
+
+    for chunk in addresses.chunks(alt_manager::EXTEND_BATCH_LIMIT) {
+        let extend_ix = alt_manager::real::extend_ix(&table_pk, &wallet, &wallet, chunk.to_vec())
+            .expect("extend_ix");
+        let extend_tx = Transaction::new_signed_with_payer(
+            &[extend_ix],
+            Some(&wallet),
+            &[keypair],
+            rpc.get_latest_blockhash().expect("blockhash for ALT extend"),
+        );
+        rpc.send_and_confirm_transaction(&extend_tx)
+            .expect("extend ALT on fork");
+    }
+
+    let extend_slot = rpc.get_slot().unwrap_or(create_slot);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let _ = wait_next_slot(rpc, extend_slot);
+    println!(
+        "[POC-ALT] provisioned table={} entries={} (activated)",
+        table_pk,
+        addresses.len()
+    );
+    AddressLookupTableAccount {
+        key: table_pk,
+        addresses,
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rpc_url = arg(&args, "--rpc").unwrap_or_else(|| "http://127.0.0.1:8899".into());
@@ -126,6 +220,8 @@ fn main() {
         .unwrap_or_else(|| tx_builder::compute_min_last_leg_surplus_lamports(5_000, tip_lamports, 0.0));
     let skip_preflight = args.iter().any(|a| a == "--skip-preflight");
     let expect_revert = args.iter().any(|a| a == "--expect-revert");
+    let with_alt = args.iter().any(|a| a == "--with-alt");
+    let no_alt = args.iter().any(|a| a == "--no-alt");
     // [DEX-CPI] Montants raw par leg (unités de base de l'input mint).
     // Ex: --leg-amounts 1000000000,90000000 → leg0=1 SOL, leg1=90 USDC.
     let leg_amounts: Option<Vec<u64>> = arg(&args, "--leg-amounts").map(|s| {
@@ -259,20 +355,62 @@ fn main() {
             _ => None,
         })
         .collect();
-    let ctx = SignContext {
-        kamino_accounts: &kamino,
-        solend_accounts: None,
-        swap_legs: &swap_legs,
-        swap_accts: &resolved.swap_legs,
-        jito_tip_account: TIP,
-        alts: &[],
-    };
-
-    let signed = match compile_and_sign_real_with_keypair_and_rpc(&plan, &keypair, &rpc, &ctx) {
-        Ok(s) => s,
-        Err(e) => {
-            println!("[POC 1/7] compile+sign: FAIL — {e}");
-            exit(1);
+    let mut alt_account: Option<AddressLookupTableAccount> = None;
+    let signed = {
+        if with_alt && !no_alt {
+            alt_account = Some(provision_fork_alt(
+                &rpc,
+                &keypair,
+                &plan,
+                &kamino,
+                &swap_legs,
+                &resolved.swap_legs,
+                TIP,
+            ));
+        }
+        let alts_slice = alt_account.as_ref().map(std::slice::from_ref).unwrap_or(&[]);
+        let ctx = SignContext {
+            kamino_accounts: &kamino,
+            solend_accounts: None,
+            swap_legs: &swap_legs,
+            swap_accts: &resolved.swap_legs,
+            jito_tip_account: TIP,
+            alts: alts_slice,
+        };
+        match compile_and_sign_real_with_keypair_and_rpc(&plan, &keypair, &rpc, &ctx) {
+            Ok(s) => s,
+            Err(e) if !with_alt && !no_alt && e.to_string().contains("1232") => {
+                println!("[POC-ALT] 0-ALT hit 1232 B MTU ({e}); provisioning on-chain ALT...");
+                alt_account = Some(provision_fork_alt(
+                    &rpc,
+                    &keypair,
+                    &plan,
+                    &kamino,
+                    &swap_legs,
+                    &resolved.swap_legs,
+                    TIP,
+                ));
+                let alts_slice2 = alt_account.as_ref().map(std::slice::from_ref).unwrap_or(&[]);
+                let ctx2 = SignContext {
+                    kamino_accounts: &kamino,
+                    solend_accounts: None,
+                    swap_legs: &swap_legs,
+                    swap_accts: &resolved.swap_legs,
+                    jito_tip_account: TIP,
+                    alts: alts_slice2,
+                };
+                match compile_and_sign_real_with_keypair_and_rpc(&plan, &keypair, &rpc, &ctx2) {
+                    Ok(s) => s,
+                    Err(e2) => {
+                        println!("[POC 1/7] compile+sign: FAIL — {e2}");
+                        exit(1);
+                    }
+                }
+            }
+            Err(e) => {
+                println!("[POC 1/7] compile+sign: FAIL — {e}");
+                exit(1);
+            }
         }
     };
 
@@ -284,10 +422,11 @@ fn main() {
     let vtx: VersionedTransaction = bincode::deserialize(&tx_bytes).expect("tx decode");
     let sig_ok = vtx.signatures[0]
         .verify(vtx.message.static_account_keys()[0].as_ref(), &vtx.message.serialize());
+    let alt_count = if alt_account.is_some() { 1 } else { 0 };
     println!(
-        "[POC 1/7] sign: {} — {} ixs, {} accounts, {} bytes, sig {}",
+        "[POC 1/7] sign: {} — {} ixs, {} inline accounts, {} ALTs, {} bytes, sig {}",
         if sig_ok { "PASS" } else { "FAIL" },
-        signed.num_instructions, signed.num_accounts, signed.tx_size_bytes,
+        signed.num_instructions, signed.num_accounts, alt_count, signed.tx_size_bytes,
         &signed.signature[..16]
     );
     if !sig_ok { exit(1); }
