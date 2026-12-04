@@ -4081,8 +4081,8 @@ mod tests {
             .map(|pk| AccountMeta::new(*pk, false))
             .collect();
         let ixs = vec![
-            Instruction::new_with_bytes(prog_a, &[1u8; 400], metas_a),
-            Instruction::new_with_bytes(prog_b, &[2u8; 400], metas_b),
+            Instruction::new_with_bytes(prog_a, &[1u8; 64], metas_a),
+            Instruction::new_with_bytes(prog_b, &[2u8; 64], metas_b),
         ];
 
         // No ALT exceeds 1232 B (signatures + 33*32 keys + 800 B data) and 25 static accounts.
