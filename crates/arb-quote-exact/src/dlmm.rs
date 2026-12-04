@@ -464,11 +464,13 @@ impl DlmmPool {
                 return Err(QuoteError::Disabled);
             }
         }
-        // update_references(now)
+        // update_references(now): saturate minor negative clock skew to 0 so a 1s
+        // validator timestamp lead never errors with `QuoteError::Math` and instead
+        // conservatively retains the undecayed `volatility_accumulator` / `volatility_reference`.
         let mut va = self.volatility_accumulator;
         let mut vr = self.volatility_reference;
         let mut index_ref = self.index_reference;
-        let elapsed = self.now_ts.checked_sub(self.last_update_timestamp).ok_or(QuoteError::Math)?;
+        let elapsed = self.now_ts.saturating_sub(self.last_update_timestamp).max(0);
         if elapsed >= i64::from(self.filter_period) {
             index_ref = self.active_id;
             if elapsed < i64::from(self.decay_period) {
@@ -726,5 +728,89 @@ mod tests {
             max_arrays: usize::MAX,
         };
         assert_eq!(p.total_fee(u32::MAX).unwrap(), MAX_FEE_RATE);
+    }
+
+    #[test]
+    fn variable_fee_time_decay_and_bin_crossing_regimes() {
+        let mut bin_arrays = BTreeMap::new();
+        let mut bitmap = [0u64; 16];
+        bitmap[8] = 1u64; // array 0 (bins 0..69)
+        let mut bins = vec![Bin::default(); MAX_BIN_PER_ARRAY as usize];
+        // Active bin 5 and adjacent bin 4 for X -> Y (`swap_for_y = true`)
+        bins[5] = Bin {
+            amount_x: 500_000,
+            amount_y: 500_000,
+            price: get_price_from_id(5, 20).unwrap(),
+            ..Default::default()
+        };
+        bins[4] = Bin {
+            amount_x: 500_000,
+            amount_y: 500_000,
+            price: get_price_from_id(4, 20).unwrap(),
+            ..Default::default()
+        };
+        bin_arrays.insert(0, bins);
+
+        let mk_pool = |now_ts: i64| DlmmPool {
+            base_factor: 1_000, // base = 1000 * 20 * 10 = 200_000 (2 bps)
+            filter_period: 30,
+            decay_period: 120,
+            reduction_factor: 5_000, // 50%
+            variable_fee_control: 40_000,
+            max_volatility_accumulator: 350_000,
+            protocol_share: 0,
+            base_fee_power_factor: 0,
+            function_type: 1,
+            collect_fee_mode: 0,
+            volatility_accumulator: 100_000, // 10 bins prior spike
+            volatility_reference: 80_000,
+            index_reference: 10, // 5 bins away from active_id=5
+            last_update_timestamp: 1_700_000_000,
+            pair_type: 0,
+            active_id: 5,
+            bin_step: 20,
+            status: 0,
+            activation_type: 0,
+            activation_point: 0,
+            rewards_unset: true,
+            bin_array_bitmap: bitmap,
+            bin_arrays: bin_arrays.clone(),
+            has_bitmap_extension: false,
+            token_x_is_2022: false,
+            token_y_is_2022: false,
+            now_ts,
+            now_slot: 100,
+            max_arrays: MAX_TX_ARRAYS,
+        };
+
+        // 1) Inside filter_period (`elapsed = 10 < 30`):
+        //    vr = 80_000, index_ref = 10 -> at active_id=5, delta=5 -> va = 80_000 + 50_000 = 130_000 (highest fee)
+        let q_hot = mk_pool(1_700_000_010).quote_exact_in(100_000, true).unwrap();
+
+        // 2) Negative clock skew (`now_ts = last_update_timestamp - 2`):
+        //    Must NOT error; saturates elapsed to 0 and matches hot regime bit-for-bit!
+        let q_skew = mk_pool(1_699_999_998).quote_exact_in(100_000, true).unwrap();
+        assert_eq!(q_skew, q_hot);
+
+        // 3) Between filter_period and decay_period (`elapsed = 60 in [30, 120)`):
+        //    index_ref = 5, vr = 100_000 * 5000 / 10000 = 50_000 -> at active_id=5, va = 50_000 (decayed fee)
+        let q_decaying = mk_pool(1_700_000_060).quote_exact_in(100_000, true).unwrap();
+        assert!(q_decaying.fee < q_hot.fee && q_decaying.amount_out > q_hot.amount_out);
+
+        // 4) Past decay_period (`elapsed = 150 >= 120`):
+        //    index_ref = 5, vr = 0 -> at active_id=5, va = 0 (pure base fee: ceil(100_000 * 200_000 / 1e9) = 20)
+        let q_cool = mk_pool(1_700_000_150).quote_exact_in(100_000, true).unwrap();
+        assert_eq!(q_cool.fee, 20);
+        assert!(q_cool.fee < q_decaying.fee && q_cool.amount_out > q_decaying.amount_out);
+
+        // 5) Multi-bin crossing from cool state (`600_000` X crosses bin 5 into bin 4 -> delta=1 -> va=10_000 on bin 4):
+        let q_cross = mk_pool(1_700_000_150).quote_exact_in(600_000, true).unwrap();
+        let pure_base_fee_600k = (600_000u128 * 200_000).div_ceil(1_000_000_000) as u64; // 120
+        assert!(
+            q_cross.fee > pure_base_fee_600k,
+            "crossing into bin 4 must accrue dynamic variable fee: got fee={} vs base={}",
+            q_cross.fee,
+            pure_base_fee_600k
+        );
     }
 }

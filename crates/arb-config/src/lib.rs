@@ -651,6 +651,11 @@ pub struct ExecutionConfig {
     /// Close payer's wSOL ATA inline inside the atomic arb V0 TX (`FlashRepay -> CloseWsolAta -> Tip`).
     #[serde(default = "default_true")]
     pub inline_close_wsol_ata: bool,
+    /// DEXes (e.g. `["meteora_dlmm"]`) that participate in graph scanning, exact sizing,
+    /// Multi-ALT V0 compilation, and live Mainnet `simulateTransaction` verification,
+    /// but stop short of live broadcast (`[OBS-DEX]`) while pure non-observed runner-ups execute live.
+    #[serde(default)]
+    pub observe_only_dexes: Vec<String>,
 }
 
 fn default_inter_leg_safety_bps() -> f64 {
@@ -1509,6 +1514,7 @@ mod tests {
             inter_leg_atomic_guard: 2,
             max_open_intermediate_atas: 6,
             inline_close_wsol_ata: true,
+            observe_only_dexes: Vec::new(),
         }
     }
 
@@ -1912,6 +1918,7 @@ stale_pool_ttl_ms=0"#,
         assert_eq!(cfg.execution.inter_leg_atomic_guard, 2);
         assert_eq!(cfg.execution.max_open_intermediate_atas, 6);
         assert!(cfg.execution.inline_close_wsol_ata);
+        assert!(cfg.execution.observe_only_dexes.is_empty());
         assert!(cfg.execution.alt_table_pubkeys.is_empty());
         assert!((cfg.execution.min_alt_extend_balance_sol - 0.060).abs() < 1e-12);
 

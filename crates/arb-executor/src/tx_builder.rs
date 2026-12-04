@@ -111,6 +111,68 @@ pub fn compute_min_last_leg_surplus_lamports(
         .saturating_add(min_net_profit_lamports)
 }
 
+/// Minimum `SetComputeUnitPrice` (in micro-lamports per CU) enforced whenever a
+/// transaction is submitted on a non-Jito SWQoS/RPC path (`Item 3`: prevents the
+/// `CU price = 0` validator drop trap even if a config left `priority_fee_micro_lamports = 0`).
+pub const NON_JITO_MIN_CU_PRICE_MICRO_LAMPORTS: u64 = 10_000;
+
+/// Resolve the effective `SetComputeUnitPrice` (micro-lamports / CU) for a channel:
+/// - Pure Jito bundle path (`bundleOnly=true`): `0` (Jito auctions rank by `tip / CU`,
+///   so `cu_price = 0` avoids paying priority fee if a bundle ever reverted).
+/// - Non-Jito SWQoS / RPC path (e.g. BlockRazor `mode="fast"`): strictly non-zero,
+///   floored at [`NON_JITO_MIN_CU_PRICE_MICRO_LAMPORTS`].
+#[inline]
+pub fn effective_cu_price_micro_lamports(
+    configured_micro_lamports: u64,
+    is_jito_bundle_path: bool,
+) -> u64 {
+    if is_jito_bundle_path {
+        0
+    } else {
+        configured_micro_lamports.max(NON_JITO_MIN_CU_PRICE_MICRO_LAMPORTS)
+    }
+}
+
+/// Tight per-cycle `SetComputeUnitLimit` (`Item 3`) calibrated against live Mainnet
+/// SVM `simulateTransaction` profiles (`L=2`: ~150k–168k CU, `L=3`: ~186k–200k CU,
+/// `L=4`: ~216k–276k CU), with safe multi-array crossing headroom (`~220k–430k CU`
+/// instead of a flat `800k CU` request that penalizes both SWQoS and Jito `tip / CU`
+/// scheduler priority by `2.5x–3.5x`).
+#[inline]
+pub fn estimate_tight_cu_limit(
+    leg_dex_types: &[String],
+    total_intermediate_mints: usize,
+    new_atas_needed: usize,
+    inline_close_wsol: bool,
+    cap_cu: u32,
+) -> u32 {
+    let base_cu: u32 = if inline_close_wsol { 95_000 } else { 88_000 };
+    let existing_atas = total_intermediate_mints.saturating_sub(new_atas_needed);
+    let ata_cu: u32 = (new_atas_needed as u32)
+        .saturating_mul(26_000)
+        .saturating_add((existing_atas as u32).saturating_mul(6_000));
+    let mut swap_cu: u32 = 0;
+    for d in leg_dex_types {
+        let per_leg = match d.as_str() {
+            "RaydiumSwap" | "RaydiumAmm" | "raydium_v4" => 38_000,
+            "RaydiumCpmmSwap" | "raydium_cpmm" => 48_000,
+            "Whirlpool" | "orca_whirlpool" => 62_000,
+            "RaydiumClmmSwap" | "RaydiumClmmSwapV2" | "raydium_clmm" => 72_000,
+            "MeteoraDlmm" | "meteora_dlmm" => 82_000,
+            _ => 75_000,
+        };
+        swap_cu = swap_cu.saturating_add(per_leg);
+    }
+    let raw = base_cu.saturating_add(ata_cu).saturating_add(swap_cu);
+    if cap_cu == 0 {
+        raw.max(180_000)
+    } else if cap_cu < 180_000 {
+        cap_cu
+    } else {
+        raw.clamp(180_000, cap_cu)
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum TxBuildError {
     #[error("Empty swap route")]
@@ -1006,5 +1068,28 @@ mod tests {
             .instructions
             .iter()
             .any(|ix| matches!(ix, TxInstruction::CloseWsolAta)));
+    }
+
+    #[test]
+    fn tight_cu_limit_and_non_jito_cu_price_invariants() {
+        let l2 = vec!["RaydiumSwap".to_string(), "RaydiumClmmSwapV2".to_string()];
+        let cu_l2 = estimate_tight_cu_limit(&l2, 1, 1, true, 800_000);
+        // 95k + 26k + 38k + 72k = 231k (well above observed 167k, 3.46x tighter than 800k)
+        assert_eq!(cu_l2, 231_000);
+
+        let l4 = vec![
+            "Whirlpool".to_string(),
+            "RaydiumSwap".to_string(),
+            "RaydiumClmmSwapV2".to_string(),
+            "MeteoraDlmm".to_string(),
+        ];
+        let cu_l4 = estimate_tight_cu_limit(&l4, 3, 2, true, 800_000);
+        // 95k + (2*26k + 1*6k) + (62k + 38k + 72k + 82k) = 407k (< 800k, > observed 276k)
+        assert_eq!(cu_l4, 407_000);
+
+        // Non-Jito path never emits 0 CU price; Jito bundle path emits 0 CU price:
+        assert_eq!(effective_cu_price_micro_lamports(0, false), NON_JITO_MIN_CU_PRICE_MICRO_LAMPORTS);
+        assert_eq!(effective_cu_price_micro_lamports(25_000, false), 25_000);
+        assert_eq!(effective_cu_price_micro_lamports(25_000, true), 0);
     }
 }

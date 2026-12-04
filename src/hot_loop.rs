@@ -48,6 +48,9 @@ enum DecimalsWorkerMsg {
 
 /// Minimum BlockRazor protocol tip (`100_000` lamports = `0.0001` SOL).
 const BLOCKRAZOR_MIN_TIP_SOL: f64 = 0.000_100;
+const BLOCKRAZOR_MIN_TIP_LAMPORTS: u64 = 100_000;
+/// Minimum Jito Block Engine protocol tip (`1_000` lamports = `0.000001` SOL).
+const JITO_PROTOCOL_MIN_TIP_SOL: f64 = 0.000_001;
 
 /// Warmup bursts and steady-state cooldowns for background `getMultipleAccounts`
 /// calls (`[DECIMALS]` and `[EXACT]`). Each `getMultipleAccounts` call carries a
@@ -585,7 +588,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     let mut vault_log_next: u64 = 512;
     let mut total_candidates = 0u64;
     let mut total_executed = 0u64;
-    let mut last_bundle_sent_ms: i64 = 0; // F5 FIX: rate limit tracking
+    let mut last_bundle_sent_ms: i64 = 0; // F5 FIX: rate limit tracking (dry_run)
+    let mut last_br_sent_ms: i64 = 0;
+    let mut last_jito_sent_ms: i64 = 0;
 
     // [AUDIT-FIX E] Submitted-but-unsettled signatures. PnL is credited
     // ONLY after the tx lands and its on-chain balance delta is read
@@ -672,12 +677,34 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     let blockhash_cache: std::sync::Arc<
         std::sync::RwLock<Option<(solana_sdk::hash::Hash, Instant)>>,
     > = std::sync::Arc::new(std::sync::RwLock::new(None));
+    // On-chain `SysvarClock.unix_timestamp - host_unix_ts` offset (in seconds) so
+    // Meteora DLMM time-dependent `VariableParameters` decay (`Item 5`) matches the
+    // Solana cluster clock instead of drifting 1–3 s ahead on host UTC wall-clock.
+    let clock_skew_secs = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+    #[cfg(feature = "solana")]
+    if !config.execution.dry_run || config.execution.simulate_in_dry_run {
+        if let Ok(onchain_ts) =
+            fetch_sysvar_clock_unix_ts_http2(http_client, &config.effective_rpc_url()).await
+        {
+            let host_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(onchain_ts);
+            let skew = onchain_ts.saturating_sub(host_ts);
+            clock_skew_secs.store(skew, std::sync::atomic::Ordering::Relaxed);
+            info!(
+                "[CLOCK] Boot-synced Solana SysvarClock: onchain_ts={} host_ts={} skew={}s",
+                onchain_ts, host_ts, skew
+            );
+        }
+    }
     let latest_svc_slot = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let leader_cache: std::sync::Arc<std::sync::RwLock<Option<(u64, Vec<String>)>>> =
         std::sync::Arc::new(std::sync::RwLock::new(None));
     #[cfg(feature = "solana")]
     if !config.execution.dry_run || config.erpc.poll_slot_leaders {
         let bh_cell = std::sync::Arc::clone(&blockhash_cache);
+        let skew_cell = std::sync::Arc::clone(&clock_skew_secs);
         let ldr_cell = std::sync::Arc::clone(&leader_cache);
         let slot_bg = std::sync::Arc::clone(&latest_svc_slot);
         let rpc_bg = std::sync::Arc::clone(rpc_client_arc);
@@ -715,6 +742,18 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                         redact_rpc_str(&e)
                                     );
                                 }
+                            }
+                            if let Ok(onchain_ts) =
+                                fetch_sysvar_clock_unix_ts_http2(&http_bg, &rpc_url_bg).await
+                            {
+                                let host_ts = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs() as i64)
+                                    .unwrap_or(onchain_ts);
+                                skew_cell.store(
+                                    onchain_ts.saturating_sub(host_ts),
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
                             }
                         }
                         if fetch_leaders {
@@ -1038,11 +1077,29 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             CreditGuardVerdict::Normal => {}
         }
 
-        let tx_fee_lamports = arb_executor::compute_tx_fee_lamports(
-            config.fees.base_tx_fee_sol,
-            config.execution.compute_unit_limit,
-            config.fees.priority_fee_micro_lamports,
-        );
+        let jito_available = !config.network.jito_block_engine_url.is_empty()
+            && !config.network.jito_tip_accounts.is_empty();
+        let br_has_tip_wallets = blockrazor.is_some()
+            && blockrazor_tip_accounts
+                .read()
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+        // Item 2 + Item 3: When Jito `bundleOnly=true` is configured alongside BlockRazor,
+        // micro-arbs (`0.00002 – 0.00020 SOL`) route directly to Jito (`cu_price = 0`,
+        // `tx_fee = base_tx_fee_sol`), so `[SIZE]` models the Jito base fee & floor to
+        // admit the full micro-arb band instead of censoring `< 0.0001 SOL` trades!
+        let tx_fee_lamports = if jito_available || !br_has_tip_wallets {
+            arb_executor::compute_tx_fee_lamports(config.fees.base_tx_fee_sol, 0, 0)
+        } else {
+            arb_executor::compute_tx_fee_lamports(
+                config.fees.base_tx_fee_sol,
+                250_000.min(config.execution.compute_unit_limit),
+                arb_executor::effective_cu_price_micro_lamports(
+                    config.fees.priority_fee_micro_lamports,
+                    false,
+                ),
+            )
+        };
         let tx_fee_sol = tx_fee_lamports as f64 / 1_000_000_000.0;
 
         // Sync any completed background ATA dust reclamation or async ALT balance refresh without blocking.
@@ -1328,21 +1385,19 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         // overstate net whenever the real floor bound at q* (overstatement
         // bounded by floor_real − jito_tip_sol).
         // Replay keeps the static proxy — no live floor exists on tape.
-        let br_has_tip_wallets = blockrazor.is_some()
-            && blockrazor_tip_accounts
-                .read()
-                .map(|v| !v.is_empty())
-                .unwrap_or(false);
-        let channel_min_tip_sol = if br_has_tip_wallets {
+        // Item 2: Dual-floor tip model. When Jito `bundleOnly=true` is available,
+        // `[SIZE]` uses `jito_tip_sol` (floored at Jito's 1_000-lamport protocol min)
+        // so opportunities in `0.00002 – 0.001 SOL` are sized and admitted; trades whose
+        // dynamic tip reaches `>= 100_000` lamports automatically route via BlockRazor SWQoS,
+        // while micro-arbs (`< 100_000` lamports) route directly via Jito `bundleOnly=true`.
+        let channel_min_tip_sol = if jito_available {
+            config.fees.jito_tip_sol.max(JITO_PROTOCOL_MIN_TIP_SOL)
+        } else if br_has_tip_wallets {
             config.fees.jito_tip_sol.max(BLOCKRAZOR_MIN_TIP_SOL)
         } else {
             config.fees.jito_tip_sol
         };
-        let effective_floor_sol = config
-            .fees
-            .jito_tip_sol
-            .max(tip_floor.p75_sol)
-            .max(channel_min_tip_sol);
+        let effective_floor_sol = channel_min_tip_sol;
 
         if updates_this_tick > 0 {
             let now_ms = std::time::SystemTime::now()
@@ -1857,10 +1912,13 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 );
             }
         }
-        let now_ts = std::time::SystemTime::now()
+        let host_now_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        let now_ts = host_now_ts.saturating_add(
+            clock_skew_secs.load(std::sync::atomic::Ordering::Relaxed),
+        );
         // one build per pool per tick (a pool recurs across many cycles)
         let exact_cache: std::cell::RefCell<
             std::collections::HashMap<String, Option<std::sync::Arc<arb_quote_exact::ExactPool>>>,
@@ -1931,6 +1989,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             config.execution.inter_leg_safety_bps,
             config.execution.inter_leg_atomic_guard,
         );
+        let size_t0 = Instant::now();
         let attempt_plan = arb_graph::sizing::plan_attempts_exact_portfolio_with_options(
             &result.cycles,
             &latency_ok,
@@ -1947,8 +2006,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             config.solver.mip_rel_gap,
             cascade_guard,
         );
+        let t_size_ms = size_t0.elapsed().as_secs_f64() * 1000.0;
         info!(
-            "[SIZE] attempts={} exact={} portfolio={:?}({}) (milp_selected={:?}) unsizable={} unprofitable_at_q*={} top={} exact_pools={}/{}/{}/{}",
+            "[SIZE] attempts={} exact={} portfolio={:?}({}) (milp_selected={:?}) unsizable={} unprofitable_at_q*={} top={} exact_pools={}/{}/{}/{} [{:.2}ms]",
             attempt_plan.attempts.len(),
             attempt_plan.exact_ids.len(),
             attempt_plan.portfolio_ids,
@@ -1965,6 +2025,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             exact_pools_slot_err.get(),
             exact_pools_missing_arr.get(),
             exact_pools_other_err.get(),
+            t_size_ms,
         );
         let cold_start_cycles: Vec<&arb_solver::SelectedCycle> = attempt_plan
             .attempts
@@ -2137,19 +2198,20 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // flash_risk_sol is now the true revert cost.
             let min_tip_lamports =
                 (channel_min_tip_sol.max(0.0) * 1_000_000_000.0).round() as u64;
-            let dynamic_tip = arb_network::calculate_dynamic_tip(
-                selected.pnl_gross_sol.max(0.0),
-                config.fees.tip_profit_share_pct,
-                &tip_floor,
-                min_tip_lamports,
-            );
-            // [BUG-A2 + BUG-A3 FIX] Compute dynamic tip on GROSS PnL (`pnl_gross_sol`),
-            // include Agave `div_ceil` priority fee in `tx_fee_sol`, and reject iff
-            // `real_net_sol = pnl_gross_sol - tip_sol - tx_fee_sol` fails `min_profit`
-            // (replaces the inverted `tip_sol + base_fee >= pnl_net_sol` gate that
-            // rejected profitable cycles whenever `tip_share > 50%`).
+            let share_tip_sol = selected.pnl_gross_sol.max(0.0)
+                * (config.fees.tip_profit_share_pct.clamp(0.0, 95.0) / 100.0);
+            let adaptive_floor_sol = if tip_floor.p50_sol.is_finite()
+                && selected.pnl_gross_sol >= tip_floor.p50_sol * 3.0
+            {
+                effective_floor_sol.max(tip_floor.p50_sol)
+            } else {
+                effective_floor_sol
+            };
+            let dynamic_tip = ((share_tip_sol.max(adaptive_floor_sol) * 1_000_000_000.0).round()
+                as u64)
+                .max(min_tip_lamports);
             let tip_sol = dynamic_tip as f64 / 1_000_000_000.0;
-            let real_net_sol = selected.pnl_gross_sol - tip_sol - tx_fee_sol;
+            let mut real_net_sol = selected.pnl_gross_sol - tip_sol - tx_fee_sol;
             if !(real_net_sol > 0.0) || real_net_sol < cost_model.min_profit {
                 warn!(
                     "[TIP] cycle skipped: net {:.6} SOL (gross {:.6} - tip {:.6} - tx_fee {:.6}) < min_profit {:.6}",
@@ -2228,12 +2290,22 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // disables the gate entirely.
             // BlockRazor's 3 TPS plan floor applies automatically when it
             // is the executor (see ExecutionConfig::effective_*).
-            let rate_limit_ms = config
-                .execution
-                .effective_bundle_rate_limit_ms(config.blockrazor.enabled)
-                as i64;
-            if rate_limit_ms > 0 && now_ms - last_bundle_sent_ms < rate_limit_ms {
-                // Skip this cycle — too soon after last send
+            // Dual-channel rate limit: BlockRazor enforces 3 TPS (334 ms) while Jito
+            // allows `bundle_rate_limit_ms` (e.g. 150–200 ms). Only skip early here if
+            // dry_run is throttled OR both live channels are currently inside cooldown.
+            let br_interval_ms = arb_config::BLOCKRAZOR_MIN_SEND_INTERVAL_MS as i64;
+            let jito_interval_ms = config.execution.bundle_rate_limit_ms as i64;
+            let br_rate_ok = blockrazor.is_some()
+                && br_has_tip_wallets
+                && (now_ms - last_br_sent_ms >= br_interval_ms);
+            let jito_rate_ok = jito_available
+                && (jito_interval_ms <= 0 || now_ms - last_jito_sent_ms >= jito_interval_ms);
+            if config.execution.dry_run {
+                let dry_rl = config.execution.bundle_rate_limit_ms as i64;
+                if dry_rl > 0 && now_ms - last_bundle_sent_ms < dry_rl {
+                    continue;
+                }
+            } else if !br_rate_ok && !jito_rate_ok {
                 continue;
             }
 
@@ -2484,6 +2556,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // unsupported DEX (e.g. PumpSwap — no DexType variant) fails
             // the cycle closed here instead of compiling garbage accounts.
             let mut leg_dex_types: Vec<String> = Vec::with_capacity(swap_pairs.len());
+            let mut cycle_raw_dexes: Vec<String> = Vec::with_capacity(swap_pairs.len());
             let mut dex_resolvable = true;
             for i in 0..expanded_path.len().saturating_sub(1) {
                 let dex_str = if let Some(lp) = leg_pool_override {
@@ -2498,7 +2571,12 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     .as_deref()
                     .and_then(arb_executor::canonical_plan_dex_name)
                 {
-                    Some(name) => leg_dex_types.push(name.to_string()),
+                    Some(name) => {
+                        if let Some(raw_d) = dex_str {
+                            cycle_raw_dexes.push(raw_d);
+                        }
+                        leg_dex_types.push(name.to_string());
+                    }
                     None => {
                         warn!(
                             "[ROUTE] leg {}/{} dex='{}' has no router mapping — cycle skipped",
@@ -2541,85 +2619,16 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 .unwrap_or_else(|| {
                     (selected.quantity_sol.max(0.0) * 1_000_000_000.0).round() as u64
                 });
-            // [JX/M5 PROD 2026-04-27] M11 fix: minimize String allocations.
-            // For the BlockRazor path the pick must remain owned (the
-            // rotation is per-cycle). For the Jito path we borrow directly
-            // from the config Vec — zero clone.
-            let cur_tip_slot = tip_rotation_cursor;
-            tip_rotation_cursor = tip_rotation_cursor.wrapping_add(1);
-            let tip_account_owned: Option<String> = if blockrazor.is_some() {
-                blockrazor_tip_accounts
-                    .read()
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v[cur_tip_slot % v.len()].clone())
-            } else {
-                None
-            };
-            let tip_account: &str = match &tip_account_owned {
-                Some(s) => s.as_str(),
-                None => match config
-                    .network
-                    .jito_tip_accounts
-                    .get(cur_tip_slot % config.network.jito_tip_accounts.len().max(1))
-                {
-                    Some(t) => t.as_str(),
-                    // [AUDIT H1] Empty tip-account list → skip the cycle:
-                    // no recipient for the tip instruction, and the modulo
-                    // above would divide-by-zero → panic=abort kills loop.
-                    None => {
-                        warn!("[TIP] no tip account configured — cycle skipped");
-                        continue;
-                    }
-                },
-            };
-            // [F5] min_tip_lamports + dynamic_tip are now computed before the
-            // risk gate (see ~line 906): the tip minimum and the M1
-            // configurable share are applied there; reuse below.
+            let has_observe_only_dex = !config.execution.observe_only_dexes.is_empty()
+                && cycle_raw_dexes.iter().any(|d| {
+                    config
+                        .execution
+                        .observe_only_dexes
+                        .iter()
+                        .any(|obs| obs == d)
+                });
 
-            // J2-M: let the FlashloanRouter pick the provider for this loan.
-            // Fail closed when no provider is eligible (`reserve_available_lamports`
-            // insufficient or provider disabled) instead of bypassing the router,
-            // and honour `config.fees.kamino_flash_fee_bps` so the TxPlan repay
-            // matches `solver_inputs` and `cost_model.beta` bit-for-bit.
-            let (flash_provider_name, flash_fee_bps) = match flash_router.pick(borrow_lamports) {
-                Some(p) => {
-                    let name = p.name().to_string();
-                    let bps = if name == arb_executor::KAMINO_PROVIDER_NAME {
-                        config.fees.kamino_flash_fee_bps
-                    } else {
-                        p.fee_bps()
-                    };
-                    (name, bps)
-                }
-                None => {
-                    warn!(
-                        "[FLASH] Router returned no eligible provider for {} lamports — skipping cycle fail-closed",
-                        borrow_lamports
-                    );
-                    continue;
-                }
-            };
-
-            // [AUDIT-FIX C + E2] Build with the real per-leg DEX names and
-            // raise the LAST leg's min_return to the repay amount whenever
-            // the cycle closes back into wSOL (the borrowed mint).
-            //
-            // [issue #2] Thread the bit-exact expected profit into the
-            // last-leg min_return floor so the TX reverts at the swap ix
-            // if the realized output is below `repay + pnl_net`. Without
-            // this floor, a TX landing at exactly `repay` succeeds but
-            // burns gas + Jito tip for zero PnL — a silent money loser.
-            // `pnl_net_sol` comes from the sizing layer (bit-exact when
-            // the cycle is in `attempt_plan.exact_ids`, f64 proxy
-            // otherwise). Lamports = SOL × 1e9; saturating cast.
-            // [BUG-A4 FIX] On-chain, Kamino borrow/repay settles in the wSOL ATA
-            // (`wsol_delta = out_last - repay_amount`), whereas `tx_fee_lamports + dynamic_tip`
-            // are debited from native SOL (`lamport_delta = -(tx_fee_lamports + dynamic_tip)`).
-            // Passing `pnl_net` (`< tip + tx_fee` whenever `tip_share > 50%`) let slipped swaps
-            // in `[repay + pnl_net, repay + tx_fee + tip)` SUCCEED on-chain and lose real SOL.
-            // Enforce `min_return = repay + tx_fee_lamports + dynamic_tip + ceil(min_profit * 1e9)`.
-            // [ATA-GUARD] Cap open intermediate non-wSOL ATAs & protect rent SOL headroom.
+            // [ATA-GUARD] Cap open intermediate non-wSOL ATAs & compute tight CU before channel selection.
             let mut cycle_intermediate_mints: Vec<String> = Vec::new();
             for (in_m, out_m) in &swap_pairs {
                 for m in [in_m, out_m] {
@@ -2646,6 +2655,108 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 );
                 continue;
             }
+
+            // Item 3: Tight per-cycle `SetComputeUnitLimit` (`~220k–430k CU` vs flat `800k CU`).
+            let cycle_cu_limit = arb_executor::estimate_tight_cu_limit(
+                &leg_dex_types,
+                cycle_intermediate_mints.len(),
+                new_atas_needed,
+                config.execution.inline_close_wsol_ata,
+                config.execution.compute_unit_limit,
+            );
+            let br_cu_price_micro = arb_executor::effective_cu_price_micro_lamports(
+                config.fees.priority_fee_micro_lamports,
+                false,
+            );
+            let br_tx_fee_lamports = arb_executor::compute_tx_fee_lamports(
+                config.fees.base_tx_fee_sol,
+                cycle_cu_limit,
+                br_cu_price_micro,
+            );
+            let jito_tx_fee_lamports = arb_executor::compute_tx_fee_lamports(
+                config.fees.base_tx_fee_sol,
+                cycle_cu_limit,
+                0,
+            );
+            let br_net_sol =
+                selected.pnl_gross_sol - tip_sol - (br_tx_fee_lamports as f64 / 1_000_000_000.0);
+
+            // Item 2 + Item 3: Route via BlockRazor SWQoS (`non-zero CU price`) when tip >= 100k
+            // lamports, BlockRazor rate-limit is ready, and net clears `min_profit` AFTER priority fee;
+            // otherwise route directly via Jito Frankfurt (`bundleOnly=true`, `cu_price = 0`)!
+            let use_blockrazor_primary = if config.execution.dry_run {
+                blockrazor.is_some() && br_has_tip_wallets && dynamic_tip >= BLOCKRAZOR_MIN_TIP_LAMPORTS
+            } else {
+                br_rate_ok
+                    && dynamic_tip >= BLOCKRAZOR_MIN_TIP_LAMPORTS
+                    && (br_net_sol >= cost_model.min_profit || !jito_available)
+            };
+            if !config.execution.dry_run && !use_blockrazor_primary && !has_observe_only_dex && !jito_rate_ok {
+                continue;
+            }
+
+            let (cycle_cu_price_micro, cycle_tx_fee_lamports) = if use_blockrazor_primary {
+                (br_cu_price_micro, br_tx_fee_lamports)
+            } else {
+                (0u64, jito_tx_fee_lamports)
+            };
+            real_net_sol =
+                selected.pnl_gross_sol - tip_sol - (cycle_tx_fee_lamports as f64 / 1_000_000_000.0);
+            if !(real_net_sol > 0.0) || real_net_sol < cost_model.min_profit {
+                warn!(
+                    "[TIP] cycle skipped on chosen channel (br={}): net {:.6} SOL < min_profit {:.6}",
+                    use_blockrazor_primary,
+                    real_net_sol,
+                    cost_model.min_profit
+                );
+                continue;
+            }
+
+            let cur_tip_slot = tip_rotation_cursor;
+            tip_rotation_cursor = tip_rotation_cursor.wrapping_add(1);
+            let tip_account_owned: Option<String> = if use_blockrazor_primary {
+                blockrazor_tip_accounts
+                    .read()
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v[cur_tip_slot % v.len()].clone())
+            } else {
+                None
+            };
+            let tip_account: &str = match &tip_account_owned {
+                Some(s) => s.as_str(),
+                None => match config
+                    .network
+                    .jito_tip_accounts
+                    .get(cur_tip_slot % config.network.jito_tip_accounts.len().max(1))
+                {
+                    Some(t) => t.as_str(),
+                    None => {
+                        warn!("[TIP] no tip account configured — cycle skipped");
+                        continue;
+                    }
+                },
+            };
+
+            let (flash_provider_name, flash_fee_bps) = match flash_router.pick(borrow_lamports) {
+                Some(p) => {
+                    let name = p.name().to_string();
+                    let bps = if name == arb_executor::KAMINO_PROVIDER_NAME {
+                        config.fees.kamino_flash_fee_bps
+                    } else {
+                        p.fee_bps()
+                    };
+                    (name, bps)
+                }
+                None => {
+                    warn!(
+                        "[FLASH] Router returned no eligible provider for {} lamports — skipping cycle fail-closed",
+                        borrow_lamports
+                    );
+                    continue;
+                }
+            };
+
             let native_lamports = (risk.balance().max(0.0) * 1_000_000_000.0).floor() as u64;
             let min_hub_lamports =
                 (config.risk.min_hub_balance_sol.max(0.0) * 1_000_000_000.0).ceil() as u64;
@@ -2654,7 +2765,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 new_atas_needed,
                 config.execution.inline_close_wsol_ata,
                 live_ata_rent_lamports,
-                tx_fee_lamports,
+                cycle_tx_fee_lamports,
                 dynamic_tip,
             );
             if native_lamports < required_liquid_lamports {
@@ -2666,14 +2777,14 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     min_hub_lamports,
                     new_atas_needed,
                     live_ata_rent_lamports,
-                    tx_fee_lamports,
+                    cycle_tx_fee_lamports,
                     dynamic_tip,
                 );
                 continue;
             }
 
             let min_gross_surplus_lamports = arb_executor::compute_min_last_leg_surplus_lamports(
-                tx_fee_lamports,
+                cycle_tx_fee_lamports,
                 dynamic_tip,
                 cost_model.min_profit,
             );
@@ -2683,11 +2794,11 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 borrow_lamports,
                 dynamic_tip,
                 tip_account,
-                config.execution.compute_unit_limit,
+                cycle_cu_limit,
                 &flash_provider_name,
                 flash_fee_bps,
                 arb_executor::solana_tx::WSOL_MINT,
-                config.fees.priority_fee_micro_lamports,
+                cycle_cu_price_micro,
                 min_gross_surplus_lamports,
                 selected.leg_amounts_raw.as_deref(),
                 true,
@@ -3283,25 +3394,50 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     {
                                         let fb_tip = &config.network.jito_tip_accounts[cur_tip_slot
                                             % config.network.jito_tip_accounts.len()];
-                                        let ctx_fb = arb_executor::tx_compiler::real::SignContext {
-                                            kamino_accounts: &resolved.kamino,
-                                            solend_accounts: None,
-                                            swap_legs: &swap_legs,
-                                            swap_accts: &swap_accts,
-                                            jito_tip_account: fb_tip,
-                                            alts: &alts_vec,
-                                        };
-                                        match arb_executor::tx_compiler::real::compile_and_sign_real_with_blockhash(
-                                            &tx_plan,
-                                            kp_ref,
-                                            recent_blockhash,
-                                            &ctx_fb,
-                                        ) {
-                                            Ok(rfb) => real_signed_fallback = Some(rfb),
-                                            Err(e) => warn!(
-                                                "[F1] fallback-tip compile failed ({}): Jito fallback will use primary-tipped TX",
-                                                redact_rpc_str(&e.to_string())
-                                            ),
+                                        let fb_surplus =
+                                            arb_executor::compute_min_last_leg_surplus_lamports(
+                                                jito_tx_fee_lamports,
+                                                dynamic_tip,
+                                                cost_model.min_profit,
+                                            );
+                                        if let Ok(tx_plan_fb) =
+                                            arb_executor::build_tx_plan_for_provider_with_guards(
+                                                &swap_pairs,
+                                                &leg_dex_types,
+                                                borrow_lamports,
+                                                dynamic_tip,
+                                                fb_tip,
+                                                cycle_cu_limit,
+                                                &flash_provider_name,
+                                                flash_fee_bps,
+                                                arb_executor::solana_tx::WSOL_MINT,
+                                                0, // Jito `bundleOnly=true` path uses CU price = 0
+                                                fb_surplus,
+                                                selected.leg_amounts_raw.as_deref(),
+                                                true,
+                                                config.execution.inline_close_wsol_ata,
+                                            )
+                                        {
+                                            let ctx_fb = arb_executor::tx_compiler::real::SignContext {
+                                                kamino_accounts: &resolved.kamino,
+                                                solend_accounts: None,
+                                                swap_legs: &swap_legs,
+                                                swap_accts: &swap_accts,
+                                                jito_tip_account: fb_tip,
+                                                alts: &alts_vec,
+                                            };
+                                            match arb_executor::tx_compiler::real::compile_and_sign_real_with_blockhash(
+                                                &tx_plan_fb,
+                                                kp_ref,
+                                                recent_blockhash,
+                                                &ctx_fb,
+                                            ) {
+                                                Ok(rfb) => real_signed_fallback = Some(rfb),
+                                                Err(e) => warn!(
+                                                    "[F1] fallback-tip compile failed ({}): Jito fallback will use primary-tipped TX",
+                                                    redact_rpc_str(&e.to_string())
+                                                ),
+                                            }
                                         }
                                     }
                                 }
@@ -3349,7 +3485,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 });
                 info!(
                     "[DRY] L={} | q={:.4} SOL | pnl={:+.6} SOL | gross={:+.6} SOL | ixs={} | accounts={} | \
-                     flash_fee={} lamports | tip={} lamports | tx_fee={} lamports | \
+                     flash_fee={} lamports | tip={} lamports | tx_fee={} lamports (cu_limit={} cu_price={}) | \
                      tx_size: no_alt={}B with_alt={}B max={}B fits_no_alt={} fits_with_alt={}",
                     selected.path.len().saturating_sub(1),
                     selected.quantity_sol,
@@ -3359,7 +3495,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     ix_accounts,
                     tx_plan.flash_repay_amount - tx_plan.flash_borrow_amount,
                     dynamic_tip,
-                    tx_fee_lamports,
+                    cycle_tx_fee_lamports,
+                    cycle_cu_limit,
+                    cycle_cu_price_micro,
                     dry_no_alt,
                     dry_with_alt,
                     arb_executor::MAX_TX_SIZE,
@@ -3421,13 +3559,24 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 match real_signed {
                     Some(result) => {
                         info!(
-                            "[TX] Compiled: {} bytes, {} ixs, sig={}",
+                            "[TX] Compiled: {} bytes, {} ixs, cu_limit={}, cu_price={}, tip={}, channel={}, sig={}",
                             result.tx_size_bytes,
                             result.num_instructions,
+                            cycle_cu_limit,
+                            cycle_cu_price_micro,
+                            dynamic_tip,
+                            if has_observe_only_dex {
+                                "observe-only"
+                            } else if use_blockrazor_primary {
+                                "blockrazor"
+                            } else {
+                                "jito"
+                            },
                             &result.signature[..result.signature.len().min(16)]
                         );
+                        let mut sim_cu_used: Option<u64> = None;
                         #[cfg(feature = "solana")]
-                        if config.execution.simulate_before_send {
+                        if config.execution.simulate_before_send || has_observe_only_dex {
                             match simulate_signed_b64_http2(
                                 http_client,
                                 &config.effective_rpc_url(),
@@ -3439,13 +3588,15 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             {
                                 Ok(m) => {
                                     t_sim_ms = m.sim_ms;
+                                    sim_cu_used = m.units_consumed;
                                     info!(
-                                        "[SIM] PASS cycle={} slot={:?} t_compile_us={} t_sim_ms={:.2} cu={:?} retry={}",
+                                        "[SIM] PASS cycle={} slot={:?} t_compile_us={} t_sim_ms={:.2} cu={:?}/{} retry={}",
                                         selected.id,
                                         cycle_max_slot,
                                         t_compile_us,
                                         t_sim_ms,
                                         m.units_consumed,
+                                        cycle_cu_limit,
                                         m.retried_min_context,
                                     );
                                 }
@@ -3456,7 +3607,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     failed_sim_cooldown
                                         .insert(sim_cooldown_key.clone(), (cycle_max_slot, Instant::now()));
                                     warn!(
-                                        "[SIM] pre-send check failed ({}) — cycle skipped, trying runner-up",
+                                        "[SIM]{} pre-send check failed ({}) — cycle skipped, trying runner-up",
+                                        if has_observe_only_dex { " [OBS-DEX]" } else { "" },
                                         redact_rpc_str(&e)
                                     );
                                     continue;
@@ -3464,12 +3616,36 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             }
                         }
 
+                        // Item 5: Observation-only DEX gate (`observe_only_dexes = ["meteora_dlmm"]`).
+                        // Full exact quote + Multi-ALT V0 compile + Mainnet `simulateTransaction` just ran;
+                        // log verified telemetry and fall through (`continue;`) without claiming pools or
+                        // consuming bundle rate limits so pure live runner-ups in the same tick still fire!
+                        if has_observe_only_dex {
+                            info!(
+                                "[OBS-DEX] PASS cycle={} dexes={:?} q={:.6} SOL expected_pnl={:+.6} SOL gross={:+.6} SOL \
+                                 v0_bytes={} cu={:?}/{} t_compile_us={} t_sim_ms={:.2} — observation mode (not broadcast)",
+                                selected.id,
+                                cycle_raw_dexes,
+                                selected.quantity_sol,
+                                real_net_sol,
+                                selected.pnl_gross_sol,
+                                result.tx_size_bytes,
+                                sim_cu_used,
+                                cycle_cu_limit,
+                                t_compile_us,
+                                t_sim_ms,
+                            );
+                            risk.record_simulated(real_net_sol);
+                            continue;
+                        }
+
                         let send_t0 = Instant::now();
                         // [AUDIT-4 P0.4] Pools are claimed and the cycle
                         // counted ONLY after the dispatch outcome is known —
                         // see `dispatch_accounting` below the submit match.
                         let (submit_outcome, via, submitted_sig): (Result<String, String>, &str, String) =
-                            if let Some(br) = blockrazor.as_ref() {
+                            if use_blockrazor_primary {
+                                if let Some(br) = blockrazor.as_ref() {
                                 match br.send_transaction(&result.base64_tx).await {
                                     Ok(sig) => (Ok(sig), "blockrazor", result.signature.clone()),
                                     Err(e) if !is_blockrazor_definitely_not_accepted(&e) => {
@@ -3559,6 +3735,17 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                             }
                                         }
                                     }
+                                } else {
+                                    (
+                                        submit_via_legacy(
+                                            http_client,
+                                            &config.network.jito_block_engine_url,
+                                            &result.base64_tx,
+                                        )
+                                        .await,
+                                        "jito",
+                                        result.signature.clone(),
+                                    )
                                 }
                             } else {
                                 (
@@ -3639,6 +3826,11 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     }
                                 }
                                 last_bundle_sent_ms = now_ms;
+                                if via.starts_with("blockrazor") {
+                                    last_br_sent_ms = now_ms;
+                                } else {
+                                    last_jito_sent_ms = now_ms;
+                                }
                             }
                             Err(e) => {
                                 warn!(
@@ -3928,6 +4120,51 @@ async fn fetch_blockhash_http2(
 }
 
 #[cfg(feature = "solana")]
+async fn fetch_sysvar_clock_unix_ts_http2(
+    client: &reqwest::Client,
+    rpc_url: &str,
+) -> Result<i64, String> {
+    use base64::Engine as _;
+    arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getAccountInfo",
+        "params": [
+            "SysvarC1ock11111111111111111111111111111111",
+            { "encoding": "base64", "commitment": "processed" }
+        ]
+    });
+    let resp = client
+        .post(rpc_url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("SysvarClock http2: {}", redact_rpc_str(&e.to_string())))?;
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("SysvarClock json: {}", redact_rpc_str(&e.to_string())))?;
+    if let Some(err) = val.get("error") {
+        return Err(format!("SysvarClock rpc err: {}", redact_rpc_str(&err.to_string())));
+    }
+    let b64 = val
+        .pointer("/result/value/data/0")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "SysvarClock missing data[0]".to_string())?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("SysvarClock b64: {e}"))?;
+    if raw.len() < 40 {
+        return Err(format!("SysvarClock short data len={}", raw.len()));
+    }
+    let ts_bytes: [u8; 8] = raw[32..40]
+        .try_into()
+        .map_err(|_| "SysvarClock slice".to_string())?;
+    Ok(i64::from_le_bytes(ts_bytes))
+}
+
+#[cfg(feature = "solana")]
 async fn fetch_rent_exemption_165_http2(
     client: &reqwest::Client,
     rpc_url: &str,
@@ -4014,7 +4251,7 @@ async fn simulate_signed_b64_http2(
     replace_recent_blockhash: bool,
 ) -> Result<SimMetrics, String> {
     let t0 = Instant::now();
-    let mut cfg = serde_json::json!({
+    let cfg = serde_json::json!({
         "encoding": "base64",
         "sigVerify": false,
         "replaceRecentBlockhash": replace_recent_blockhash,
