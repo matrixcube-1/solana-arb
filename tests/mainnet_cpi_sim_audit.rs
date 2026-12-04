@@ -9,7 +9,6 @@ use arb_executor::confirmation::real::close_wsol_ata_ix;
 use arb_executor::dex_cpi::{self, meteora_dlmm, orca_whirlpool, raydium_clmm, raydium_cpmm, raydium_v4};
 use arb_executor::dex_router_cpi::{DexRouterSwapAccounts, DexType, SwapLeg};
 use arb_executor::tx_builder::{build_tx_plan_for_provider_with_guards, KAMINO_FEE_BPS};
-use arb_executor::KaminoFlashAccounts;
 use arb_graph::sizing::{eval_exact_cascade_amounts, CascadeGuard, LegCurve};
 use arb_quote_exact::store::{AccountStore, Venue};
 use arb_quote_exact::{ExactPool, ExactQuote, MAX_TX_ARRAYS};
@@ -487,7 +486,8 @@ async fn hydrate_pool_exact(
         .to_vec();
     let (mint_a, mint_b) = pool_mints(venue, &pool_data);
     let exact = store
-        .build_at_slot_with_max_arrays(venue, &pool_ex, 3, epoch_secs(), slot2, 10, MAX_TX_ARRAYS)
+        .build_at_slot(venue, &pool_ex, 3, epoch_secs(), slot2, 10)
+        .map(|p| p.with_max_arrays(MAX_TX_ARRAYS))
         .map_err(|e| format!("build_at_slot {pool}: {e:?}"))?;
 
     let clmm_ext = clmm_ext_pk.filter(|ext| store.get(&to_exact_pk(ext)).is_some());
@@ -780,7 +780,7 @@ async fn discover_clmm_pair(
 #[tokio::test]
 #[ignore]
 async fn mainnet_sim_clmm_legacy_pda_and_swap_v2() {
-    let client = arb_network::http_client::build_router_client(5_000);
+    let client = arb_network::http_client::build_router_client(15_000);
     let rpc_url = rpc_url_from_env();
     let wsol = Pubkey::from_str(WSOL_MINT_STR).unwrap();
 
@@ -819,7 +819,7 @@ async fn mainnet_sim_clmm_legacy_pda_and_swap_v2() {
 #[tokio::test]
 #[ignore]
 async fn mainnet_sim_all_5_dexes_0_ulp_and_dlmm_ext() {
-    let client = arb_network::http_client::build_router_client(5_000);
+    let client = arb_network::http_client::build_router_client(15_000);
     let rpc_url = rpc_url_from_env();
     let wsol = Pubkey::from_str(WSOL_MINT_STR).unwrap();
 
@@ -869,7 +869,7 @@ async fn mainnet_sim_all_5_dexes_0_ulp_and_dlmm_ext() {
 #[tokio::test]
 #[ignore]
 async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
-    let client = arb_network::http_client::build_router_client(5_000);
+    let client = arb_network::http_client::build_router_client(15_000);
     let rpc_url = rpc_url_from_env();
     let payer = Pubkey::from_str(CANARY_PAYER).unwrap();
     let wsol = Pubkey::from_str(WSOL_MINT_STR).unwrap();
