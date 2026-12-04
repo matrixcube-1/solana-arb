@@ -1066,5 +1066,4 @@ async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
         }
         assert!(passed, "[{tag}] failed to achieve clean single-slot simulation after 3 tries");
     }
-    }
 }
