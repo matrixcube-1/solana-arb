@@ -257,11 +257,15 @@ pub async fn fetch_accounts_with_nulls(
     if addrs.is_empty() {
         return Some((0, Vec::new()));
     }
+    // Use `confirmed` (never ahead of Geyser `processed`) so an edge RPC node
+    // slightly ahead of `grpc-fra1-1` cannot bump `AccountStore::max_slot` past
+    // `watermark_slot` and trigger false `SlotMismatch` errors on sibling accounts;
+    // `AccountStore::upsert` is strictly monotonic so newer Geyser state is kept.
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "getMultipleAccounts",
-        "params": [addrs, { "encoding": "base64", "commitment": "processed" }],
+        "params": [addrs, { "encoding": "base64", "commitment": "confirmed" }],
     });
     arb_metrics::count_rpc(arb_metrics::RpcMethod::GetMultipleAccounts);
     let res = client.post(rpc_url).json(&body).send().await.ok()?.error_for_status().ok()?;

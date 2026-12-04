@@ -58,9 +58,11 @@ const DECIMALS_WARMUP_BURST: u64 = 2;
 const DECIMALS_WARMUP_INTERVAL_SECS: u64 = 10;
 const DECIMALS_STEADY_INTERVAL_SECS: u64 = 900;
 
-const EXACT_FETCH_WARMUP_BURST: u64 = 12;
+const EXACT_FETCH_WARMUP_BURST: u64 = 24;
 const EXACT_FETCH_WARMUP_INTERVAL_SECS: u64 = 5;
 const EXACT_FETCH_STEADY_INTERVAL_SECS: u64 = 180;
+const EXACT_FETCH_URGENT_INTERVAL_SECS: u64 = 5;
+const EXACT_FETCH_URGENT_MAX_PER_HOUR: u64 = 60;
 const EXACT_FETCH_BATCH_SIZE: usize = 100;
 const EXACT_FETCH_MIN_WARMUP_COUNT_KEYS: usize = 20;
 const EXACT_PENDING_KEYS_CAP: usize = 600;
@@ -101,6 +103,101 @@ fn should_dispatch_paced_rpc(
         steady_interval
     };
     elapsed >= min_interval
+}
+
+fn should_dispatch_urgent_cold_start(
+    elapsed: Duration,
+    urgent_dispatches_in_window: u64,
+    min_interval_secs: u64,
+    max_per_hour: u64,
+) -> bool {
+    urgent_dispatches_in_window < max_per_hour && elapsed >= Duration::from_secs(min_interval_secs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_exact_fetch_batch(
+    batch: Vec<String>,
+    store: std::sync::Arc<std::sync::RwLock<arb_quote_exact::store::AccountStore>>,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    client: reqwest::Client,
+    backoff_until: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    fail_streak: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    fee_tx: mpsc::Sender<(String, u32)>,
+    url: String,
+) {
+    tokio::spawn(async move {
+        match arb_network::fetch_accounts_with_nulls(&client, &url, &batch).await {
+            Some((slot, accts)) => {
+                fail_streak.store(0, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(mut st) = store.write() {
+                    for (k, d) in accts {
+                        let Some(key) = arb_quote_exact::pda::from_b58(&k) else { continue };
+                        match d {
+                            Some(d) => {
+                                if let Some(ppm) =
+                                    arb_dex_parsers::parse_amm_config_fee_ppm(
+                                        arb_dex_parsers::RAYDIUM_CPMM_PROGRAM,
+                                        &d,
+                                    )
+                                    .or_else(|| {
+                                        arb_dex_parsers::parse_amm_config_fee_ppm(
+                                            arb_dex_parsers::RAYDIUM_CLMM_PROGRAM,
+                                            &d,
+                                        )
+                                    })
+                                {
+                                    let _ = fee_tx.try_send((k, ppm));
+                                }
+                                st.upsert(key, slot, &d);
+                            }
+                            None => st.mark_absent(key),
+                        }
+                    }
+                }
+            }
+            None => {
+                let streak = fail_streak.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let wait_ms = (2000u64 << streak.min(4)).min(30_000);
+                backoff_until.store(
+                    epoch_ms_now().saturating_add(wait_ms),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                warn!(
+                    "[EXACT] getMultipleAccounts failed ({} keys) — backing off {}ms",
+                    batch.len(),
+                    wait_ms
+                );
+            }
+        }
+        flag.store(false, std::sync::atomic::Ordering::Release);
+    });
+}
+
+/// Returns `Some((wire_size, static_accts))` when an already-loaded ALT table
+/// fits the V0 transaction under `max_tx_size` and `max_accounts_per_tx` without
+/// needing an on-chain extension.
+#[cfg(feature = "solana")]
+pub(crate) fn existing_alt_fits_v0(
+    payer: &solana_sdk::pubkey::Pubkey,
+    ixs: &[solana_sdk::instruction::Instruction],
+    existing: &solana_sdk::address_lookup_table::AddressLookupTableAccount,
+    max_tx_size: usize,
+    max_accounts_per_tx: usize,
+) -> Option<(usize, usize)> {
+    let msg = solana_sdk::message::v0::Message::try_compile(
+        payer,
+        ixs,
+        std::slice::from_ref(existing),
+        solana_sdk::hash::Hash::default(),
+    )
+    .ok()?;
+    let wire_size = arb_executor::exact_v0_message_size(&msg);
+    let static_accts = msg.account_keys.len();
+    if wire_size <= max_tx_size && (max_accounts_per_tx == 0 || static_accts <= max_accounts_per_tx) {
+        Some((wire_size, static_accts))
+    } else {
+        None
+    }
 }
 
 /// Pure settlement classification for landed transactions so transient
@@ -617,6 +714,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         Instant::now() - Duration::from_secs(EXACT_FETCH_WARMUP_INTERVAL_SECS);
     let mut exact_fetch_dispatches: u64 = 0;
     let mut exact_pending_keys: Vec<String> = Vec::new();
+    let mut urgent_exact_window_start = Instant::now();
+    let mut urgent_exact_dispatches: u64 = 0;
 
     loop {
         let t0 = Instant::now();
@@ -1400,57 +1499,16 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     batch.len(),
                     exact_pending_keys.len()
                 );
-                let (store, flag, client) = (store.clone(), exact_fetch_inflight.clone(), http_client.clone());
-                let backoff_until = exact_fetch_backoff_until_ms.clone();
-                let fail_streak = exact_fetch_fail_streak.clone();
-                let fee_tx = amm_cfg_fee_tx.clone();
-                let url = config.effective_rpc_url();
-                tokio::spawn(async move {
-                    match arb_network::fetch_accounts_with_nulls(&client, &url, &batch).await {
-                        Some((slot, accts)) => {
-                            fail_streak.store(0, std::sync::atomic::Ordering::Relaxed);
-                            if let Ok(mut st) = store.write() {
-                                for (k, d) in accts {
-                                    let Some(key) = arb_quote_exact::pda::from_b58(&k) else { continue };
-                                    match d {
-                                        Some(d) => {
-                                            if let Some(ppm) =
-                                                arb_dex_parsers::parse_amm_config_fee_ppm(
-                                                    arb_dex_parsers::RAYDIUM_CPMM_PROGRAM,
-                                                    &d,
-                                                )
-                                                .or_else(|| {
-                                                    arb_dex_parsers::parse_amm_config_fee_ppm(
-                                                        arb_dex_parsers::RAYDIUM_CLMM_PROGRAM,
-                                                        &d,
-                                                    )
-                                                })
-                                            {
-                                                let _ = fee_tx.try_send((k, ppm));
-                                            }
-                                            st.upsert(key, slot, &d);
-                                        }
-                                        None => st.mark_absent(key),
-                                    }
-                                }
-                            }
-                        }
-                        None => {
-                            let streak = fail_streak.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let wait_ms = (2000u64 << streak.min(4)).min(30_000);
-                            backoff_until.store(
-                                epoch_ms_now().saturating_add(wait_ms),
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
-                            warn!(
-                                "[EXACT] getMultipleAccounts failed ({} keys) — backing off {}ms",
-                                batch.len(),
-                                wait_ms
-                            );
-                        }
-                    }
-                    flag.store(false, std::sync::atomic::Ordering::Release);
-                });
+                spawn_exact_fetch_batch(
+                    batch,
+                    store.clone(),
+                    exact_fetch_inflight.clone(),
+                    http_client.clone(),
+                    exact_fetch_backoff_until_ms.clone(),
+                    exact_fetch_fail_streak.clone(),
+                    amm_cfg_fee_tx.clone(),
+                    config.effective_rpc_url(),
+                );
             }
         }
         let now_ts = std::time::SystemTime::now()
@@ -1461,6 +1519,10 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         let exact_cache: std::cell::RefCell<
             std::collections::HashMap<String, Option<std::sync::Arc<arb_quote_exact::ExactPool>>>,
         > = Default::default();
+        let exact_pools_ok = std::cell::Cell::new(0u32);
+        let exact_pools_slot_err = std::cell::Cell::new(0u32);
+        let exact_pools_missing_arr = std::cell::Cell::new(0u32);
+        let exact_pools_other_err = std::cell::Cell::new(0u32);
         let exact_of = |p: &arb_graph::PoolReserves| -> Option<std::sync::Arc<arb_quote_exact::ExactPool>> {
             if let Some(hit) = exact_cache.borrow().get(&p.pool_address) {
                 return hit.clone();
@@ -1485,7 +1547,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 // [`SYN-F05`] Cap exact sizing traversal to `MAX_TX_ARRAYS = 3` so
                 // `plan_attempts_exact` never selects a size `q*` walking into a 4th
                 // tick/bin array omitted by Direct-CPI swap instructions.
-                st.build_at_slot_bounded(
+                match st.build_at_slot_bounded(
                     venue,
                     &key,
                     exact_radius,
@@ -1493,9 +1555,24 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     slot,
                     max_lag,
                     arb_quote_exact::MAX_TX_ARRAYS,
-                )
-                .ok()
-                .map(std::sync::Arc::new)
+                ) {
+                    Ok(pool) => {
+                        exact_pools_ok.set(exact_pools_ok.get().saturating_add(1));
+                        Some(std::sync::Arc::new(pool))
+                    }
+                    Err(arb_quote_exact::QuoteError::SlotMismatch { .. }) => {
+                        exact_pools_slot_err.set(exact_pools_slot_err.get().saturating_add(1));
+                        None
+                    }
+                    Err(arb_quote_exact::QuoteError::MissingArrays) => {
+                        exact_pools_missing_arr.set(exact_pools_missing_arr.get().saturating_add(1));
+                        None
+                    }
+                    Err(_) => {
+                        exact_pools_other_err.set(exact_pools_other_err.get().saturating_add(1));
+                        None
+                    }
+                }
             })();
             exact_cache.borrow_mut().insert(p.pool_address.clone(), built.clone());
             built
@@ -1530,7 +1607,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             config.solver.mip_rel_gap,
         );
         info!(
-            "[SIZE] attempts={} exact={} portfolio={:?}({}) (milp_selected={:?}) unsizable={} unprofitable_at_q*={} top={}",
+            "[SIZE] attempts={} exact={} portfolio={:?}({}) (milp_selected={:?}) unsizable={} unprofitable_at_q*={} top={} exact_pools={}/{}/{}/{}",
             attempt_plan.attempts.len(),
             attempt_plan.exact_ids.len(),
             attempt_plan.portfolio_ids,
@@ -1543,7 +1620,103 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 .first()
                 .map(|c| format!("id={} q*={:.6} pnl={:+.6}", c.id, c.quantity_sol, c.pnl_net_sol))
                 .unwrap_or_else(|| "-".into()),
+            exact_pools_ok.get(),
+            exact_pools_slot_err.get(),
+            exact_pools_missing_arr.get(),
+            exact_pools_other_err.get(),
         );
+        let cold_start_cycles: Vec<&arb_solver::SelectedCycle> = attempt_plan
+            .attempts
+            .iter()
+            .filter(|c| !attempt_plan.exact_ids.contains(&c.id))
+            .collect();
+        if !cold_start_cycles.is_empty() && !credit_soft_throttled {
+            if let Some(store) = exact_store.as_ref() {
+                let mut urgent_want: Vec<String> = Vec::new();
+                let mut urgent_unscoped: Vec<String> = Vec::new();
+                if let Ok(mut st) = store.write() {
+                    let mut seen = std::collections::HashSet::new();
+                    for c in &cold_start_cycles {
+                        let expanded = arb_graph::expand_synthetic_path(&c.path, &graph.edge_info);
+                        for w in expanded.windows(2) {
+                            let Some(ei) = graph.edge_info.get(&(w[0] as usize, w[1] as usize)) else {
+                                continue;
+                            };
+                            if !seen.insert(ei.pool_ref.clone()) {
+                                continue;
+                            }
+                            let Some(p) = snapshot_svc.get_pool_reserves(&ei.pool_ref) else {
+                                continue;
+                            };
+                            let (Some(v), Some(k)) = (
+                                arb_quote_exact::store::Venue::from_dex(&p.dex),
+                                arb_quote_exact::pda::from_b58(&p.pool_address),
+                            ) else {
+                                continue;
+                            };
+                            urgent_want.extend(
+                                st.wanted_keys_with_bitmap_depth(
+                                    v,
+                                    &k,
+                                    exact_radius,
+                                    arb_quote_exact::MAX_TX_ARRAYS,
+                                )
+                                .iter()
+                                .map(arb_quote_exact::pda::b58),
+                            );
+                        }
+                    }
+                    urgent_unscoped = st.unscoped_tracked_b58();
+                }
+                if !urgent_unscoped.is_empty() {
+                    if let Some(tx) = new_vaults_tx {
+                        let _ = tx.try_send(urgent_unscoped);
+                    }
+                }
+                if !urgent_want.is_empty() {
+                    let urgent_count = urgent_want.len();
+                    merge_priority_exact_keys(&mut exact_pending_keys, urgent_want, EXACT_PENDING_KEYS_CAP);
+                    if urgent_exact_window_start.elapsed() >= Duration::from_secs(3600) {
+                        urgent_exact_window_start = Instant::now();
+                        urgent_exact_dispatches = 0;
+                    }
+                    if should_dispatch_urgent_cold_start(
+                        last_exact_fetch_dispatch.elapsed(),
+                        urgent_exact_dispatches,
+                        EXACT_FETCH_URGENT_INTERVAL_SECS,
+                        EXACT_FETCH_URGENT_MAX_PER_HOUR,
+                    ) && epoch_ms_now()
+                        >= exact_fetch_backoff_until_ms.load(std::sync::atomic::Ordering::Relaxed)
+                        && !exact_fetch_inflight.swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        let split_at = exact_pending_keys.len().min(EXACT_FETCH_BATCH_SIZE);
+                        let remaining = exact_pending_keys.split_off(split_at);
+                        let batch = std::mem::replace(&mut exact_pending_keys, remaining);
+                        urgent_exact_dispatches += 1;
+                        last_exact_fetch_dispatch = Instant::now();
+                        info!(
+                            "[EXACT] urgent cold-start batch (cold_cycles={}, urgent_keys={}, total_batch={}, deferred={}, hourly={}/{})",
+                            cold_start_cycles.len(),
+                            urgent_count,
+                            batch.len(),
+                            exact_pending_keys.len(),
+                            urgent_exact_dispatches,
+                            EXACT_FETCH_URGENT_MAX_PER_HOUR,
+                        );
+                        spawn_exact_fetch_batch(
+                            batch,
+                            store.clone(),
+                            exact_fetch_inflight.clone(),
+                            http_client.clone(),
+                            exact_fetch_backoff_until_ms.clone(),
+                            exact_fetch_fail_streak.clone(),
+                            amm_cfg_fee_tx.clone(),
+                            config.effective_rpc_url(),
+                        );
+                    }
+                }
+            }
+        }
         // At most `max_simultaneous_cycles` candidates may clear the
         // gate per tick (the MILP's C3 cap, now enforced on the walk).
         let mut gate_passed_this_tick: usize = 0;
@@ -2505,9 +2678,19 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     }
                                 }
                             } else if use_alt {
-                                let (to_extend, has_room, has_existing): (Vec<Pubkey>, bool, bool) = {
+                                let (existing_acct_meta, to_extend, has_room, has_existing): (
+                                    Option<(String, usize, AddressLookupTableAccount)>,
+                                    Vec<Pubkey>,
+                                    bool,
+                                    bool,
+                                ) = {
                                     let mgr = alt_manager.read().await;
                                     let existing = mgr.get(&payer_str);
+                                    let acct_meta = existing.and_then(|r| {
+                                        r.to_lookup_account()
+                                            .ok()
+                                            .map(|acct| (r.table_pubkey.clone(), r.len, acct))
+                                    });
                                     let cached: HashSet<String> = existing
                                         .map(|r| r.addresses.iter().cloned().collect())
                                         .unwrap_or_default();
@@ -2517,8 +2700,29 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                         .copied()
                                         .collect();
                                     let room = mgr.has_room(&payer_str, diff.len());
-                                    (diff, room, existing.is_some())
+                                    (acct_meta, diff, room, existing.is_some())
                                 };
+                                let fast_hit = existing_acct_meta.and_then(|(tbl_pk, tbl_len, acct)| {
+                                    existing_alt_fits_v0(
+                                        &payer_pk,
+                                        &ixs,
+                                        &acct,
+                                        arb_executor::MAX_TX_SIZE,
+                                        config.execution.max_accounts_per_tx,
+                                    )
+                                    .map(|(v0_size, static_accts)| (tbl_pk, tbl_len, acct, v0_size, static_accts))
+                                });
+                                if let Some((tbl_pk, tbl_len, existing_acct, v0_size, static_accts)) = fast_hit {
+                                    info!(
+                                        "[JX/M3] ALT fast-path hit: table={} len={} v0_size={}B static_accts={} missing_cands={} (0ms / 0 SOL)",
+                                        tbl_pk,
+                                        tbl_len,
+                                        v0_size,
+                                        static_accts,
+                                        to_extend.len(),
+                                    );
+                                    vec![existing_acct]
+                                } else {
                                 let needs_new_table = !has_existing || !has_room;
                                 // On full-ALT rollover (>256 entries), pass FULL `candidates` so the
                                 // fresh table keeps all shared accounts (fixes V3-F03 / P2-02).
@@ -2632,6 +2836,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                         );
                                         Vec::new()
                                     }
+                                }
                                 }
                             } else {
                                 tracing::debug!(
@@ -3329,7 +3534,20 @@ async fn simulate_b64_with_opts(
     };
     match rpc.simulate_transaction_with_config(&vtx, sim_cfg).await {
         Ok(res) => match res.value.err {
-            Some(err) => Err(format!("simulated revert: {err:?}")),
+            Some(err) => {
+                let log_tail = res
+                    .value
+                    .logs
+                    .as_ref()
+                    .filter(|logs| !logs.is_empty())
+                    .map(|logs| {
+                        let tail: Vec<&str> =
+                            logs.iter().rev().take(3).rev().map(|s| s.as_str()).collect();
+                        format!(" logs=[{}]", tail.join(" | "))
+                    })
+                    .unwrap_or_default();
+                Err(format!("simulated revert: {err:?}{log_tail}"))
+            }
             None => Ok(()),
         },
         Err(e) => Err(format!("simulate rpc: {}", redact_rpc_str(&e.to_string()))),
@@ -3809,5 +4027,90 @@ mod tests {
 
         merge_priority_exact_keys(&mut pending, vec!["a".into()], 0);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn urgent_cold_start_respects_interval_and_hourly_cap() {
+        assert!(!should_dispatch_urgent_cold_start(
+            Duration::from_secs(4),
+            0,
+            EXACT_FETCH_URGENT_INTERVAL_SECS,
+            EXACT_FETCH_URGENT_MAX_PER_HOUR,
+        ));
+        assert!(should_dispatch_urgent_cold_start(
+            Duration::from_secs(5),
+            0,
+            EXACT_FETCH_URGENT_INTERVAL_SECS,
+            EXACT_FETCH_URGENT_MAX_PER_HOUR,
+        ));
+        assert!(should_dispatch_urgent_cold_start(
+            Duration::from_secs(60),
+            59,
+            EXACT_FETCH_URGENT_INTERVAL_SECS,
+            EXACT_FETCH_URGENT_MAX_PER_HOUR,
+        ));
+        assert!(!should_dispatch_urgent_cold_start(
+            Duration::from_secs(60),
+            60,
+            EXACT_FETCH_URGENT_INTERVAL_SECS,
+            EXACT_FETCH_URGENT_MAX_PER_HOUR,
+        ));
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn existing_alt_fits_v0_accepts_partial_coverage_under_limits() {
+        use solana_sdk::address_lookup_table::AddressLookupTableAccount;
+        use solana_sdk::instruction::{AccountMeta, Instruction};
+        use solana_sdk::pubkey::Pubkey;
+
+        let payer = Pubkey::new_unique();
+        let prog_a = Pubkey::new_unique();
+        let prog_b = Pubkey::new_unique();
+        let mut acct_keys = Vec::with_capacity(30);
+        for _ in 0..30 {
+            acct_keys.push(Pubkey::new_unique());
+        }
+        // 1 payer + 2 programs + 30 writable accounts = 33 unique accounts.
+        let metas_a: Vec<AccountMeta> = acct_keys[..15]
+            .iter()
+            .map(|pk| AccountMeta::new(*pk, false))
+            .collect();
+        let metas_b: Vec<AccountMeta> = acct_keys[15..]
+            .iter()
+            .map(|pk| AccountMeta::new(*pk, false))
+            .collect();
+        let ixs = vec![
+            Instruction::new_with_bytes(prog_a, &[1u8; 400], metas_a),
+            Instruction::new_with_bytes(prog_b, &[2u8; 400], metas_b),
+        ];
+
+        // No ALT exceeds 1232 B (signatures + 33*32 keys + 800 B data) and 25 static accounts.
+        let empty_alt = AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: Vec::new(),
+        };
+        assert_eq!(existing_alt_fits_v0(&payer, &ixs, &empty_alt, 1232, 25), None);
+
+        // Partial ALT covering 20 of 30 writable keys compresses the TX well under 1232 B
+        // and keeps static accounts <= 25 (3 + 10 = 13 static accounts).
+        let partial_alt = AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: acct_keys[..20].to_vec(),
+        };
+        let (wire_size, static_accts) = existing_alt_fits_v0(&payer, &ixs, &partial_alt, 1232, 25)
+            .expect("partial ALT leaving <= 13 static accounts must fit under 1232 B and 25 accts");
+        assert!(wire_size <= 1232, "wire_size={wire_size}");
+        assert!(static_accts <= 25, "static_accts={static_accts}");
+
+        // Tighter static account cap or wire size cap fails cleanly.
+        assert_eq!(
+            existing_alt_fits_v0(&payer, &ixs, &partial_alt, 1232, static_accts - 1),
+            None
+        );
+        assert_eq!(
+            existing_alt_fits_v0(&payer, &ixs, &partial_alt, wire_size - 1, 25),
+            None
+        );
     }
 }
