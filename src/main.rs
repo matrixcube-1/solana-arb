@@ -310,9 +310,44 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
             ),
         );
     #[cfg(feature = "solana")]
+    if !config.execution.dry_run {
+        if let Some(kp) = keypair_arc.as_ref() {
+            use solana_sdk::signer::Signer;
+            let sidecar = alt_state_sidecar_path(&config.risk.state_path);
+            let alt_pk_opt = if !config.execution.alt_table_pubkey.trim().is_empty() {
+                Some(config.execution.alt_table_pubkey.trim().to_string())
+            } else {
+                arb_executor::AltManager::load_table_pubkey(&sidecar)
+            };
+            if let Some(alt_pk) = alt_pk_opt {
+                match arb_executor::alt_manager::real::hydrate_alt_from_chain(
+                    &rpc_client_arc,
+                    &alt_pk,
+                    &kp.pubkey(),
+                )
+                .await
+                {
+                    Ok(rec) => {
+                        info!(
+                            "[JX/M3] Hydrated existing on-chain ALT {} (len={}, authority={})",
+                            rec.table_pubkey, rec.len, rec.authority
+                        );
+                        alt_manager.write().await.insert(rec);
+                    }
+                    Err(e) => warn!(
+                        "[JX/M3] Failed to hydrate configured/cached ALT {}: {} — starting with empty AltManager",
+                        alt_pk,
+                        hot_loop::redact_rpc_str(&e.to_string())
+                    ),
+                }
+            }
+        }
+    }
+    #[cfg(feature = "solana")]
     info!(
-        "[JX/M3] AltManager empty, NonblockingRpcClient ready, keypair_loaded={} \
+        "[JX/M3] AltManager ready (tables={}), NonblockingRpcClient ready, keypair_loaded={} \
          (RPC={})",
+        alt_manager.read().await.len(),
         keypair_arc.is_some(),
         hot_loop::redact_rpc_str(&config.effective_rpc_url())
     );
@@ -651,7 +686,7 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
         tokio::spawn(async move {
             while let Some((k, slot, data)) = rx.recv().await {
                 if let Ok(mut st) = store.write() {
-                    st.upsert_if_tracked(&k, slot, &data);
+                    st.upsert_from_stream(&k, slot, &data, 16_384);
                     st.advance_watermark(slot);
                 }
             }
@@ -773,6 +808,15 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
     hot_loop::run(&mut ctx).await
 }
 
+#[cfg_attr(not(any(feature = "solana", test)), allow(dead_code))]
+pub(crate) fn alt_state_sidecar_path(risk_state_path: &str) -> std::path::PathBuf {
+    if risk_state_path.is_empty() {
+        std::path::PathBuf::from("alt_table_pubkey.txt")
+    } else {
+        std::path::Path::new(risk_state_path).with_extension("alt")
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct AmmConfigSeedEntry {
     owner: String,
@@ -858,6 +902,18 @@ mod tests {
         assert!(
             live_res.is_err(),
             "dry_run=false must fail closed when SOLANA_KEYPAIR points to missing file"
+        );
+    }
+
+    #[test]
+    fn alt_state_sidecar_path_derives_expected_paths() {
+        assert_eq!(
+            alt_state_sidecar_path(""),
+            std::path::PathBuf::from("alt_table_pubkey.txt")
+        );
+        assert_eq!(
+            alt_state_sidecar_path("risk_state_micro_canary.json"),
+            std::path::PathBuf::from("risk_state_micro_canary.alt")
         );
     }
 }

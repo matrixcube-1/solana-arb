@@ -56,13 +56,37 @@ const BLOCKRAZOR_MIN_TIP_SOL: f64 = 0.000_100;
 ///   (3600/300 + 3600/300) * 24 * 420 = 241,920 est. credits/day (< 270k target).
 const DECIMALS_WARMUP_BURST: u64 = 2;
 const DECIMALS_WARMUP_INTERVAL_SECS: u64 = 10;
-const DECIMALS_STEADY_INTERVAL_SECS: u64 = 300;
+const DECIMALS_STEADY_INTERVAL_SECS: u64 = 900;
 
-const EXACT_FETCH_WARMUP_BURST: u64 = 3;
-const EXACT_FETCH_WARMUP_INTERVAL_SECS: u64 = 8;
-const EXACT_FETCH_STEADY_INTERVAL_SECS: u64 = 300;
+const EXACT_FETCH_WARMUP_BURST: u64 = 12;
+const EXACT_FETCH_WARMUP_INTERVAL_SECS: u64 = 5;
+const EXACT_FETCH_STEADY_INTERVAL_SECS: u64 = 180;
 const EXACT_FETCH_BATCH_SIZE: usize = 100;
-const EXACT_PENDING_KEYS_CAP: usize = 400;
+const EXACT_FETCH_MIN_WARMUP_COUNT_KEYS: usize = 20;
+const EXACT_PENDING_KEYS_CAP: usize = 600;
+
+pub(crate) fn merge_priority_exact_keys(
+    pending: &mut Vec<String>,
+    hot_want: Vec<String>,
+    cap: usize,
+) {
+    if cap == 0 {
+        pending.clear();
+        return;
+    }
+    let total = hot_want.len().saturating_add(pending.len()).min(cap);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(total);
+    let mut merged: Vec<String> = Vec::with_capacity(total);
+    for k in hot_want.into_iter().chain(std::mem::take(pending)) {
+        if merged.len() >= cap {
+            break;
+        }
+        if seen.insert(k.clone()) {
+            merged.push(k);
+        }
+    }
+    *pending = merged;
+}
 
 fn should_dispatch_paced_rpc(
     elapsed: Duration,
@@ -592,8 +616,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     let mut last_exact_fetch_dispatch =
         Instant::now() - Duration::from_secs(EXACT_FETCH_WARMUP_INTERVAL_SECS);
     let mut exact_fetch_dispatches: u64 = 0;
-    let mut exact_pending_keys: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut exact_pending_keys: Vec<String> = Vec::new();
 
     loop {
         let t0 = Instant::now();
@@ -1302,7 +1325,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         // exactly quoted from the next tick on. Until then its legs use
         // the f64 model (DLMM legs stay UNSIZABLE_DLMM).
         let exact_radius = config.execution.exact_array_radius.max(1);
-        let max_exact_cands = config.brain.max_simultaneous_cycles.saturating_mul(3).max(12);
+        let max_exact_cands = config.brain.top_k_for_solver.min(32).max(16);
         if let Some(store) = exact_store.as_ref() {
             let mut want: Vec<String> = Vec::new();
             let mut unscoped: Vec<String> = Vec::new();
@@ -1348,12 +1371,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     let _ = tx.try_send(unscoped);
                 }
             }
-            for k in want {
-                if exact_pending_keys.len() >= EXACT_PENDING_KEYS_CAP {
-                    break;
-                }
-                exact_pending_keys.insert(k);
-            }
+            merge_priority_exact_keys(&mut exact_pending_keys, want, EXACT_PENDING_KEYS_CAP);
             let now_ms_u64 = epoch_ms_now();
             if !exact_pending_keys.is_empty()
                 && !credit_soft_throttled
@@ -1367,22 +1385,19 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 && now_ms_u64 >= exact_fetch_backoff_until_ms.load(std::sync::atomic::Ordering::Relaxed)
                 && !exact_fetch_inflight.swap(true, std::sync::atomic::Ordering::AcqRel)
             {
-                let mut sorted: Vec<String> = exact_pending_keys.drain().collect();
-                sorted.sort();
-                let remaining = if sorted.len() > EXACT_FETCH_BATCH_SIZE {
-                    sorted.split_off(EXACT_FETCH_BATCH_SIZE)
-                } else {
-                    Vec::new()
-                };
-                for k in remaining {
-                    exact_pending_keys.insert(k);
+                let split_at = exact_pending_keys.len().min(EXACT_FETCH_BATCH_SIZE);
+                let remaining = exact_pending_keys.split_off(split_at);
+                let batch = std::mem::replace(&mut exact_pending_keys, remaining);
+                let counts_toward_warmup = exact_fetch_dispatches >= EXACT_FETCH_WARMUP_BURST
+                    || batch.len() >= EXACT_FETCH_MIN_WARMUP_COUNT_KEYS;
+                if counts_toward_warmup {
+                    exact_fetch_dispatches += 1;
                 }
-                exact_fetch_dispatches += 1;
                 last_exact_fetch_dispatch = Instant::now();
                 info!(
-                    "[EXACT] dispatching cold-start batch #{} ({} keys, {} deferred)",
+                    "[EXACT] dispatching priority batch #{} ({} keys, {} deferred)",
                     exact_fetch_dispatches,
-                    sorted.len(),
+                    batch.len(),
                     exact_pending_keys.len()
                 );
                 let (store, flag, client) = (store.clone(), exact_fetch_inflight.clone(), http_client.clone());
@@ -1391,7 +1406,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 let fee_tx = amm_cfg_fee_tx.clone();
                 let url = config.effective_rpc_url();
                 tokio::spawn(async move {
-                    match arb_network::fetch_accounts_with_nulls(&client, &url, &sorted).await {
+                    match arb_network::fetch_accounts_with_nulls(&client, &url, &batch).await {
                         Some((slot, accts)) => {
                             fail_streak.store(0, std::sync::atomic::Ordering::Relaxed);
                             if let Ok(mut st) = store.write() {
@@ -1429,7 +1444,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             );
                             warn!(
                                 "[EXACT] getMultipleAccounts failed ({} keys) — backing off {}ms",
-                                sorted.len(),
+                                batch.len(),
                                 wait_ms
                             );
                         }
@@ -2490,10 +2505,10 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     }
                                 }
                             } else if use_alt {
-                                let (to_extend, has_room): (Vec<Pubkey>, bool) = {
+                                let (to_extend, has_room, has_existing): (Vec<Pubkey>, bool, bool) = {
                                     let mgr = alt_manager.read().await;
-                                    let cached: HashSet<String> = mgr
-                                        .get(&payer_str)
+                                    let existing = mgr.get(&payer_str);
+                                    let cached: HashSet<String> = existing
                                         .map(|r| r.addresses.iter().cloned().collect())
                                         .unwrap_or_default();
                                     let diff: Vec<Pubkey> = candidates
@@ -2502,12 +2517,34 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                         .copied()
                                         .collect();
                                     let room = mgr.has_room(&payer_str, diff.len());
-                                    (diff, room)
+                                    (diff, room, existing.is_some())
                                 };
+                                let needs_new_table = !has_existing || !has_room;
                                 // On full-ALT rollover (>256 entries), pass FULL `candidates` so the
                                 // fresh table keeps all shared accounts (fixes V3-F03 / P2-02).
                                 let extend_slice: &[Pubkey] =
                                     if has_room { &to_extend } else { &candidates };
+                                if needs_new_table || !extend_slice.is_empty() {
+                                    let est_alt_cost_sol =
+                                        arb_executor::estimate_alt_provisioning_cost_sol(
+                                            needs_new_table,
+                                            extend_slice.len(),
+                                        );
+                                    if risk.balance() - est_alt_cost_sol
+                                        < config.risk.min_hub_balance_sol
+                                    {
+                                        warn!(
+                                            "[JX/M3] skip cycle {}: ALT {} (+{} addrs, est {:.5} SOL) would drop balance {:.5} below min_hub_balance_sol {:.5}",
+                                            selected.id,
+                                            if needs_new_table { "create+extend" } else { "extend" },
+                                            extend_slice.len(),
+                                            est_alt_cost_sol,
+                                            risk.balance(),
+                                            config.risk.min_hub_balance_sol,
+                                        );
+                                        continue;
+                                    }
+                                }
                                 let mgr_snapshot = { alt_manager.read().await.clone() };
                                 match arb_executor::alt_manager::real::ensure_alt_or_create(
                                     &rpc_client_arc,
@@ -2518,18 +2555,53 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 .await
                                 {
                                     Ok(updated) => {
-                                        let cache_hit = to_extend.is_empty();
+                                        let cache_hit = !needs_new_table && to_extend.is_empty();
                                         {
                                             let mut w = alt_manager.write().await;
                                             w.insert(updated.clone());
                                         }
                                         if !cache_hit && !config.execution.dry_run {
+                                            let sidecar = crate::alt_state_sidecar_path(
+                                                &config.risk.state_path,
+                                            );
+                                            if let Err(e) =
+                                                arb_executor::AltManager::save_table_pubkey(
+                                                    &sidecar,
+                                                    &updated.table_pubkey,
+                                                )
+                                            {
+                                                warn!(
+                                                    "[JX/M3] failed to persist ALT pubkey to {}: {}",
+                                                    sidecar.display(),
+                                                    e
+                                                );
+                                            }
+                                            if let Ok(wsol_pk) =
+                                                arb_config::SOL_MINT.parse::<Pubkey>()
+                                            {
+                                                if let Ok(onchain) = arb_executor::confirmation::real::fetch_hub_balance_sol(
+                                                    &rpc_client_arc,
+                                                    &payer_pk,
+                                                    &wsol_pk,
+                                                )
+                                                .await
+                                                {
+                                                    info!(
+                                                        "[RISK] post-ALT on-chain hub balance refreshed: {:.6} SOL (was {:.6})",
+                                                        onchain,
+                                                        risk.balance()
+                                                    );
+                                                    risk.set_hub_balance(onchain);
+                                                    save_risk_state(risk, &config.risk.state_path);
+                                                }
+                                            }
                                             info!(
-                                                "[JX/M3] ALT provisioned/extended on-chain (table={}, +{} addrs) — deferring arb TX to next fresh Geyser tick (avoids stale post-confirmation reserves & 1-slot ALT activation lag)",
+                                                "[JX/M3] ALT provisioned/extended on-chain (table={}, len={}, +{} addrs) — breaking tick to ingest fresh Geyser slots & activate ALT",
                                                 updated.table_pubkey,
+                                                updated.len,
                                                 extend_slice.len(),
                                             );
-                                            continue;
+                                            break;
                                         }
                                         match updated.to_lookup_account() {
                                             Ok(acct) => {
@@ -3723,5 +3795,19 @@ mod tests {
             max_daily_credits <= 270_000,
             "steady-state RPC credit ceiling {max_daily_credits}/day exceeds 270k target"
         );
+    }
+
+    #[test]
+    fn merge_priority_exact_keys_preserves_order_dedups_and_caps() {
+        let mut pending = vec!["old_a".into(), "shared".into(), "old_b".into(), "old_c".into()];
+        let hot_want = vec!["hot_1".into(), "shared".into(), "hot_2".into(), "hot_1".into()];
+        merge_priority_exact_keys(&mut pending, hot_want, 5);
+        assert_eq!(pending, vec!["hot_1", "shared", "hot_2", "old_a", "old_b"]);
+
+        merge_priority_exact_keys(&mut pending, vec!["z".into()], 2);
+        assert_eq!(pending, vec!["z", "hot_1"]);
+
+        merge_priority_exact_keys(&mut pending, vec!["a".into()], 0);
+        assert!(pending.is_empty());
     }
 }

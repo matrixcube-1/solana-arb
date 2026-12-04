@@ -611,6 +611,11 @@ pub struct ExecutionConfig {
     /// Recommended production value: `2` (≈ 800 ms on Solana's 400 ms slots).
     #[serde(default = "default_exact_max_slot_lag")]
     pub exact_max_slot_lag: u64,
+    /// Optional pre-existing on-chain Address Lookup Table pubkey to hydrate
+    /// at boot (reuses an already-paid authority ALT across restarts after
+    /// on-chain owner/authority/active verification).
+    #[serde(default)]
+    pub alt_table_pubkey: String,
 }
 
 fn default_true() -> bool {
@@ -1449,6 +1454,7 @@ mod tests {
             legacy_sqrt_slippage_gate: false,
             skip_cold_start_cycles: true,
             exact_max_slot_lag: 2,
+            alt_table_pubkey: String::new(),
         }
     }
 
@@ -1824,6 +1830,24 @@ stale_pool_ttl_ms=0"#,
             assert!(cfg.execution.dry_run, "config_live5.toml must keep dry_run = true");
             assert_eq!(cfg.execution.exact_max_slot_lag, 2);
         }
+    }
+
+    #[test]
+    fn alt_table_pubkey_defaults_empty_and_parses_when_set() {
+        let base_toml = include_str!("../../../config_mainnet_canary.toml");
+        let cfg_default: AppConfig = toml::from_str(base_toml).expect("base toml");
+        assert!(cfg_default.execution.alt_table_pubkey.is_empty());
+
+        let with_alt = base_toml.replacen(
+            "exact_max_slot_lag = 2",
+            "exact_max_slot_lag = 2\nalt_table_pubkey = \"2ByuMi1Hh8bKZB2ZJh7U7KYHbVcoMskmwfdjZkSnnqE8\"",
+            1,
+        );
+        let cfg_set: AppConfig = toml::from_str(&with_alt).expect("toml with alt_table_pubkey");
+        assert_eq!(
+            cfg_set.execution.alt_table_pubkey,
+            "2ByuMi1Hh8bKZB2ZJh7U7KYHbVcoMskmwfdjZkSnnqE8"
+        );
     }
 }
 

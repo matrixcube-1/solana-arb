@@ -190,6 +190,89 @@ pub fn exceeds_account_lock_limit(unique_accounts: usize) -> bool {
 pub const ADDRESS_LOOKUP_TABLE_PROGRAM_ID: &str =
     "AddressLookupTab1e1111111111111111111111111";
 
+/// Solana 2-year rent-exempt rate (~6,960 lamports per byte) & ALT layout sizes.
+pub const ALT_RENT_LAMPORTS_PER_BYTE: u64 = 6_960;
+pub const ALT_HEADER_RENT_LAMPORTS: u64 = (128 + 56) * ALT_RENT_LAMPORTS_PER_BYTE; // 1_280_640
+pub const ALT_ADDR_RENT_LAMPORTS: u64 = 32 * ALT_RENT_LAMPORTS_PER_BYTE; // 222_720
+pub const ALT_META_SIZE: usize = 56;
+
+/// Estimate total SOL spent (recoverable rent + 5,000-lamport base TX fees) to
+/// create and/or extend an ALT with `num_new_addresses`.
+pub fn estimate_alt_provisioning_cost_sol(needs_new_table: bool, num_new_addresses: usize) -> f64 {
+    let create_rent = if needs_new_table {
+        ALT_HEADER_RENT_LAMPORTS + 5_000
+    } else {
+        0
+    };
+    let ext_batches = if num_new_addresses == 0 {
+        0
+    } else {
+        num_new_addresses.div_ceil(EXTEND_BATCH_LIMIT) as u64
+    };
+    let ext_rent = (num_new_addresses as u64)
+        .saturating_mul(ALT_ADDR_RENT_LAMPORTS)
+        .saturating_add(ext_batches.saturating_mul(5_000));
+    (create_rent.saturating_add(ext_rent)) as f64 / 1_000_000_000.0
+}
+
+/// Zero-dependency parser for an on-chain Solana `AddressLookupTable` account
+/// (`56`-byte LookupTableMeta header + `N * 32`-byte pubkeys). Fails closed on
+/// uninitialized, deactivated (`deactivation_slot != u64::MAX`), authority-less,
+/// or authority-mismatched tables.
+pub fn parse_onchain_alt_account(
+    table_pubkey: &str,
+    data: &[u8],
+    expected_authority: Option<&str>,
+) -> Result<AltRecord, AltError> {
+    if data.len() < ALT_META_SIZE || (data.len() - ALT_META_SIZE) % 32 != 0 {
+        return Err(AltError::InvalidAccount(format!(
+            "unexpected ALT data length {} bytes",
+            data.len()
+        )));
+    }
+    let state_disc = u32::from_le_bytes(data[0..4].try_into().expect("4 bytes"));
+    if state_disc != 1 {
+        return Err(AltError::InvalidAccount(format!(
+            "ALT {} state discriminator {} != 1 (LookupTable)",
+            table_pubkey, state_disc
+        )));
+    }
+    let deactivation_slot = u64::from_le_bytes(data[4..12].try_into().expect("8 bytes"));
+    if deactivation_slot != u64::MAX {
+        return Err(AltError::InvalidAccount(format!(
+            "ALT {} is deactivated at slot {}",
+            table_pubkey, deactivation_slot
+        )));
+    }
+    let last_extended_slot = u64::from_le_bytes(data[12..20].try_into().expect("8 bytes"));
+    if data[21] != 1 {
+        return Err(AltError::InvalidAccount(format!(
+            "ALT {} is immutable (authority=None)",
+            table_pubkey
+        )));
+    }
+    let authority = bs58::encode(&data[22..54]).into_string();
+    if let Some(exp) = expected_authority {
+        if authority != exp {
+            return Err(AltError::InvalidAccount(format!(
+                "ALT {} authority {} != expected {}",
+                table_pubkey, authority, exp
+            )));
+        }
+    }
+    let addresses: Vec<String> = data[ALT_META_SIZE..]
+        .chunks_exact(32)
+        .map(|chunk| bs58::encode(chunk).into_string())
+        .collect();
+    Ok(AltRecord {
+        table_pubkey: table_pubkey.to_string(),
+        authority,
+        len: addresses.len(),
+        created_at_slot: last_extended_slot,
+        addresses,
+    })
+}
+
 // ════════════════════════════════════════════════════════════
 // Core decision logic — available in all modes (stub + real)
 // ════════════════════════════════════════════════════════════
@@ -359,6 +442,29 @@ impl AltManager {
         let rec = self.tables.get_mut(authority)?;
         rec.len = rec.len.saturating_add(extended_by).min(ALT_MAX_ADDRESSES);
         Some(rec.len)
+    }
+
+    /// Atomically persist the active ALT table pubkey to a sidecar file (`*.tmp` + rename).
+    pub fn save_table_pubkey(path: &std::path::Path, table_pubkey: &str) -> std::io::Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp_os);
+        std::fs::write(&tmp, format!("{}\n", table_pubkey.trim()))?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// Load a previously persisted ALT table pubkey from disk (`None` if missing or empty).
+    pub fn load_table_pubkey(path: &std::path::Path) -> Option<String> {
+        let s = std::fs::read_to_string(path).ok()?;
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
     }
 }
 
@@ -731,6 +837,33 @@ pub mod real {
             addresses: running_addresses,
         })
     }
+
+    /// Fetch and verify an existing on-chain `AddressLookupTable` account for
+    /// `expected_authority` so restarts reuse already-paid ALT rent.
+    pub async fn hydrate_alt_from_chain(
+        rpc: &NonblockingRpcClient,
+        table_pubkey: &str,
+        expected_authority: &Pubkey,
+    ) -> Result<AltRecord, AltError> {
+        let table_pk = Pubkey::from_str(table_pubkey)
+            .map_err(|_| AltError::InvalidPubkey(table_pubkey.to_string()))?;
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
+        let acct = rpc
+            .get_account(&table_pk)
+            .await
+            .map_err(|e| AltError::Rpc(format!("getAccountInfo ALT {}: {}", table_pubkey, e)))?;
+        if acct.owner.to_string() != ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+            return Err(AltError::InvalidAccount(format!(
+                "ALT {} owner {} != {}",
+                table_pubkey, acct.owner, ADDRESS_LOOKUP_TABLE_PROGRAM_ID
+            )));
+        }
+        parse_onchain_alt_account(
+            table_pubkey,
+            &acct.data,
+            Some(&expected_authority.to_string()),
+        )
+    }
 }
 
 use thiserror::Error;
@@ -751,6 +884,8 @@ pub enum AltError {
     /// Typically indicates a malformed `Keypair` or a bincode serialise error.
     #[error("signing error during ALT provisioning: {0}")]
     Signing(String),
+    #[error("invalid on-chain ALT account: {0}")]
+    InvalidAccount(String),
 }
 
 // ════════════════════════════════════════════════════════════
@@ -1046,5 +1181,99 @@ mod tests {
         let acct = rec.to_lookup_account().expect("valid record");
         assert_eq!(acct.key, table);
         assert_eq!(acct.addresses, vec![pk1, pk2, pk3]);
+    }
+
+    #[test]
+    fn test_parse_onchain_alt_account_valid_and_guards() {
+        let auth_bytes = [7u8; 32];
+        let auth_b58 = bs58::encode(&auth_bytes).into_string();
+        let a1 = [11u8; 32];
+        let a2 = [22u8; 32];
+        let a3 = [33u8; 32];
+
+        let mut data = Vec::with_capacity(ALT_META_SIZE + 3 * 32);
+        data.extend_from_slice(&1u32.to_le_bytes()); // disc = LookupTable
+        data.extend_from_slice(&u64::MAX.to_le_bytes()); // active (not deactivated)
+        data.extend_from_slice(&477_417_226u64.to_le_bytes()); // last_extended_slot
+        data.push(0u8); // padding_or_start_idx
+        data.push(1u8); // has_authority = Some
+        data.extend_from_slice(&auth_bytes);
+        data.extend_from_slice(&[0u8; 2]); // meta pad
+        data.extend_from_slice(&a1);
+        data.extend_from_slice(&a2);
+        data.extend_from_slice(&a3);
+        assert_eq!(data.len(), ALT_META_SIZE + 3 * 32);
+
+        let rec = parse_onchain_alt_account("TABLE_TEST", &data, Some(&auth_b58))
+            .expect("valid ALT bytes must parse");
+        assert_eq!(rec.table_pubkey, "TABLE_TEST");
+        assert_eq!(rec.authority, auth_b58);
+        assert_eq!(rec.len, 3);
+        assert_eq!(rec.created_at_slot, 477_417_226);
+        assert_eq!(
+            rec.addresses,
+            vec![
+                bs58::encode(&a1).into_string(),
+                bs58::encode(&a2).into_string(),
+                bs58::encode(&a3).into_string(),
+            ]
+        );
+
+        // Wrong authority must fail
+        assert!(matches!(
+            parse_onchain_alt_account("TABLE_TEST", &data, Some("WrongAuth")),
+            Err(AltError::InvalidAccount(_))
+        ));
+
+        // Deactivated table must fail
+        let mut deact = data.clone();
+        deact[4..12].copy_from_slice(&477_417_000u64.to_le_bytes());
+        assert!(matches!(
+            parse_onchain_alt_account("TABLE_TEST", &deact, Some(&auth_b58)),
+            Err(AltError::InvalidAccount(_))
+        ));
+
+        // Wrong discriminator must fail
+        let mut bad_disc = data.clone();
+        bad_disc[0..4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            parse_onchain_alt_account("TABLE_TEST", &bad_disc, Some(&auth_b58)),
+            Err(AltError::InvalidAccount(_))
+        ));
+
+        // Malformed byte length must fail
+        assert!(matches!(
+            parse_onchain_alt_account("TABLE_TEST", &data[..ALT_META_SIZE + 17], None),
+            Err(AltError::InvalidAccount(_))
+        ));
+    }
+
+    #[test]
+    fn test_estimate_alt_provisioning_cost_and_sidecar_roundtrip() {
+        let zero = estimate_alt_provisioning_cost_sol(false, 0);
+        assert_eq!(zero, 0.0);
+
+        let ext_30 = estimate_alt_provisioning_cost_sol(false, 30);
+        let expected_30 = (30 * ALT_ADDR_RENT_LAMPORTS + 5_000) as f64 / 1e9;
+        assert!((ext_30 - expected_30).abs() < 1e-12);
+
+        let create_and_35 = estimate_alt_provisioning_cost_sol(true, 35);
+        let expected_35 =
+            (ALT_HEADER_RENT_LAMPORTS + 5_000 + 35 * ALT_ADDR_RENT_LAMPORTS + 2 * 5_000) as f64
+                / 1e9;
+        assert!((create_and_35 - expected_35).abs() < 1e-12);
+
+        let dir = std::env::temp_dir().join(format!(
+            "arb_alt_sidecar_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("risk_state.alt");
+        AltManager::save_table_pubkey(&path, "2ByuMi1Hh8bKZB2ZJh7U7KYHbVcoMskmwfdjZkSnnqE8")
+            .expect("save sidecar");
+        assert_eq!(
+            AltManager::load_table_pubkey(&path).as_deref(),
+            Some("2ByuMi1Hh8bKZB2ZJh7U7KYHbVcoMskmwfdjZkSnnqE8")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -181,11 +181,34 @@ impl AccountStore {
     /// same set the stream's watch list uses so resubscribed keys gain
     /// promotion the moment they are covered.
     pub fn set_stream_scope(&mut self, scope: Option<StreamScope>) {
+        if self.stream_scope.is_none() && scope.is_some() {
+            for key in &self.tracked {
+                if let Some(entry) = self.accounts.get_mut(key) {
+                    if entry.last_write_slot <= self.watermark_slot
+                        && entry.verified_slot < self.watermark_slot
+                    {
+                        entry.verified_slot = self.watermark_slot;
+                    }
+                }
+            }
+        }
         self.stream_scope = scope;
     }
 
     pub fn stream_scope(&self) -> Option<&StreamScope> {
         self.stream_scope.as_ref()
+    }
+
+    #[inline]
+    fn effective_verified_slot(&self, key: &Pubkey, entry: &AccountEntry) -> u64 {
+        if self.stream_scope.is_none()
+            && self.tracked.contains(key)
+            && entry.last_write_slot <= self.watermark_slot
+        {
+            entry.verified_slot.max(self.watermark_slot)
+        } else {
+            entry.verified_slot
+        }
     }
 
     /// Tracked keys (base58) not covered by the stream scope — empty
@@ -204,13 +227,9 @@ impl AccountStore {
 
     /// [`SYN-F04`] Advance the unbroken Geyser stream watermark to `slot`.
     ///
-    /// Every account in `self.tracked` that is already present in `self.accounts`
-    /// with `last_write_slot <= slot` has its `verified_slot` promoted to at least
-    /// `slot`: because Geyser streams every mutation for tracked accounts, the
-    /// absence of a write through `slot` proves the stored bytes remain current at
-    /// `slot` (preventing static `AmmConfig` and quiet tick/bin arrays or vaults
-    /// from failing `build_at_slot` 800 ms after initial fetch). Untracked accounts
-    /// keep `verified_slot == last_write_slot` and fail closed once stale.
+    /// In owner mode (`stream_scope.is_none()`), watermark promotion is evaluated
+    /// in `O(1)` via [`Self::effective_verified_slot`], avoiding an `O(|tracked|)`
+    /// scan on every Geyser account update.
     ///
     /// [AUDIT-4 P0.2] With a `StreamScope` set (allowlist mode) only keys
     /// the subscription covers are promoted — otherwise unsubscribed
@@ -218,15 +237,15 @@ impl AccountStore {
     pub fn advance_watermark(&mut self, slot: u64) {
         self.watermark_slot = self.watermark_slot.max(slot);
         self.max_slot = self.max_slot.max(slot);
-        for key in &self.tracked {
-            if let Some(scope) = self.stream_scope.as_ref() {
+        if let Some(scope) = self.stream_scope.as_ref() {
+            for key in &self.tracked {
                 if !scope.contains(&pda::b58(key)) {
                     continue;
                 }
-            }
-            if let Some(entry) = self.accounts.get_mut(key) {
-                if entry.last_write_slot <= slot && entry.verified_slot < slot {
-                    entry.verified_slot = slot;
+                if let Some(entry) = self.accounts.get_mut(key) {
+                    if entry.last_write_slot <= slot && entry.verified_slot < slot {
+                        entry.verified_slot = slot;
+                    }
                 }
             }
         }
@@ -240,6 +259,25 @@ impl AccountStore {
         for entry in self.accounts.values_mut() {
             entry.verified_slot = entry.last_write_slot;
         }
+    }
+
+    /// Opportunistically cache & track free Geyser stream updates up to `max_entries`
+    /// so active pools, vaults, and tick/bin arrays hydrate in 0 RPC credits.
+    /// Already-tracked or already-held keys always update regardless of `max_entries`.
+    pub fn upsert_from_stream(&mut self, key: &str, slot: u64, data: &[u8], max_entries: usize) -> bool {
+        let Some(k) = pda::from_b58(key) else {
+            return false;
+        };
+        if self.tracked.contains(&k) || self.accounts.contains_key(&k) {
+            self.upsert(k, slot, data);
+            return true;
+        }
+        if self.accounts.len() < max_entries {
+            self.tracked.insert(k);
+            self.upsert(k, slot, data);
+            return true;
+        }
+        false
     }
 
     /// Live-feed entry point: upsert only tracked keys.
@@ -318,7 +356,7 @@ impl AccountStore {
             return None; // future state — pin refused
         }
         let lower = requested.saturating_sub(max_lag);
-        if entry.verified_slot < lower {
+        if self.effective_verified_slot(key, entry) < lower {
             return None; // too stale / unverified — pin refused
         }
         Some(entry.data.as_slice())
@@ -337,7 +375,9 @@ impl AccountStore {
     /// Highest slot at which `key`'s held bytes have been verified current
     /// (via direct write or [`Self::advance_watermark`] on tracked accounts).
     pub fn verified_slot_of(&self, key: &Pubkey) -> Option<u64> {
-        self.accounts.get(key).map(|e| e.verified_slot)
+        self.accounts
+            .get(key)
+            .map(|e| self.effective_verified_slot(key, e))
     }
 
     /// Offending slot reported in [`QuoteError::SlotMismatch`] when `get_at_slot`
@@ -345,7 +385,7 @@ impl AccountStore {
     fn diagnostic_slot_of(&self, key: &Pubkey, requested: u64) -> u64 {
         match self.accounts.get(key) {
             Some(e) if e.last_write_slot > requested => e.last_write_slot,
-            Some(e) => e.verified_slot,
+            Some(e) => self.effective_verified_slot(key, e),
             None => 0,
         }
     }
@@ -673,6 +713,9 @@ impl AccountStore {
                     })?
                     .to_vec();
                 let arrays = self.arrays_at_slot(venue, pool, &d, radius, now_slot, max_lag);
+                if arrays.is_empty() {
+                    return Err(QuoteError::MissingArrays);
+                }
                 let refs: Vec<&[u8]> = arrays.iter().map(Vec::as_slice).collect();
                 let mut p = raydium_clmm::ClmmPool::from_accounts(&d, &cfg, &refs)?;
                 p.now = now;
@@ -688,6 +731,9 @@ impl AccountStore {
                     }
                 }
                 let arrays = self.arrays_at_slot(venue, pool, &d, radius, now_slot, max_lag);
+                if arrays.is_empty() && empty.is_empty() {
+                    return Err(QuoteError::MissingArrays);
+                }
                 let refs: Vec<&[u8]> = arrays.iter().map(Vec::as_slice).collect();
                 Ok(ExactPool::Whirlpool(whirlpool::WhirlpoolPool::from_accounts(
                     &d, &refs, &empty,
@@ -701,6 +747,9 @@ impl AccountStore {
                     None => true,
                 };
                 let arrays = self.arrays_at_slot(venue, pool, &d, radius, now_slot, max_lag);
+                if arrays.is_empty() {
+                    return Err(QuoteError::MissingArrays);
+                }
                 let refs: Vec<&[u8]> = arrays.iter().map(Vec::as_slice).collect();
                 Ok(ExactPool::MeteoraDlmm(dlmm::DlmmPool::from_accounts(
                     &d, &refs, has_ext, now_ts, now_slot,
@@ -995,5 +1044,76 @@ mod tests {
         store.upsert(k, 50, &[9]);
         store.advance_watermark(100);
         assert_eq!(store.verified_slot_of(&k), Some(100));
+    }
+
+    #[test]
+    fn upsert_from_stream_tracks_and_caps_cleanly() {
+        let mut store = AccountStore::with_max_slot_lag(2);
+        let k1 = key(41);
+        let k2 = key(42);
+        let k3 = key(43);
+        let s1 = pda::b58(&k1);
+        let s2 = pda::b58(&k2);
+        let s3 = pda::b58(&k3);
+
+        assert!(store.upsert_from_stream(&s1, 10, &[1], 2));
+        assert!(store.upsert_from_stream(&s2, 10, &[2], 2));
+        assert!(store.is_tracked(&k1) && store.is_tracked(&k2));
+        // Cap reached -> new unseen key rejected
+        assert!(!store.upsert_from_stream(&s3, 10, &[3], 2));
+        assert!(!store.is_tracked(&k3));
+        // Already-held key continues updating even at cap
+        assert!(store.upsert_from_stream(&s1, 11, &[1, 9], 2));
+        assert_eq!(store.get(&k1), Some(&[1, 9][..]));
+
+        // O(1) watermark promotion & reset fail-closed
+        store.advance_watermark(50);
+        assert_eq!(store.verified_slot_of(&k1), Some(50));
+        assert_eq!(store.get_at_slot(&k1, 50, 2), Some(&[1, 9][..]));
+        store.reset_watermark();
+        assert_eq!(store.verified_slot_of(&k1), Some(11));
+        assert!(store.get_at_slot(&k1, 50, 2).is_none());
+    }
+
+    #[test]
+    fn build_at_slot_fails_closed_with_missing_arrays_when_unhydrated() {
+        // CLMM with pool + AmmConfig present but 0 TickArrays -> MissingArrays
+        let mut store = AccountStore::with_max_slot_lag(2);
+        let pool = key(60);
+        let cfg = key(61);
+        let mut d_clmm = vec![0u8; raydium_clmm::POOL_LEN];
+        d_clmm[..8].copy_from_slice(&[247, 237, 227, 245, 215, 195, 222, 70]);
+        d_clmm[raydium_clmm::off::AMM_CONFIG..raydium_clmm::off::AMM_CONFIG + 32]
+            .copy_from_slice(&cfg);
+        d_clmm[raydium_clmm::off::TICK_SPACING..raydium_clmm::off::TICK_SPACING + 2]
+            .copy_from_slice(&1u16.to_le_bytes());
+        store.upsert(pool, 100, &d_clmm);
+        store.upsert(cfg, 100, &[0u8; 64]);
+        let err = store
+            .build_at_slot(Venue::RaydiumClmm, &pool, 1, 0, 100, 2)
+            .unwrap_err();
+        assert_eq!(err, QuoteError::MissingArrays);
+
+        // Whirlpool with pool present but 0 arrays and 0 absent -> MissingArrays
+        let wpool = key(62);
+        let mut d_whirl = vec![0u8; whirlpool::WHIRLPOOL_LEN];
+        d_whirl[..8].copy_from_slice(&[63, 149, 209, 12, 225, 128, 99, 9]);
+        d_whirl[whirlpool::off::TICK_SPACING..whirlpool::off::TICK_SPACING + 2]
+            .copy_from_slice(&64u16.to_le_bytes());
+        store.upsert(wpool, 100, &d_whirl);
+        let err_w = store
+            .build_at_slot(Venue::Whirlpool, &wpool, 1, 0, 100, 2)
+            .unwrap_err();
+        assert_eq!(err_w, QuoteError::MissingArrays);
+
+        // DLMM with pool present but 0 BinArrays -> MissingArrays
+        let dpool = key(63);
+        let mut d_dlmm = vec![0u8; dlmm::LB_PAIR_LEN];
+        d_dlmm[..8].copy_from_slice(&[33, 11, 49, 98, 181, 101, 177, 13]);
+        store.upsert(dpool, 100, &d_dlmm);
+        let err_d = store
+            .build_at_slot(Venue::MeteoraDlmm, &dpool, 1, 0, 100, 2)
+            .unwrap_err();
+        assert_eq!(err_d, QuoteError::MissingArrays);
     }
 }

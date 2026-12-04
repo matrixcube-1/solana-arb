@@ -61,6 +61,7 @@ pub use alt_manager::{
     exact_v0_wire_size_formula, V0_BASE_OVERHEAD_BYTES, V0_ALT_TABLE_OVERHEAD_BYTES,
     ADDRESS_LOOKUP_TABLE_PROGRAM_ID, ALT_MAX_ADDRESSES,
     EXTEND_BATCH_LIMIT, MAX_TX_SIZE, MAX_TX_ACCOUNT_LOCKS,
+    parse_onchain_alt_account, estimate_alt_provisioning_cost_sol,
 };
 pub use confirmation::{
     realized_delta_sol, realized_delta_sol_with_ata_rent, OwnedTokenDelta, CONFIRM_TIMEOUT,
