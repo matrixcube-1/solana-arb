@@ -125,13 +125,13 @@ bind = "127.0.0.1:9091"
 
 [erpc]
 enabled = true
-grpc_endpoint = "https://grpc-far-point.erpc.global"
+grpc_endpoint = "https://grpc-fra1-1.erpc.global"
 api_key_env = "ERPC_API_KEY"
 rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
 vault_rpc_poller = false
 max_rpc_credits = 800000
 poll_slot_leaders = false
-shredstream_endpoint = "https://shreds-far-point-2.erpc.global"
+shredstream_endpoint = "https://shreds-fra6-1.erpc.global"
 
 [blockrazor]
 enabled = false
