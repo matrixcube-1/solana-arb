@@ -2367,7 +2367,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 let dex_str = if let Some(lp) = leg_pool_override {
                     snapshot_svc
                         .get_pool_reserves(&lp[i])
-                        .map(|p| p.dex)
+                        .map(|p| p.dex.clone())
                 } else {
                     let key = (expanded_path[i] as usize, expanded_path[i + 1] as usize);
                     graph.edge_info.get(&key).map(|e| e.dex.clone())
