@@ -5,13 +5,10 @@
 //!   cargo test --release --test mainnet_cpi_sim_audit --features solana -- --ignored --nocapture
 #![cfg(feature = "solana")]
 
-use arb_executor::confirmation::real::{close_wsol_ata_ix, create_idempotent_ata_ix};
-use arb_executor::dex_cpi::{
-    self, meteora_dlmm, orca_whirlpool, raydium_clmm, raydium_cpmm, raydium_v4,
-};
+use arb_executor::confirmation::real::close_wsol_ata_ix;
+use arb_executor::dex_cpi::{self, meteora_dlmm, orca_whirlpool, raydium_clmm, raydium_cpmm, raydium_v4};
 use arb_executor::dex_router_cpi::{DexRouterSwapAccounts, DexType, SwapLeg};
 use arb_executor::tx_builder::{build_tx_plan_for_provider_with_guards, KAMINO_FEE_BPS};
-use arb_executor::tx_compiler::real::{compute_cu_limit_ix, compute_cu_price_ix};
 use arb_executor::KaminoFlashAccounts;
 use arb_graph::sizing::{eval_exact_cascade_amounts, CascadeGuard, LegCurve};
 use arb_quote_exact::store::{AccountStore, Venue};
@@ -20,6 +17,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use solana_sdk::address_lookup_table::state::AddressLookupTable;
 use solana_sdk::address_lookup_table::AddressLookupTableAccount;
+use solana_sdk::compute_budget::ComputeBudgetInstruction;
 use solana_sdk::hash::Hash;
 use solana_sdk::instruction::Instruction;
 use solana_sdk::message::v0;
@@ -102,6 +100,26 @@ fn sync_native_ix(account: &Pubkey) -> Instruction {
         program_id: Pubkey::from_str(SPL_TOKEN_STR).unwrap(),
         accounts: vec![solana_sdk::instruction::AccountMeta::new(*account, false)],
         data: vec![17u8],
+    }
+}
+
+fn create_idempotent_ata_ix(payer: &Pubkey, owner: &Pubkey, mint: &Pubkey) -> Instruction {
+    use solana_sdk::instruction::AccountMeta;
+    let ata_prog = Pubkey::from_str("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL").unwrap();
+    let spl = Pubkey::from_str(SPL_TOKEN_STR).unwrap();
+    let sys = solana_sdk::system_program::id();
+    let ata = derive_ata(owner, mint);
+    Instruction {
+        program_id: ata_prog,
+        accounts: vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new(ata, false),
+            AccountMeta::new_readonly(*owner, false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new_readonly(sys, false),
+            AccountMeta::new_readonly(spl, false),
+        ],
+        data: vec![1u8],
     }
 }
 
@@ -385,11 +403,27 @@ fn pool_mints(venue: Venue, d: &[u8]) -> (Pubkey, Pubkey) {
 
 fn pool_dex_type(venue: Venue) -> DexType {
     match venue {
-        Venue::RaydiumV4 => DexType::RaydiumAmm,
-        Venue::RaydiumCpmm => DexType::RaydiumCpmm,
-        Venue::RaydiumClmm => DexType::RaydiumClmm,
-        Venue::Whirlpool => DexType::OrcaWhirlpool,
+        Venue::RaydiumV4 | Venue::RaydiumCpmm => DexType::RaydiumSwap,
+        Venue::RaydiumClmm => DexType::RaydiumClmmSwap,
+        Venue::Whirlpool => DexType::Whirlpool,
         Venue::MeteoraDlmm => DexType::MeteoraDlmm,
+    }
+}
+
+fn pool_program_str(venue: Venue) -> &'static str {
+    match venue {
+        Venue::RaydiumV4 => raydium_v4::V4_PROGRAM,
+        Venue::RaydiumCpmm => raydium_cpmm::CPMM_PROGRAM,
+        Venue::RaydiumClmm => raydium_clmm::CLMM_PROGRAM,
+        Venue::Whirlpool => orca_whirlpool::WHIRLPOOL_PROGRAM,
+        Venue::MeteoraDlmm => meteora_dlmm::DLMM_PROGRAM,
+    }
+}
+
+fn pool_plan_dex_name(venue: Venue) -> &'static str {
+    match venue {
+        Venue::RaydiumCpmm => "RaydiumCPMM",
+        _ => pool_dex_type(venue).router_name(),
     }
 }
 
@@ -500,26 +534,26 @@ fn build_leg_swap_ix(
         .map_err(|e| format!("clmm swap_v2: {e}"));
     }
     let leg = SwapLeg {
-        pool: hp.pool.to_string(),
         dex: pool_dex_type(hp.venue),
+        pool_address: hp.pool.to_string(),
         input_mint: in_mint.to_string(),
         output_mint: out_mint.to_string(),
         amount_in,
         min_return,
     };
     let accts = DexRouterSwapAccounts {
-        pool: hp.pool.to_string(),
-        vault_0: String::new(),
-        vault_1: String::new(),
-        amm_config: String::new(),
+        user_authority: payer.to_string(),
+        pool_program: pool_program_str(hp.venue).to_string(),
+        pool_account: hp.pool.to_string(),
         user_source_token_account: in_ata.to_string(),
         user_destination_token_account: out_ata.to_string(),
         pool_data: hp.pool_data.clone(),
         strict_initialized_arrays: true,
         clmm_bitmap_ext: hp.clmm_ext.map(|p| p.to_string()),
         dlmm_bitmap_ext: hp.dlmm_ext.map(|p| p.to_string()),
+        ..Default::default()
     };
-    dex_cpi::real::build_swap_ix(&leg, &accts, payer).map_err(|e| format!("build_swap_ix: {e}"))
+    dex_cpi::real::swap_ix(&leg, &accts, payer).map_err(|e| format!("swap_ix: {e}"))
 }
 
 async fn verify_one_leg_zero_ulp(
@@ -550,7 +584,10 @@ async fn verify_one_leg_zero_ulp(
         let in_ata = derive_ata(&payer, &in_mint);
         let out_ata = derive_ata(&payer, &out_mint);
 
-        let mut ixs = vec![compute_cu_limit_ix(400_000), create_idempotent_ata_ix(&payer, &payer, &in_mint)];
+        let mut ixs = vec![
+            ComputeBudgetInstruction::set_compute_unit_limit(400_000),
+            create_idempotent_ata_ix(&payer, &payer, &in_mint),
+        ];
         if in_mint.to_string() == WSOL_MINT_STR {
             ixs.push(system_instruction::transfer(&payer, &in_ata, amount_in));
             ixs.push(sync_native_ix(&in_ata));
@@ -679,7 +716,7 @@ async fn discover_dlmm_wsol_usdc_pools(
         client,
         rpc_url,
         meteora_dlmm::DLMM_PROGRAM,
-        meteora_dlmm::off::POOL_LEN,
+        meteora_dlmm::off::POOL_LEN as u64,
         &[(meteora_dlmm::off::MINT_X, WSOL_MINT_STR), (meteora_dlmm::off::MINT_Y, USDC_MINT_STR)],
     )
     .await?;
@@ -743,7 +780,7 @@ async fn discover_clmm_pair(
 #[tokio::test]
 #[ignore]
 async fn mainnet_sim_clmm_legacy_pda_and_swap_v2() {
-    let client = arb_network::http_client::build_rpc_client();
+    let client = arb_network::http_client::build_router_client(5_000);
     let rpc_url = rpc_url_from_env();
     let wsol = Pubkey::from_str(WSOL_MINT_STR).unwrap();
 
@@ -782,7 +819,7 @@ async fn mainnet_sim_clmm_legacy_pda_and_swap_v2() {
 #[tokio::test]
 #[ignore]
 async fn mainnet_sim_all_5_dexes_0_ulp_and_dlmm_ext() {
-    let client = arb_network::http_client::build_rpc_client();
+    let client = arb_network::http_client::build_router_client(5_000);
     let rpc_url = rpc_url_from_env();
     let wsol = Pubkey::from_str(WSOL_MINT_STR).unwrap();
 
@@ -832,7 +869,7 @@ async fn mainnet_sim_all_5_dexes_0_ulp_and_dlmm_ext() {
 #[tokio::test]
 #[ignore]
 async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
-    let client = arb_network::http_client::build_rpc_client();
+    let client = arb_network::http_client::build_router_client(5_000);
     let rpc_url = rpc_url_from_env();
     let payer = Pubkey::from_str(CANARY_PAYER).unwrap();
     let wsol = Pubkey::from_str(WSOL_MINT_STR).unwrap();
@@ -872,7 +909,8 @@ async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
     ];
 
     let kamino_cfg = arb_config::KaminoConfig::default();
-    let kamino_accts = KaminoFlashAccounts::build_accounts_for_payer(&payer, &kamino_cfg).unwrap();
+    let kamino_accts =
+        arb_executor::kamino_flash::real::build_accounts_for_payer(&payer, &kamino_cfg).unwrap();
     let borrow = 20_000_000u64; // 0.02 SOL
     let tip = 10_000u64;
     let guard = CascadeGuard::from_bps(0.5, 2);
@@ -915,7 +953,7 @@ async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
                 .collect();
             let dex_names: Vec<String> = route
                 .iter()
-                .map(|&(v, _, _, _)| format!("{:?}", pool_dex_type(v)))
+                .map(|&(v, _, _, _)| pool_plan_dex_name(v).to_string())
                 .collect();
             let mut plan = build_tx_plan_for_provider_with_guards(
                 &swap_pairs,
@@ -974,8 +1012,8 @@ async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
             let missing_atas = pre_atas.iter().filter(|a| a.is_none()).count() as u64;
 
             let mut ixs = vec![
-                compute_cu_limit_ix(900_000),
-                compute_cu_price_ix(0),
+                ComputeBudgetInstruction::set_compute_unit_limit(900_000),
+                ComputeBudgetInstruction::set_compute_unit_price(0),
                 create_idempotent_ata_ix(&payer, &payer, &wsol),
             ];
             for mint_pk in [usdc, usdt] {
