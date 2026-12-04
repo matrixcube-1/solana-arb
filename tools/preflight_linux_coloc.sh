@@ -37,8 +37,9 @@ else
   echo "secrets_env: absent (using current shell env)"
 fi
 for v in ERPC_API_KEY ERPC_EDGE_KEY BLOCKRAZOR_API_KEY SUBSTREAMS_API_KEY SOLANA_KEYPAIR; do
-  if [ -n "${!v:-}" ]; then
-    echo "env[$v]: SET (len=${#!v})"
+  val="${!v:-}"
+  if [ -n "$val" ]; then
+    echo "env[$v]: SET (len=${#val})"
   else
     echo "env[$v]: UNSET"
   fi
