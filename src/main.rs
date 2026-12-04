@@ -741,6 +741,8 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
         }
     });
 
+    preload_amm_configs_if_present(&mut snapshot_svc, exact_store.as_ref());
+
     info!("[MAIN] Pipeline ready. Entering main loop...");
 
     // ── 5. Hot loop (#22: extracted to src/hot_loop.rs) ──
@@ -769,6 +771,56 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
         exact_store,
     };
     hot_loop::run(&mut ctx).await
+}
+
+#[derive(serde::Deserialize)]
+struct AmmConfigSeedEntry {
+    owner: String,
+    data_b64: String,
+}
+
+fn preload_amm_configs_if_present(
+    snapshot_svc: &mut SnapshotService,
+    exact_store: Option<&std::sync::Arc<std::sync::RwLock<arb_quote_exact::store::AccountStore>>>,
+) {
+    use base64::Engine;
+    let candidates = ["subsrtreams/tape_kit/amm_configs.json", "amm_configs.json"];
+    for rel in candidates {
+        let path = std::path::Path::new(rel);
+        let Ok(raw_json) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(map) =
+            serde_json::from_str::<std::collections::HashMap<String, AmmConfigSeedEntry>>(&raw_json)
+        else {
+            warn!("[BOOT] Failed to parse AmmConfigs seed {}", path.display());
+            return;
+        };
+        let mut loaded = 0usize;
+        for (addr, entry) in map {
+            let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&entry.data_b64) else {
+                continue;
+            };
+            if let Some(ppm) = arb_dex_parsers::parse_amm_config_fee_ppm(&entry.owner, &raw) {
+                snapshot_svc.apply_amm_config_fee(&addr, ppm);
+            }
+            if let Some(store) = exact_store {
+                if let Some(pk) = arb_quote_exact::pda::from_b58(&addr) {
+                    if let Ok(mut st) = store.write() {
+                        st.track(pk);
+                        st.upsert(pk, 0, &raw);
+                    }
+                }
+            }
+            loaded += 1;
+        }
+        info!(
+            "[BOOT] Preloaded {} static AmmConfigs from {} (0 RPC credits)",
+            loaded,
+            path.display()
+        );
+        return;
+    }
 }
 
 #[cfg(test)]

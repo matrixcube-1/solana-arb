@@ -49,6 +49,36 @@ enum DecimalsWorkerMsg {
 /// Minimum BlockRazor protocol tip (`100_000` lamports = `0.0001` SOL).
 const BLOCKRAZOR_MIN_TIP_SOL: f64 = 0.000_100;
 
+/// Warmup bursts and steady-state cooldowns for background `getMultipleAccounts`
+/// calls (`[DECIMALS]` and `[EXACT]`). Each `getMultipleAccounts` call carries a
+/// flat ~420 eRPC Edge credit cost regardless of key count (1..=100), so pacing
+/// combined steady-state calls to <= 24/h guarantees:
+///   (3600/300 + 3600/300) * 24 * 420 = 241,920 est. credits/day (< 270k target).
+const DECIMALS_WARMUP_BURST: u64 = 2;
+const DECIMALS_WARMUP_INTERVAL_SECS: u64 = 10;
+const DECIMALS_STEADY_INTERVAL_SECS: u64 = 300;
+
+const EXACT_FETCH_WARMUP_BURST: u64 = 3;
+const EXACT_FETCH_WARMUP_INTERVAL_SECS: u64 = 8;
+const EXACT_FETCH_STEADY_INTERVAL_SECS: u64 = 300;
+const EXACT_FETCH_BATCH_SIZE: usize = 100;
+const EXACT_PENDING_KEYS_CAP: usize = 400;
+
+fn should_dispatch_paced_rpc(
+    elapsed: Duration,
+    dispatches_done: u64,
+    warmup_burst: u64,
+    warmup_interval: Duration,
+    steady_interval: Duration,
+) -> bool {
+    let min_interval = if dispatches_done < warmup_burst {
+        warmup_interval
+    } else {
+        steady_interval
+    };
+    elapsed >= min_interval
+}
+
 /// Pure settlement classification for landed transactions so transient
 /// `Processed` -> `getTransaction(confirmed)` indexing lag never orphans
 /// winning arbitrage PnL or skips wSOL unwrap.
@@ -556,8 +586,14 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     // directly — the burn source (stream vs JSON-RPC vs settle path)
     // is visible at a glance instead of only on the eRPC dashboard.
     let mut last_rpc_meter = Instant::now() - Duration::from_secs(60);
-    let mut last_dec_dispatch = Instant::now() - Duration::from_secs(3);
-    let mut last_exact_fetch_dispatch = Instant::now() - Duration::from_secs(2);
+    let mut last_dec_dispatch =
+        Instant::now() - Duration::from_secs(DECIMALS_WARMUP_INTERVAL_SECS);
+    let mut dec_dispatches: u64 = 0;
+    let mut last_exact_fetch_dispatch =
+        Instant::now() - Duration::from_secs(EXACT_FETCH_WARMUP_INTERVAL_SECS);
+    let mut exact_fetch_dispatches: u64 = 0;
+    let mut exact_pending_keys: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
 
     loop {
         let t0 = Instant::now();
@@ -670,20 +706,41 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             continue;
         }
 
-        // Decimals oracle: coalesce newly-seen mints for up to 3s (or 50+ mints)
-        // so bursts pack into 1 getMultipleAccounts call instead of firing 1-mint
-        // calls every 200ms tick. Also paused under SoftThrottle.
+        // Decimals oracle: capped to 1 single getMultipleAccounts batch per
+        // paced window (`DECIMALS_WARMUP_BURST` bursts at 10s, then 1 batch / 300s)
+        // so bursts pack up to 100 mints/call and stay under daily credit budget.
         if !credit_soft_throttled
             && !dec_req_tx.is_closed()
-            && (snapshot_svc.pending_decimals_len() >= 50
-                || last_dec_dispatch.elapsed() >= Duration::from_secs(3))
+            && snapshot_svc.pending_decimals_len() > 0
+            && should_dispatch_paced_rpc(
+                last_dec_dispatch.elapsed(),
+                dec_dispatches,
+                DECIMALS_WARMUP_BURST,
+                Duration::from_secs(DECIMALS_WARMUP_INTERVAL_SECS),
+                Duration::from_secs(DECIMALS_STEADY_INTERVAL_SECS),
+            )
         {
-            let pending = snapshot_svc.take_pending_decimals();
+            let mut pending = snapshot_svc.take_pending_decimals();
             if !pending.is_empty() {
+                let overflow = if pending.len() > arb_network::MINTS_PER_RPC_BATCH {
+                    pending.split_off(arb_network::MINTS_PER_RPC_BATCH)
+                } else {
+                    Vec::new()
+                };
+                let batch_len = pending.len();
+                let overflow_len = overflow.len();
+                if !overflow.is_empty() {
+                    snapshot_svc.requeue_decimals(overflow);
+                }
                 if let Err(e) = dec_req_tx.try_send(pending) {
                     snapshot_svc.requeue_decimals(e.into_inner());
                 } else {
+                    dec_dispatches += 1;
                     last_dec_dispatch = Instant::now();
+                    info!(
+                        "[DECIMALS] dispatching batch #{} ({} mints, {} deferred)",
+                        dec_dispatches, batch_len, overflow_len
+                    );
                 }
             }
         }
@@ -1291,67 +1348,90 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     let _ = tx.try_send(unscoped);
                 }
             }
+            for k in want {
+                if exact_pending_keys.len() >= EXACT_PENDING_KEYS_CAP {
+                    break;
+                }
+                exact_pending_keys.insert(k);
+            }
             let now_ms_u64 = epoch_ms_now();
-            if !want.is_empty()
+            if !exact_pending_keys.is_empty()
                 && !credit_soft_throttled
-                && last_exact_fetch_dispatch.elapsed() >= Duration::from_millis(1000)
+                && should_dispatch_paced_rpc(
+                    last_exact_fetch_dispatch.elapsed(),
+                    exact_fetch_dispatches,
+                    EXACT_FETCH_WARMUP_BURST,
+                    Duration::from_secs(EXACT_FETCH_WARMUP_INTERVAL_SECS),
+                    Duration::from_secs(EXACT_FETCH_STEADY_INTERVAL_SECS),
+                )
                 && now_ms_u64 >= exact_fetch_backoff_until_ms.load(std::sync::atomic::Ordering::Relaxed)
                 && !exact_fetch_inflight.swap(true, std::sync::atomic::Ordering::AcqRel)
             {
+                let mut sorted: Vec<String> = exact_pending_keys.drain().collect();
+                sorted.sort();
+                let remaining = if sorted.len() > EXACT_FETCH_BATCH_SIZE {
+                    sorted.split_off(EXACT_FETCH_BATCH_SIZE)
+                } else {
+                    Vec::new()
+                };
+                for k in remaining {
+                    exact_pending_keys.insert(k);
+                }
+                exact_fetch_dispatches += 1;
                 last_exact_fetch_dispatch = Instant::now();
+                info!(
+                    "[EXACT] dispatching cold-start batch #{} ({} keys, {} deferred)",
+                    exact_fetch_dispatches,
+                    sorted.len(),
+                    exact_pending_keys.len()
+                );
                 let (store, flag, client) = (store.clone(), exact_fetch_inflight.clone(), http_client.clone());
                 let backoff_until = exact_fetch_backoff_until_ms.clone();
                 let fail_streak = exact_fetch_fail_streak.clone();
                 let fee_tx = amm_cfg_fee_tx.clone();
                 let url = config.effective_rpc_url();
-                want.sort();
-                want.dedup();
-                want.truncate(200);
                 tokio::spawn(async move {
-                    for chunk in want.chunks(100) {
-                        match arb_network::fetch_accounts_with_nulls(&client, &url, chunk).await {
-                            Some((slot, accts)) => {
-                                fail_streak.store(0, std::sync::atomic::Ordering::Relaxed);
-                                if let Ok(mut st) = store.write() {
-                                    for (k, d) in accts {
-                                        let Some(key) = arb_quote_exact::pda::from_b58(&k) else { continue };
-                                        match d {
-                                            Some(d) => {
-                                                if let Some(ppm) =
+                    match arb_network::fetch_accounts_with_nulls(&client, &url, &sorted).await {
+                        Some((slot, accts)) => {
+                            fail_streak.store(0, std::sync::atomic::Ordering::Relaxed);
+                            if let Ok(mut st) = store.write() {
+                                for (k, d) in accts {
+                                    let Some(key) = arb_quote_exact::pda::from_b58(&k) else { continue };
+                                    match d {
+                                        Some(d) => {
+                                            if let Some(ppm) =
+                                                arb_dex_parsers::parse_amm_config_fee_ppm(
+                                                    arb_dex_parsers::RAYDIUM_CPMM_PROGRAM,
+                                                    &d,
+                                                )
+                                                .or_else(|| {
                                                     arb_dex_parsers::parse_amm_config_fee_ppm(
-                                                        arb_dex_parsers::RAYDIUM_CPMM_PROGRAM,
+                                                        arb_dex_parsers::RAYDIUM_CLMM_PROGRAM,
                                                         &d,
                                                     )
-                                                    .or_else(|| {
-                                                        arb_dex_parsers::parse_amm_config_fee_ppm(
-                                                            arb_dex_parsers::RAYDIUM_CLMM_PROGRAM,
-                                                            &d,
-                                                        )
-                                                    })
-                                                {
-                                                    let _ = fee_tx.try_send((k, ppm));
-                                                }
-                                                st.upsert(key, slot, &d);
+                                                })
+                                            {
+                                                let _ = fee_tx.try_send((k, ppm));
                                             }
-                                            None => st.mark_absent(key),
+                                            st.upsert(key, slot, &d);
                                         }
+                                        None => st.mark_absent(key),
                                     }
                                 }
                             }
-                            None => {
-                                let streak = fail_streak.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let wait_ms = (2000u64 << streak.min(4)).min(30_000);
-                                backoff_until.store(
-                                    epoch_ms_now().saturating_add(wait_ms),
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                                warn!(
-                                    "[EXACT] getMultipleAccounts failed ({} keys) — backing off {}ms",
-                                    chunk.len(),
-                                    wait_ms
-                                );
-                                break;
-                            }
+                        }
+                        None => {
+                            let streak = fail_streak.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let wait_ms = (2000u64 << streak.min(4)).min(30_000);
+                            backoff_until.store(
+                                epoch_ms_now().saturating_add(wait_ms),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            warn!(
+                                "[EXACT] getMultipleAccounts failed ({} keys) — backing off {}ms",
+                                sorted.len(),
+                                wait_ms
+                            );
                         }
                     }
                     flag.store(false, std::sync::atomic::Ordering::Release);
@@ -3618,6 +3698,30 @@ mod tests {
         assert_eq!(
             classify_settlement_attempt(false, true, true, Err("tx not found"), 0.000_005),
             SettlementAction::FinalizeExpiredUnknown
+        );
+    }
+
+    #[test]
+    fn paced_rpc_allows_warmup_then_enforces_steady_interval() {
+        let warmup = Duration::from_secs(8);
+        let steady = Duration::from_secs(300);
+        // Warmup dispatches (< 3) fire after warmup interval:
+        assert!(!should_dispatch_paced_rpc(Duration::from_secs(7), 0, 3, warmup, steady));
+        assert!(should_dispatch_paced_rpc(Duration::from_secs(8), 0, 3, warmup, steady));
+        assert!(should_dispatch_paced_rpc(Duration::from_secs(8), 2, 3, warmup, steady));
+        // Once warmup exhausted (dispatches >= 3), steady interval applies:
+        assert!(!should_dispatch_paced_rpc(Duration::from_secs(60), 3, 3, warmup, steady));
+        assert!(should_dispatch_paced_rpc(Duration::from_secs(300), 3, 3, warmup, steady));
+    }
+
+    #[test]
+    fn combined_steady_rpc_ceiling_stays_under_270k_daily_budget() {
+        let dec_calls_per_day = 86_400 / DECIMALS_STEADY_INTERVAL_SECS;
+        let exact_calls_per_day = 86_400 / EXACT_FETCH_STEADY_INTERVAL_SECS;
+        let max_daily_credits = (dec_calls_per_day + exact_calls_per_day) * 420;
+        assert!(
+            max_daily_credits <= 270_000,
+            "steady-state RPC credit ceiling {max_daily_credits}/day exceeds 270k target"
         );
     }
 }
