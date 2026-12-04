@@ -3,6 +3,22 @@
 
 ---
 
+### 🟢 4 décembre 2026 — **Certification Pre-Production Green-Line Francfort (Étape 0 + Test A `5/5` + Test B Surfpool `5/5` & V0+ALT + Test C Shadow Live `<= 242k/j` + Recalibrage `--exact`)** (`7255501`+)
+
+- **Étape 0 — Benchmarks Natif Linux `--release --locked` (`Ubuntu 24.04`)** : `ultra_e2e_latency_emulation` **`8/8 PASS`** (`1 000/1 000` sous `151,8 ms` : **`compute_total p50 = 0,552 ms`**, `e2e p50 = 18,99 ms`, `p99 = 31,30 ms`, V0 `1 178 B`), `highs_hft_audit` **`10/10`**, `quant_math_alt_audit` **`12/12`**, `quant_live_readiness_audit` **`9/9`**, `arb-config` **`43/43`**, `solana-arb --bin` **`12/12`**, `replay --bin` **`10/10`**, `mainnet_swaps` **`63/63`** (`0` écart), `offline_forensics_and_phantom_eval.py` **`PASS`**. Fix `${#!v}` dans [`tools/preflight_linux_coloc.sh`](tools/preflight_linux_coloc.sh) (`4ec8c5a`).
+- **Test A (`5/5` chunks Substreams + `--exact` Recalibrage, `0` crédit eRPC)** :
+  - Hardening [`subsrtreams/tape_kit/run_10k_realworld_test.sh`](subsrtreams/tape_kit/run_10k_realworld_test.sh) (`85a826d`, `MAX_PARALLEL=2`, cache chunk, contrôle strict `Completed successfully`) $\implies$ `5/5` chunks OK (`626,5 MiB`, `48 655` lignes, `out_of_order = 0`).
+  - Recalibrage chronologique `50/50` Train/Holdout sous plancher BlockRazor (`0,0001 SOL`) $\implies$ [`calibration/EXACT_CALIBRATED_params.json`](calibration/EXACT_CALIBRATED_params.json) (`l=3..4`, `min_profit = 0,0001 SOL`, `tip = 35 %`) (`7255501`) : `exact_accepted` `0 -> 13` (`+0,008689 SOL` net, `scan_ms_avg = 3,77 ms`, `0` `SlotMismatch`), **`100 %` des `160` fantômes f64 Holdout rejetés** (`WINNER_params.json` conservé intact pour tests unitaires).
+- **Test B (`Surfpool 1.9.0` SVM On-Chain, `0 SOL`, `0` crédit eRPC)** :
+  - **B1** : `5/5` swaps Direct-CPI mainnet sans `--skip-preflight` (`meta.err = None`, `15 391–44 498 CU`) + reverts `SlippageExceeded` (`0x1775` / `0x1e`).
+  - **B2** : câblage ALT V0 on-chain dans [`src/bin/poc_fork.rs`](src/bin/poc_fork.rs) (`f6812f5`) compressant `whirlpool + v4` de `1 268 B` à **`651 B`** (`9` comptes inline, `1` ALT à `22` entrées) : rollback atomique honnête `0x1e` + atterrissage finalisé sous skew synthétique `+8 %` (`118 358 CU`, **`+0,050821 SOL`** net).
+- **Test C (Shadow Live Mainnet Francfort `180 s`, `dry_run = true`, `0 SOL`)** :
+  - Élimination de la fuite RPC passive (`31,4M/j` $\to$ **`2 100` crédits / `180 s`**, **`0,0/j` stationnaire**, plafond `<= 241 920/j`) via lissage `300 s` (`src/hot_loop.rs`) + préchargement `47` `AmmConfig` au boot (`src/main.rs`) (`0614c24`).
+  - Connexions live vérifiées : Yellowstone `grpc-fra1-1.erpc.global` (`26 624` msgs, `1 832` vaults), `edge.erpc.global` HTTP/WSS, BlockRazor (`15` tips, `1 ms` `/health`), `0` TX envoyée, `0` secret dans logs, kill-switch en `0,16 s`.
+- **Verdict Pré-Production** : **`GO MICRO-CANARY SUPERVISÉ (0,10 SOL dépôt frais/loyer)`** documenté dans [`docs/REAL_WORLD_TEST_PLAYBOOK.md`](docs/REAL_WORLD_TEST_PLAYBOOK.md) Étape D ; toutes les configs versionnées gardent `dry_run = true` & `simulate_before_send = true`.
+
+---
+
 ### 🟢 3 décembre 2026 — **Durcissement Pré-Live Grandeur Nature : Direct-CPI Strict (CLMM/DLMM/Splash), Éviction & Scoping Geyser, BlockRazor SWQoS, Règlement Atomique & Preuves Sans Dégradation**
 
 - **Audit Multi-Agents 4 Axes (`f5cd2405`, `a92ea6de`, `f8c250f5`, `983a522a`) & Remédiation Chirurgicale P0/P1** :

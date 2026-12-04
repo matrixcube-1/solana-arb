@@ -4,6 +4,7 @@ Format modeled on *Keep a Changelog* with strict verification ledger discipline:
 
 | Milestone Commit | Date | Scope Summary | `--features solana` | Default Build |
 |---|---|---|---:|---:|
+| **`7255501`** (`4ec8c5a`..`7255501`) | `2026-12-04` | Frankfurt Green-Line Pre-Prod Certification (5/5 Test A + Bit-Exact Calibration, Surfpool 1.9.0 5/5 CPI & V0+ALT, Shadow Live `<= 242k/d` RPC Pacing & `47` Boot `AmmConfig`s) | **`844+` + `43/43` + `12/12` bin + `10/10` replay** | `43/43` `arb-config` |
 | **`2687cb7`** | `2026-12-03` | Live-Execution Hardening (Strict CLMM/DLMM CPI, Splash Bounds, Geyser Eviction/Scoping, BlockRazor, Settlement & Risk) | **`844 / 0 / 1`** (`41` targets) | **`814 / 0 / 1`** (`38` targets) |
 | **`74f68d8`** | `2026-12-03` | Zero-Alloc Direct HiGHS C-API (`HighsEngine`), Dantzig B&B & `0-1` Set-Packing Clique Portfolio Optimizer | `834 / 0 / 1` (`40` targets) | `805 / 0 / 1` (`37` targets) |
 | **`ed333e0`** | `2026-12-03` | 5-Axis Quant Trading Audit & Triple-Verified Solana V0/ALT Math | `824 / 0 / 1` (`39` targets) | `795 / 0 / 1` (`36` targets) |
@@ -14,6 +15,19 @@ Format modeled on *Keep a Changelog* with strict verification ledger discipline:
 | **`8262bc1`** | `2026-11-27` | Stream 1–4 Surgical Audit, E2E Mock Cluster (1k ticks), Monte Carlo (100k days) | `777 / 0 / 1` | `757 / 0 / 1` |
 | **`aeae41f`** | `2026-11-26` | Phase A/B Remediations (45 findings + Waves B0–B3 + Pallas staging) | `760 / 0 / 1` | — |
 | **`bda165c`** | `2026-11-06` | Direct-CPI 5-Venue Execution Replacing Legacy OKX V1 Router | — | — |
+
+---
+
+## `[2026-12-04]` — Commits `4ec8c5a`..`7255501`+: Frankfurt Pre-Production Green-Line Certification, V0+ALT On-Chain Proof, RPC Credit Pacing & Bit-Exact Calibration
+
+### Added
+- **Bit-Exact Recalibrated Parameters** ([`calibration/EXACT_CALIBRATED_params.json`](calibration/EXACT_CALIBRATED_params.json), [`config_shadow_frankfurt.toml`](config_shadow_frankfurt.toml), [`config_mainnet_canary.toml`](config_mainnet_canary.toml)): recalibrated against `replay --exact` on a `10,000`-slot mainnet Substreams tape (`5/5` chunks, `626.5 MiB` uncompressed, `48,655` merged lines) under BlockRazor's `0.0001 SOL` tip floor (`l=3..4`, `min_profit_threshold_pct = 0.03`, `min_profit_threshold_solver = 0.0001`, `tip_profit_share_pct = 35.0`), lifting exact acceptance from `0` to `13` (`+0.008689 SOL` net) while rejecting `100%` of `160` Holdout `f64` phantoms.
+- **Boot `AmmConfig` Preload & On-Chain Fork ALT Provisioning** ([`src/main.rs`](src/main.rs), [`src/bin/poc_fork.rs`](src/bin/poc_fork.rs)): added `preload_amm_configs_if_present` loading `47` static Raydium `AmmConfig`s at boot (`0` RPC credits), and `--with-alt` / automatic `1232 B` MTU fallback ALT creation/activation in `poc_fork.rs` (`1,268 B -> 651 B`, `9` inline accts, `1` ALT).
+- **Micro-Canary Runbook (`0.10 SOL` Fee Deposit)** ([`docs/REAL_WORLD_TEST_PLAYBOOK.md`](docs/REAL_WORLD_TEST_PLAYBOOK.md)): added Étape D specifying exact ATA/ALT rent vs liquid fee reserve and operator overrides (`min_hub_balance_sol = 0.025`, `max_daily_loss_sol = 0.03`, `budget_sol = 1.0`).
+
+### Fixed
+- **Substreams Bounded Concurrency & Fail-Closed Validation** ([`subsrtreams/tape_kit/run_10k_realworld_test.sh`](subsrtreams/tape_kit/run_10k_realworld_test.sh), [`tools/preflight_linux_coloc.sh`](tools/preflight_linux_coloc.sh)): enforced `MAX_PARALLEL=2`, per-PID waits, valid chunk caching, and strict `Completed successfully` validation (`! grep -q "no data received"`); fixed `${#!v}` bash substitution in `preflight_linux_coloc.sh`.
+- **Steady-State eRPC Edge Credit Leak (`31.4M/day -> 0.0/day` steady-state)** ([`src/hot_loop.rs`](src/hot_loop.rs)): replaced `1s`/`3s` unthrottled `getMultipleAccounts` callers (`[EXACT]`/`[DECIMALS]`) with `should_dispatch_paced_rpc` (`2–3` warmup bursts then `300s` steady intervals capped at `100` keys/call, hard ceiling `<= 241,920/day`).
 
 ---
 

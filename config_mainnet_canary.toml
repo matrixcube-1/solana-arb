@@ -48,7 +48,7 @@ min_pool_liquidity_usd = 15000.0
 sol_usd_price = 150.0
 max_tokens = 200
 poll_interval_ms = 200
-dexes = ["raydium_v4", "raydium_clmm", "raydium_cpmm", "orca_whirlpool", "meteora_dlmm", "meteora_pools"]
+dexes = ["raydium_v4", "raydium_clmm", "raydium_cpmm", "orca_whirlpool", "meteora_dlmm"]
 mode = "yellowstone"
 
 [brain]
@@ -76,13 +76,22 @@ tip_profit_share_pct = 35.0
 
 [execution]
 # CANARY: safe shipped default dry_run = true; flip to false only at supervised launch.
+exact_quotes = true
+exact_array_radius = 3
+exact_max_slot_lag = 2
+skip_cold_start_cycles = true
 max_slippage_bps = 50
 timeout_ms = 2000
 compute_unit_limit = 800000
 dry_run = true
 simulate_before_send = true
 max_accounts_per_tx = 25
-kill_switch_path = "/opt/solana-arb/stop.txt"
+kill_switch_path = "kill.txt"
+decimals_store_path = "decimals_store.tsv"
+stale_pool_ttl_ms = 169421
+hot_window_ms = 1524
+hot_pool_cap = 398
+full_scan_every = 133
 jitodontfront_enabled = true
 # Canary: 500ms rate limit (2 bundles/sec) — slower than full HFT to
 # observe behaviour. Tighten to 200ms once stable.
@@ -90,10 +99,13 @@ bundle_rate_limit_ms = 500
 
 [risk]
 # CANARY: tight risk limits. Auto-stop at 10% revert rate (vs 30% for full).
-min_hub_balance_sol = 0.5  # 0.5 SOL gas reserve (always)
+# Micro-canary 0.10 SOL fee deposit: set min_hub_balance_sol = 0.025 (leaves ~0.075 SOL for one-time ATA/ALT rent + gas/tips).
+min_hub_balance_sol = 0.5  # 0.5 SOL gas reserve (default canary; lower to 0.025 for 0.10 SOL micro-canary)
 max_consecutive_failures = 3  # canary: stop fast on streaks
 failure_cooldown_ms = 30000  # 30s cooldown after a streak
 max_revert_rate_pct = 10.0  # canary: 10% rolling revert ceiling
+max_daily_loss_sol = 0.03  # hard cumulative daily drawdown breaker
+state_path = "risk_state_canary.json"
 
 [solver]
 mip_time_limit = 0.05
@@ -124,6 +136,10 @@ execution_cpu = 0
 brain_priority = 90
 mlockall = true
 prefault_stack_bytes = 8388608
+
+[metrics]
+enabled = true
+bind = "127.0.0.1:9091"
 
 [erpc]
 enabled = true

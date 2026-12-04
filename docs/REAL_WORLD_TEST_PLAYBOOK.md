@@ -104,3 +104,40 @@ touch kill.txt
 - Sortie coopérative propre sous `touch kill.txt`.
 
 *(En option pour tester aussi `simulateTransaction` à blanc sans aucun envoi on-chain : passez `simulate_in_dry_run = true` dans [`config_shadow_frankfurt.toml`](../config_shadow_frankfurt.toml) pour observer `[DRY-SIM] PASS/REVERT`.)*
+
+---
+
+## Étape D — Micro-Canary Live Supervisé (`0,10 SOL` dépôt frais & loyers)
+
+Une fois **Étape 0**, **Test A**, **Test B** et **Test C** certifiés *Green Line*, un démarrage réel sur capital minimal repose sur **Kamino Lend (`0,1 bp` flashloan)** : le principal d'arbitrage (`1,0 SOL`) est emprunté et remboursé atomiquement dans la même transaction V0, de sorte que le dépôt wallet ne couvre que les **loyers one-time + gaz/tips**.
+
+### Répartition réelle d'un dépôt `0,10 SOL` (`100 000 000` lamports)
+- **Loyers ATA & ALT one-time (`~0,025 – 0,035 SOL`)** : création idempotente wSOL ATA + ~5–8 ATAs intermédiaires (`~0,002039 SOL`/ATA) + création/extension de l'ALT V0 (`1` table on-chain réutilisée sur tout le run).
+- **Réserve gaz + tips BlockRazor/Jito (`~0,065 – 0,075 SOL`)** : couvre plusieurs centaines d'essais (`5 000` lamports base tx fee + plancher tip `100 000` lamports `= 0,0001 SOL` seulement si la TX atterrit avec profit `>= 0,0001 SOL` net et passe `simulate_before_send = true`).
+
+### Paramétrage opérateur local (jamais versionné avec `dry_run = false`)
+```bash
+cd ~/solana-arb
+cp config_mainnet_canary.toml config_live_micro_canary.toml
+# Dans config_live_micro_canary.toml (fichier local non suivi par git) :
+#   [wallet]     keypair_path        = "<CHEMIN_WALLET_CANARY_0_1_SOL>"
+#   [execution]  dry_run             = false   # garde simulate_before_send = true !
+#   [risk]       min_hub_balance_sol = 0.025   # OBLIGATOIRE (0.5 bloquerait tout avec 0.10 SOL !)
+#                max_daily_loss_sol  = 0.03    # coupe-circuit perte cumulée stricte
+#   [brain]      budget_sol          = 1.0
+```
+
+> [!CAUTION]
+> **Règle critique `0,10 SOL`** : laissez impérativement `min_hub_balance_sol = 0.025` dans votre copie locale — avec la valeur par défaut `0.5` du profil canary complet, `RiskManager` bloquerait `100 %` des transactions dès le boot (`INSUFFICIENT_BALANCE`). En outre, `maybe_unwrap_wsol_if_native_low` rapatrie automatiquement le wSOL dès que le solde natif descend sous `0,15 SOL` et qu'au moins `0,05 SOL` de wSOL s'est accumulé.
+
+### Lancement supervisé, télémétrie & arrêt d'urgence
+```bash
+./tools/run_engine.sh config_live_micro_canary.toml
+
+# Surveillance temps réel :
+tail -f logs/soak_*.log | grep -E '\[(RISK|CONFIRM|UNWRAP|BLOCKRAZOR|GATE|EXEC|RPC-METER|SHUTDOWN)\]'
+curl -s http://127.0.0.1:9091/metrics | grep -E 'arb_tx_submitted|arb_tx_confirmed|arb_pnl_lamports|arb_rpc_credits'
+
+# Arrêt coopératif instantané (flush risk_state_canary.json + decimals_store.tsv) :
+touch kill.txt
+```
