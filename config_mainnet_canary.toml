@@ -55,8 +55,8 @@ mode = "yellowstone"
 # CANARY: reduced budget = 1 SOL principal cap. After 24h success at this
 # tier, scale to 100 SOL by switching to config_frankfurt.toml.
 l_min = 3
-l_max = 6  # canary: cap at 6 for first 24h to limit TX size variance
-min_profit_threshold_pct = 0.5  # tighter floor on canary (50 bps gross)
+l_max = 4  # canary: l=3..4 bit-exact calibrated band (was 6)
+min_profit_threshold_pct = 0.03  # bit-exact recalibrated oracle gate (0.03%)
 max_candidates = 200
 top_k_for_solver = 30
 budget_sol = 1.0
@@ -71,8 +71,8 @@ priority_fee_micro_lamports = 0
 jito_tip_sol = 0.0001  # canary: 0.0001 SOL min tip (10x devnet)
 default_pool_fee_rate = 0.003
 kamino_flash_fee_bps = 0.1
-# Canary: bid 50% profit share — middle of competitive range.
-tip_profit_share_pct = 50.0
+# Canary: bid 35% profit share — EV-optimal under BlockRazor 0.0001 SOL floor.
+tip_profit_share_pct = 35.0
 
 [execution]
 # CANARY: safe shipped default dry_run = true; flip to false only at supervised launch.
@@ -98,7 +98,7 @@ max_revert_rate_pct = 10.0  # canary: 10% rolling revert ceiling
 [solver]
 mip_time_limit = 0.05
 mip_rel_gap = 0.01
-min_profit_threshold_solver = 0.0005  # canary: 5 bps min after MILP
+min_profit_threshold_solver = 0.0001  # bit-exact calibrated floor (matches BlockRazor 100k lamports)
 latency_budget_ms = 400.0  # C8: portfolio exec-latency budget; per-cycle est. >=80ms -> <80 silently selects nothing
 
 [yellowstone]
@@ -116,9 +116,8 @@ pyth_max_confidence_bps = 50.0
 pyth_max_age_ms = 2000
 
 [rt]
-# Canary inherits Frankfurt RT setup: worker 0 (brain) runs FIFO on CPU 1 while
-# workers 1-2 (network/execution) run SCHED_OTHER on CPU 0 (2+ vCPU safe).
-enabled = true
+# Safe default on 2-vCPU VM (set true explicitly only on dedicated 4+/8+ vCPU PREEMPT_RT hosts).
+enabled = false
 brain_cpu = 1
 network_cpu = 0
 execution_cpu = 0
@@ -128,13 +127,13 @@ prefault_stack_bytes = 8388608
 
 [erpc]
 enabled = true
-grpc_endpoint = "https://grpc-far-point.erpc.global"
+grpc_endpoint = "https://grpc-fra1-1.erpc.global"
 api_key_env = "ERPC_API_KEY"
 rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
 vault_rpc_poller = false
 max_rpc_credits = 900000
 poll_slot_leaders = false
-shredstream_endpoint = "https://shreds-far-point-2.erpc.global"
+shredstream_endpoint = "https://shreds-fra6-1.erpc.global"
 
 [blockrazor]
 enabled = true
@@ -142,4 +141,4 @@ endpoint = "https://frankfurt.solana.blockrazor.io"
 api_key_env = "BLOCKRAZOR_API_KEY"
 mode = "fast"
 safe_window = 3
-revert_protection = true
+revert_protection = false

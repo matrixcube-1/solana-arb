@@ -45,7 +45,7 @@ mode = "yellowstone"
 [brain]
 l_min = 3
 l_max = 4
-min_profit_threshold_pct = 0.06717818566187829
+min_profit_threshold_pct = 0.03
 max_candidates = 64
 top_k_for_solver = 64
 budget_sol = 2.0
@@ -57,10 +57,10 @@ synth_penalty_bps = 2.5
 [fees]
 base_tx_fee_sol = 0.000005
 priority_fee_micro_lamports = 0
-jito_tip_sol = 0.00004
+jito_tip_sol = 0.0001
 default_pool_fee_rate = 0.003
 kamino_flash_fee_bps = 0.1
-tip_profit_share_pct = 58.03080456145469
+tip_profit_share_pct = 35.0
 
 [execution]
 exact_quotes = true
@@ -93,7 +93,7 @@ state_path = "risk_state_shadow.json"
 [solver]
 mip_time_limit = 0.054861137699624384
 mip_rel_gap = 0.01
-min_profit_threshold_solver = 0.005289734920191815
+min_profit_threshold_solver = 0.0001
 latency_budget_ms = 151.76944795417512
 
 [yellowstone]
