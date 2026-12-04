@@ -1044,9 +1044,13 @@ async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
                 }
                 panic!("[{tag}] Mainnet [SIM] REVERT err={:?} logs={:?}", sim.err, sim.logs);
             }
+            let wsol_closed = sim.accounts[1]
+                .as_ref()
+                .map_or(true, |(lamports, data)| *lamports == 0 && data.is_empty());
             assert!(
-                sim.accounts[1].is_none(),
-                "[{tag}] wSOL ATA must be closed inline by CloseWsolAta"
+                wsol_closed,
+                "[{tag}] wSOL ATA must be closed inline by CloseWsolAta (got {:?})",
+                sim.accounts[1]
             );
             let (post_payer_lamports, _) =
                 sim.accounts[0].as_ref().expect("payer account returned");
