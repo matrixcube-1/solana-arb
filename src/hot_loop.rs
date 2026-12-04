@@ -790,18 +790,26 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     #[cfg(feature = "solana")]
     if !config.execution.dry_run {
         if let Some(kp) = keypair_arc.as_ref() {
-            let discovered =
-                arb_executor::confirmation::real::fetch_open_intermediate_atas(
+            if let Ok(wsol_pk) = config.hub.sol_mint.parse::<solana_sdk::pubkey::Pubkey>() {
+                match arb_executor::confirmation::real::fetch_open_intermediate_atas(
                     rpc_client_arc,
                     &kp.pubkey(),
+                    &wsol_pk,
                 )
-                .await;
-            open_intermediate_ata_mints.extend(discovered);
-            info!(
-                "[ATA-GUARD] initial open non-wSOL intermediate ATAs={} (max={})",
-                open_intermediate_ata_mints.len(),
-                config.execution.max_open_intermediate_atas
-            );
+                .await
+                {
+                    Ok(discovered) => {
+                        open_intermediate_ata_mints
+                            .extend(discovered.into_iter().map(|(_, mint, _, _)| mint.to_string()));
+                        info!(
+                            "[ATA-GUARD] initial open non-wSOL intermediate ATAs={} (max={})",
+                            open_intermediate_ata_mints.len(),
+                            config.execution.max_open_intermediate_atas
+                        );
+                    }
+                    Err(e) => warn!("[ATA-GUARD] initial ATA discovery skipped: {}", redact_rpc_str(&e)),
+                }
+            }
         }
     }
     let ata_reclaim_inflight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -904,27 +912,47 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             && last_ata_reclaim_at.elapsed() >= Duration::from_secs(300)
             && !ata_reclaim_inflight.swap(true, std::sync::atomic::Ordering::AcqRel)
         {
-            if let Some(kp) = keypair_arc.clone() {
+            if let (Some(kp), Ok(wsol_pk)) = (
+                keypair_arc.clone(),
+                config.hub.sol_mint.parse::<solana_sdk::pubkey::Pubkey>(),
+            ) {
                 last_ata_reclaim_at = Instant::now();
                 let rpc_reclaim = rpc_client_arc.clone();
                 let refresh_cell = ata_reclaim_refresh.clone();
                 let flag = ata_reclaim_inflight.clone();
                 tokio::spawn(async move {
-                    let closed = arb_executor::confirmation::real::reclaim_dust_intermediate_atas(
+                    match arb_executor::confirmation::real::reclaim_dust_intermediate_atas(
                         &rpc_reclaim,
                         &kp,
-                        8,
+                        &wsol_pk,
+                        5_000,
                     )
-                    .await;
-                    if closed > 0 {
-                        let remaining = arb_executor::confirmation::real::fetch_open_intermediate_atas(
-                            &rpc_reclaim,
-                            &kp.pubkey(),
-                        )
-                        .await;
-                        if let Ok(mut g) = refresh_cell.lock() {
-                            *g = Some(remaining);
+                    .await
+                    {
+                        Ok((closed, reclaimed)) if closed > 0 => {
+                            info!(
+                                "[ATA-RECLAIM] closed {} dust intermediate ATA(s), reclaimed {} lamports",
+                                closed, reclaimed
+                            );
+                            if let Ok(remaining) =
+                                arb_executor::confirmation::real::fetch_open_intermediate_atas(
+                                    &rpc_reclaim,
+                                    &kp.pubkey(),
+                                    &wsol_pk,
+                                )
+                                .await
+                            {
+                                let set: std::collections::HashSet<String> = remaining
+                                    .into_iter()
+                                    .map(|(_, mint, _, _)| mint.to_string())
+                                    .collect();
+                                if let Ok(mut g) = refresh_cell.lock() {
+                                    *g = Some(set);
+                                }
+                            }
                         }
+                        Ok(_) => {}
+                        Err(e) => warn!("[ATA-RECLAIM] failed: {}", redact_rpc_str(&e)),
                     }
                     flag.store(false, std::sync::atomic::Ordering::Release);
                 });
