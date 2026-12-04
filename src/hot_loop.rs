@@ -4020,20 +4020,27 @@ async fn simulate_signed_b64_http2(
         "replaceRecentBlockhash": replace_recent_blockhash,
         "commitment": "processed"
     });
-    if let Some(slot) = min_context_slot {
-        if slot > 0 {
-            cfg["minContextSlot"] = serde_json::json!(slot);
-        }
-    }
-    let payload = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "simulateTransaction",
-        "params": [base64_tx, cfg]
-    });
-
     let mut retried_min_context = false;
-    for attempt in 0..2 {
+    for attempt in 0..3 {
+        let mut req_cfg = cfg.clone();
+        // On attempt 0..=1, pin `minContextSlot = cycle_max_slot` when provided.
+        // Note: `edge.erpc.global` rewrites upstream Solana `-32016 MinContextSlotNotReached`
+        // into `-32000` (`erpcCode: "ERPC_UPSTREAM_ERROR"`). When our 2ms Geyser hot-path
+        // outruns the HTTP RPC pool by ~10ms, attempt 1 retries after 10ms with `minContextSlot`,
+        // and attempt 2 falls back to `commitment: "processed"` without `minContextSlot`
+        // (100% safe because on-chain chained `min_return` guards revert `0x1e` on stale state).
+        if attempt < 2 {
+            if let Some(slot) = min_context_slot.filter(|&s| s > 0) {
+                req_cfg["minContextSlot"] = serde_json::json!(slot);
+            }
+        }
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "simulateTransaction",
+            "params": [base64_tx, req_cfg]
+        });
+
         arb_metrics::count_rpc(arb_metrics::RpcMethod::SimulateTransaction);
         let resp = client
             .post(rpc_url)
@@ -4048,9 +4055,11 @@ async fn simulate_signed_b64_http2(
 
         if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
             let code = err_obj.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
-            if code == -32016 && attempt == 0 {
+            if (code == -32016 || code == -32000) && attempt < 2 {
                 retried_min_context = true;
-                tokio::time::sleep(Duration::from_millis(6)).await;
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 continue;
             }
             return Err(format!(
