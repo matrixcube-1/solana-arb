@@ -168,6 +168,8 @@ impl Drop for InflightKeysGuard {
 #[allow(clippy::too_many_arguments)]
 fn spawn_exact_fetch_batch(
     batch: Vec<String>,
+    followup_pools: Vec<(arb_quote_exact::store::Venue, arb_quote_exact::pda::Pubkey)>,
+    exact_radius: i32,
     store: std::sync::Arc<std::sync::RwLock<arb_quote_exact::store::AccountStore>>,
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     inflight_keys: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
@@ -183,36 +185,82 @@ fn spawn_exact_fetch_batch(
         }
     }
     tokio::spawn(async move {
-        let _guard = InflightKeysGuard {
+        let mut _guard = InflightKeysGuard {
             keys: batch.clone(),
-            inflight: inflight_keys,
+            inflight: inflight_keys.clone(),
             flag,
+        };
+        let ingest_accts = |slot: u64, accts: Vec<(String, Option<Vec<u8>>)>| {
+            if let Ok(mut st) = store.write() {
+                for (k, d) in accts {
+                    let Some(key) = arb_quote_exact::pda::from_b58(&k) else { continue };
+                    match d {
+                        Some(d) => {
+                            if let Some(ppm) =
+                                arb_dex_parsers::parse_amm_config_fee_ppm(
+                                    arb_dex_parsers::RAYDIUM_CPMM_PROGRAM,
+                                    &d,
+                                )
+                                .or_else(|| {
+                                    arb_dex_parsers::parse_amm_config_fee_ppm(
+                                        arb_dex_parsers::RAYDIUM_CLMM_PROGRAM,
+                                        &d,
+                                    )
+                                })
+                            {
+                                let _ = fee_tx.try_send((k, ppm));
+                            }
+                            st.upsert(key, slot, &d);
+                        }
+                        None => st.mark_absent(key),
+                    }
+                }
+            }
         };
         match arb_network::fetch_accounts_with_nulls(&client, &url, &batch).await {
             Some((slot, accts)) => {
                 fail_streak.store(0, std::sync::atomic::Ordering::Relaxed);
-                if let Ok(mut st) = store.write() {
-                    for (k, d) in accts {
-                        let Some(key) = arb_quote_exact::pda::from_b58(&k) else { continue };
-                        match d {
-                            Some(d) => {
-                                if let Some(ppm) =
-                                    arb_dex_parsers::parse_amm_config_fee_ppm(
-                                        arb_dex_parsers::RAYDIUM_CPMM_PROGRAM,
-                                        &d,
-                                    )
-                                    .or_else(|| {
-                                        arb_dex_parsers::parse_amm_config_fee_ppm(
-                                            arb_dex_parsers::RAYDIUM_CLMM_PROGRAM,
-                                            &d,
-                                        )
-                                    })
-                                {
-                                    let _ = fee_tx.try_send((k, ppm));
+                ingest_accts(slot, accts);
+                // 2-stage chained cold-start hydration: immediately fetch newly derived
+                // AmmConfig / vault / tick-array dependencies on the same warm HTTP/2 socket
+                // (~25 ms) instead of waiting 5–25 s for the next paced dispatch.
+                if !followup_pools.is_empty() {
+                    let mut round2: Vec<String> = Vec::new();
+                    let mut seen_r2 = std::collections::HashSet::new();
+                    if let Ok(mut st) = store.write() {
+                        for &(v, pk) in &followup_pools {
+                            for dep in st.wanted_keys_with_bitmap_depth(
+                                v,
+                                &pk,
+                                exact_radius,
+                                arb_quote_exact::MAX_TX_ARRAYS,
+                            ) {
+                                if round2.len() >= EXACT_FETCH_BATCH_SIZE {
+                                    break;
                                 }
-                                st.upsert(key, slot, &d);
+                                let s = arb_quote_exact::pda::b58(&dep);
+                                if seen_r2.insert(s.clone()) {
+                                    round2.push(s);
+                                }
                             }
-                            None => st.mark_absent(key),
+                            if round2.len() >= EXACT_FETCH_BATCH_SIZE {
+                                break;
+                            }
+                        }
+                    }
+                    if let Ok(mut set) = inflight_keys.lock() {
+                        round2.retain(|k| set.insert(k.clone()));
+                    }
+                    if !round2.is_empty() {
+                        _guard.keys.extend(round2.iter().cloned());
+                        info!(
+                            "[EXACT] chained cold-start round-2 follow-up ({} dep keys)",
+                            round2.len()
+                        );
+                        if let Some((slot2, accts2)) =
+                            arb_network::fetch_accounts_with_nulls(&client, &url, &round2).await
+                        {
+                            ingest_accts(slot2, accts2);
                         }
                     }
                 }
@@ -234,21 +282,21 @@ fn spawn_exact_fetch_batch(
     });
 }
 
-/// Returns `Some((wire_size, static_accts))` when an already-loaded ALT table
+/// Returns `Some((wire_size, static_accts))` when the already-loaded ALT table slice
 /// fits the V0 transaction under `max_tx_size` and `max_accounts_per_tx` without
 /// needing an on-chain extension.
 #[cfg(feature = "solana")]
 pub(crate) fn existing_alt_fits_v0(
     payer: &solana_sdk::pubkey::Pubkey,
     ixs: &[solana_sdk::instruction::Instruction],
-    existing: &solana_sdk::address_lookup_table::AddressLookupTableAccount,
+    existing_alts: &[solana_sdk::address_lookup_table::AddressLookupTableAccount],
     max_tx_size: usize,
     max_accounts_per_tx: usize,
 ) -> Option<(usize, usize)> {
     let msg = solana_sdk::message::v0::Message::try_compile(
         payer,
         ixs,
-        std::slice::from_ref(existing),
+        existing_alts,
         solana_sdk::hash::Hash::default(),
     )
     .ok()?;
@@ -259,6 +307,35 @@ pub(crate) fn existing_alt_fits_v0(
     } else {
         None
     }
+}
+
+/// Exact pre-trade native SOL solvency requirement matching on-chain V0 instruction sequence:
+/// 1. Peak intra-TX debit BEFORE `CloseWsolAta`: `tx_fee + (new_atas + inline_close_wsol) * ata_rent`
+/// 2. Post-TX floor AFTER `CloseWsolAta` + `Tip`: `min_hub + new_atas * ata_rent + tx_fee`
+///    (when `inline_close_wsol_ata == true`, `CloseWsolAta` unwraps `gross >= tx_fee + tip + min_profit`
+///    into `payer` native SOL BEFORE the `SystemTransfer(tip)` instruction executes, and on revert
+///    both `CreateIdempotent` and `Tip` roll back!).
+pub(crate) fn compute_required_liquid_lamports(
+    min_hub_lamports: u64,
+    new_atas_needed: usize,
+    inline_close_wsol_ata: bool,
+    ata_rent_lamports: u64,
+    tx_fee_lamports: u64,
+    dynamic_tip_lamports: u64,
+) -> u64 {
+    let peak_intra_tx = tx_fee_lamports.saturating_add(
+        ((new_atas_needed + usize::from(inline_close_wsol_ata)) as u64)
+            .saturating_mul(ata_rent_lamports),
+    );
+    let post_tx_floor = min_hub_lamports
+        .saturating_add((new_atas_needed as u64).saturating_mul(ata_rent_lamports))
+        .saturating_add(tx_fee_lamports)
+        .saturating_add(if inline_close_wsol_ata {
+            0
+        } else {
+            dynamic_tip_lamports
+        });
+    peak_intra_tx.max(post_tx_floor)
 }
 
 /// Pure settlement classification for landed transactions so transient
@@ -676,6 +753,58 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             .collect();
     let mut rejected_token2022_mints: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut queued_mint_verify: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    // Batch-verify all persisted mints in `decimals_store.tsv` ONCE at boot over HTTP/2
+    // so the hot loop NEVER stalls 50–108 ms on per-mint `rpc_client_arc.get_account`.
+    #[cfg(feature = "solana")]
+    if !config.execution.dry_run && !config.execution.decimals_store_path.is_empty() {
+        if let Ok(raw_tsv) = std::fs::read_to_string(&config.execution.decimals_store_path) {
+            let mut boot_mints: Vec<String> = Vec::new();
+            let mut seen_boot = std::collections::HashSet::new();
+            for line in raw_tsv.lines() {
+                let mut parts = line.split_whitespace();
+                if parts.next() == Some("R") {
+                    if let Some(m) = parts.next() {
+                        if !verified_classic_spl_mints.contains(m)
+                            && !is_known_token2022_or_transfer_fee_mint(m)
+                            && seen_boot.insert(m.to_string())
+                        {
+                            boot_mints.push(m.to_string());
+                        }
+                    }
+                }
+            }
+            if !boot_mints.is_empty() {
+                let rpc_url_boot = config.effective_rpc_url();
+                let mut ok_cnt = 0usize;
+                let mut t22_cnt = 0usize;
+                for chunk in boot_mints.chunks(arb_network::MINTS_PER_RPC_BATCH) {
+                    if let Some(infos) =
+                        arb_network::try_fetch_mint_info(http_client, &rpc_url_boot, chunk).await
+                    {
+                        for info in infos {
+                            match info.is_classic_spl_82b {
+                                Some(true) => {
+                                    verified_classic_spl_mints.insert(info.mint);
+                                    ok_cnt += 1;
+                                }
+                                Some(false) => {
+                                    rejected_token2022_mints.insert(info.mint);
+                                    t22_cnt += 1;
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                }
+                info!(
+                    "[TOKEN-2022] boot pre-verified {} classic SPL / {} non-classic mints from {}",
+                    ok_cnt, t22_cnt, config.execution.decimals_store_path
+                );
+            }
+        }
+    }
 
     // Side-channel carrying cold-start `AmmConfig` fee rates (including CPMM
     // `creator_fee_rate`) discovered by `exact_fetch` back to `SnapshotService`.
@@ -787,8 +916,22 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     // [CHANTIER 2/3/4] Runtime ATA budget, HTTP/2 [SIM] cooldown, and wall-clock gates.
     let mut open_intermediate_ata_mints: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    #[cfg_attr(not(feature = "solana"), allow(unused_mut))]
+    let mut live_ata_rent_lamports: u64 = 1_488_440;
     #[cfg(feature = "solana")]
     if !config.execution.dry_run {
+        match fetch_rent_exemption_165_http2(http_client, &config.effective_rpc_url()).await {
+            Ok(rent) if rent > 0 => {
+                live_ata_rent_lamports = rent;
+                info!("[ATA-GUARD] live 165B SPL ATA rent={} lamports", live_ata_rent_lamports);
+            }
+            Ok(_) => {}
+            Err(e) => warn!(
+                "[ATA-GUARD] live ATA rent query fallback={} ({})",
+                live_ata_rent_lamports,
+                redact_rpc_str(&e)
+            ),
+        }
         if let Some(kp) = keypair_arc.as_ref() {
             if let Ok(wsol_pk) = config.hub.sol_mint.parse::<solana_sdk::pubkey::Pubkey>() {
                 match arb_executor::confirmation::real::fetch_open_intermediate_atas(
@@ -816,6 +959,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     let ata_reclaim_refresh: std::sync::Arc<
         std::sync::Mutex<Option<std::collections::HashSet<String>>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let alt_extend_inflight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let alt_balance_refresh: std::sync::Arc<std::sync::Mutex<Option<f64>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
     let mut last_ata_reclaim_at = Instant::now();
     let mut failed_sim_cooldown: std::collections::HashMap<String, (Option<u64>, Instant)> =
         std::collections::HashMap::with_capacity(128);
@@ -899,10 +1045,21 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         );
         let tx_fee_sol = tx_fee_lamports as f64 / 1_000_000_000.0;
 
-        // Sync any completed background ATA dust reclamation result without blocking.
+        // Sync any completed background ATA dust reclamation or async ALT balance refresh without blocking.
         if let Ok(mut guard) = ata_reclaim_refresh.lock() {
             if let Some(refreshed) = guard.take() {
                 open_intermediate_ata_mints = refreshed;
+            }
+        }
+        if let Ok(mut guard) = alt_balance_refresh.lock() {
+            if let Some(onchain_sol) = guard.take() {
+                info!(
+                    "[RISK] async post-ALT on-chain hub balance refreshed: {:.6} SOL (was {:.6})",
+                    onchain_sol,
+                    risk.balance()
+                );
+                risk.set_hub_balance(onchain_sol);
+                save_risk_state(risk, &config.risk.state_path);
             }
         }
         #[cfg(feature = "solana")]
@@ -1058,6 +1215,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     for info in results {
                         match info.decimals {
                             Some(d) => {
+                                queued_mint_verify.remove(&info.mint);
                                 snapshot_svc.set_decimals(&info.mint, d);
                                 match info.is_classic_spl_82b {
                                     Some(true) => {
@@ -1686,6 +1844,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 );
                 spawn_exact_fetch_batch(
                     batch,
+                    Vec::new(),
+                    exact_radius,
                     store.clone(),
                     exact_fetch_inflight.clone(),
                     exact_inflight_keys.clone(),
@@ -1717,23 +1877,12 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 let store = exact_store.as_ref()?;
                 let venue = arb_quote_exact::store::Venue::from_dex(&p.dex)?;
                 let key = arb_quote_exact::pda::from_b58(&p.pool_address)?;
-                let mut st = store.write().ok()?;
+                let st = store.read().ok()?;
                 let slot = st.max_slot();
-                // [issue #5] Slot pinning: build_at_slot rejects the quote
-                // when any dependency (pool, vaults, AmmConfig, tick/bin
-                // arrays) has a stored slot outside [slot - max_lag, slot].
-                // The cold-start path (#3) then sees exact_pnl = None and
-                // rejects with COLD_START_NO_EXACT_QUOTE — a coherent
-                // fail-closed chain rather than a mixed-vintage quote.
-                // max_lag = 0 disables the check (back-compat); the
-                // recommended production value is 2 (≈ 800 ms window).
                 let max_lag = arb_quote_exact::store::AccountStore::effective_max_lag(
                     config.execution.exact_max_slot_lag,
                 );
-                // [`SYN-F05`] Cap exact sizing traversal to `MAX_TX_ARRAYS = 3` so
-                // `plan_attempts_exact` never selects a size `q*` walking into a 4th
-                // tick/bin array omitted by Direct-CPI swap instructions.
-                match st.build_at_slot_bounded(
+                match st.build_at_slot_bounded_ro(
                     venue,
                     &key,
                     exact_radius,
@@ -1825,6 +1974,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         if !cold_start_cycles.is_empty() && !credit_soft_throttled {
             if let Some(store) = exact_store.as_ref() {
                 let mut urgent_want: Vec<String> = Vec::new();
+                let mut urgent_pools: Vec<(arb_quote_exact::store::Venue, arb_quote_exact::pda::Pubkey)> = Vec::new();
                 let mut urgent_unscoped: Vec<String> = Vec::new();
                 if let Ok(mut st) = store.write() {
                     let mut seen = std::collections::HashSet::new();
@@ -1846,6 +1996,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             ) else {
                                 continue;
                             };
+                            urgent_pools.push((v, k));
                             urgent_want.extend(
                                 st.wanted_keys_with_bitmap_depth(
                                     v,
@@ -1904,6 +2055,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                         );
                         spawn_exact_fetch_batch(
                             batch,
+                            urgent_pools,
+                            exact_radius,
                             store.clone(),
                             exact_fetch_inflight.clone(),
                             exact_inflight_keys.clone(),
@@ -2300,58 +2453,27 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             }
             #[cfg(feature = "solana")]
             if !config.execution.dry_run {
-                let mut has_unsupported_t22 = false;
+                let mut unverified_batch: Vec<String> = Vec::new();
+                let mut has_unverified_or_t22 = false;
                 for (in_m, out_m) in &swap_pairs {
                     for m in [in_m.as_str(), out_m.as_str()] {
                         if verified_classic_spl_mints.contains(m) {
                             continue;
                         }
                         if rejected_token2022_mints.contains(m) {
-                            has_unsupported_t22 = true;
+                            has_unverified_or_t22 = true;
                             break;
                         }
-                        match m.parse::<solana_sdk::pubkey::Pubkey>() {
-                            Ok(pk) => {
-                                arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
-                                match rpc_client_arc.get_account(&pk).await {
-                                Ok(acct) => {
-                                    if acct.owner.to_string()
-                                        == arb_dex_parsers::SPL_TOKEN_PROGRAM
-                                        && acct.data.len() == 82
-                                    {
-                                        verified_classic_spl_mints.insert(m.to_string());
-                                    } else {
-                                        warn!(
-                                            "[TOKEN-2022] rejecting non-classic SPL mint {} (owner={}, len={}B)",
-                                            m, acct.owner, acct.data.len()
-                                        );
-                                        rejected_token2022_mints.insert(m.to_string());
-                                        has_unsupported_t22 = true;
-                                        break;
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        "[TOKEN-2022] failed to verify mint {} ({}) — skipping cycle fail-closed",
-                                        m,
-                                        redact_rpc_str(&e.to_string())
-                                    );
-                                    has_unsupported_t22 = true;
-                                    break;
-                                }
-                                }
-                            }
-                            Err(_) => {
-                                has_unsupported_t22 = true;
-                                break;
-                            }
+                        has_unverified_or_t22 = true;
+                        if queued_mint_verify.insert(m.to_string()) {
+                            unverified_batch.push(m.to_string());
                         }
                     }
-                    if has_unsupported_t22 {
-                        break;
-                    }
                 }
-                if has_unsupported_t22 {
+                if !unverified_batch.is_empty() {
+                    let _ = dec_req_tx.try_send(unverified_batch);
+                }
+                if has_unverified_or_t22 {
                     continue;
                 }
             }
@@ -2527,22 +2649,23 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             let native_lamports = (risk.balance().max(0.0) * 1_000_000_000.0).floor() as u64;
             let min_hub_lamports =
                 (config.risk.min_hub_balance_sol.max(0.0) * 1_000_000_000.0).ceil() as u64;
-            let rent_reserve_lamports = ((new_atas_needed
-                + usize::from(config.execution.inline_close_wsol_ata))
-                as u64)
-                .saturating_mul(arb_executor::confirmation::ATA_RENT_LAMPORTS);
-            let required_liquid_lamports = min_hub_lamports
-                .saturating_add(rent_reserve_lamports)
-                .saturating_add(tx_fee_lamports)
-                .saturating_add(dynamic_tip);
+            let required_liquid_lamports = compute_required_liquid_lamports(
+                min_hub_lamports,
+                new_atas_needed,
+                config.execution.inline_close_wsol_ata,
+                live_ata_rent_lamports,
+                tx_fee_lamports,
+                dynamic_tip,
+            );
             if native_lamports < required_liquid_lamports {
                 warn!(
-                    "[ATA-GUARD] skip cycle {}: native={} < required={} (min_hub={} + rent={} + fee={} + tip={})",
+                    "[ATA-GUARD] skip cycle {}: native={} < required={} (min_hub={} new_atas={} ata_rent={} fee={} tip={})",
                     selected.id,
                     native_lamports,
                     required_liquid_lamports,
                     min_hub_lamports,
-                    rent_reserve_lamports,
+                    new_atas_needed,
+                    live_ata_rent_lamports,
                     tx_fee_lamports,
                     dynamic_tip,
                 );
@@ -2934,19 +3057,18 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             {
                                 let cand_set: HashSet<Pubkey> =
                                     candidates.iter().copied().collect();
-                                let cached = {
+                                let cached_all = {
                                     let mgr = alt_manager.read().await;
-                                    mgr.get(&payer_str)
-                                        .and_then(|r| r.to_lookup_account().ok())
-                                        .filter(|acct| {
-                                            let tbl: HashSet<Pubkey> =
-                                                acct.addresses.iter().copied().collect();
-                                            cand_set.iter().all(|pk| tbl.contains(pk))
-                                        })
+                                    let all = mgr.all_lookup_accounts();
+                                    let covered: HashSet<Pubkey> = all
+                                        .iter()
+                                        .flat_map(|a| a.addresses.iter().copied())
+                                        .collect();
+                                    cand_set.iter().all(|pk| covered.contains(pk)).then_some(all)
                                 };
-                                match cached {
-                                    Some(acct) => vec![acct],
-                                    None => {
+                                match cached_all {
+                                    Some(accts) if !accts.is_empty() => accts,
+                                    _ => {
                                         dry_synthetic_alt_used = true;
                                         vec![AddressLookupTableAccount {
                                             key: Pubkey::from([0xA1u8; 32]),
@@ -2955,165 +3077,143 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                     }
                                 }
                             } else if use_alt {
-                                let (existing_acct_meta, to_extend, has_room, has_existing): (
-                                    Option<(String, usize, AddressLookupTableAccount)>,
+                                let (all_lookup_accts, to_extend, has_room, has_existing): (
+                                    Vec<AddressLookupTableAccount>,
                                     Vec<Pubkey>,
                                     bool,
                                     bool,
                                 ) = {
                                     let mgr = alt_manager.read().await;
-                                    let existing = mgr.get(&payer_str);
-                                    let acct_meta = existing.and_then(|r| {
-                                        r.to_lookup_account()
-                                            .ok()
-                                            .map(|acct| (r.table_pubkey.clone(), r.len, acct))
-                                    });
-                                    let cached: HashSet<String> = existing
-                                        .map(|r| r.addresses.iter().cloned().collect())
-                                        .unwrap_or_default();
+                                    let accts = mgr.all_lookup_accounts();
+                                    let cached = mgr.all_cached_addresses();
                                     let diff: Vec<Pubkey> = candidates
                                         .iter()
                                         .filter(|pk| !cached.contains(&pk.to_string()))
                                         .copied()
                                         .collect();
                                     let room = mgr.has_room(&payer_str, diff.len());
-                                    (acct_meta, diff, room, existing.is_some())
+                                    let has_active = mgr.get(&payer_str).is_some();
+                                    (accts, diff, room, has_active)
                                 };
-                                let fast_hit = existing_acct_meta.and_then(|(tbl_pk, tbl_len, acct)| {
-                                    existing_alt_fits_v0(
-                                        &payer_pk,
-                                        &ixs,
-                                        &acct,
-                                        arb_executor::MAX_TX_SIZE,
-                                        config.execution.max_accounts_per_tx,
-                                    )
-                                    .map(|(v0_size, static_accts)| (tbl_pk, tbl_len, acct, v0_size, static_accts))
-                                });
-                                if let Some((tbl_pk, tbl_len, existing_acct, v0_size, static_accts)) = fast_hit {
+                                if let Some((v0_size, static_accts)) = existing_alt_fits_v0(
+                                    &payer_pk,
+                                    &ixs,
+                                    &all_lookup_accts,
+                                    arb_executor::MAX_TX_SIZE,
+                                    config.execution.max_accounts_per_tx,
+                                ) {
                                     info!(
-                                        "[JX/M3] ALT fast-path hit: table={} len={} v0_size={}B static_accts={} missing_cands={} (0ms / 0 SOL)",
-                                        tbl_pk,
-                                        tbl_len,
+                                        "[JX/M3] Multi-ALT fast-path hit: tables={} v0_size={}B static_accts={} missing_cands={} (0ms / 0 SOL)",
+                                        all_lookup_accts.len(),
                                         v0_size,
                                         static_accts,
                                         to_extend.len(),
                                     );
-                                    vec![existing_acct]
+                                    all_lookup_accts
                                 } else {
-                                let needs_new_table = !has_existing || !has_room;
-                                // On full-ALT rollover (>256 entries), pass FULL `candidates` so the
-                                // fresh table keeps all shared accounts (fixes V3-F03 / P2-02).
-                                let extend_slice: &[Pubkey] =
-                                    if has_room { &to_extend } else { &candidates };
-                                if needs_new_table || !extend_slice.is_empty() {
+                                    // NEVER block the HFT hot loop on `ExtendLookupTable` (~800ms + 1 warmup slot).
+                                    // Immediately fall through (`continue;`) to try the next runner-up in this tick,
+                                    // and optionally spawn an off-hot-path background ALT extension ONLY when liquid
+                                    // SOL strictly exceeds `min_alt_extend_balance_sol`.
+                                    let needs_new_table = !has_existing || !has_room;
+                                    let extend_vec: Vec<Pubkey> = if has_room {
+                                        to_extend.clone()
+                                    } else {
+                                        candidates.clone()
+                                    };
                                     let est_alt_cost_sol =
                                         arb_executor::estimate_alt_provisioning_cost_sol(
                                             needs_new_table,
-                                            extend_slice.len(),
+                                            extend_vec.len(),
                                         );
-                                    if risk.balance() - est_alt_cost_sol
-                                        < config.risk.min_hub_balance_sol
+                                    let min_floor = config
+                                        .execution
+                                        .min_alt_extend_balance_sol
+                                        .max(config.risk.min_hub_balance_sol);
+                                    if !config.execution.dry_run
+                                        && !extend_vec.is_empty()
+                                        && risk.balance() - est_alt_cost_sol >= min_floor
+                                        && !alt_extend_inflight
+                                            .swap(true, std::sync::atomic::Ordering::AcqRel)
                                     {
-                                        warn!(
-                                            "[JX/M3] skip cycle {}: ALT {} (+{} addrs, est {:.5} SOL) would drop balance {:.5} below min_hub_balance_sol {:.5}",
-                                            selected.id,
-                                            if needs_new_table { "create+extend" } else { "extend" },
-                                            extend_slice.len(),
-                                            est_alt_cost_sol,
-                                            risk.balance(),
-                                            config.risk.min_hub_balance_sol,
-                                        );
-                                        continue;
-                                    }
-                                }
-                                let mgr_snapshot = { alt_manager.read().await.clone() };
-                                match arb_executor::alt_manager::real::ensure_alt_or_create(
-                                    &rpc_client_arc,
-                                    &mgr_snapshot,
-                                    kp_ref,
-                                    extend_slice,
-                                )
-                                .await
-                                {
-                                    Ok(updated) => {
-                                        let cache_hit = !needs_new_table && to_extend.is_empty();
-                                        {
-                                            let mut w = alt_manager.write().await;
-                                            w.insert(updated.clone());
-                                        }
-                                        if !cache_hit && !config.execution.dry_run {
-                                            let sidecar = crate::alt_state_sidecar_path(
-                                                &config.risk.state_path,
-                                            );
-                                            if let Err(e) =
-                                                arb_executor::AltManager::save_table_pubkey(
-                                                    &sidecar,
-                                                    &updated.table_pubkey,
-                                                )
-                                            {
-                                                warn!(
-                                                    "[JX/M3] failed to persist ALT pubkey to {}: {}",
-                                                    sidecar.display(),
-                                                    e
-                                                );
-                                            }
-                                            if let Ok(wsol_pk) =
-                                                arb_config::SOL_MINT.parse::<Pubkey>()
-                                            {
-                                                if let Ok(onchain) = arb_executor::confirmation::real::fetch_hub_balance_sol(
-                                                    &rpc_client_arc,
-                                                    &payer_pk,
-                                                    &wsol_pk,
+                                        if let Some(kp_bg) = keypair_arc.clone() {
+                                            let rpc_bg = rpc_client_arc.clone();
+                                            let mgr_arc = alt_manager.clone();
+                                            let bal_cell = alt_balance_refresh.clone();
+                                            let flag_bg = alt_extend_inflight.clone();
+                                            let sidecar =
+                                                crate::alt_state_sidecar_path(&config.risk.state_path);
+                                            let hub_mint_str = config.hub.sol_mint.clone();
+                                            tokio::spawn(async move {
+                                                let snap = { mgr_arc.read().await.clone() };
+                                                match arb_executor::alt_manager::real::ensure_alt_or_create(
+                                                    &rpc_bg,
+                                                    &snap,
+                                                    &kp_bg,
+                                                    &extend_vec,
                                                 )
                                                 .await
                                                 {
-                                                    info!(
-                                                        "[RISK] post-ALT on-chain hub balance refreshed: {:.6} SOL (was {:.6})",
-                                                        onchain,
-                                                        risk.balance()
-                                                    );
-                                                    risk.set_hub_balance(onchain);
-                                                    save_risk_state(risk, &config.risk.state_path);
+                                                    Ok(updated) => {
+                                                        let all_pks: Vec<String> = {
+                                                            let mut w = mgr_arc.write().await;
+                                                            w.insert(updated.clone());
+                                                            w.all_records()
+                                                                .iter()
+                                                                .map(|r| r.table_pubkey.clone())
+                                                                .collect()
+                                                        };
+                                                        let _ = arb_executor::AltManager::save_table_pubkeys(
+                                                            &sidecar,
+                                                            &all_pks,
+                                                        );
+                                                        if let Ok(wsol_pk) =
+                                                            hub_mint_str.parse::<Pubkey>()
+                                                        {
+                                                            if let Ok(onchain) = arb_executor::confirmation::real::fetch_hub_balance_sol(
+                                                                &rpc_bg,
+                                                                &kp_bg.pubkey(),
+                                                                &wsol_pk,
+                                                            )
+                                                            .await
+                                                            {
+                                                                if let Ok(mut g) = bal_cell.lock() {
+                                                                    *g = Some(onchain);
+                                                                }
+                                                            }
+                                                        }
+                                                        info!(
+                                                            "[JX/M3] async ALT extended off-hot-path (table={}, len={}, total_tables={})",
+                                                            updated.table_pubkey,
+                                                            updated.len,
+                                                            all_pks.len(),
+                                                        );
+                                                    }
+                                                    Err(e) => warn!(
+                                                        "[JX/M3] async ALT extend failed: {}",
+                                                        redact_rpc_str(&e.to_string())
+                                                    ),
                                                 }
-                                            }
-                                            info!(
-                                                "[JX/M3] ALT provisioned/extended on-chain (table={}, len={}, +{} addrs) — breaking tick to ingest fresh Geyser slots & activate ALT",
-                                                updated.table_pubkey,
-                                                updated.len,
-                                                extend_slice.len(),
-                                            );
-                                            break;
-                                        }
-                                        match updated.to_lookup_account() {
-                                            Ok(acct) => {
-                                                info!(
-                                                    "[JX/M3] ALT ready: table={} len={} candidates={} extended_by={} cache_hit={} full_rollover={}",
-                                                    updated.table_pubkey,
-                                                    updated.len,
-                                                    candidates.len(),
-                                                    extend_slice.len(),
-                                                    cache_hit,
-                                                    !has_room,
+                                                flag_bg.store(
+                                                    false,
+                                                    std::sync::atomic::Ordering::Release,
                                                 );
-                                                vec![acct]
-                                            }
-                                            Err(e) => {
-                                                warn!(
-                                                    "[JX/M3] to_lookup_account failed: {}",
-                                                    redact_rpc_str(&e.to_string())
-                                                );
-                                                Vec::new()
-                                            }
+                                            });
+                                        } else {
+                                            alt_extend_inflight
+                                                .store(false, std::sync::atomic::Ordering::Release);
                                         }
-                                    }
-                                    Err(e) => {
+                                    } else {
                                         warn!(
-                                            "[JX/M3] ensure_alt_or_create failed: {}",
-                                            redact_rpc_str(&e.to_string())
+                                            "[JX/M3] skip cycle {}: multi-ALT ({} tables) still > 1232B (missing={} addrs, bal={:.5} SOL vs alt_floor={:.5}) — trying runner-up",
+                                            selected.id,
+                                            all_lookup_accts.len(),
+                                            to_extend.len(),
+                                            risk.balance(),
+                                            min_floor,
                                         );
-                                        Vec::new()
                                     }
-                                }
+                                    continue;
                                 }
                             } else {
                                 tracing::debug!(
@@ -3828,6 +3928,39 @@ async fn fetch_blockhash_http2(
 }
 
 #[cfg(feature = "solana")]
+async fn fetch_rent_exemption_165_http2(
+    client: &reqwest::Client,
+    rpc_url: &str,
+) -> Result<u64, String> {
+    arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getMinimumBalanceForRentExemption",
+        "params": [165]
+    });
+    let resp = client
+        .post(rpc_url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("getMinimumBalanceForRentExemption http2: {}", redact_rpc_str(&e.to_string())))?;
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("getMinimumBalanceForRentExemption json: {}", redact_rpc_str(&e.to_string())))?;
+    if let Some(err) = val.get("error") {
+        return Err(format!(
+            "getMinimumBalanceForRentExemption rpc err: {}",
+            redact_rpc_str(&err.to_string())
+        ));
+    }
+    val.get("result")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "missing rent exemption result".to_string())
+}
+
+#[cfg(feature = "solana")]
 async fn get_cached_or_fresh_blockhash(
     cache: &std::sync::RwLock<Option<(solana_sdk::hash::Hash, Instant)>>,
     http_client: &reqwest::Client,
@@ -4102,8 +4235,8 @@ async fn wait_for_geyser_or_fallback(
     tokio::select! {
         maybe_msg = ys_rx.recv() => {
             if maybe_msg.is_some() {
-                // Coalesce sibling slot accounts (12 ms window) before scanning.
-                tokio::time::sleep(Duration::from_millis(12)).await;
+                // Coalesce sibling slot accounts (4 ms window on colocated Frankfurt gRPC) before scanning.
+                tokio::time::sleep(Duration::from_millis(4)).await;
             }
             maybe_msg
         }
@@ -4624,7 +4757,7 @@ mod tests {
             key: Pubkey::new_unique(),
             addresses: Vec::new(),
         };
-        assert_eq!(existing_alt_fits_v0(&payer, &ixs, &empty_alt, 1232, 25), None);
+        assert_eq!(existing_alt_fits_v0(&payer, &ixs, std::slice::from_ref(&empty_alt), 1232, 25), None);
 
         // Partial ALT covering 20 of 30 writable keys compresses the TX well under 1232 B
         // and keeps static accounts <= 25 (3 + 10 = 13 static accounts).
@@ -4632,19 +4765,63 @@ mod tests {
             key: Pubkey::new_unique(),
             addresses: acct_keys[..20].to_vec(),
         };
-        let (wire_size, static_accts) = existing_alt_fits_v0(&payer, &ixs, &partial_alt, 1232, 25)
+        let (wire_size, static_accts) = existing_alt_fits_v0(&payer, &ixs, std::slice::from_ref(&partial_alt), 1232, 25)
             .expect("partial ALT leaving <= 13 static accounts must fit under 1232 B and 25 accts");
         assert!(wire_size <= 1232, "wire_size={wire_size}");
         assert!(static_accts <= 25, "static_accts={static_accts}");
 
+        // Multi-ALT split across TWO distinct lookup tables (`[..10]` + `[10..20]`) also fits!
+        let alt_1 = AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: acct_keys[..10].to_vec(),
+        };
+        let alt_2 = AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: acct_keys[10..20].to_vec(),
+        };
+        let (multi_wire, multi_static) =
+            existing_alt_fits_v0(&payer, &ixs, &[alt_1, alt_2], 1232, 0)
+                .expect("two-table multi-ALT must compress V0 TX under 1232 B");
+        assert!(multi_wire <= 1232, "multi_wire={multi_wire}");
+        assert_eq!(multi_static, static_accts);
+
         // Tighter static account cap or wire size cap fails cleanly.
         assert_eq!(
-            existing_alt_fits_v0(&payer, &ixs, &partial_alt, 1232, static_accts - 1),
+            existing_alt_fits_v0(&payer, &ixs, std::slice::from_ref(&partial_alt), 1232, static_accts - 1),
             None
         );
         assert_eq!(
-            existing_alt_fits_v0(&payer, &ixs, &partial_alt, wire_size - 1, 25),
+            existing_alt_fits_v0(&payer, &ixs, std::slice::from_ref(&partial_alt), wire_size - 1, 25),
             None
         );
+    }
+
+    #[test]
+    fn required_liquid_lamports_allows_run4_winner_with_inline_wsol_close() {
+        // Exact Run 4 18:48:46Z missed winner (+0.006168 SOL):
+        // native = 36_232_760 (or current 32_488_880), min_hub = 25_000_000 (or 20_000_000),
+        // new_atas = 3, live_ata_rent = 1_488_440, fee = 5_000, dynamic_tip = 3_324_013.
+        let req = compute_required_liquid_lamports(
+            25_000_000,
+            3,
+            true,
+            1_488_440,
+            5_000,
+            3_324_013,
+        );
+        // 25_000_000 + 3 * 1_488_440 + 5_000 = 29_470_320 <= 32_488_880!
+        assert_eq!(req, 29_470_320);
+        assert!(req <= 32_488_880);
+
+        // When inline_close_wsol_ata == false, dynamic_tip IS required in native SOL up front.
+        let req_no_close = compute_required_liquid_lamports(
+            25_000_000,
+            3,
+            false,
+            1_488_440,
+            5_000,
+            3_324_013,
+        );
+        assert_eq!(req_no_close, 29_470_320 + 3_324_013);
     }
 }

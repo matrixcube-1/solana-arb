@@ -630,6 +630,14 @@ pub struct ExecutionConfig {
     /// on-chain owner/authority/active verification).
     #[serde(default)]
     pub alt_table_pubkey: String,
+    /// Optional list of pre-existing on-chain Address Lookup Tables (owned or
+    /// shared read-only Mainnet tables) hydrated together at boot for multi-ALT V0 compression.
+    #[serde(default)]
+    pub alt_table_pubkeys: Vec<String>,
+    /// Minimum liquid SOL balance required AFTER provisioning/extending an ALT
+    /// before background ALT expansion is permitted (`0.060` SOL default protects micro-canary).
+    #[serde(default = "default_min_alt_extend_balance_sol")]
+    pub min_alt_extend_balance_sol: f64,
     /// Inter-leg safety cushion in basis points applied strictly in cascade
     /// during exact quoting (`in_{k+1} = floor(out_k * (1 - bps/10_000)) - atomic_guard`).
     #[serde(default = "default_inter_leg_safety_bps")]
@@ -647,6 +655,9 @@ pub struct ExecutionConfig {
 
 fn default_inter_leg_safety_bps() -> f64 {
     0.5
+}
+fn default_min_alt_extend_balance_sol() -> f64 {
+    0.060
 }
 fn default_inter_leg_atomic_guard() -> u64 {
     2
@@ -1492,6 +1503,8 @@ mod tests {
             skip_cold_start_cycles: true,
             exact_max_slot_lag: 2,
             alt_table_pubkey: String::new(),
+            alt_table_pubkeys: Vec::new(),
+            min_alt_extend_balance_sol: 0.060,
             inter_leg_safety_bps: 0.5,
             inter_leg_atomic_guard: 2,
             max_open_intermediate_atas: 6,
@@ -1899,6 +1912,8 @@ stale_pool_ttl_ms=0"#,
         assert_eq!(cfg.execution.inter_leg_atomic_guard, 2);
         assert_eq!(cfg.execution.max_open_intermediate_atas, 6);
         assert!(cfg.execution.inline_close_wsol_ata);
+        assert!(cfg.execution.alt_table_pubkeys.is_empty());
+        assert!((cfg.execution.min_alt_extend_balance_sol - 0.060).abs() < 1e-12);
 
         cfg.network.rpc_url = "https://rpc.example.invalid".into();
         cfg.network.rpc_ws_url = "wss://rpc.example.invalid".into();

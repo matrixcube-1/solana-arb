@@ -273,6 +273,52 @@ pub fn parse_onchain_alt_account(
     })
 }
 
+/// Read-only parser for any active on-chain `AddressLookupTable` (owned or
+/// shared/frozen immutable `authority == None`), enabling multi-ALT V0 lookups
+/// across both authority-owned tables and public protocol tables.
+pub fn parse_onchain_alt_account_readonly(
+    table_pubkey: &str,
+    data: &[u8],
+) -> Result<AltRecord, AltError> {
+    if data.len() < ALT_META_SIZE || (data.len() - ALT_META_SIZE) % 32 != 0 {
+        return Err(AltError::InvalidAccount(format!(
+            "unexpected ALT data length {} bytes",
+            data.len()
+        )));
+    }
+    let state_disc = u32::from_le_bytes(data[0..4].try_into().expect("4 bytes"));
+    if state_disc != 1 {
+        return Err(AltError::InvalidAccount(format!(
+            "ALT {} state discriminator {} != 1 (LookupTable)",
+            table_pubkey, state_disc
+        )));
+    }
+    let deactivation_slot = u64::from_le_bytes(data[4..12].try_into().expect("8 bytes"));
+    if deactivation_slot != u64::MAX {
+        return Err(AltError::InvalidAccount(format!(
+            "ALT {} is deactivated at slot {}",
+            table_pubkey, deactivation_slot
+        )));
+    }
+    let last_extended_slot = u64::from_le_bytes(data[12..20].try_into().expect("8 bytes"));
+    let authority = if data[21] == 1 {
+        bs58::encode(&data[22..54]).into_string()
+    } else {
+        String::new()
+    };
+    let addresses: Vec<String> = data[ALT_META_SIZE..]
+        .chunks_exact(32)
+        .map(|chunk| bs58::encode(chunk).into_string())
+        .collect();
+    Ok(AltRecord {
+        table_pubkey: table_pubkey.to_string(),
+        authority,
+        len: addresses.len(),
+        created_at_slot: last_extended_slot,
+        addresses,
+    })
+}
+
 // ════════════════════════════════════════════════════════════
 // Core decision logic — available in all modes (stub + real)
 // ════════════════════════════════════════════════════════════
@@ -390,8 +436,12 @@ impl AltRecord {
 /// spawning a fresh one each time.
 #[derive(Debug, Clone, Default)]
 pub struct AltManager {
-    /// Maps authority pubkey → most recently seen ALT for that authority.
+    /// Maps authority pubkey → active writable ALT for that authority.
     tables: HashMap<String, AltRecord>,
+    /// Cumulative active ALTs (prior full authority tables + active writable + shared read-only),
+    /// deduplicated by `table_pubkey` so V0 message compilation can compress across ALL tables
+    /// simultaneously without evicting already-paid 256-entry ALTs.
+    all_tables: Vec<AltRecord>,
 }
 
 impl AltManager {
@@ -399,31 +449,95 @@ impl AltManager {
         Self::default()
     }
 
-    /// Register an ALT the caller just discovered or created. Replaces
-    /// any previously cached record for the same authority.
-    pub fn insert(&mut self, record: AltRecord) {
-        self.tables.insert(record.authority.clone(), record);
+    fn upsert_all_table(&mut self, record: AltRecord) {
+        if let Some(existing) = self
+            .all_tables
+            .iter_mut()
+            .find(|r| r.table_pubkey == record.table_pubkey)
+        {
+            *existing = record;
+        } else {
+            self.all_tables.push(record);
+        }
     }
 
-    /// Lookup an ALT by authority.
+    /// Register an authority-owned ALT. Retains all previously filled ALTs in
+    /// `all_tables` for multi-ALT V0 message compression, while pointing `tables`
+    /// (the active writable extension target) to the same table on extend updates
+    /// or to whichever owned table has the most remaining room (`len <= prev.len`).
+    pub fn insert(&mut self, record: AltRecord) {
+        self.upsert_all_table(record.clone());
+        let replace_active = match self.tables.get(&record.authority) {
+            None => true,
+            Some(prev) => {
+                prev.table_pubkey == record.table_pubkey
+                    || record.len <= prev.len
+                    || prev.len >= ALT_MAX_ADDRESSES
+            }
+        };
+        if replace_active {
+            self.tables.insert(record.authority.clone(), record);
+        }
+    }
+
+    /// Register a read-only (shared or already-full archival) ALT for V0 lookups
+    /// without replacing the authority's active writable extension target.
+    pub fn insert_readonly(&mut self, record: AltRecord) {
+        self.upsert_all_table(record);
+    }
+
+    /// Lookup the active writable ALT by authority.
     pub fn get(&self, authority: &str) -> Option<&AltRecord> {
         self.tables.get(authority)
+    }
+
+    /// All cached ALTs available for multi-ALT V0 compilation.
+    pub fn all_records(&self) -> &[AltRecord] {
+        &self.all_tables
+    }
+
+    /// Total number of cached ALTs across `all_tables`.
+    pub fn total_table_count(&self) -> usize {
+        self.all_tables.len()
+    }
+
+    /// Union of all base58 addresses indexed across every cached ALT.
+    pub fn all_cached_addresses(&self) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        for rec in &self.all_tables {
+            for addr in &rec.addresses {
+                out.insert(addr.clone());
+            }
+        }
+        out
+    }
+
+    /// Rebuild `AddressLookupTableAccount` slice across ALL cached ALTs for multi-ALT V0 compile.
+    #[cfg(feature = "solana")]
+    pub fn all_lookup_accounts(
+        &self,
+    ) -> Vec<solana_sdk::address_lookup_table::AddressLookupTableAccount> {
+        self.all_tables
+            .iter()
+            .filter_map(|r| r.to_lookup_account().ok())
+            .collect()
     }
 
     /// Remove an ALT from the cache (e.g. on `CloseLookupTable` event
     /// observed via gRPC so the next TX falls back to legacy layout).
     pub fn evict(&mut self, authority: &str) -> Option<AltRecord> {
+        self.all_tables.retain(|r| r.authority != authority);
         self.tables.remove(authority)
     }
 
-    /// Number of cached tables.
+    /// Number of cached active authority tables.
     pub fn len(&self) -> usize {
         self.tables.len()
     }
 
     /// `true` iff no ALT is cached yet.
     pub fn is_empty(&self) -> bool {
-        self.tables.is_empty()
+        self.tables.is_empty() && self.all_tables.is_empty()
     }
 
     /// Return `true` when the ALT for `authority` has room for
@@ -441,30 +555,62 @@ impl AltManager {
     pub fn record_extend(&mut self, authority: &str, extended_by: usize) -> Option<usize> {
         let rec = self.tables.get_mut(authority)?;
         rec.len = rec.len.saturating_add(extended_by).min(ALT_MAX_ADDRESSES);
-        Some(rec.len)
+        let pk = rec.table_pubkey.clone();
+        let new_len = rec.len;
+        if let Some(all_rec) = self.all_tables.iter_mut().find(|r| r.table_pubkey == pk) {
+            all_rec.len = new_len;
+        }
+        Some(new_len)
     }
 
     /// Atomically persist the active ALT table pubkey to a sidecar file (`*.tmp` + rename).
     pub fn save_table_pubkey(path: &std::path::Path, table_pubkey: &str) -> std::io::Result<()> {
+        Self::save_table_pubkeys(path, &[table_pubkey.trim().to_string()])
+    }
+
+    /// Atomically persist multiple ALT table pubkeys (one per line, deduplicated).
+    pub fn save_table_pubkeys(
+        path: &std::path::Path,
+        table_pubkeys: &[String],
+    ) -> std::io::Result<()> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut body = String::new();
+        for pk in table_pubkeys {
+            let t = pk.trim();
+            if !t.is_empty() && seen.insert(t.to_string()) {
+                body.push_str(t);
+                body.push('\n');
+            }
         }
         let mut tmp_os = path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
         let tmp = std::path::PathBuf::from(tmp_os);
-        std::fs::write(&tmp, format!("{}\n", table_pubkey.trim()))?;
+        std::fs::write(&tmp, body)?;
         std::fs::rename(&tmp, path)
     }
 
     /// Load a previously persisted ALT table pubkey from disk (`None` if missing or empty).
     pub fn load_table_pubkey(path: &std::path::Path) -> Option<String> {
-        let s = std::fs::read_to_string(path).ok()?;
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
+        Self::load_table_pubkeys(path).into_iter().last()
+    }
+
+    /// Load all persisted ALT table pubkeys from disk (supports multi-line sidecars).
+    pub fn load_table_pubkeys(path: &std::path::Path) -> Vec<String> {
+        let Ok(s) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for line in s.lines() {
+            let t = line.trim();
+            if !t.is_empty() && seen.insert(t.to_string()) {
+                out.push(t.to_string());
+            }
         }
+        out
     }
 }
 
@@ -863,6 +1009,27 @@ pub mod real {
             &acct.data,
             Some(&expected_authority.to_string()),
         )
+    }
+
+    /// Fetch and verify any active on-chain `AddressLookupTable` (owned or shared read-only).
+    pub async fn hydrate_any_alt_from_chain(
+        rpc: &NonblockingRpcClient,
+        table_pubkey: &str,
+    ) -> Result<AltRecord, AltError> {
+        let table_pk = Pubkey::from_str(table_pubkey)
+            .map_err(|_| AltError::InvalidPubkey(table_pubkey.to_string()))?;
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
+        let acct = rpc
+            .get_account(&table_pk)
+            .await
+            .map_err(|e| AltError::Rpc(format!("getAccountInfo ALT {}: {}", table_pubkey, e)))?;
+        if acct.owner.to_string() != ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+            return Err(AltError::InvalidAccount(format!(
+                "ALT {} owner {} != {}",
+                table_pubkey, acct.owner, ADDRESS_LOOKUP_TABLE_PROGRAM_ID
+            )));
+        }
+        parse_onchain_alt_account_readonly(table_pubkey, &acct.data)
     }
 }
 
@@ -1274,6 +1441,45 @@ mod tests {
             AltManager::load_table_pubkey(&path).as_deref(),
             Some("2ByuMi1Hh8bKZB2ZJh7U7KYHbVcoMskmwfdjZkSnnqE8")
         );
+        AltManager::save_table_pubkeys(
+            &path,
+            &[
+                "2ByuMi1Hh8bKZB2ZJh7U7KYHbVcoMskmwfdjZkSnnqE8".into(),
+                "7mM2D8s9ePFqUATSNK3E5xQCJmTsj2LsndfwEQCbVWk5".into(),
+            ],
+        )
+        .expect("save multi sidecar");
+        assert_eq!(
+            AltManager::load_table_pubkeys(&path),
+            vec![
+                "2ByuMi1Hh8bKZB2ZJh7U7KYHbVcoMskmwfdjZkSnnqE8".to_string(),
+                "7mM2D8s9ePFqUATSNK3E5xQCJmTsj2LsndfwEQCbVWk5".to_string(),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_multi_alt_retains_full_tables_without_eviction() {
+        let mut mgr = AltManager::new();
+        mgr.insert(AltRecord {
+            table_pubkey: "ALT_FULL_243".into(),
+            authority: "AUTH_1".into(),
+            len: 243,
+            created_at_slot: 100,
+            addresses: vec!["ADDR_1".into(), "ADDR_2".into()],
+        });
+        mgr.insert(AltRecord {
+            table_pubkey: "ALT_ACTIVE_160".into(),
+            authority: "AUTH_1".into(),
+            len: 160,
+            created_at_slot: 200,
+            addresses: vec!["ADDR_2".into(), "ADDR_3".into()],
+        });
+        assert_eq!(mgr.total_table_count(), 2);
+        assert_eq!(mgr.get("AUTH_1").unwrap().table_pubkey, "ALT_ACTIVE_160");
+        let union = mgr.all_cached_addresses();
+        assert_eq!(union.len(), 3);
+        assert!(union.contains("ADDR_1") && union.contains("ADDR_2") && union.contains("ADDR_3"));
     }
 }

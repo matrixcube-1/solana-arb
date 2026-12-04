@@ -94,6 +94,9 @@ pub struct AccountStore {
     /// Geyser owner filter streams *every* program account, most of
     /// which we never quote.
     tracked: HashSet<Pubkey>,
+    /// Cached base58 encoding of every key in `tracked` (computed once on first insert
+    /// to eliminate `O(|tracked|)` big-int base58 conversions on every tick & slot).
+    tracked_b58: HashMap<Pubkey, String>,
     max_slot: u64,
     watermark_slot: u64,
     pda_cache: HashMap<(Venue, Pubkey, i64), Pubkey>,
@@ -161,7 +164,9 @@ impl AccountStore {
     }
 
     pub fn track(&mut self, key: Pubkey) {
-        self.tracked.insert(key);
+        if self.tracked.insert(key) {
+            self.tracked_b58.insert(key, pda::b58(&key));
+        }
     }
     pub fn is_tracked(&self, key: &Pubkey) -> bool {
         self.tracked.contains(key)
@@ -218,10 +223,15 @@ impl AccountStore {
         let Some(scope) = self.stream_scope.as_ref() else {
             return Vec::new();
         };
+        let dyn_guard = scope.dynamic.read().ok();
         self.tracked
             .iter()
-            .map(pda::b58)
-            .filter(|k| !scope.contains(k))
+            .filter_map(|k| {
+                let s = self.tracked_b58.get(k)?;
+                let covered = scope.static_keys.contains(s)
+                    || dyn_guard.as_ref().is_some_and(|g| g.contains(s));
+                (!covered).then(|| s.clone())
+            })
             .collect()
     }
 
@@ -238,8 +248,14 @@ impl AccountStore {
         self.watermark_slot = self.watermark_slot.max(slot);
         self.max_slot = self.max_slot.max(slot);
         if let Some(scope) = self.stream_scope.as_ref() {
+            let dyn_guard = scope.dynamic.read().ok();
             for key in &self.tracked {
-                if !scope.contains(&pda::b58(key)) {
+                let Some(b58_str) = self.tracked_b58.get(key) else {
+                    continue;
+                };
+                let covered = scope.static_keys.contains(b58_str)
+                    || dyn_guard.as_ref().is_some_and(|g| g.contains(b58_str));
+                if !covered {
                     continue;
                 }
                 if let Some(entry) = self.accounts.get_mut(key) {
@@ -273,7 +289,7 @@ impl AccountStore {
             return true;
         }
         if self.accounts.len() < max_entries {
-            self.tracked.insert(k);
+            self.track(k);
             self.upsert(k, slot, data);
             return true;
         }
@@ -394,16 +410,27 @@ impl AccountStore {
         }
     }
 
-    fn array_key(&mut self, venue: Venue, pool: &Pubkey, idx: i64) -> Option<Pubkey> {
-        if let Some(k) = self.pda_cache.get(&(venue, *pool, idx)) {
-            return Some(*k);
-        }
-        let k = match venue {
+    fn compute_array_key(venue: Venue, pool: &Pubkey, idx: i64) -> Option<Pubkey> {
+        match venue {
             Venue::RaydiumClmm => pda::clmm_tick_array(pool, i32::try_from(idx).ok()?),
             Venue::Whirlpool => pda::whirlpool_tick_array(pool, i32::try_from(idx).ok()?),
             Venue::MeteoraDlmm => pda::dlmm_bin_array(pool, idx),
             _ => None,
-        }?;
+        }
+    }
+
+    fn array_key_ro(&self, venue: Venue, pool: &Pubkey, idx: i64) -> Option<Pubkey> {
+        if let Some(k) = self.pda_cache.get(&(venue, *pool, idx)) {
+            return Some(*k);
+        }
+        Self::compute_array_key(venue, pool, idx)
+    }
+
+    fn array_key(&mut self, venue: Venue, pool: &Pubkey, idx: i64) -> Option<Pubkey> {
+        if let Some(k) = self.pda_cache.get(&(venue, *pool, idx)) {
+            return Some(*k);
+        }
+        let k = Self::compute_array_key(venue, pool, idx)?;
         self.pda_cache.insert((venue, *pool, idx), k);
         Some(k)
     }
@@ -565,7 +592,7 @@ impl AccountStore {
         radius: i32,
         bitmap_per_side: usize,
     ) -> Vec<Pubkey> {
-        self.tracked.insert(*pool);
+        self.track(*pool);
         if self.absent.contains(pool) {
             return Vec::new();
         }
@@ -582,7 +609,7 @@ impl AccountStore {
             }
         }
         for k in &keys {
-            self.tracked.insert(*k);
+            self.track(*k);
         }
         keys.retain(|k| !self.accounts.contains_key(k) && !self.absent.contains(k));
         keys
@@ -653,21 +680,43 @@ impl AccountStore {
         max_lag: u64,
         max_arrays: usize,
     ) -> Result<ExactPool, QuoteError> {
-        self.build_at_slot(venue, pool, radius, now_ts, now_slot, max_lag)
+        self.build_at_slot_bounded_ro(venue, pool, radius, now_ts, now_slot, max_lag, max_arrays)
+    }
+
+    /// Lock-contention-free (`&self`) variant of [`Self::build_at_slot_bounded`]
+    /// so the hot sizing loop holds a shared `RwLock::read()` instead of taking
+    /// an exclusive write lock on every candidate pool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_at_slot_bounded_ro(
+        &self,
+        venue: Venue,
+        pool: &Pubkey,
+        radius: i32,
+        now_ts: i64,
+        now_slot: u64,
+        max_lag: u64,
+        max_arrays: usize,
+    ) -> Result<ExactPool, QuoteError> {
+        self.build_at_slot_ro(venue, pool, radius, now_ts, now_slot, max_lag)
             .map(|p| p.with_max_arrays(max_arrays))
     }
 
-    /// [issue #5 / SYN-F04] Slot-pinned build: every dependency (pool, vaults,
-    /// AmmConfig, tick/bin arrays) must satisfy `last_write_slot <= now_slot`
-    /// and `verified_slot >= now_slot.saturating_sub(max_lag)`. Any key outside
-    /// that window fails closed with [`QuoteError::SlotMismatch`].
-    ///
-    /// Note (`SYN-M07`): here `max_lag` is the literal slot tolerance (`0` =
-    /// exact slot equality, `u64::MAX` = disabled). Use
-    /// [`Self::effective_max_lag`] when converting a TOML `0 = disabled` value.
     #[allow(clippy::too_many_arguments)]
     pub fn build_at_slot(
         &mut self,
+        venue: Venue,
+        pool: &Pubkey,
+        radius: i32,
+        now_ts: i64,
+        now_slot: u64,
+        max_lag: u64,
+    ) -> Result<ExactPool, QuoteError> {
+        self.build_at_slot_ro(venue, pool, radius, now_ts, now_slot, max_lag)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_at_slot_ro(
+        &self,
         venue: Venue,
         pool: &Pubkey,
         radius: i32,
@@ -719,7 +768,7 @@ impl AccountStore {
                         requested: now_slot,
                     })?
                     .to_vec();
-                let arrays = self.arrays_at_slot(venue, pool, &d, radius, now_slot, max_lag);
+                let arrays = self.arrays_at_slot_ro(venue, pool, &d, radius, now_slot, max_lag);
                 if arrays.is_empty() {
                     return Err(QuoteError::MissingArrays);
                 }
@@ -731,13 +780,13 @@ impl AccountStore {
             Venue::Whirlpool => {
                 let mut empty = vec![];
                 for id in self.array_ids(venue, &d, radius).unwrap_or_default() {
-                    if let Some(k) = self.array_key(venue, pool, id) {
+                    if let Some(k) = self.array_key_ro(venue, pool, id) {
                         if self.absent.contains(&k) {
                             empty.push(id as i32);
                         }
                     }
                 }
-                let arrays = self.arrays_at_slot(venue, pool, &d, radius, now_slot, max_lag);
+                let arrays = self.arrays_at_slot_ro(venue, pool, &d, radius, now_slot, max_lag);
                 if arrays.is_empty() && empty.is_empty() {
                     return Err(QuoteError::MissingArrays);
                 }
@@ -747,13 +796,11 @@ impl AccountStore {
                 )?))
             }
             Venue::MeteoraDlmm => {
-                // Unknown extension state counts as "present" → fail closed
-                // when the walk would need it.
                 let has_ext = match pda::dlmm_bitmap_extension(pool) {
                     Some(k) => !self.absent.contains(&k),
                     None => true,
                 };
-                let arrays = self.arrays_at_slot(venue, pool, &d, radius, now_slot, max_lag);
+                let arrays = self.arrays_at_slot_ro(venue, pool, &d, radius, now_slot, max_lag);
                 if arrays.is_empty() {
                     return Err(QuoteError::MissingArrays);
                 }
@@ -788,8 +835,8 @@ impl AccountStore {
     /// `MissingArrays` if a needed array is absent, which is the
     /// correct fail-closed behaviour (we do NOT fall back to a
     /// stale array).
-    fn arrays_at_slot(
-        &mut self,
+    fn arrays_at_slot_ro(
+        &self,
         venue: Venue,
         pool: &Pubkey,
         d: &[u8],
@@ -802,7 +849,7 @@ impl AccountStore {
             .array_ids_with_depth(venue, d, radius, crate::MAX_TX_ARRAYS)
             .unwrap_or_default()
         {
-            if let Some(k) = self.array_key(venue, pool, id) {
+            if let Some(k) = self.array_key_ro(venue, pool, id) {
                 if let Some(a) = self.get_at_slot(&k, now_slot, max_lag) {
                     out.push(a.to_vec());
                 }

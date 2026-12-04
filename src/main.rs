@@ -314,28 +314,46 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
         if let Some(kp) = keypair_arc.as_ref() {
             use solana_sdk::signer::Signer;
             let sidecar = alt_state_sidecar_path(&config.risk.state_path);
-            let alt_pk_opt = if !config.execution.alt_table_pubkey.trim().is_empty() {
-                Some(config.execution.alt_table_pubkey.trim().to_string())
-            } else {
-                arb_executor::AltManager::load_table_pubkey(&sidecar)
+            let mut boot_alt_pks: Vec<String> = Vec::new();
+            let mut push_alt_pk = |s: &str| {
+                let t = s.trim();
+                if !t.is_empty() && !boot_alt_pks.iter().any(|x| x == t) {
+                    boot_alt_pks.push(t.to_string());
+                }
             };
-            if let Some(alt_pk) = alt_pk_opt {
-                match arb_executor::alt_manager::real::hydrate_alt_from_chain(
+            for pk in &config.execution.alt_table_pubkeys {
+                push_alt_pk(pk);
+            }
+            push_alt_pk(&config.execution.alt_table_pubkey);
+            for pk in arb_executor::AltManager::load_table_pubkeys(&sidecar) {
+                push_alt_pk(&pk);
+            }
+            let payer_b58 = kp.pubkey().to_string();
+            for alt_pk in boot_alt_pks {
+                match arb_executor::alt_manager::real::hydrate_any_alt_from_chain(
                     &rpc_client_arc,
                     &alt_pk,
-                    &kp.pubkey(),
                 )
                 .await
                 {
                     Ok(rec) => {
+                        let is_owned = rec.authority == payer_b58;
                         info!(
-                            "[JX/M3] Hydrated existing on-chain ALT {} (len={}, authority={})",
-                            rec.table_pubkey, rec.len, rec.authority
+                            "[JX/M3] Hydrated existing on-chain ALT {} (len={}, authority={}, owned={})",
+                            rec.table_pubkey,
+                            rec.len,
+                            if rec.authority.is_empty() { "<immutable>" } else { &rec.authority },
+                            is_owned
                         );
-                        alt_manager.write().await.insert(rec);
+                        let mut w = alt_manager.write().await;
+                        if is_owned {
+                            w.insert(rec);
+                        } else {
+                            w.insert_readonly(rec);
+                        }
                     }
                     Err(e) => warn!(
-                        "[JX/M3] Failed to hydrate configured/cached ALT {}: {} — starting with empty AltManager",
+                        "[JX/M3] Failed to hydrate configured/cached ALT {}: {} — skipping table",
                         alt_pk,
                         hot_loop::redact_rpc_str(&e.to_string())
                     ),
@@ -344,13 +362,17 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
         }
     }
     #[cfg(feature = "solana")]
-    info!(
-        "[JX/M3] AltManager ready (tables={}), NonblockingRpcClient ready, keypair_loaded={} \
-         (RPC={})",
-        alt_manager.read().await.len(),
-        keypair_arc.is_some(),
-        hot_loop::redact_rpc_str(&config.effective_rpc_url())
-    );
+    {
+        let mgr_r = alt_manager.read().await;
+        info!(
+            "[JX/M3] AltManager ready (total_tables={}, unique_addrs={}, active_writable={:?}), NonblockingRpcClient ready, keypair_loaded={} (RPC={})",
+            mgr_r.total_table_count(),
+            mgr_r.all_cached_addresses().len(),
+            mgr_r.all_records().iter().map(|r| format!("{}:{}", &r.table_pubkey[..r.table_pubkey.len().min(8)], r.len)).collect::<Vec<_>>(),
+            keypair_arc.is_some(),
+            hot_loop::redact_rpc_str(&config.effective_rpc_url())
+        );
+    }
 
     // ── 3. Initialize components ──
     let (ys_tx, ys_rx) = mpsc::channel::<PoolUpdate>(config.yellowstone.buffer_capacity);

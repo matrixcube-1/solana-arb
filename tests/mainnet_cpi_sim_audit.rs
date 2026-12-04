@@ -50,6 +50,7 @@ const USDT_MINT_STR: &str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 const SPL_TOKEN_STR: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const DEFAULT_JITO_TIP: &str = "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5";
 const CANARY_ALT_STR: &str = "2ByuMi1Hh8bKZB2ZJh7U7KYHbVcoMskmwfdjZkSnnqE8";
+const CANARY_ALT2_STR: &str = "7mM2D8s9ePFqUATSNK3E5xQCJmTsj2LsndfwEQCbVWk5";
 
 fn rpc_url_from_env() -> String {
     for var in ["ERPC_RPC_URL", "SOLANA_RPC_URL", "RPC_URL"] {
@@ -894,6 +895,10 @@ async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
     let canary_alt = load_onchain_alt(&client, &rpc_url, CANARY_ALT_STR)
         .await
         .expect("canary ALT 2ByuMi1H... must exist on Mainnet");
+    let canary_alt2 = load_onchain_alt(&client, &rpc_url, CANARY_ALT2_STR)
+        .await
+        .expect("canary ALT2 7mM2D8s9... must exist on Mainnet");
+    let canary_alts = vec![canary_alt, canary_alt2];
     let ata_rent = get_rent_exemption_165(&client, &rpc_url)
         .await
         .expect("getMinimumBalanceForRentExemption(165)");
@@ -1050,7 +1055,7 @@ async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
                 &rpc_url,
                 &payer,
                 &ixs,
-                std::slice::from_ref(&canary_alt),
+                &canary_alts,
                 Some(max_slot),
                 &[payer, wsol_ata],
             )
