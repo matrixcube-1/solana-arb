@@ -147,13 +147,22 @@ pub fn resolve_bin_indexes_from_bitmap(
     [resolved[0], resolved[1], resolved[2]]
 }
 
-/// Resolve estritamente os `1..=3` índices de `BinArray` inicializados no bitmap
+/// Resolve estritamente até `max_count` índices de `BinArray` inicializados no bitmap
 /// interno do `LbPair` (`[-512, +511]`) na direção do swap, **sem** preencher slots
 /// faltantes com PDAs não inicializados (evita `AccountNotInitialized` `0xbc4` on-chain).
 pub fn resolve_initialized_bin_indexes_from_bitmap(
     pool_data: &[u8],
     active_id: i32,
     swap_for_y: bool,
+) -> Vec<i32> {
+    resolve_initialized_bin_indexes_from_bitmap_with_max(pool_data, active_id, swap_for_y, 5)
+}
+
+pub fn resolve_initialized_bin_indexes_from_bitmap_with_max(
+    pool_data: &[u8],
+    active_id: i32,
+    swap_for_y: bool,
+    max_count: usize,
 ) -> Vec<i32> {
     let start = bin_array_index(active_id);
     let Some(bm_bytes) = pool_data.get(off::BIN_ARRAY_BITMAP..off::BIN_ARRAY_BITMAP + 128) else {
@@ -183,11 +192,11 @@ pub fn resolve_initialized_bin_indexes_from_bitmap(
         ((bitmap[bit_pos / 64] >> (bit_pos % 64)) & 1) != 0
     };
 
-    let mut resolved = Vec::with_capacity(3);
+    let mut resolved = Vec::with_capacity(max_count);
     if (-BIN_ARRAY_BITMAP_SIZE..BIN_ARRAY_BITMAP_SIZE).contains(&start) {
         if swap_for_y {
             let mut idx = start;
-            while idx >= -BIN_ARRAY_BITMAP_SIZE && resolved.len() < 3 {
+            while idx >= -BIN_ARRAY_BITMAP_SIZE && resolved.len() < max_count {
                 if is_set(idx) {
                     resolved.push(idx);
                 }
@@ -195,7 +204,7 @@ pub fn resolve_initialized_bin_indexes_from_bitmap(
             }
         } else {
             let mut idx = start;
-            while idx < BIN_ARRAY_BITMAP_SIZE && resolved.len() < 3 {
+            while idx < BIN_ARRAY_BITMAP_SIZE && resolved.len() < max_count {
                 if is_set(idx) {
                     resolved.push(idx);
                 }
@@ -204,6 +213,15 @@ pub fn resolve_initialized_bin_indexes_from_bitmap(
         }
     }
     resolved
+}
+
+/// Validate that an explicit slice of `BinArray` indices is non-empty and strictly
+/// ordered in `swap2` traversal order (`descending` for `swap_for_y`, `ascending` otherwise).
+pub fn validate_bin_array_order(indexes: &[i32], swap_for_y: bool) -> bool {
+    !indexes.is_empty()
+        && indexes
+            .windows(2)
+            .all(|w| if swap_for_y { w[0] > w[1] } else { w[0] < w[1] })
 }
 
 #[cfg(feature = "solana")]
@@ -490,6 +508,124 @@ pub mod real {
             data: swap2_data(amount_in, min_amount_out),
         })
     }
+
+    /// Build `swap2` with an explicit quote-verified list of `BinArray` indices
+    /// (`traversed + 1..=2 margin` in swap traversal order).
+    #[allow(clippy::too_many_arguments)]
+    pub fn swap2_ix_with_bin_arrays(
+        pool: &Pubkey,
+        pool_data: &[u8],
+        payer: &Pubkey,
+        input_mint: &Pubkey,
+        output_mint: &Pubkey,
+        input_ata: &Pubkey,
+        output_ata: &Pubkey,
+        amount_in: u64,
+        min_amount_out: u64,
+        bitmap_ext: Option<Pubkey>,
+        token_x_program: &Pubkey,
+        token_y_program: &Pubkey,
+        explicit_bin_arrays: &[i32],
+    ) -> Result<Instruction, DexCpiError> {
+        if explicit_bin_arrays.is_empty() {
+            return swap2_ix_bounded(
+                pool,
+                pool_data,
+                payer,
+                input_mint,
+                output_mint,
+                input_ata,
+                output_ata,
+                amount_in,
+                min_amount_out,
+                bitmap_ext,
+                token_x_program,
+                token_y_program,
+                true,
+            );
+        }
+        if amount_in == 0 {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "dlmm swap2 amount_in=0 on pool {pool}"
+            )));
+        }
+        if pool_data.len() < off::POOL_LEN {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "dlmm LbPair len {} < {}",
+                pool_data.len(),
+                off::POOL_LEN
+            )));
+        }
+        if input_mint == output_mint {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        }
+        let program = parse_pk(DLMM_PROGRAM)?;
+        let mint_x = pk_at(pool_data, off::MINT_X)?;
+        let mint_y = pk_at(pool_data, off::MINT_Y)?;
+        let swap_for_y = if input_mint == &mint_x && output_mint == &mint_y {
+            true
+        } else if input_mint == &mint_y && output_mint == &mint_x {
+            false
+        } else if input_mint != &mint_x && input_mint != &mint_y {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        } else {
+            return Err(DexCpiError::MintMismatch(
+                output_mint.to_string(),
+                pool.to_string(),
+            ));
+        };
+        if !validate_bin_array_order(explicit_bin_arrays, swap_for_y) {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "dlmm bin_arrays {:?} violate swap2 traversal order (swap_for_y={swap_for_y})",
+                explicit_bin_arrays
+            )));
+        }
+        let oracle = pk_at(pool_data, off::ORACLE)?;
+        if oracle == Pubkey::default() {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "dlmm oracle is zero on pool {pool}"
+            )));
+        }
+        let dlmm_pk: Pubkey = DLMM_PROGRAM
+            .parse()
+            .map_err(|_| DexCpiError::InvalidPubkey(DLMM_PROGRAM.into()))?;
+        let bitmap_ext_meta = match bitmap_ext {
+            Some(ext) => AccountMeta::new(ext, false),
+            None => AccountMeta::new_readonly(dlmm_pk, false),
+        };
+        let mut accounts = vec![
+            AccountMeta::new(*pool, false),
+            bitmap_ext_meta,
+            AccountMeta::new(pk_at(pool_data, off::RESERVE_X)?, false),
+            AccountMeta::new(pk_at(pool_data, off::RESERVE_Y)?, false),
+            AccountMeta::new(*input_ata, false),
+            AccountMeta::new(*output_ata, false),
+            AccountMeta::new_readonly(mint_x, false),
+            AccountMeta::new_readonly(mint_y, false),
+            AccountMeta::new(oracle, false),
+            AccountMeta::new_readonly(dlmm_pk, false),
+            AccountMeta::new_readonly(*payer, true),
+            AccountMeta::new_readonly(*token_x_program, false),
+            AccountMeta::new_readonly(*token_y_program, false),
+            AccountMeta::new_readonly(parse_pk(MEMO_PROGRAM)?, false),
+            AccountMeta::new_readonly(event_authority_pda(), false),
+            AccountMeta::new_readonly(dlmm_pk, false),
+        ];
+        for &i in explicit_bin_arrays {
+            accounts.push(AccountMeta::new(bin_array_pda(pool, i), false));
+        }
+        Ok(Instruction {
+            program_id: program,
+            accounts,
+            data: swap2_data(amount_in, min_amount_out),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -542,5 +678,25 @@ mod tests {
             Some("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
         );
         assert_eq!(token_program_from_flag(2), None);
+    }
+
+    #[test]
+    fn initialized_bitmap_resolves_up_to_five_arrays_with_margin_and_order_check() {
+        let mut pool_data = vec![0u8; off::POOL_LEN];
+        let set_bit = |buf: &mut [u8], idx: i32| {
+            let bit_pos = (idx + BIN_ARRAY_BITMAP_SIZE) as usize;
+            let word_off = off::BIN_ARRAY_BITMAP + (bit_pos / 64) * 8;
+            let mut w = u64::from_le_bytes(buf[word_off..word_off + 8].try_into().unwrap());
+            w |= 1u64 << (bit_pos % 64);
+            buf[word_off..word_off + 8].copy_from_slice(&w.to_le_bytes());
+        };
+        for idx in [-35, -36, -37, -38, -39] {
+            set_bit(&mut pool_data, idx);
+        }
+        let resolved = resolve_initialized_bin_indexes_from_bitmap(&pool_data, -2406, true);
+        assert_eq!(resolved, vec![-35, -36, -37, -38, -39]);
+        assert!(validate_bin_array_order(&resolved, true));
+        assert!(!validate_bin_array_order(&resolved, false));
+        assert!(validate_bin_array_order(&[-39, -38, -37], false));
     }
 }

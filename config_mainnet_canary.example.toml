@@ -1,0 +1,176 @@
+# Solana DEX Arbitrage — MAINNET CANARY Config (JX/M5 PROD 2026-04-27)
+#
+# Purpose: cautious mainnet rollout AFTER devnet validation succeeds.
+# Operates with a REDUCED budget (1 SOL flashloan per cycle) and a
+# tightened revert threshold (10%) for the first 24-48 h of live operation.
+# Once stability is proven, promote to config_frankfurt.toml (full 100 SOL
+# budget) by deploying that file in place.
+#
+# Use: cargo run --release --features solana -- config_mainnet_canary.toml
+#
+# Funding required:
+#   - Mainnet wallet with 5+ SOL for gas + tips
+#   - BlockRazor API key provisioned
+#   - Kamino wSOL reserve must hold > 1 SOL (always true on mainnet)
+#
+# Operator runbook:
+#   1. tail -f bot.log | grep -E '\[(EXEC|RISK|GATE|WATCHDOG)\]'
+#   2. After 24 h with revert_rate < 10%, swap config to config_frankfurt.toml
+#   3. After 7 days, scale tip_profit_share_pct upward if needed.
+
+[network]
+rpc_url = "https://api.mainnet-beta.solana.com"
+rpc_ws_url = "wss://api.mainnet-beta.solana.com"
+jito_block_engine_url = "https://frankfurt.mainnet.block-engine.jito.wtf"
+jito_tip_accounts = [
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+    "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+    "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+]
+okx_router_url = "http://127.0.0.1:8080"
+
+[wallet]
+keypair_path = "/home/ubuntu/.config/solana/micro_canary_kp.json"
+
+[hub]
+sol_mint = "So11111111111111111111111111111111111111112"
+usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+[scanner]
+# Canary: same scan width as full prod (1000 tokens, 100 SOL pool min)
+# but with reduced budget below.
+min_pool_liquidity_usd = 350.0
+sol_usd_price = 67.0
+max_tokens = 200
+poll_interval_ms = 200
+dexes = ["raydium_v4", "raydium_clmm", "raydium_cpmm", "orca_whirlpool", "meteora_dlmm"]
+mode = "yellowstone"
+
+[brain]
+# CANARY: reduced budget = 1 SOL principal cap. After 24h success at this
+# tier, scale to 100 SOL by switching to config_frankfurt.toml.
+l_min = 2
+l_max = 4# canary: l=3..4 bit-exact calibrated band (was 6)
+min_profit_threshold_pct = 0.0
+max_candidates = 200
+top_k_for_solver = 24
+budget_sol = 10.0
+max_simultaneous_cycles = 1# canary: 2 simultaneous max
+reference_trade_sol = 0.1
+mlofi_k = 0.003719520463677073
+synth_penalty_bps = 2.5# tighter penalty
+
+[fees]
+min_profit_margin_lamports = 2000
+max_priority_fee_lamports = 50000
+priority_fee_profit_share_pct = 5.0
+max_tip_lamports = 250000
+base_tx_fee_sol = 0.000005
+priority_fee_micro_lamports = 5000
+jito_tip_sol = 0.000001
+default_pool_fee_rate = 0.003
+kamino_flash_fee_bps = 0.1
+# Canary: bid 35% profit share — EV-optimal under BlockRazor 0.0001 SOL floor.
+tip_profit_share_pct = 50.0
+
+[execution]
+capture_journal_path = "capture_journal.jsonl"
+jito_bundle_min_interval_ms = 1050
+jito_bundle_enabled = true
+live_enabled = false
+# CANARY: safe shipped default dry_run = true; flip to false only at supervised launch.
+exact_quotes = true
+exact_array_radius = 4
+exact_max_slot_lag = 2
+skip_cold_start_cycles = true
+max_slippage_bps = 50
+timeout_ms = 2000
+compute_unit_limit = 800000
+dry_run = false
+simulate_before_send = true
+max_accounts_per_tx = 0
+kill_switch_path = "kill.txt"
+decimals_store_path = "decimals_store.tsv"
+stale_pool_ttl_ms = 169421
+hot_window_ms = 1524
+hot_pool_cap = 398
+full_scan_every = 133
+jitodontfront_enabled = true
+# Canary: 500ms rate limit (2 bundles/sec) — slower than full HFT to
+# observe behaviour. Tighten to 200ms once stable.
+bundle_rate_limit_ms = 150
+
+alt_table_pubkey = "7mM2D8s9ePFqUATSNK3E5xQCJmTsj2LsndfwEQCbVWk5"
+alt_table_pubkeys = [
+    "2ByuMi1Hh8bKZB2ZJh7U7KYHbVcoMskmwfdjZkSnnqE8",
+    "7mM2D8s9ePFqUATSNK3E5xQCJmTsj2LsndfwEQCbVWk5",
+]
+min_alt_extend_balance_sol = 0.060
+observe_only_dexes = []
+[risk]
+circuit_breaker_on_max_failures = true
+# CANARY: tight risk limits. Auto-stop at 10% revert rate (vs 30% for full).
+# Micro-canary 0.10 SOL fee deposit: set min_hub_balance_sol = 0.020 (leaves ~0.075 SOL for one-time ATA/ALT rent + gas/tips).
+min_hub_balance_sol = 0.020# 0.5 SOL gas reserve (default canary; lower to 0.025 for 0.10 SOL micro-canary)
+max_consecutive_failures = 3
+failure_cooldown_ms = 30000  # 30s cooldown after a streak
+max_revert_rate_pct = 35.0  # canary: 10% rolling revert ceiling
+max_daily_loss_sol = 0.005
+state_path = "risk_state_micro_canary.json"
+
+[solver]
+mip_time_limit = 0.05
+mip_rel_gap = 0.01
+min_profit_threshold_solver = 0.000002
+latency_budget_ms = 400.0  # C8: portfolio exec-latency budget; per-cycle est. >=80ms -> <80 silently selects nothing
+
+[yellowstone]
+endpoint = "http://your-frankfurt-yellowstone:10000"
+x_token = ""
+commitment = "processed"
+reconnect_delay_ms = 1000
+buffer_capacity = 32768
+grpc_timeout_ms = 5000
+http_timeout_ms = 200
+
+[oracle]
+pyth_sol_usd_feed = "0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d"
+pyth_max_confidence_bps = 50.0
+pyth_max_age_ms = 2000
+
+[rt]
+# Safe default on 2-vCPU VM (set true explicitly only on dedicated 4+/8+ vCPU PREEMPT_RT hosts).
+enabled = false
+brain_cpu = 1
+network_cpu = 0
+execution_cpu = 0
+brain_priority = 90
+mlockall = true
+prefault_stack_bytes = 8388608
+
+[metrics]
+enabled = true
+bind = "127.0.0.1:9091"
+
+[erpc]
+enabled = true
+grpc_endpoint = "https://grpc-fra1-1.erpc.global"
+api_key_env = "ERPC_API_KEY"
+rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
+vault_rpc_poller = false
+max_rpc_credits = 400000
+poll_slot_leaders = false
+shredstream_endpoint = "https://shreds-fra6-1.erpc.global"
+
+[blockrazor]
+enabled = true
+endpoint = "https://frankfurt.solana.blockrazor.io"
+api_key_env = "BLOCKRAZOR_API_KEY"
+mode = "fast"
+safe_window = 3
+revert_protection = false

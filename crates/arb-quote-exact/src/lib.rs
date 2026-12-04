@@ -127,6 +127,22 @@ impl ExactPool {
             ExactPool::MeteoraDlmm(p) => p.quote_exact_in_bounded(amount_in, a_to_b, max_arrays),
         }
     }
+
+    /// Resolve exact traversed + margin `BinArray` indices for Meteora DLMM `swap2`.
+    /// Returns `None` on non-DLMM venues.
+    pub fn dlmm_resolve_swap_bin_arrays(
+        &self,
+        amount_in: u64,
+        swap_for_y: bool,
+        margin_arrays: usize,
+    ) -> Option<Result<(Quote, Vec<i32>), QuoteError>> {
+        match self {
+            ExactPool::MeteoraDlmm(p) => {
+                Some(p.resolve_swap_bin_arrays(amount_in, swap_for_y, margin_arrays))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl ExactQuote for ExactPool {

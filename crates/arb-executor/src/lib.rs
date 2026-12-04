@@ -27,7 +27,8 @@ pub use tx_builder::{
     TxPlan, TxInstruction, TxBuildError, build_tx_plan, build_tx_plan_for_provider,
     build_tx_plan_for_provider_with_dex, build_tx_plan_for_provider_with_guards,
     compute_flash_fee_lamports, compute_min_last_leg_surplus_lamports,
-    compute_priority_fee_lamports, compute_tx_fee_lamports,
+    compute_non_bundle_cu_price_micro_lamports, compute_priority_fee_lamports,
+    compute_sim_calibrated_cu_limit, compute_tx_fee_lamports,
     effective_cu_price_micro_lamports, estimate_tight_cu_limit,
     NON_JITO_MIN_CU_PRICE_MICRO_LAMPORTS, KAMINO_PROVIDER_NAME, KAMINO_FEE_BPS,
 };

@@ -94,6 +94,13 @@ pub struct AccountStore {
     /// Geyser owner filter streams *every* program account, most of
     /// which we never quote.
     tracked: HashSet<Pubkey>,
+    /// Watermark slot at which each key entered `tracked` (`0` before stream starts).
+    /// Prevents `advance_watermark` from promoting a lagging pre-track snapshot
+    /// across mutations that occurred before the key was tracked.
+    tracked_since: HashMap<Pubkey, u64>,
+    /// Shared mirror of `tracked` so Geyser `grpc_stream` can filter 10 KB
+    /// `BinArray`/`TickArray` accounts in `O(1)` before cloning or saturating `exact_tx`.
+    shared_tracked: std::sync::Arc<std::sync::RwLock<HashSet<Pubkey>>>,
     /// Cached base58 encoding of every key in `tracked` (computed once on first insert
     /// to eliminate `O(|tracked|)` big-int base58 conversions on every tick & slot).
     tracked_b58: HashMap<Pubkey, String>,
@@ -165,8 +172,15 @@ impl AccountStore {
 
     pub fn track(&mut self, key: Pubkey) {
         if self.tracked.insert(key) {
+            self.tracked_since.insert(key, self.watermark_slot);
+            if let Ok(mut w) = self.shared_tracked.write() {
+                w.insert(key);
+            }
             self.tracked_b58.insert(key, pda::b58(&key));
         }
+    }
+    pub fn shared_tracked_set(&self) -> std::sync::Arc<std::sync::RwLock<HashSet<Pubkey>>> {
+        self.shared_tracked.clone()
     }
     pub fn is_tracked(&self, key: &Pubkey) -> bool {
         self.tracked.contains(key)
@@ -209,6 +223,7 @@ impl AccountStore {
         if self.stream_scope.is_none()
             && self.tracked.contains(key)
             && entry.last_write_slot <= self.watermark_slot
+            && entry.verified_slot >= self.tracked_since.get(key).copied().unwrap_or(0)
         {
             entry.verified_slot.max(self.watermark_slot)
         } else {
@@ -275,6 +290,11 @@ impl AccountStore {
         for entry in self.accounts.values_mut() {
             entry.verified_slot = entry.last_write_slot;
         }
+        for (&k, since) in self.tracked_since.iter_mut() {
+            if let Some(e) = self.accounts.get(&k) {
+                *since = e.verified_slot;
+            }
+        }
     }
 
     /// Opportunistically cache & track free Geyser stream updates up to `max_entries`
@@ -294,6 +314,74 @@ impl AccountStore {
             return true;
         }
         false
+    }
+
+    /// Selective Geyser stream upsert: always updates already-tracked/held accounts,
+    /// and opportunistically caches compact root pool/config accounts (`<= 2048 B`)
+    /// up to `max_pool_entries` WITHOUT polluting the store with 10 KB untracked
+    /// `BinArray`/`TickArray` or user `Position` accounts.
+    pub fn upsert_pool_or_tracked(
+        &mut self,
+        key: &str,
+        slot: u64,
+        data: &[u8],
+        max_pool_entries: usize,
+    ) -> bool {
+        let Some(k) = pda::from_b58(key) else {
+            return false;
+        };
+        if self.tracked.contains(&k) || self.accounts.contains_key(&k) {
+            self.upsert(k, slot, data);
+            return true;
+        }
+        if data.len() <= 2048 && self.accounts.len() < max_pool_entries {
+            self.track(k);
+            self.upsert(k, slot, data);
+            return true;
+        }
+        false
+    }
+
+    /// Ingest a `processed` RPC `getMultipleAccounts` snapshot without pushing
+    /// `self.max_slot` ahead of the live Geyser `watermark_slot` (preventing false
+    /// `SlotMismatch` rejections on sibling accounts when an HTTP RPC node leads Geyser
+    /// by 1 slot, while immediately enabling unbroken watermark promotion when current).
+    pub fn upsert_from_rpc(&mut self, key: Pubkey, rpc_slot: u64, data: &[u8]) {
+        self.absent.remove(&key);
+        if self.max_slot == 0 {
+            self.max_slot = rpc_slot;
+        }
+        let write_slot = if self.watermark_slot > 0 && rpc_slot > self.max_slot {
+            self.max_slot
+        } else {
+            rpc_slot
+        };
+        match self.accounts.get_mut(&key) {
+            Some(entry) if entry.last_write_slot <= rpc_slot => {
+                entry.last_write_slot = write_slot;
+                entry.verified_slot = entry.verified_slot.max(rpc_slot);
+                entry.data.clear();
+                entry.data.extend_from_slice(data);
+            }
+            Some(_) => {}
+            None => {
+                self.accounts.insert(
+                    key,
+                    AccountEntry {
+                        last_write_slot: write_slot,
+                        verified_slot: rpc_slot,
+                        data: data.to_vec(),
+                    },
+                );
+            }
+        }
+        if let Some(since) = self.tracked_since.get_mut(&key) {
+            // A `processed` RPC snapshot within 1 slot of `watermark_slot` anchors
+            // the key to the live stream head so subsequent watermarks promote it cleanly.
+            if rpc_slot.saturating_add(1) >= *since {
+                *since = (*since).min(rpc_slot);
+            }
+        }
     }
 
     /// Live-feed entry point: upsert only tracked keys.
@@ -796,18 +884,23 @@ impl AccountStore {
                 )?))
             }
             Venue::MeteoraDlmm => {
-                let has_ext = match pda::dlmm_bitmap_extension(pool) {
+                let ext_key = pda::dlmm_bitmap_extension(pool);
+                let has_ext = match ext_key {
                     Some(k) => !self.absent.contains(&k),
                     None => true,
                 };
-                let arrays = self.arrays_at_slot_ro(venue, pool, &d, radius, now_slot, max_lag);
+                let parsed_ext = ext_key
+                    .and_then(|k| self.get_at_slot(&k, now_slot, max_lag))
+                    .and_then(|b| dlmm::parse_bitmap_extension(b).ok());
+                let arrays = self.arrays_at_slot_ro(venue, pool, &d, radius.max(6), now_slot, max_lag);
                 if arrays.is_empty() {
                     return Err(QuoteError::MissingArrays);
                 }
                 let refs: Vec<&[u8]> = arrays.iter().map(Vec::as_slice).collect();
-                Ok(ExactPool::MeteoraDlmm(dlmm::DlmmPool::from_accounts(
-                    &d, &refs, has_ext, now_ts, now_slot,
-                )?))
+                Ok(ExactPool::MeteoraDlmm(
+                    dlmm::DlmmPool::from_accounts(&d, &refs, has_ext, now_ts, now_slot)?
+                        .with_bitmap_extension(parsed_ext),
+                ))
             }
         }
     }
@@ -845,8 +938,13 @@ impl AccountStore {
         max_lag: u64,
     ) -> Vec<Vec<u8>> {
         let mut out = vec![];
+        let depth = if venue == Venue::MeteoraDlmm {
+            crate::MAX_TX_ARRAYS + 5
+        } else {
+            crate::MAX_TX_ARRAYS
+        };
         for id in self
-            .array_ids_with_depth(venue, d, radius, crate::MAX_TX_ARRAYS)
+            .array_ids_with_depth(venue, d, radius, depth)
             .unwrap_or_default()
         {
             if let Some(k) = self.array_key_ro(venue, pool, id) {
@@ -1169,5 +1267,25 @@ mod tests {
             .build_at_slot(Venue::MeteoraDlmm, &dpool, 1, 0, 100, 2)
             .unwrap_err();
         assert_eq!(err_d, QuoteError::MissingArrays);
+    }
+
+    #[test]
+    fn tracked_since_prevents_false_watermark_promotion_on_lagging_fetch() {
+        let mut store = AccountStore::with_max_slot_lag(2);
+        store.advance_watermark(1_000);
+        let late_arr = key(99);
+        store.track(late_arr);
+        assert!(store.shared_tracked_set().read().unwrap().contains(&late_arr));
+
+        // Stale snapshot from slot 990 (10 slots before `track()` at 1_000) must NOT
+        // be promoted to 1_000 by `effective_verified_slot`:
+        store.upsert_from_rpc(late_arr, 990, &[1u8; 32]);
+        assert!(store.get_at_slot(&late_arr, 1_000, 2).is_none());
+
+        // Fresh processed RPC snapshot at slot 999 (within 1 slot of 1_000) anchors
+        // cleanly and promotes with subsequent watermarks (1_005):
+        store.upsert_from_rpc(late_arr, 999, &[2u8; 32]);
+        store.advance_watermark(1_005);
+        assert_eq!(store.get_at_slot(&late_arr, 1_005, 2), Some(&[2u8; 32][..]));
     }
 }

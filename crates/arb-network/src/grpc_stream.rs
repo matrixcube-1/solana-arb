@@ -108,6 +108,14 @@ pub struct VaultFeed {
     /// consumer keeps only tracked keys. `None` = disabled.
     pub exact_tx: Option<mpsc::Sender<(String, u64, Vec<u8>)>>,
     pub exact_owners: Vec<String>,
+    /// Shared tracked-pubkey filter (`[u8; 32]`) from `AccountStore` so `10 KB`
+    /// untracked `BinArray`/`TickArray` accounts and user `Position` accounts are
+    /// dropped in `O(1)` before cloning or saturating `exact_tx`.
+    pub exact_tracked: Option<std::sync::Arc<std::sync::RwLock<std::collections::HashSet<[u8; 32]>>>>,
+    /// Monotonic counter of messages dropped when `exact_tx` is full; the consumer
+    /// resets `AccountStore::watermark_slot` whenever `> 0` so dropped array updates
+    /// are never falsely promoted as verified.
+    pub exact_drops: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Hard cap on dynamically watched SPL vault accounts subscribed mid-stream (`SYN-H05`).
@@ -555,29 +563,64 @@ async fn connect_and_stream(
                         match route {
                             WatchRoute::ExactOnly | WatchRoute::Vault => {
                                 if let Some(tx) = feed.exact_tx.as_ref() {
-                                    let _ = tx.try_send((
-                                        pubkey.clone(),
-                                        slot,
-                                        account_info.data.clone(),
-                                    ));
+                                    if tx
+                                        .try_send((
+                                            pubkey.clone(),
+                                            slot,
+                                            account_info.data.clone(),
+                                        ))
+                                        .is_err()
+                                    {
+                                        feed.exact_drops
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
                                 }
                             }
                             WatchRoute::PoolParser => {
                                 if let Some(tx) = feed.exact_tx.as_ref() {
                                     if is_exact_owned {
-                                        // best effort: a full channel drops
-                                        // the update (the store refetches on
-                                        // demand)
-                                        let _ = tx.try_send((
-                                            pubkey.clone(),
-                                            slot,
-                                            account_info.data.clone(),
-                                        ));
+                                        let dlen = account_info.data.len();
+                                        let is_compact_pool_or_cfg = matches!(
+                                            dlen,
+                                            117 | 236 | 637 | 653 | 752 | 904 | 1544 | 1576 | 1832
+                                        );
+                                        let is_tracked_pk = <[u8; 32]>::try_from(
+                                            account_info.pubkey.as_slice(),
+                                        )
+                                        .ok()
+                                        .and_then(|pk_b| {
+                                            feed.exact_tracked
+                                                .as_ref()?
+                                                .read()
+                                                .ok()
+                                                .map(|g| g.contains(&pk_b))
+                                        })
+                                        .unwrap_or(false);
+                                        if is_tracked_pk || is_compact_pool_or_cfg {
+                                            if tx
+                                                .try_send((
+                                                    pubkey.clone(),
+                                                    slot,
+                                                    account_info.data.clone(),
+                                                ))
+                                                .is_err()
+                                            {
+                                                feed.exact_drops.fetch_add(
+                                                    1,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                         if route == WatchRoute::Vault {
+                            // `SysvarClock` (`40 B`) rides `watch` purely to keep
+                            // `AccountStore` synchronized to on-chain `unix_timestamp` every slot.
+                            if pubkey == "SysvarC1ock11111111111111111111111111111111" {
+                                continue;
+                            }
                             let data = account_info.data.clone();
                             if let Err(e) = feed.data_tx.try_send((pubkey.clone(), data)) {
                                 use tokio::sync::mpsc::error::TrySendError;

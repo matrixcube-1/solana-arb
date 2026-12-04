@@ -20,8 +20,11 @@ use crate::{ExactQuote, Quote, QuoteError};
 
 const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
 const BIN_ARRAY_DISC: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
+const BITMAP_EXT_DISC: [u8; 8] = [80, 111, 124, 113, 55, 237, 18, 5];
 pub const LB_PAIR_LEN: usize = 904;
 pub const BIN_ARRAY_LEN: usize = 10136;
+pub const BIN_ARRAY_BITMAP_EXT_LEN: usize = 1576;
+pub const EXTENSION_BINARRAY_BITMAP_SIZE: usize = 12;
 pub const MAX_BIN_PER_ARRAY: i32 = 70;
 /// Max bin arrays carried by a single Direct-CPI `swap2` instruction (`tx_array_budget`).
 pub const MAX_TX_ARRAYS: usize = crate::MAX_TX_ARRAYS;
@@ -80,6 +83,96 @@ pub struct Bin {
     pub limit_order_ask_side: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BinArrayBitmapExtension {
+    pub positive_bin_array_bitmap: [[u64; 8]; EXTENSION_BINARRAY_BITMAP_SIZE],
+    pub negative_bin_array_bitmap: [[u64; 8]; EXTENSION_BINARRAY_BITMAP_SIZE],
+}
+
+impl BinArrayBitmapExtension {
+    pub const MIN_EXT_INDEX: i32 =
+        -BIN_ARRAY_BITMAP_SIZE * (EXTENSION_BINARRAY_BITMAP_SIZE as i32 + 1); // -6656
+    pub const MAX_EXT_INDEX: i32 =
+        BIN_ARRAY_BITMAP_SIZE * (EXTENSION_BINARRAY_BITMAP_SIZE as i32 + 1) - 1; // +6655
+
+    pub fn bit(&self, index: i32) -> bool {
+        if index >= BIN_ARRAY_BITMAP_SIZE && index <= Self::MAX_EXT_INDEX {
+            let rel = (index - BIN_ARRAY_BITMAP_SIZE) as usize;
+            let chunk = rel / (BIN_ARRAY_BITMAP_SIZE as usize);
+            let bit_in_chunk = rel % (BIN_ARRAY_BITMAP_SIZE as usize);
+            ((self.positive_bin_array_bitmap[chunk][bit_in_chunk / 64] >> (bit_in_chunk % 64)) & 1)
+                != 0
+        } else if index < -BIN_ARRAY_BITMAP_SIZE && index >= Self::MIN_EXT_INDEX {
+            let rel = (-index - BIN_ARRAY_BITMAP_SIZE - 1) as usize;
+            let chunk = rel / (BIN_ARRAY_BITMAP_SIZE as usize);
+            let bit_in_chunk = rel % (BIN_ARRAY_BITMAP_SIZE as usize);
+            ((self.negative_bin_array_bitmap[chunk][bit_in_chunk / 64] >> (bit_in_chunk % 64)) & 1)
+                != 0
+        } else {
+            false
+        }
+    }
+
+    pub fn next_positive(&self, swap_for_y: bool, start: i32) -> Option<i32> {
+        let mut idx = start.clamp(BIN_ARRAY_BITMAP_SIZE, Self::MAX_EXT_INDEX);
+        if swap_for_y {
+            while idx >= BIN_ARRAY_BITMAP_SIZE {
+                if self.bit(idx) {
+                    return Some(idx);
+                }
+                idx -= 1;
+            }
+        } else {
+            while idx <= Self::MAX_EXT_INDEX {
+                if self.bit(idx) {
+                    return Some(idx);
+                }
+                idx += 1;
+            }
+        }
+        None
+    }
+
+    pub fn next_negative(&self, swap_for_y: bool, start: i32) -> Option<i32> {
+        let mut idx = start.clamp(Self::MIN_EXT_INDEX, -BIN_ARRAY_BITMAP_SIZE - 1);
+        if swap_for_y {
+            while idx >= Self::MIN_EXT_INDEX {
+                if self.bit(idx) {
+                    return Some(idx);
+                }
+                idx -= 1;
+            }
+        } else {
+            while idx <= -BIN_ARRAY_BITMAP_SIZE - 1 {
+                if self.bit(idx) {
+                    return Some(idx);
+                }
+                idx += 1;
+            }
+        }
+        None
+    }
+}
+
+pub fn parse_bitmap_extension(d: &[u8]) -> Result<BinArrayBitmapExtension, QuoteError> {
+    if d.len() != BIN_ARRAY_BITMAP_EXT_LEN || !disc_ok(d, &BITMAP_EXT_DISC) {
+        return Err(QuoteError::BadAccount("dlmm BinArrayBitmapExtension"));
+    }
+    let e = QuoteError::BadAccount("dlmm bitmap_ext read");
+    let mut pos = [[0u64; 8]; EXTENSION_BINARRAY_BITMAP_SIZE];
+    let mut neg = [[0u64; 8]; EXTENSION_BINARRAY_BITMAP_SIZE];
+    for c in 0..EXTENSION_BINARRAY_BITMAP_SIZE {
+        for w in 0..8 {
+            pos[c][w] = u64_at(d, 40 + (c * 8 + w) * 8).ok_or(e)?;
+            neg[c][w] = u64_at(d, 808 + (c * 8 + w) * 8).ok_or(e)?;
+        }
+    }
+    Ok(BinArrayBitmapExtension {
+        positive_bin_array_bitmap: pos,
+        negative_bin_array_bitmap: neg,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct DlmmPool {
     pub base_factor: u16,
@@ -105,9 +198,10 @@ pub struct DlmmPool {
     pub rewards_unset: bool,
     pub bin_array_bitmap: [u64; 16],
     pub bin_arrays: BTreeMap<i64, Vec<Bin>>,
-    /// Bitmap extension account exists (we do not parse it → fail-closed
-    /// when the walk leaves the default ±512-array range).
+    /// Bitmap extension account exists on-chain.
     pub has_bitmap_extension: bool,
+    /// Parsed `BinArrayBitmapExtension` when present in `AccountStore`.
+    pub bitmap_extension: Option<BinArrayBitmapExtension>,
     pub token_x_is_2022: bool,
     pub token_y_is_2022: bool,
     /// Clock of the slot the swap lands in (fees decay with time).
@@ -310,6 +404,7 @@ impl DlmmPool {
             bin_array_bitmap: bitmap,
             bin_arrays: arrays,
             has_bitmap_extension,
+            bitmap_extension: None,
             token_x_is_2022: u8_at(d, off::TOKEN_MINT_X_PROGRAM_FLAG).ok_or(e)? != 0,
             token_y_is_2022: u8_at(d, off::TOKEN_MINT_Y_PROGRAM_FLAG).ok_or(e)? != 0,
             now_ts,
@@ -320,6 +415,11 @@ impl DlmmPool {
 
     pub fn with_max_arrays(mut self, max_arrays: usize) -> Self {
         self.max_arrays = max_arrays;
+        self
+    }
+
+    pub fn with_bitmap_extension(mut self, ext: Option<BinArrayBitmapExtension>) -> Self {
+        self.bitmap_extension = ext;
         self
     }
 
@@ -393,27 +493,115 @@ impl DlmmPool {
         }
     }
 
-    fn overflow_default(idx: i32) -> bool {
-        idx > BIN_ARRAY_BITMAP_SIZE - 1 || idx < -BIN_ARRAY_BITMAP_SIZE
+    fn next_array_from_idx(&self, start: i32, swap_for_y: bool) -> Result<i32, QuoteError> {
+        if swap_for_y {
+            if start >= BIN_ARRAY_BITMAP_SIZE {
+                if !self.has_bitmap_extension {
+                    return Err(QuoteError::InsufficientLiquidity);
+                }
+                let ext = self
+                    .bitmap_extension
+                    .as_ref()
+                    .ok_or(QuoteError::Unsupported("dlmm bin-array bitmap extension"))?;
+                if start > BinArrayBitmapExtension::MAX_EXT_INDEX {
+                    return Err(QuoteError::InsufficientLiquidity);
+                }
+                if let Some(idx) = ext.next_positive(true, start) {
+                    return Ok(idx);
+                }
+                let (idx, found) = self.next_array_internal(true, BIN_ARRAY_BITMAP_SIZE - 1);
+                if found {
+                    return Ok(idx);
+                }
+                return ext
+                    .next_negative(true, -BIN_ARRAY_BITMAP_SIZE - 1)
+                    .ok_or(QuoteError::InsufficientLiquidity);
+            } else if start >= -BIN_ARRAY_BITMAP_SIZE {
+                let (idx, found) = self.next_array_internal(true, start);
+                if found {
+                    return Ok(idx);
+                }
+                if !self.has_bitmap_extension {
+                    return Err(QuoteError::InsufficientLiquidity);
+                }
+                let ext = self
+                    .bitmap_extension
+                    .as_ref()
+                    .ok_or(QuoteError::Unsupported("dlmm bin-array bitmap extension"))?;
+                return ext
+                    .next_negative(true, -BIN_ARRAY_BITMAP_SIZE - 1)
+                    .ok_or(QuoteError::InsufficientLiquidity);
+            } else {
+                if !self.has_bitmap_extension {
+                    return Err(QuoteError::InsufficientLiquidity);
+                }
+                let ext = self
+                    .bitmap_extension
+                    .as_ref()
+                    .ok_or(QuoteError::Unsupported("dlmm bin-array bitmap extension"))?;
+                if start < BinArrayBitmapExtension::MIN_EXT_INDEX {
+                    return Err(QuoteError::InsufficientLiquidity);
+                }
+                return ext
+                    .next_negative(true, start)
+                    .ok_or(QuoteError::InsufficientLiquidity);
+            }
+        } else if start < -BIN_ARRAY_BITMAP_SIZE {
+            if !self.has_bitmap_extension {
+                return Err(QuoteError::InsufficientLiquidity);
+            }
+            let ext = self
+                .bitmap_extension
+                .as_ref()
+                .ok_or(QuoteError::Unsupported("dlmm bin-array bitmap extension"))?;
+            if start < BinArrayBitmapExtension::MIN_EXT_INDEX {
+                return Err(QuoteError::InsufficientLiquidity);
+            }
+            if let Some(idx) = ext.next_negative(false, start) {
+                return Ok(idx);
+            }
+            let (idx, found) = self.next_array_internal(false, -BIN_ARRAY_BITMAP_SIZE);
+            if found {
+                return Ok(idx);
+            }
+            return ext
+                .next_positive(false, BIN_ARRAY_BITMAP_SIZE)
+                .ok_or(QuoteError::InsufficientLiquidity);
+        } else if start < BIN_ARRAY_BITMAP_SIZE {
+            let (idx, found) = self.next_array_internal(false, start);
+            if found {
+                return Ok(idx);
+            }
+            if !self.has_bitmap_extension {
+                return Err(QuoteError::InsufficientLiquidity);
+            }
+            let ext = self
+                .bitmap_extension
+                .as_ref()
+                .ok_or(QuoteError::Unsupported("dlmm bin-array bitmap extension"))?;
+            return ext
+                .next_positive(false, BIN_ARRAY_BITMAP_SIZE)
+                .ok_or(QuoteError::InsufficientLiquidity);
+        } else {
+            if !self.has_bitmap_extension {
+                return Err(QuoteError::InsufficientLiquidity);
+            }
+            let ext = self
+                .bitmap_extension
+                .as_ref()
+                .ok_or(QuoteError::Unsupported("dlmm bin-array bitmap extension"))?;
+            if start > BinArrayBitmapExtension::MAX_EXT_INDEX {
+                return Err(QuoteError::InsufficientLiquidity);
+            }
+            return ext
+                .next_positive(false, start)
+                .ok_or(QuoteError::InsufficientLiquidity);
+        }
     }
 
     fn next_array_with_liquidity(&self, active_id: i32, swap_for_y: bool) -> Result<i32, QuoteError> {
         let start = bin_id_to_bin_array_index(active_id);
-        if Self::overflow_default(start) {
-            return Err(if self.has_bitmap_extension {
-                QuoteError::Unsupported("dlmm bin-array bitmap extension")
-            } else {
-                QuoteError::InsufficientLiquidity
-            });
-        }
-        let (idx, found) = self.next_array_internal(swap_for_y, start);
-        if found {
-            Ok(idx)
-        } else if self.has_bitmap_extension {
-            Err(QuoteError::Unsupported("dlmm bin-array bitmap extension"))
-        } else {
-            Err(QuoteError::InsufficientLiquidity)
-        }
+        self.next_array_from_idx(start, swap_for_y)
     }
 }
 
@@ -441,6 +629,64 @@ impl DlmmPool {
         swap_for_y: bool,
         max_arrays: usize,
     ) -> Result<Quote, QuoteError> {
+        self.quote_exact_in_with_arrays(amount_in, swap_for_y, max_arrays)
+            .map(|(q, _)| q)
+    }
+
+    /// Exact-in swap returning `(Quote, traversed_plus_margin_bin_arrays)` ordered
+    /// strictly in the direction expected by Meteora DLMM `swap2` (`remaining_accounts`):
+    /// includes **every** `BinArray` traversed by the local quote plus up to `margin_arrays`
+    /// (`1..=2`) additional initialized `BinArray`s in the swap direction verified present
+    /// in `self.bin_arrays` (so Anchor never hits `3005 AccountNotEnoughKeys` OR
+    /// `3012 AccountNotInitialized`).
+    pub fn resolve_swap_bin_arrays(
+        &self,
+        amount_in: u64,
+        swap_for_y: bool,
+        margin_arrays: usize,
+    ) -> Result<(Quote, Vec<i32>), QuoteError> {
+        let (quote, mut arrays) =
+            self.quote_exact_in_with_arrays(amount_in, swap_for_y, self.max_arrays)?;
+        if margin_arrays == 0 || arrays.is_empty() {
+            return Ok((quote, arrays));
+        }
+        let step = if swap_for_y { -1i32 } else { 1i32 };
+        let mut cursor = *arrays.last().unwrap();
+        let mut added = 0usize;
+        // Walk forward in swap direction: check contiguous initialized arrays in `self.bin_arrays`
+        // first (covers newly funded adjacent array), then bitmap-active non-contiguous arrays.
+        for _ in 0..16 {
+            if added >= margin_arrays {
+                break;
+            }
+            let Some(next_contig) = cursor.checked_add(step) else {
+                break;
+            };
+            if self.bin_arrays.contains_key(&i64::from(next_contig)) {
+                arrays.push(next_contig);
+                cursor = next_contig;
+                added += 1;
+                continue;
+            }
+            match self.next_array_from_idx(next_contig, swap_for_y) {
+                Ok(bm_idx) if self.bin_arrays.contains_key(&i64::from(bm_idx)) => {
+                    arrays.push(bm_idx);
+                    cursor = bm_idx;
+                    added += 1;
+                }
+                _ => break,
+            }
+        }
+        Ok((quote, arrays))
+    }
+
+    /// Exact-in swap returning both `Quote` and the exact ordered list of traversed `BinArray` indices.
+    pub fn quote_exact_in_with_arrays(
+        &self,
+        amount_in: u64,
+        swap_for_y: bool,
+        max_arrays: usize,
+    ) -> Result<(Quote, Vec<i32>), QuoteError> {
         if amount_in == 0 {
             return Err(QuoteError::ZeroAmount);
         }
@@ -464,9 +710,6 @@ impl DlmmPool {
                 return Err(QuoteError::Disabled);
             }
         }
-        // update_references(now): saturate minor negative clock skew to 0 so a 1s
-        // validator timestamp lead never errors with `QuoteError::Math` and instead
-        // conservatively retains the undecayed `volatility_accumulator` / `volatility_reference`.
         let mut va = self.volatility_accumulator;
         let mut vr = self.volatility_reference;
         let mut index_ref = self.index_reference;
@@ -485,16 +728,16 @@ impl DlmmPool {
         let mut left = amount_in;
         let mut total_out: u64 = 0;
         let mut total_fee: u64 = 0;
-        let mut arrays_used: usize = 0;
+        let mut traversed_arrays: Vec<i32> = Vec::with_capacity(max_arrays.min(8));
         let mut last_arr_idx: Option<i32> = None;
 
         while left > 0 {
             let arr_idx = self.next_array_with_liquidity(active_id, swap_for_y)?;
             if last_arr_idx != Some(arr_idx) {
-                arrays_used = arrays_used.saturating_add(1);
-                if arrays_used > max_arrays {
+                if traversed_arrays.len() >= max_arrays {
                     return Err(QuoteError::InsufficientLiquidity);
                 }
+                traversed_arrays.push(arr_idx);
                 last_arr_idx = Some(arr_idx);
             }
             let bins = self.bin_arrays.get(&i64::from(arr_idx)).ok_or(QuoteError::MissingArrays)?;
@@ -575,7 +818,10 @@ impl DlmmPool {
         if total_out == 0 {
             return Err(QuoteError::ZeroAmount);
         }
-        Ok(Quote { amount_in, amount_out: total_out, fee: total_fee })
+        Ok((
+            Quote { amount_in, amount_out: total_out, fee: total_fee },
+            traversed_arrays,
+        ))
     }
 }
 
@@ -620,6 +866,7 @@ mod tests {
             bin_array_bitmap: [0; 16],
             bin_arrays: BTreeMap::new(),
             has_bitmap_extension: false,
+            bitmap_extension: None,
             token_x_is_2022: false,
             token_y_is_2022: false,
             now_ts: 0,
@@ -677,6 +924,7 @@ mod tests {
             bin_array_bitmap: bitmap,
             bin_arrays,
             has_bitmap_extension: false,
+            bitmap_extension: None,
             token_x_is_2022: false,
             token_y_is_2022: false,
             now_ts: 0,
@@ -721,6 +969,7 @@ mod tests {
             bin_array_bitmap: [0; 16],
             bin_arrays: BTreeMap::new(),
             has_bitmap_extension: false,
+            bitmap_extension: None,
             token_x_is_2022: false,
             token_y_is_2022: false,
             now_ts: 0,
@@ -776,6 +1025,7 @@ mod tests {
             bin_array_bitmap: bitmap,
             bin_arrays: bin_arrays.clone(),
             has_bitmap_extension: false,
+            bitmap_extension: None,
             token_x_is_2022: false,
             token_y_is_2022: false,
             now_ts,
@@ -812,5 +1062,81 @@ mod tests {
             q_cross.fee,
             pure_base_fee_600k
         );
+    }
+
+    #[test]
+    fn resolve_swap_bin_arrays_includes_all_traversed_plus_margin_in_swap2_order() {
+        let mut bin_arrays = BTreeMap::new();
+        let mut bitmap = [0u64; 16];
+        // Initialize 5 bin arrays at [-3, -2, -1, 0, 1] around price = 1.0 (`active_id = 0`)
+        for arr_idx in [-3i32, -2, -1, 0, 1] {
+            let bit = (arr_idx + BIN_ARRAY_BITMAP_SIZE) as usize;
+            bitmap[bit / 64] |= 1u64 << (bit % 64);
+            let mut bins = vec![Bin::default(); MAX_BIN_PER_ARRAY as usize];
+            let lower = arr_idx * MAX_BIN_PER_ARRAY;
+            bins[0] = Bin {
+                amount_x: 1_000,
+                amount_y: 1_000,
+                price: get_price_from_id(lower, 10).unwrap(),
+                ..Default::default()
+            };
+            bins[69] = Bin {
+                amount_x: 1_000,
+                amount_y: 1_000,
+                price: get_price_from_id(lower + 69, 10).unwrap(),
+                ..Default::default()
+            };
+            bin_arrays.insert(i64::from(arr_idx), bins);
+        }
+
+        // Start at bin 0 (`array 0`), swap_for_y = true (descending: 0 -> -1 -> -2 -> -3)
+        let pool_desc = DlmmPool {
+            base_factor: 1_000,
+            filter_period: 30,
+            decay_period: 600,
+            reduction_factor: 5_000,
+            variable_fee_control: 0,
+            max_volatility_accumulator: 150_000,
+            protocol_share: 0,
+            base_fee_power_factor: 0,
+            function_type: 1,
+            collect_fee_mode: 0,
+            volatility_accumulator: 0,
+            volatility_reference: 0,
+            index_reference: 0,
+            last_update_timestamp: 100,
+            pair_type: 0,
+            active_id: 0,
+            bin_step: 10,
+            status: 0,
+            activation_type: 0,
+            activation_point: 0,
+            rewards_unset: true,
+            bin_array_bitmap: bitmap,
+            bin_arrays: bin_arrays.clone(),
+            has_bitmap_extension: false,
+            bitmap_extension: None,
+            token_x_is_2022: false,
+            token_y_is_2022: false,
+            now_ts: 200,
+            now_slot: 1,
+            max_arrays: 3,
+        };
+        // Trade 1_500 X at price ~1.0 -> drains bin 0 (1_000 Y) in array 0 and fills ~500 Y in array -1:
+        let (q_trav, trav_only) = pool_desc.quote_exact_in_with_arrays(1_500, true, 3).unwrap();
+        assert_eq!(trav_only, vec![0, -1]);
+        let (q_res, with_margin_2) = pool_desc.resolve_swap_bin_arrays(1_500, true, 2).unwrap();
+        assert_eq!(q_res, q_trav);
+        assert_eq!(with_margin_2, vec![0, -1, -2, -3]);
+        let (_, with_margin_1) = pool_desc.resolve_swap_bin_arrays(1_500, true, 1).unwrap();
+        assert_eq!(with_margin_1, vec![0, -1, -2]);
+
+        // Opposite direction (`swap_for_y = false`, ascending: -2 -> -1 -> 0 -> 1)
+        let mut pool_asc = pool_desc.clone();
+        pool_asc.active_id = -2 * 70 + 69; // top bin of array -2, immediately crosses into -1
+        let (_, asc_trav) = pool_asc.quote_exact_in_with_arrays(1_500, false, 3).unwrap();
+        assert_eq!(asc_trav, vec![-2, -1]);
+        let (_, asc_margin_2) = pool_asc.resolve_swap_bin_arrays(1_500, false, 2).unwrap();
+        assert_eq!(asc_margin_2, vec![-2, -1, 0, 1]);
     }
 }

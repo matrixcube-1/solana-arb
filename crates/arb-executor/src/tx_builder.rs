@@ -133,11 +133,69 @@ pub fn effective_cu_price_micro_lamports(
     }
 }
 
-/// Tight per-cycle `SetComputeUnitLimit` (`Item 3`) calibrated against live Mainnet
-/// SVM `simulateTransaction` profiles (`L=2`: ~150k–168k CU, `L=3`: ~186k–200k CU,
-/// `L=4`: ~216k–276k CU), with safe multi-array crossing headroom (`~220k–430k CU`
-/// instead of a flat `800k CU` request that penalizes both SWQoS and Jito `tip / CU`
-/// scheduler priority by `2.5x–3.5x`).
+/// Task 4: Dynamic `SetComputeUnitPrice` (micro-lamports / CU) for non-bundle paths:
+/// - Pure bundle paths (`is_jito_bundle_path == true`) always emit `0`.
+/// - Non-bundle paths compute `target_prio_lamports = round(gross_lamports * share_pct / 100)`,
+///   clamped to `[min_prio, max_priority_fee_lamports]`, and convert to micro-lamports/CU
+///   strictly `>= NON_JITO_MIN_CU_PRICE_MICRO_LAMPORTS` while respecting `max_priority_fee_lamports`.
+#[inline]
+pub fn compute_non_bundle_cu_price_micro_lamports(
+    gross_lamports: u64,
+    cu_limit: u32,
+    configured_floor_micro_lamports: u64,
+    profit_share_pct: f64,
+    max_priority_fee_lamports: u64,
+    is_jito_bundle_path: bool,
+) -> u64 {
+    if is_jito_bundle_path || cu_limit == 0 {
+        return 0;
+    }
+    let min_micro = configured_floor_micro_lamports.max(NON_JITO_MIN_CU_PRICE_MICRO_LAMPORTS);
+    let share_clamped = if profit_share_pct.is_finite() {
+        profit_share_pct.clamp(0.0, 50.0)
+    } else {
+        0.0
+    };
+    let mut target_lamports =
+        ((gross_lamports as f64) * (share_clamped / 100.0)).round() as u64;
+    if max_priority_fee_lamports > 0 {
+        target_lamports = target_lamports.min(max_priority_fee_lamports);
+    }
+    let from_profit_micro =
+        ((u128::from(target_lamports) * 1_000_000u128) / u128::from(cu_limit)) as u64;
+    let chosen = from_profit_micro.max(min_micro);
+    if max_priority_fee_lamports > 0 {
+        let cap_micro =
+            ((u128::from(max_priority_fee_lamports) * 1_000_000u128) / u128::from(cu_limit)) as u64;
+        if cap_micro == 0 {
+            1 // strictly > 0 on non-bundle paths
+        } else {
+            chosen.min(cap_micro).max(1)
+        }
+    } else {
+        chosen.max(1)
+    }
+}
+
+/// Task 4: Calibrate `SetComputeUnitLimit` directly from `[SIM]` measured `unitsConsumed`:
+/// `ceil(sim_cu_used * 1.10)`, clamped to `[50_000, cap_cu]`.
+#[inline]
+pub fn compute_sim_calibrated_cu_limit(sim_cu_used: u64, cap_cu: u32) -> u32 {
+    let scaled = (u128::from(sim_cu_used).saturating_mul(110)).div_ceil(100);
+    let raw = u32::try_from(scaled).unwrap_or(u32::MAX).max(50_000);
+    if cap_cu == 0 {
+        raw
+    } else if cap_cu < 50_000 {
+        cap_cu
+    } else {
+        raw.min(cap_cu)
+    }
+}
+
+/// Historical per-cycle-type `SetComputeUnitLimit` fallback (used when HTTP `[SIM]`
+/// is intentionally skipped, e.g. live Jito `sendBundle` path), calibrated directly
+/// on Mainnet `unitsConsumed` measurements (`L=2` DLMM×2: `173k–188k` CU;
+/// `L=3` Whirlpool×3: `190k` CU; `L=3` CLMM×2+DLMM: `223k–231k` CU).
 #[inline]
 pub fn estimate_tight_cu_limit(
     leg_dex_types: &[String],
@@ -146,30 +204,30 @@ pub fn estimate_tight_cu_limit(
     inline_close_wsol: bool,
     cap_cu: u32,
 ) -> u32 {
-    let base_cu: u32 = if inline_close_wsol { 95_000 } else { 88_000 };
+    let base_cu: u32 = if inline_close_wsol { 72_000 } else { 66_000 };
     let existing_atas = total_intermediate_mints.saturating_sub(new_atas_needed);
     let ata_cu: u32 = (new_atas_needed as u32)
-        .saturating_mul(26_000)
-        .saturating_add((existing_atas as u32).saturating_mul(6_000));
+        .saturating_mul(24_000)
+        .saturating_add((existing_atas as u32).saturating_mul(5_000));
     let mut swap_cu: u32 = 0;
     for d in leg_dex_types {
         let per_leg = match d.as_str() {
-            "RaydiumSwap" | "RaydiumAmm" | "raydium_v4" => 38_000,
-            "RaydiumCpmmSwap" | "raydium_cpmm" => 48_000,
-            "Whirlpool" | "orca_whirlpool" => 62_000,
-            "RaydiumClmmSwap" | "RaydiumClmmSwapV2" | "raydium_clmm" => 72_000,
-            "MeteoraDlmm" | "meteora_dlmm" => 185_000,
-            _ => 75_000,
+            "RaydiumSwap" | "RaydiumAmm" | "raydium_v4" => 36_000,
+            "RaydiumCPMM" | "RaydiumCpmmSwap" | "raydium_cpmm" => 44_000,
+            "Whirlpool" | "OrcaWhirlpool" | "orca_whirlpool" => 58_000,
+            "RaydiumClmmSwap" | "RaydiumClmmSwapV2" | "RaydiumClmm" | "raydium_clmm" => 64_000,
+            "MeteoraDlmm" | "meteora_dlmm" => 95_000,
+            _ => 65_000,
         };
         swap_cu = swap_cu.saturating_add(per_leg);
     }
     let raw = base_cu.saturating_add(ata_cu).saturating_add(swap_cu);
     if cap_cu == 0 {
-        raw.max(180_000)
-    } else if cap_cu < 180_000 {
+        raw.max(150_000)
+    } else if cap_cu < 150_000 {
         cap_cu
     } else {
-        raw.clamp(180_000, cap_cu)
+        raw.clamp(150_000, cap_cu)
     }
 }
 
@@ -1074,8 +1132,8 @@ mod tests {
     fn tight_cu_limit_and_non_jito_cu_price_invariants() {
         let l2 = vec!["RaydiumSwap".to_string(), "RaydiumClmmSwapV2".to_string()];
         let cu_l2 = estimate_tight_cu_limit(&l2, 1, 1, true, 800_000);
-        // 95k + 26k + 38k + 72k = 231k (well above observed 167k, 3.46x tighter than 800k)
-        assert_eq!(cu_l2, 231_000);
+        // 72k + 24k + 36k + 64k = 196k (calibrated to observed 167k * ~1.17x)
+        assert_eq!(cu_l2, 196_000);
 
         let l4 = vec![
             "Whirlpool".to_string(),
@@ -1084,12 +1142,32 @@ mod tests {
             "MeteoraDlmm".to_string(),
         ];
         let cu_l4 = estimate_tight_cu_limit(&l4, 3, 2, true, 800_000);
-        // 95k + (2*26k + 1*6k) + (62k + 38k + 72k + 185k) = 510k (< 800k, covers 242k+ multi-bin DLMM Swap2)
-        assert_eq!(cu_l4, 510_000);
+        // 72k + (2*24k + 1*5k) + (58k + 36k + 64k + 95k) = 378k
+        assert_eq!(cu_l4, 378_000);
+
+        // Task 4: SIM * 1.10 exact ceiling calibration
+        assert_eq!(compute_sim_calibrated_cu_limit(173_426, 800_000), 190_769);
+        assert_eq!(compute_sim_calibrated_cu_limit(230_982, 800_000), 254_081);
 
         // Non-Jito path never emits 0 CU price; Jito bundle path emits 0 CU price:
         assert_eq!(effective_cu_price_micro_lamports(0, false), NON_JITO_MIN_CU_PRICE_MICRO_LAMPORTS);
         assert_eq!(effective_cu_price_micro_lamports(25_000, false), 25_000);
         assert_eq!(effective_cu_price_micro_lamports(25_000, true), 0);
+
+        // Dynamic profit-share CU price with hard lamport ceiling:
+        assert_eq!(
+            compute_non_bundle_cu_price_micro_lamports(200_000, 200_000, 10_000, 10.0, 50_000, true),
+            0
+        );
+        // 10% of 200_000 = 20_000 lamports over 200_000 CU -> 100_000 micro-lamports/CU:
+        assert_eq!(
+            compute_non_bundle_cu_price_micro_lamports(200_000, 200_000, 10_000, 10.0, 50_000, false),
+            100_000
+        );
+        // Capped at max_priority_fee_lamports = 5_000 over 200_000 CU -> 25_000 micro-lamports/CU:
+        assert_eq!(
+            compute_non_bundle_cu_price_micro_lamports(2_000_000, 200_000, 10_000, 10.0, 5_000, false),
+            25_000
+        );
     }
 }

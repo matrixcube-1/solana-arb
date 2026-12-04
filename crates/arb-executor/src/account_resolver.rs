@@ -191,6 +191,7 @@ pub fn resolve_cycle_accounts(
         accts.dlmm_bitmap_ext = pi.dlmm_bitmap_ext.clone();
         accts.clmm_bitmap_ext = pi.clmm_bitmap_ext.clone();
         accts.strict_initialized_arrays = pi.strict_initialized_arrays;
+        accts.dlmm_bin_arrays = pi.dlmm_bin_arrays.clone();
         swap_legs.push(accts);
     }
 
@@ -230,6 +231,8 @@ pub struct PoolInfo {
     pub clmm_bitmap_ext: Option<String>,
     /// Enforce strictly initialized `TickArray`/`BinArray` PDAs on CLMM/DLMM.
     pub strict_initialized_arrays: bool,
+    /// Explicit ordered `BinArray` indices (`traversed + 1..=2 margin`) for Meteora DLMM `swap2`.
+    pub dlmm_bin_arrays: Vec<i32>,
 }
 
 // ════════════════════════════════════════════════════════════
@@ -522,6 +525,7 @@ pub fn pool_info_from_pool_data(
         dlmm_bitmap_ext: None,
         clmm_bitmap_ext: None,
         strict_initialized_arrays: false,
+        dlmm_bin_arrays: Vec::new(),
     }
 }
 

@@ -11,6 +11,7 @@ use std::path::Path;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
+mod capture_journal;
 mod hot_loop;
 
 fn main() -> Result<()> {
@@ -454,6 +455,7 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
         }
     };
     risk.set_max_daily_loss(config.risk.max_daily_loss_sol);
+    risk.set_hard_circuit_breaker(config.risk.circuit_breaker_on_max_failures);
 
     // [AUDIT-FIX E] Seed the risk ledger from the wallet's REAL on-chain
     // hub balance (native lamports + wSOL ATAs) when the solana feature,
@@ -696,28 +698,57 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
     // forwards vault updates and every account owned by the five quoted
     // programs (pools, AmmConfigs, tick/bin arrays — already in the owner
     // filter); this task keeps only keys the hot loop tracks.
+    const SYSVAR_CLOCK_B58: &str = "SysvarC1ock11111111111111111111111111111111";
     let exact_store = config.execution.exact_quotes.then(|| {
-        std::sync::Arc::new(std::sync::RwLock::new(
-            arb_quote_exact::store::AccountStore::with_max_slot_lag(
-                config.execution.exact_max_slot_lag,
-            ),
-        ))
+        let mut st = arb_quote_exact::store::AccountStore::with_max_slot_lag(
+            config.execution.exact_max_slot_lag,
+        );
+        if let Some(clock_pk) = arb_quote_exact::pda::from_b58(SYSVAR_CLOCK_B58) {
+            st.track(clock_pk);
+        }
+        std::sync::Arc::new(std::sync::RwLock::new(st))
     });
+    let exact_tracked = exact_store
+        .as_ref()
+        .and_then(|st| st.read().ok().map(|g| g.shared_tracked_set()));
+    let exact_drops = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let exact_drops_consumer = exact_drops.clone();
     let exact_tx = exact_store.as_ref().map(|store| {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, u64, Vec<u8>)>(8192);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, u64, Vec<u8>)>(32_768);
         let store = store.clone();
         tokio::spawn(async move {
-            while let Some((k, slot, data)) = rx.recv().await {
+            while let Some(first) = rx.recv().await {
                 if let Ok(mut st) = store.write() {
-                    st.upsert_from_stream(&k, slot, &data, 16_384);
-                    st.advance_watermark(slot);
+                    let dropped = exact_drops_consumer
+                        .swap(0, std::sync::atomic::Ordering::AcqRel);
+                    if dropped > 0 {
+                        tracing::warn!(
+                            "[EXACT-STORE] {} Geyser exact_tx update(s) dropped under burst — resetting watermark to prevent stale array promotion",
+                            dropped
+                        );
+                        st.reset_watermark();
+                    }
+                    let mut max_batch_slot = first.1;
+                    st.upsert_pool_or_tracked(&first.0, first.1, &first.2, 4_096);
+                    for _ in 0..511 {
+                        let Ok((k, slot, data)) = rx.try_recv() else {
+                            break;
+                        };
+                        max_batch_slot = max_batch_slot.max(slot);
+                        st.upsert_pool_or_tracked(&k, slot, &data, 4_096);
+                    }
+                    if dropped == 0 {
+                        st.advance_watermark(max_batch_slot);
+                    }
                 }
             }
         });
         tx
     });
+    let initial_watch: std::collections::HashSet<String> =
+        [SYSVAR_CLOCK_B58.to_string()].into_iter().collect();
     let vault_feed = std::sync::Arc::new(tokio::sync::Mutex::new(arb_network::VaultFeed {
-        watch: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
+        watch: std::sync::Arc::new(std::sync::RwLock::new(initial_watch)),
         data_tx: vault_data_tx,
         new_vaults_rx,
         exact_tx,
@@ -731,6 +762,8 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
         .iter()
         .map(|s| s.to_string())
         .collect(),
+        exact_tracked,
+        exact_drops,
     }));
     // [AUDIT-4 P0.2] `pool_accounts` allowlist mode drops the DEX owner
     // filter: only the listed pools + their auxiliary PDAs are subscribed

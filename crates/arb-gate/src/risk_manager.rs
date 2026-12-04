@@ -30,12 +30,11 @@ pub struct RiskManager {
     /// When `> 0.0` and `total_pnl_sol <= -max_daily_loss_sol`, `can_trade()`
     /// trips hard `"MAX_DAILY_LOSS_REACHED"` without auto-resetting on cooldown.
     max_daily_loss_sol: f64,
+    hard_circuit_breaker: bool,
+    circuit_breaker_tripped: bool,
 }
 
 /// Serializable view of the live risk state.
-/// `cooldown_remaining_ms` is the time left on an armed cooldown at
-/// snapshot time — `Instant` can't cross a restart, so it is stored
-/// as a duration and re-armed on `RiskManager::restore`.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct RiskState {
     pub hub_balance_sol: f64,
@@ -44,6 +43,8 @@ pub struct RiskState {
     pub cycles_won: u64,
     pub consecutive_failures: u32,
     pub cooldown_remaining_ms: u64,
+    #[serde(default)]
+    pub circuit_breaker_tripped: bool,
 }
 
 impl RiskManager {
@@ -66,7 +67,17 @@ impl RiskManager {
             sim_pnl_sol: 0.0,
             sim_cycles: 0,
             max_daily_loss_sol: 0.0,
+            hard_circuit_breaker: false,
+            circuit_breaker_tripped: false,
         }
+    }
+
+    pub fn set_hard_circuit_breaker(&mut self, enabled: bool) {
+        self.hard_circuit_breaker = enabled;
+    }
+
+    pub fn is_circuit_breaker_tripped(&self) -> bool {
+        self.circuit_breaker_tripped
     }
 
     /// Configure an optional hard cumulative loss cap in SOL (`<= 0.0` disables).
@@ -80,6 +91,9 @@ impl RiskManager {
 
     /// Check if we can trade right now.
     pub fn can_trade(&self) -> (bool, &'static str) {
+        if self.circuit_breaker_tripped {
+            return (false, "CIRCUIT_BREAKER_TRIPPED");
+        }
         if self.max_daily_loss_sol > 0.0 && self.total_pnl_sol <= -self.max_daily_loss_sol {
             return (false, "MAX_DAILY_LOSS_REACHED");
         }
@@ -107,11 +121,15 @@ impl RiskManager {
         } else {
             self.consecutive_failures += 1;
             if self.consecutive_failures >= self.max_consecutive_failures {
-                self.cooldown_until = Some(
-                    std::time::Instant::now()
-                        + std::time::Duration::from_millis(self.cooldown_duration_ms),
-                );
-                self.consecutive_failures = 0;
+                if self.hard_circuit_breaker {
+                    self.circuit_breaker_tripped = true;
+                } else {
+                    self.cooldown_until = Some(
+                        std::time::Instant::now()
+                            + std::time::Duration::from_millis(self.cooldown_duration_ms),
+                    );
+                    self.consecutive_failures = 0;
+                }
             }
         }
     }
@@ -178,6 +196,7 @@ impl RiskManager {
                         .as_millis() as u64
                 })
                 .unwrap_or(0),
+            circuit_breaker_tripped: self.circuit_breaker_tripped,
         }
     }
 
@@ -206,6 +225,8 @@ impl RiskManager {
             sim_pnl_sol: 0.0,
             sim_cycles: 0,
             max_daily_loss_sol: 0.0,
+            hard_circuit_breaker: false,
+            circuit_breaker_tripped: state.circuit_breaker_tripped,
         }
     }
 
@@ -264,6 +285,15 @@ mod tests {
         let (ok, reason) = rm.can_trade();
         assert!(!ok);
         assert_eq!(reason, "COOLDOWN_ACTIVE");
+
+        // Hard circuit breaker latches permanently past cooldown duration:
+        let mut rm_cb = RiskManager::new(10.0, 0.5, 2, 10);
+        rm_cb.set_hard_circuit_breaker(true);
+        rm_cb.record_cycle(-0.001, 9.999);
+        assert!(rm_cb.can_trade().0);
+        rm_cb.record_cycle(-0.001, 9.998);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert_eq!(rm_cb.can_trade(), (false, "CIRCUIT_BREAKER_TRIPPED"));
     }
 
     #[test]

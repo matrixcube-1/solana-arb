@@ -538,10 +538,34 @@ pub struct FeesConfig {
     /// recommends 50-60% for HFT.
     #[serde(default = "default_tip_profit_share_pct")]
     pub tip_profit_share_pct: f64,
+    /// Hard ceiling on tip in lamports (`0` = uncapped; default `250_000` lamports = `0.00025 SOL`).
+    #[serde(default = "default_max_tip_lamports")]
+    pub max_tip_lamports: u64,
+    /// Fraction (%) of expected gross profit allocated to `SetComputeUnitPrice` on non-bundle paths.
+    #[serde(default = "default_priority_fee_profit_share_pct")]
+    pub priority_fee_profit_share_pct: f64,
+    /// Hard ceiling on priority fee (`cu_limit * cu_price / 1e6`) in lamports on non-bundle paths.
+    #[serde(default = "default_max_priority_fee_lamports")]
+    pub max_priority_fee_lamports: u64,
+    /// Small configurable net profit margin in lamports above `base_fee + channel_min_tip + flash_fee`.
+    #[serde(default = "default_min_profit_margin_lamports")]
+    pub min_profit_margin_lamports: u64,
 }
 
 fn default_tip_profit_share_pct() -> f64 {
     50.0
+}
+fn default_max_tip_lamports() -> u64 {
+    250_000
+}
+fn default_priority_fee_profit_share_pct() -> f64 {
+    5.0
+}
+fn default_max_priority_fee_lamports() -> u64 {
+    50_000
+}
+fn default_min_profit_margin_lamports() -> u64 {
+    2_000
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -656,6 +680,26 @@ pub struct ExecutionConfig {
     /// but stop short of live broadcast (`[OBS-DEX]`) while pure non-observed runner-ups execute live.
     #[serde(default)]
     pub observe_only_dexes: Vec<String>,
+    /// Master live-broadcast gate (`false` by default = strict `observe-only` even when `dry_run = false`).
+    #[serde(default)]
+    pub live_enabled: bool,
+    /// Enable unauthenticated Jito `sendBundle` (`/api/v1/bundles`, `cu_price = 0`, no HTTP `[SIM]`,
+    /// gated by Jito validator slot-leader schedule and `jito_bundle_min_interval_ms`).
+    #[serde(default = "default_true")]
+    pub jito_bundle_enabled: bool,
+    /// Client-side rate limit (ms) for unauthenticated Jito `sendBundle` (~1 req/s/IP/region = `1_050` ms).
+    #[serde(default = "default_jito_bundle_min_interval_ms")]
+    pub jito_bundle_min_interval_ms: u64,
+    /// Output path for the per-opportunity JSONL capture journal (empty string disables).
+    #[serde(default = "default_capture_journal_path")]
+    pub capture_journal_path: String,
+}
+
+fn default_jito_bundle_min_interval_ms() -> u64 {
+    1_050
+}
+fn default_capture_journal_path() -> String {
+    "capture_journal.jsonl".to_string()
 }
 
 fn default_inter_leg_safety_bps() -> f64 {
@@ -1040,6 +1084,10 @@ pub struct RiskConfig {
     /// Optional cumulative realized loss breaker in SOL (`0.0` = disabled).
     #[serde(default)]
     pub max_daily_loss_sol: f64,
+    /// Trip a permanent automatic circuit-breaker (`CIRCUIT_BREAKER_TRIPPED`) after
+    /// `max_consecutive_failures` consecutive failed/losing executions.
+    #[serde(default)]
+    pub circuit_breaker_on_max_failures: bool,
 }
 
 fn default_max_revert_rate_pct() -> f64 {
@@ -1515,6 +1563,10 @@ mod tests {
             max_open_intermediate_atas: 6,
             inline_close_wsol_ata: true,
             observe_only_dexes: Vec::new(),
+            live_enabled: false,
+            jito_bundle_enabled: true,
+            jito_bundle_min_interval_ms: 1_050,
+            capture_journal_path: "capture_journal.jsonl".into(),
         }
     }
 

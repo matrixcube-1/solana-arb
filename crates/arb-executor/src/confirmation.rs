@@ -173,11 +173,27 @@ pub mod real {
     /// flaky endpoint never drops a sig that may still land; expiry is
     /// the caller's call (`PendingTx::expired`).
     pub async fn probe_status(rpc: &RpcClient, sig: &Signature) -> SigVerdict {
+        probe_status_with_slot(rpc, sig).await.0
+    }
+
+    /// Non-blocking status probe returning `(SigVerdict, landed_slot)`.
+    pub async fn probe_status_with_slot(
+        rpc: &RpcClient,
+        sig: &Signature,
+    ) -> (SigVerdict, Option<u64>) {
         arb_metrics::count_rpc(arb_metrics::RpcMethod::GetSignatureStatus);
-        match rpc.get_signature_status(sig).await {
-            Ok(Some(Ok(()))) => SigVerdict::ConfirmedOk,
-            Ok(Some(Err(e))) => SigVerdict::ConfirmedErr(e.to_string()),
-            Ok(None) | Err(_) => SigVerdict::Pending,
+        match rpc.get_signature_statuses(&[*sig]).await {
+            Ok(resp) => match resp.value.into_iter().next().flatten() {
+                Some(st) => {
+                    let slot = Some(st.slot);
+                    match st.err {
+                        None => (SigVerdict::ConfirmedOk, slot),
+                        Some(e) => (SigVerdict::ConfirmedErr(e.to_string()), slot),
+                    }
+                }
+                None => (SigVerdict::Pending, None),
+            },
+            Err(_) => (SigVerdict::Pending, None),
         }
     }
 

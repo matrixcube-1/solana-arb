@@ -145,6 +145,9 @@ pub struct DexRouterSwapAccounts {
     /// builders pass strictly the initialized `TickArray`/`BinArray` PDAs
     /// without padding uninitialized neighbours.
     pub strict_initialized_arrays: bool,
+    /// Explicit ordered `BinArray` indices for Meteora DLMM `swap2`
+    /// (`traversed + 1..=2 margin` in swap direction, verified initialized in `AccountStore`).
+    pub dlmm_bin_arrays: Vec<i32>,
 }
 
 // ════════════════════════════════════════════════════════════

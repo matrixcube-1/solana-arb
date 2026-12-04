@@ -202,21 +202,39 @@ pub mod real {
                 })?;
                 let prog_x = pk(prog_x_str)?;
                 let prog_y = pk(prog_y_str)?;
-                meteora_dlmm::real::swap2_ix_bounded(
-                    &pool,
-                    &accts.pool_data,
-                    payer,
-                    &input_mint,
-                    &output_mint,
-                    &input_ata,
-                    &output_ata,
-                    leg.amount_in,
-                    leg.min_return,
-                    ext,
-                    &prog_x,
-                    &prog_y,
-                    accts.strict_initialized_arrays,
-                )
+                if !accts.dlmm_bin_arrays.is_empty() {
+                    meteora_dlmm::real::swap2_ix_with_bin_arrays(
+                        &pool,
+                        &accts.pool_data,
+                        payer,
+                        &input_mint,
+                        &output_mint,
+                        &input_ata,
+                        &output_ata,
+                        leg.amount_in,
+                        leg.min_return,
+                        ext,
+                        &prog_x,
+                        &prog_y,
+                        &accts.dlmm_bin_arrays,
+                    )
+                } else {
+                    meteora_dlmm::real::swap2_ix_bounded(
+                        &pool,
+                        &accts.pool_data,
+                        payer,
+                        &input_mint,
+                        &output_mint,
+                        &input_ata,
+                        &output_ata,
+                        leg.amount_in,
+                        leg.min_return,
+                        ext,
+                        &prog_x,
+                        &prog_y,
+                        accts.strict_initialized_arrays,
+                    )
+                }
             }
         }
     }

@@ -87,8 +87,10 @@ vendor/
 # Server credentials kit — lives in repo dir for convenience, NEVER committable
 access_server_storage.txt
 
-# Risk state persistence — session-local, never committed.
+# Risk state & runtime capture journals — session-local, never committed.
 risk_state*.json
+capture_journal*.jsonl
+forensic_sim_failures*.jsonl
 
 # Debug/diagnostic artifacts — live payload dumps, decode probes, stray
 # cmd-redirect files. Never part of the source tree.

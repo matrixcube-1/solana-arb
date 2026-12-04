@@ -40,6 +40,11 @@ name = "poc_cpmm_swap"
 path = "src/bin/poc_cpmm_swap.rs"
 required-features = ["solana"]
 
+[[bin]]
+name = "forensic_replay"
+path = "src/bin/forensic_replay.rs"
+required-features = ["solana"]
+
 # JX/M2c (2026-04-24): forward the `solana` feature from the root package
 # to arb-executor so `cargo build --features solana` at the workspace root
 # enables the real on-chain path end-to-end. Also makes `#[cfg(feature =
