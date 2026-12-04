@@ -31,7 +31,18 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const CANARY_PAYER: &str = "HNZT1MmhRzetvtaUZ8h2cbBcD618GuYeABxVDTsPNfqq";
 const CLMM_LEGACY_SOL_USDC: &str = "8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj";
 const CLMM_PDA_SOL_USDC: &str = "3ucNos4NbumPLZNWztqGHNFFgkHeRMBQAVemeeomsUxv";
+const CLMM_USDC_USDT: &str = "BZtgQEyS6eXUXicYPHecYQ7PybqodXQMvkjUbP4R8mUU";
 const V4_SOL_USDC: &str = "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2";
+const CPMM_WSOL_USELESS: &str = "Q2sPHPdUWFMg7M7wwrQKLrn619cAucfRsmhVJffodSp";
+const CPMM_SOL_USDC: &str = "47hq28mcL7q5GhBg7epyGF2dnuJd4MKFt8QhT7CzYUp4";
+const WHIRL_SOL_USDC: &str = "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE";
+const WHIRL_USDC_USDT: &str = "4fuUiYxTQ6QCrdSq9ouBYcTM7bqSwYTSyLueGZLTy4T4";
+const WHIRL_SOL_USDT: &str = "FwewVm8u6tFPGewAyHmWAqad9hmF7mvqxK4mJ7iNqqGC";
+const DLMM_SOL_USDC_CANDIDATES: &[&str] = &[
+    "BGm1tav58oGcsQJehL9WXBFXF7D27vZsKefj4xJKD5Y",
+    "5rCf1DM8LjKTw4YqhnoLcngyZYeNnQqztScTogYHAS6",
+    "BVRbyLjjfSBcoyiYFuxbgKYnWuiFaF9CSXEa5vdSZ9Hh",
+];
 const WSOL_MINT_STR: &str = "So11111111111111111111111111111111111111112";
 const USDC_MINT_STR: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const USDT_MINT_STR: &str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
@@ -137,101 +148,57 @@ async fn get_multiple_accounts_with_slot(
         "method": "getMultipleAccounts",
         "params": [addrs, { "encoding": "base64", "commitment": "processed" }]
     });
-    let resp = client
-        .post(rpc_url)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| format!("rpc send: {e}"))?;
-    let val: Value = resp.json().await.map_err(|e| format!("rpc json: {e}"))?;
-    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
-        return Err(format!("getMultipleAccounts err: {err}"));
-    }
-    let slot = val
-        .pointer("/result/context/slot")
-        .and_then(|v| v.as_u64())
-        .ok_or("missing context.slot")?;
-    let arr = val
-        .pointer("/result/value")
-        .and_then(|v| v.as_array())
-        .ok_or("missing value array")?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        if item.is_null() {
-            out.push(None);
-            continue;
-        }
-        let b64 = item
-            .pointer("/data/0")
-            .and_then(|v| v.as_str())
-            .ok_or("missing account data[0]")?;
-        let data = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| format!("b64: {e}"))?;
-        let owner_s = item
-            .get("owner")
-            .and_then(|v| v.as_str())
-            .ok_or("missing owner")?;
-        let owner = Pubkey::from_str(owner_s).map_err(|e| format!("owner pk: {e}"))?;
-        out.push(Some((data, owner)));
-    }
-    Ok((slot, out))
-}
-
-async fn get_program_accounts_filtered(
-    client: &reqwest::Client,
-    rpc_url: &str,
-    program_id: &str,
-    data_size: u64,
-    memcmps: &[(usize, &str)],
-) -> Result<Vec<(Pubkey, Vec<u8>)>, String> {
-    let mut filters = vec![json!({ "dataSize": data_size })];
-    for &(offset, bytes_b58) in memcmps {
-        filters.push(json!({
-            "memcmp": { "offset": offset, "bytes": bytes_b58 }
-        }));
-    }
-    let payload = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "getProgramAccounts",
-        "params": [
-            program_id,
-            {
-                "encoding": "base64",
-                "commitment": "confirmed",
-                "filters": filters
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        let resp = client
+            .post(rpc_url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("rpc send: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("rpc http status: {e}"))?;
+        let val: Value = resp.json().await.map_err(|e| format!("rpc json: {e}"))?;
+        if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+            let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+            last_err = format!("getMultipleAccounts err: {err}");
+            if code == -32000 && attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                continue;
             }
-        ]
-    });
-    let resp = client
-        .post(rpc_url)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| format!("gpa send: {e}"))?;
-    let val: Value = resp.json().await.map_err(|e| format!("gpa json: {e}"))?;
-    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
-        return Err(format!("getProgramAccounts err: {err}"));
+            return Err(last_err);
+        }
+        let slot = val
+            .pointer("/result/context/slot")
+            .and_then(|v| v.as_u64())
+            .ok_or("missing context.slot")?;
+        let arr = val
+            .pointer("/result/value")
+            .and_then(|v| v.as_array())
+            .ok_or("missing value array")?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            if item.is_null() {
+                out.push(None);
+                continue;
+            }
+            let b64 = item
+                .pointer("/data/0")
+                .and_then(|v| v.as_str())
+                .ok_or("missing account data[0]")?;
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("b64: {e}"))?;
+            let owner_s = item
+                .get("owner")
+                .and_then(|v| v.as_str())
+                .ok_or("missing owner")?;
+            let owner = Pubkey::from_str(owner_s).map_err(|e| format!("owner pk: {e}"))?;
+            out.push(Some((data, owner)));
+        }
+        return Ok((slot, out));
     }
-    let arr = val
-        .get("result")
-        .and_then(|v| v.as_array())
-        .ok_or("missing gpa result")?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let pk_s = item.get("pubkey").and_then(|v| v.as_str()).ok_or("missing pubkey")?;
-        let pk = Pubkey::from_str(pk_s).map_err(|e| format!("pk: {e}"))?;
-        let b64 = item
-            .pointer("/account/data/0")
-            .and_then(|v| v.as_str())
-            .ok_or("missing account.data[0]")?;
-        let data = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| format!("b64: {e}"))?;
-        out.push((pk, data));
-    }
-    Ok(out)
+    Err(last_err)
 }
 
 #[derive(Debug)]
@@ -304,7 +271,7 @@ async fn simulate_v0_http2(
         "params": [b64_tx, cfg]
     });
 
-    for attempt in 0..2 {
+    for attempt in 0..3 {
         let t0 = Instant::now();
         let resp = client
             .post(rpc_url)
@@ -319,6 +286,10 @@ async fn simulate_v0_http2(
             let code = err_obj.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
             if code == -32016 && attempt == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(6)).await;
+                continue;
+            }
+            if code == -32000 && attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 continue;
             }
             return Err(format!("sim rpc error ({code}): {err_obj}"));
@@ -380,7 +351,7 @@ struct HydratedPool {
     exact: ExactPool,
     clmm_ext: Option<Pubkey>,
     dlmm_ext: Option<Pubkey>,
-    store: AccountStore,
+    _store: AccountStore,
     slot: u64,
 }
 
@@ -502,7 +473,7 @@ async fn hydrate_pool_exact(
         exact,
         clmm_ext,
         dlmm_ext,
-        store,
+        _store: store,
         slot: slot2,
     })
 }
@@ -642,99 +613,20 @@ async fn verify_one_leg_zero_ulp(
     Err(format!("pool {pool} kept mutating across 3 consecutive slot-pinned attempts"))
 }
 
-async fn discover_spl_cpmm_wsol_usdc(
-    client: &reqwest::Client,
-    rpc_url: &str,
-) -> Result<Pubkey, String> {
-    let wsol = Pubkey::from_str(WSOL_MINT_STR).unwrap();
-    for &(m0, m1) in &[(WSOL_MINT_STR, USDC_MINT_STR), (USDC_MINT_STR, WSOL_MINT_STR)] {
-        let candidates = get_program_accounts_filtered(
-            client,
-            rpc_url,
-            raydium_cpmm::CPMM_PROGRAM,
-            637,
-            &[(168, m0), (200, m1), (232, SPL_TOKEN_STR), (264, SPL_TOKEN_STR)],
-        )
-        .await?;
-        for (pk, d) in candidates {
-            if (d.get(329).copied().unwrap_or(0) & 0b100) == 0 {
-                if let Ok(hp) = hydrate_pool_exact(client, rpc_url, Venue::RaydiumCpmm, pk).await {
-                    let a_to_b = hp.mint_a == wsol;
-                    if hp.exact.quote_exact_in(10_000_000, a_to_b).is_ok() {
-                        return Ok(pk);
-                    }
-                }
-            }
-        }
-    }
-    Err("no active SPL Raydium CPMM WSOL/USDC pool found".into())
-}
-
-async fn discover_whirlpool_pair(
-    client: &reqwest::Client,
-    rpc_url: &str,
-    mint_a: &str,
-    mint_b: &str,
-) -> Result<Pubkey, String> {
-    for &(ma, mb) in &[(mint_a, mint_b), (mint_b, mint_a)] {
-        let candidates = get_program_accounts_filtered(
-            client,
-            rpc_url,
-            orca_whirlpool::WHIRLPOOL_PROGRAM,
-            653,
-            &[(orca_whirlpool::off::MINT_A, ma), (orca_whirlpool::off::MINT_B, mb)],
-        )
-        .await?;
-        for (pk, d) in candidates {
-            let liq = u128::from_le_bytes(d[49..65].try_into().unwrap());
-            let ts = u16::from_le_bytes(d[41..43].try_into().unwrap());
-            let fti = u16::from_le_bytes(d[43..45].try_into().unwrap());
-            if liq > 1_000_000 && ts == fti {
-                if let Ok(hp) = hydrate_pool_exact(client, rpc_url, Venue::Whirlpool, pk).await {
-                    let probe = if ma == WSOL_MINT_STR || mb == WSOL_MINT_STR {
-                        10_000_000
-                    } else {
-                        1_000_000
-                    };
-                    if hp.exact.quote_exact_in(probe, true).is_ok()
-                        && hp.exact.quote_exact_in(probe, false).is_ok()
-                    {
-                        return Ok(pk);
-                    }
-                }
-            }
-        }
-    }
-    Err(format!("no active standard Whirlpool found for {mint_a}/{mint_b}"))
-}
-
-async fn discover_dlmm_wsol_usdc_pools(
+async fn select_dlmm_pools(
     client: &reqwest::Client,
     rpc_url: &str,
 ) -> Result<(Pubkey, Option<Pubkey>), String> {
-    let candidates = get_program_accounts_filtered(
-        client,
-        rpc_url,
-        meteora_dlmm::DLMM_PROGRAM,
-        meteora_dlmm::off::POOL_LEN as u64,
-        &[(meteora_dlmm::off::MINT_X, WSOL_MINT_STR), (meteora_dlmm::off::MINT_Y, USDC_MINT_STR)],
-    )
-    .await?;
+    let wsol = Pubkey::from_str(WSOL_MINT_STR).unwrap();
     let mut no_ext_pool: Option<Pubkey> = None;
     let mut with_ext_pool: Option<Pubkey> = None;
-    for (pk, d) in candidates {
-        if d.len() < meteora_dlmm::off::POOL_LEN {
-            continue;
-        }
-        if d[meteora_dlmm::off::TOKEN_MINT_X_PROGRAM_FLAG] != 0
-            || d[meteora_dlmm::off::TOKEN_MINT_Y_PROGRAM_FLAG] != 0
-        {
-            continue;
-        }
+    for &addr in DLMM_SOL_USDC_CANDIDATES {
+        let pk = Pubkey::from_str(addr).unwrap();
         let Ok(hp) = hydrate_pool_exact(client, rpc_url, Venue::MeteoraDlmm, pk).await else {
             continue;
         };
-        if hp.exact.quote_exact_in(10_000_000, true).is_err() {
+        let a_to_b = hp.mint_a == wsol;
+        if hp.exact.quote_exact_in(10_000_000, a_to_b).is_err() {
             continue;
         }
         if hp.dlmm_ext.is_some() && with_ext_pool.is_none() {
@@ -742,39 +634,11 @@ async fn discover_dlmm_wsol_usdc_pools(
         } else if hp.dlmm_ext.is_none() && no_ext_pool.is_none() {
             no_ext_pool = Some(pk);
         }
-        if no_ext_pool.is_some() && with_ext_pool.is_some() {
-            break;
-        }
     }
     let primary = no_ext_pool
         .or(with_ext_pool)
-        .ok_or("no active WSOL/USDC DLMM pool found on Mainnet")?;
+        .ok_or("none of the curated WSOL/USDC DLMM pools are quotable")?;
     Ok((primary, if no_ext_pool.is_some() { with_ext_pool } else { None }))
-}
-
-async fn discover_clmm_pair(
-    client: &reqwest::Client,
-    rpc_url: &str,
-    mint_0: &str,
-    mint_1: &str,
-) -> Result<Pubkey, String> {
-    for &(m0, m1) in &[(mint_0, mint_1), (mint_1, mint_0)] {
-        let candidates = get_program_accounts_filtered(
-            client,
-            rpc_url,
-            raydium_clmm::CLMM_PROGRAM,
-            raydium_clmm::off::POOL_LEN as u64,
-            &[(raydium_clmm::off::MINT_0, m0), (raydium_clmm::off::MINT_1, m1)],
-        )
-        .await?;
-        for (pk, d) in candidates {
-            let liq = u128::from_le_bytes(d[237..253].try_into().unwrap());
-            if liq > 1_000_000 && hydrate_pool_exact(client, rpc_url, Venue::RaydiumClmm, pk).await.is_ok() {
-                return Ok(pk);
-            }
-        }
-    }
-    Err(format!("no active CLMM found for {mint_0}/{mint_1}"))
 }
 
 #[tokio::test]
@@ -828,11 +692,9 @@ async fn mainnet_sim_all_5_dexes_0_ulp_and_dlmm_ext() {
 
     let v4_pool = Pubkey::from_str(V4_SOL_USDC).unwrap();
     let clmm_pool = Pubkey::from_str(CLMM_LEGACY_SOL_USDC).unwrap();
-    let cpmm_pool = discover_spl_cpmm_wsol_usdc(&client, &rpc_url).await.unwrap();
-    let whirl_pool = discover_whirlpool_pair(&client, &rpc_url, WSOL_MINT_STR, USDC_MINT_STR)
-        .await
-        .unwrap();
-    let (dlmm_pool, dlmm_ext_pool) = discover_dlmm_wsol_usdc_pools(&client, &rpc_url).await.unwrap();
+    let cpmm_pool = Pubkey::from_str(CPMM_WSOL_USELESS).unwrap();
+    let whirl_pool = Pubkey::from_str(WHIRL_SOL_USDC).unwrap();
+    let (dlmm_pool, dlmm_ext_pool) = select_dlmm_pools(&client, &rpc_url).await.unwrap();
 
     for (label, venue, pool) in [
         ("RaydiumV4", Venue::RaydiumV4, v4_pool),
@@ -881,18 +743,12 @@ async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
         .await
         .expect("canary ALT 2ByuMi1H... must exist on Mainnet");
 
-    let whirl_usdc_usdt = discover_whirlpool_pair(&client, &rpc_url, USDC_MINT_STR, USDT_MINT_STR)
-        .await
-        .unwrap();
-    let clmm_usdc_usdt = discover_clmm_pair(&client, &rpc_url, USDC_MINT_STR, USDT_MINT_STR)
-        .await
-        .unwrap();
+    let whirl_usdc_usdt = Pubkey::from_str(WHIRL_USDC_USDT).unwrap();
+    let clmm_usdc_usdt = Pubkey::from_str(CLMM_USDC_USDT).unwrap();
     let v4_sol_usdc = Pubkey::from_str(V4_SOL_USDC).unwrap();
-    let cpmm_sol_usdc = discover_spl_cpmm_wsol_usdc(&client, &rpc_url).await.unwrap();
-    let (dlmm_sol_usdc, _) = discover_dlmm_wsol_usdc_pools(&client, &rpc_url).await.unwrap();
-    let whirl_usdt_sol = discover_whirlpool_pair(&client, &rpc_url, USDT_MINT_STR, WSOL_MINT_STR)
-        .await
-        .unwrap();
+    let cpmm_sol_usdc = Pubkey::from_str(CPMM_SOL_USDC).unwrap();
+    let dlmm_sol_usdc = Pubkey::from_str(DLMM_SOL_USDC_CANDIDATES[0]).unwrap();
+    let whirl_usdt_sol = Pubkey::from_str(WHIRL_SOL_USDT).unwrap();
 
     // L=3 multi-hop cycle: WSOL -> USDC (CPMM) -> USDT (Whirlpool) -> WSOL (Whirlpool)
     let legs_l3 = vec![
