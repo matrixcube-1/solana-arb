@@ -33,6 +33,7 @@ const CLMM_LEGACY_SOL_USDC: &str = "8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj
 const CLMM_PDA_SOL_USDC: &str = "3ucNos4NbumPLZNWztqGHNFFgkHeRMBQAVemeeomsUxv";
 const CLMM_USDC_USDT: &str = "BZtgQEyS6eXUXicYPHecYQ7PybqodXQMvkjUbP4R8mUU";
 const V4_SOL_USDC: &str = "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2";
+const V4_SOL_USDT: &str = "7XawhbbxtsRcQA8KTkHT9f9nc6d69UwqCDh6U5EEbEmX";
 const CPMM_WSOL_USELESS: &str = "Q2sPHPdUWFMg7M7wwrQKLrn619cAucfRsmhVJffodSp";
 const CPMM_SOL_USDC: &str = "47hq28mcL7q5GhBg7epyGF2dnuJd4MKFt8QhT7CzYUp4";
 const WHIRL_SOL_USDC: &str = "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE";
@@ -306,6 +307,9 @@ async fn simulate_v0_http2(
     };
     let wire = bincode::serialize(&vtx).map_err(|e| format!("bincode: {e}"))?;
     let wire_size = wire.len();
+    if wire_size > 1232 {
+        return Err(format!("v0 wire_size={wire_size} exceeds 1232B packet limit"));
+    }
     let b64_tx = base64::engine::general_purpose::STANDARD.encode(&wire);
     let addr_strs: Vec<String> = inspect_accounts.iter().map(ToString::to_string).collect();
 
@@ -896,9 +900,8 @@ async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
 
     let whirl_usdc_usdt = Pubkey::from_str(WHIRL_USDC_USDT).unwrap();
     let clmm_usdc_usdt = Pubkey::from_str(CLMM_USDC_USDT).unwrap();
-    let v4_sol_usdc = Pubkey::from_str(V4_SOL_USDC).unwrap();
+    let v4_sol_usdt = Pubkey::from_str(V4_SOL_USDT).unwrap();
     let cpmm_sol_usdc = Pubkey::from_str(CPMM_SOL_USDC).unwrap();
-    let dlmm_sol_usdc = Pubkey::from_str(DLMM_SOL_USDC_CANDIDATES[0]).unwrap();
     let whirl_usdt_sol = Pubkey::from_str(WHIRL_SOL_USDT).unwrap();
 
     // L=3 multi-hop cycle: WSOL -> USDC (CPMM) -> USDT (Whirlpool) -> WSOL (Whirlpool)
@@ -907,12 +910,13 @@ async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
         (Venue::Whirlpool, whirl_usdc_usdt, usdc, usdt),
         (Venue::Whirlpool, whirl_usdt_sol, usdt, wsol),
     ];
-    // L=4 cycle combining remaining DEXes: WSOL -> USDC (DLMM) -> USDT (CLMM) -> USDC (Whirlpool) -> WSOL (V4)
+    // L=4 cycle combining V4 + CLMM + Whirlpool (all 4 pools indexed in canary ALT):
+    // WSOL -> USDT (V4) -> USDC (CLMM) -> USDT (Whirlpool) -> WSOL (Whirlpool)
     let legs_l4 = vec![
-        (Venue::MeteoraDlmm, dlmm_sol_usdc, wsol, usdc),
-        (Venue::RaydiumClmm, clmm_usdc_usdt, usdc, usdt),
-        (Venue::Whirlpool, whirl_usdc_usdt, usdt, usdc),
-        (Venue::RaydiumV4, v4_sol_usdc, usdc, wsol),
+        (Venue::RaydiumV4, v4_sol_usdt, wsol, usdt),
+        (Venue::RaydiumClmm, clmm_usdc_usdt, usdt, usdc),
+        (Venue::Whirlpool, whirl_usdc_usdt, usdc, usdt),
+        (Venue::Whirlpool, whirl_usdt_sol, usdt, wsol),
     ];
 
     let kamino_cfg = arb_config::KaminoConfig::default();
