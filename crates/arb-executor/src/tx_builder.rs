@@ -158,7 +158,7 @@ pub fn estimate_tight_cu_limit(
             "RaydiumCpmmSwap" | "raydium_cpmm" => 48_000,
             "Whirlpool" | "orca_whirlpool" => 62_000,
             "RaydiumClmmSwap" | "RaydiumClmmSwapV2" | "raydium_clmm" => 72_000,
-            "MeteoraDlmm" | "meteora_dlmm" => 82_000,
+            "MeteoraDlmm" | "meteora_dlmm" => 185_000,
             _ => 75_000,
         };
         swap_cu = swap_cu.saturating_add(per_leg);
@@ -1084,8 +1084,8 @@ mod tests {
             "MeteoraDlmm".to_string(),
         ];
         let cu_l4 = estimate_tight_cu_limit(&l4, 3, 2, true, 800_000);
-        // 95k + (2*26k + 1*6k) + (62k + 38k + 72k + 82k) = 407k (< 800k, > observed 276k)
-        assert_eq!(cu_l4, 407_000);
+        // 95k + (2*26k + 1*6k) + (62k + 38k + 72k + 185k) = 510k (< 800k, covers 242k+ multi-bin DLMM Swap2)
+        assert_eq!(cu_l4, 510_000);
 
         // Non-Jito path never emits 0 CU price; Jito bundle path emits 0 CU price:
         assert_eq!(effective_cu_price_micro_lamports(0, false), NON_JITO_MIN_CU_PRICE_MICRO_LAMPORTS);

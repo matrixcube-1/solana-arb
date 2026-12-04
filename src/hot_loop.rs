@@ -2879,7 +2879,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             let mut t_sim_ms: f64 = 0.0;
             let sim_cooldown_key = cycle_pools.join(",");
             if !config.execution.dry_run
-                && config.execution.simulate_before_send
+                && (config.execution.simulate_before_send || has_observe_only_dex)
                 && should_skip_failed_sim(
                     failed_sim_cooldown.get(&sim_cooldown_key),
                     cycle_max_slot,
@@ -3621,6 +3621,14 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                         // log verified telemetry and fall through (`continue;`) without claiming pools or
                         // consuming bundle rate limits so pure live runner-ups in the same tick still fire!
                         if has_observe_only_dex {
+                            if failed_sim_cooldown.len() >= 512 {
+                                failed_sim_cooldown.clear();
+                            }
+                            failed_sim_cooldown
+                                .insert(sim_cooldown_key.clone(), (cycle_max_slot, Instant::now()));
+                            for p in &cycle_pools {
+                                claimed_pools.insert(p.clone());
+                            }
                             info!(
                                 "[OBS-DEX] PASS cycle={} dexes={:?} q={:.6} SOL expected_pnl={:+.6} SOL gross={:+.6} SOL \
                                  v0_bytes={} cu={:?}/{} t_compile_us={} t_sim_ms={:.2} — observation mode (not broadcast)",

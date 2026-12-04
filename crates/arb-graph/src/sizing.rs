@@ -876,6 +876,10 @@ where
             {
                 break;
             }
+        } else if single_shot_fast && ord_idx >= 20 && sizing_t0.elapsed().as_micros() >= 4_000 {
+            // Bound worst-case all-unprofitable tail scan in single-shot HFT mode to <= 4 ms
+            // (top 20 candidates ranked by ROI are always evaluated in full).
+            break;
         }
 
         let expanded = crate::expand_synthetic_path(&c.path, edge_info);
