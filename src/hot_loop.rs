@@ -3644,8 +3644,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                         // counted ONLY after the dispatch outcome is known —
                         // see `dispatch_accounting` below the submit match.
                         let (submit_outcome, via, submitted_sig): (Result<String, String>, &str, String) =
-                            if use_blockrazor_primary {
-                                if let Some(br) = blockrazor.as_ref() {
+                            if let Some(br) = blockrazor.as_ref().filter(|_| use_blockrazor_primary) {
                                 match br.send_transaction(&result.base64_tx).await {
                                     Ok(sig) => (Ok(sig), "blockrazor", result.signature.clone()),
                                     Err(e) if !is_blockrazor_definitely_not_accepted(&e) => {
@@ -3735,17 +3734,6 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                             }
                                         }
                                     }
-                                } else {
-                                    (
-                                        submit_via_legacy(
-                                            http_client,
-                                            &config.network.jito_block_engine_url,
-                                            &result.base64_tx,
-                                        )
-                                        .await,
-                                        "jito",
-                                        result.signature.clone(),
-                                    )
                                 }
                             } else {
                                 (
