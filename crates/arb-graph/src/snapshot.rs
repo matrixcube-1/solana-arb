@@ -122,6 +122,13 @@ pub struct SnapshotService {
     /// churn cannot starve Geyser's 4096-vault watch cap or `max_tokens`.
     /// Defaults to `false` for unit/integration back-compat.
     exclude_valuation_only_vaults: bool,
+    /// When `true`, dynamic uncurated tokens are admitted into `tokens` ONLY
+    /// once seen across >= 2 distinct pools (preventing degree-1 leaves from
+    /// exhausting `max_tokens`), and new allocations require atomic slot headroom.
+    require_min_degree_two: bool,
+    curated_mints: HashSet<String>,
+    mint_seen_pools: HashMap<String, HashSet<String>>,
+    last_leaf_eviction_at: Instant,
 }
 
 impl SnapshotService {
@@ -154,6 +161,13 @@ impl SnapshotService {
             decimals_store_dirty: false,
             amm_config_fees: HashMap::with_capacity(64),
             exclude_valuation_only_vaults: false,
+            require_min_degree_two: false,
+            curated_mints: HashSet::from([
+                arb_config::SOL_MINT.to_string(),
+                arb_config::USDC_MINT.to_string(),
+            ]),
+            mint_seen_pools: HashMap::with_capacity(1024),
+            last_leaf_eviction_at: Instant::now() - Duration::from_secs(60),
         };
         // Hub SOL always index 0
         s.get_or_create_index(arb_config::SOL_MINT, "SOL");
@@ -166,6 +180,119 @@ impl SnapshotService {
     /// are excluded before vault subscription and token-index allocation.
     pub fn set_exclude_valuation_only_vaults(&mut self, exclude: bool) {
         self.exclude_valuation_only_vaults = exclude;
+    }
+
+    /// Enable degree >= 2 topological admission for dynamic tokens (prevents
+    /// degree-1 leaves from saturating `max_tokens` in FIFO order).
+    pub fn set_require_min_degree_two(&mut self, req: bool) {
+        self.require_min_degree_two = req;
+    }
+
+    fn record_mint_seen_pool(&mut self, mint: &str, pool_address: &str) {
+        if self.mint_seen_pools.contains_key(mint) || self.mint_seen_pools.len() < 4096 {
+            let entry = self.mint_seen_pools.entry(mint.to_string()).or_default();
+            if entry.len() < 8 {
+                entry.insert(pool_address.to_string());
+            }
+        }
+    }
+
+    fn mint_is_admissible(&self, mint: &str) -> bool {
+        self.mint_to_idx.contains_key(mint)
+            || self.curated_mints.contains(mint)
+            || self
+                .mint_seen_pools
+                .get(mint)
+                .map_or(false, |pools| pools.len() >= 2)
+    }
+
+    fn evict_low_degree_tokens(&mut self) -> usize {
+        self.last_leaf_eviction_at = Instant::now();
+        let mut live_pool_counts: HashMap<String, usize> = HashMap::new();
+        for list in self.pools.values() {
+            for p in list {
+                *live_pool_counts.entry(p.token_a_mint.clone()).or_default() += 1;
+                *live_pool_counts.entry(p.token_b_mint.clone()).or_default() += 1;
+            }
+        }
+        let mut evicted: HashSet<String> = HashSet::new();
+        for m in &self.mints {
+            if m == arb_config::SOL_MINT
+                || m == arb_config::USDC_MINT
+                || self.curated_mints.contains(m)
+            {
+                continue;
+            }
+            if live_pool_counts.get(m).copied().unwrap_or(0) <= 1
+                && self.mint_seen_pools.get(m).map_or(0, |s| s.len()) < 2
+            {
+                evicted.insert(m.clone());
+            }
+        }
+        if evicted.is_empty() {
+            return 0;
+        }
+        let mut removed_pools: Vec<String> = Vec::new();
+        for list in self.pools.values_mut() {
+            list.retain(|p| {
+                let drop =
+                    evicted.contains(&p.token_a_mint) || evicted.contains(&p.token_b_mint);
+                if drop {
+                    removed_pools.push(p.pool_address.clone());
+                }
+                !drop
+            });
+        }
+        self.pools.retain(|_, list| !list.is_empty());
+        for addr in &removed_pools {
+            self.pool_index.remove(addr);
+            self.pending_vault_pools.remove(addr);
+            self.tick_arrays.remove(addr);
+            self.confirmed_at.remove(addr);
+            self.preblock_touched.remove(addr);
+            self.price_updated_at.remove(addr);
+            self.last_updated_slot.remove(addr);
+        }
+        self.pool_index.clear();
+        for (key, list) in &self.pools {
+            for (i, p) in list.iter().enumerate() {
+                self.pool_index
+                    .insert(p.pool_address.clone(), (key.clone(), i));
+            }
+        }
+        let mut keep_mints = Vec::with_capacity(self.mints.len());
+        let mut keep_tokens = Vec::with_capacity(self.tokens.len());
+        for (idx, m) in self.mints.iter().enumerate() {
+            if !evicted.contains(m) {
+                keep_mints.push(m.clone());
+                keep_tokens.push(self.tokens[idx].clone());
+            }
+        }
+        self.mints = keep_mints;
+        self.tokens = keep_tokens;
+        self.mint_to_idx.clear();
+        for (idx, m) in self.mints.iter().enumerate() {
+            self.mint_to_idx.insert(m.clone(), idx);
+        }
+        evicted.len()
+    }
+
+    fn ensure_pair_admissible_and_headroom(&mut self, mint_a: &str, mint_b: &str) -> bool {
+        if !self.require_min_degree_two {
+            return true;
+        }
+        if !self.mint_is_admissible(mint_a) || !self.mint_is_admissible(mint_b) {
+            return false;
+        }
+        let needed = usize::from(!self.mint_to_idx.contains_key(mint_a))
+            + usize::from(!self.mint_to_idx.contains_key(mint_b) && mint_b != mint_a);
+        if self.tokens.len() + needed <= self.max_tokens {
+            return true;
+        }
+        if self.last_leaf_eviction_at.elapsed() >= Duration::from_secs(30) {
+            self.evict_low_degree_tokens();
+        }
+        self.tokens.len() + needed <= self.max_tokens
     }
 
     /// Evict a deactivated, paused, or zero-liquidity pool from live routing.
@@ -197,6 +324,7 @@ impl SnapshotService {
             }
             let before = self.tokens.len();
             if self.get_or_create_index(entry.mint, entry.symbol).is_some() {
+                self.curated_mints.insert(entry.mint.to_string());
                 self.decimals_cache.insert(entry.mint.to_string(), entry.decimals);
                 if self.tokens.len() > before {
                     seeded += 1;
@@ -312,8 +440,28 @@ impl SnapshotService {
             // as both vaults stream a non-zero balance. The balances may
             // already be cached if vault accounts updated first.
             if let (Some(va), Some(vb)) = (&update.vault_a, &update.vault_b) {
+                self.record_mint_seen_pool(&update.token_a_mint, &update.pool_address);
+                self.record_mint_seen_pool(&update.token_b_mint, &update.pool_address);
+                if !self.ensure_pair_admissible_and_headroom(
+                    &update.token_a_mint,
+                    &update.token_b_mint,
+                ) {
+                    if update.slot > self.last_slot {
+                        self.last_slot = update.slot;
+                    }
+                    return;
+                }
                 self.register_vault_pool(update, va, vb);
                 self.try_materialize_vault_pool(&update.pool_address);
+            }
+            return;
+        }
+
+        self.record_mint_seen_pool(&update.token_a_mint, &update.pool_address);
+        self.record_mint_seen_pool(&update.token_b_mint, &update.pool_address);
+        if !self.ensure_pair_admissible_and_headroom(&update.token_a_mint, &update.token_b_mint) {
+            if update.slot > self.last_slot {
+                self.last_slot = update.slot;
             }
             return;
         }
@@ -566,7 +714,7 @@ impl SnapshotService {
         let Some(list) = self.pools.get_mut(&key) else {
             return;
         };
-        list.remove(pos);
+        let removed = list.remove(pos);
         // Reindex the rest of the bucket — positions shifted.
         for (i, p) in list.iter().enumerate() {
             self.pool_index
@@ -576,6 +724,12 @@ impl SnapshotService {
         // KEPT alongside `pending_vault_pools`, so a later vault refill (or a
         // transient PnL-deduction zero) re-materialises the pool with its V4
         // `need_take_pnl_*` deductions still intact instead of resetting to 0.
+        // Remove from live tracking so dead pools stop counting toward degree >= 2.
+        for mint in [&removed.token_a_mint, &removed.token_b_mint] {
+            if let Some(set) = self.mint_seen_pools.get_mut(mint) {
+                set.remove(pool_address);
+            }
+        }
         self.tick_arrays.remove(pool_address);
         self.confirmed_at.remove(pool_address);
         self.preblock_touched.remove(pool_address);
@@ -2156,6 +2310,72 @@ mod tests {
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.contains("R M1 6") && contents.contains("R M2 9"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn degree_one_memecoins_cannot_saturate_max_tokens() {
+        // max_tokens = 4 (slots: 0=SOL, 1=USDC, plus 2 dynamic slots).
+        let mut ss = SnapshotService::new(4);
+        ss.set_require_min_degree_two(true);
+
+        // Flood 10 distinct degree-1 memecoins (only 1 pool each vs SOL).
+        for i in 0..10 {
+            let u = make_update(
+                &format!("p_leaf_{i}"),
+                "raydium_v4",
+                arb_config::SOL_MINT,
+                &format!("MEME_{i}"),
+                1_000_000,
+                1_000_000,
+            );
+            ss.apply_update(&u);
+        }
+        assert_eq!(ss.token_count(), 2, "degree-1 leaves must never enter tokens");
+
+        // Second distinct pool for MEME_GOOD promotes it immediately.
+        let u1 = make_update(
+            "p_good_1",
+            "raydium_v4",
+            arb_config::SOL_MINT,
+            "MEME_GOOD",
+            1_000_000,
+            1_000_000,
+        );
+        ss.apply_update(&u1);
+        assert_eq!(ss.token_count(), 2);
+        let u2 = make_update(
+            "p_good_2",
+            "orca_whirlpool",
+            arb_config::USDC_MINT,
+            "MEME_GOOD",
+            1_000_000,
+            1_000_000,
+        );
+        ss.apply_update(&u2);
+        assert_eq!(ss.token_count(), 3);
+
+        // Atomic headroom check: 1 slot left (`tokens=3/4`), pair needing 2 new dynamic slots is rejected cleanly.
+        for pair in [("p_x1", "DYN_A", "DYN_C"), ("p_y1", "DYN_B", "DYN_D")] {
+            ss.apply_update(&make_update(
+                pair.0,
+                "raydium_v4",
+                pair.1,
+                pair.2,
+                1_000_000,
+                1_000_000,
+            ));
+        }
+        // Give both DYN_A and DYN_B degree >= 2 via separate pairs not admitting them until paired.
+        ss.apply_update(&make_update(
+            "p_ab_1",
+            "raydium_v4",
+            "DYN_A",
+            "DYN_B",
+            1_000_000,
+            1_000_000,
+        ));
+        // Both DYN_A and DYN_B now seen in 2 pools each, needing 2 slots while only 1 remains -> rejected atomically (zero orphans).
+        assert_eq!(ss.token_count(), 3);
     }
 
 }

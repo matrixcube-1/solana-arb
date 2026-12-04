@@ -58,6 +58,34 @@ pub fn extract_cycle_pools(
     pools
 }
 
+/// Extract pool addresses from a selected cycle, honoring exact `leg_pools` overrides.
+pub fn extract_selected_cycle_pools(
+    selected: &arb_solver::SelectedCycle,
+    edge_info: &HashMap<(usize, usize), EdgeInfo>,
+) -> Vec<String> {
+    let mut pools = if let Some(ref lp) = selected.leg_pools {
+        lp.iter()
+            .flat_map(|s| s.split('|').filter(|p| !p.is_empty()))
+            .map(ToString::to_string)
+            .collect::<Vec<String>>()
+    } else {
+        let mut out = Vec::with_capacity(selected.path.len());
+        for k in 0..selected.path.len().saturating_sub(1) {
+            let i = selected.path[k] as usize;
+            let j = selected.path[k + 1] as usize;
+            if let Some(ei) = edge_info.get(&(i, j)) {
+                for part in ei.pool_ref.split('|').filter(|s| !s.is_empty()) {
+                    out.push(part.to_string());
+                }
+            }
+        }
+        out
+    };
+    pools.sort();
+    pools.dedup();
+    pools
+}
+
 /// G2: Advance the rotating L value.
 /// One L per tick: 3→4→5→6→7→8→3→...
 #[inline]

@@ -16,6 +16,8 @@ pub const TOKEN_2022_PROGRAM: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuE
 
 /// sha256("global:swap")[0..8].
 pub const SWAP_DISC: [u8; 8] = [0xf8, 0xc6, 0x9e, 0x91, 0xe1, 0x75, 0x87, 0xc8];
+/// sha256("global:swap_v2")[0..8].
+pub const SWAP_V2_DISC: [u8; 8] = [0x2b, 0x04, 0xed, 0x0b, 0x1a, 0xc9, 0x1e, 0x62];
 
 /// Limites Q64.64 do CLMM (`tick_math::{MIN_SQRT_PRICE_X64+1, MAX_SQRT_PRICE_X64-1}`).
 pub const MIN_SQRT_PRICE_X64: u128 = 4_295_048_017;
@@ -34,6 +36,7 @@ pub mod off {
     pub const MINT_1: usize = 105;
     pub const VAULT_0: usize = 137;
     pub const VAULT_1: usize = 169;
+    pub const OBSERVATION_KEY: usize = 201;
     pub const TICK_SPACING: usize = 235;
     pub const TICK_CURRENT: usize = 269;
     pub const TICK_ARRAY_BITMAP: usize = 904;
@@ -51,6 +54,22 @@ pub fn swap_data(
 ) -> Vec<u8> {
     let mut data = Vec::with_capacity(41);
     data.extend_from_slice(&SWAP_DISC);
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.extend_from_slice(&other_amount_threshold.to_le_bytes());
+    data.extend_from_slice(&sqrt_price_limit_x64.to_le_bytes());
+    data.push(is_base_input as u8);
+    data
+}
+
+/// Instruction data for Raydium CLMM `swap_v2` (Token-2022 + Memo compatible).
+pub fn swap_v2_data(
+    amount: u64,
+    other_amount_threshold: u64,
+    sqrt_price_limit_x64: u128,
+    is_base_input: bool,
+) -> Vec<u8> {
+    let mut data = Vec::with_capacity(41);
+    data.extend_from_slice(&SWAP_V2_DISC);
     data.extend_from_slice(&amount.to_le_bytes());
     data.extend_from_slice(&other_amount_threshold.to_le_bytes());
     data.extend_from_slice(&sqrt_price_limit_x64.to_le_bytes());
@@ -263,7 +282,8 @@ pub mod real {
         .0
     }
 
-    /// PDA `["observation", pool]`.
+    /// For legacy PDA comparison tests ONLY — never pass to CLMM swap instructions;
+    /// read `PoolState[201..233]` (`off::OBSERVATION_KEY`) directly instead.
     pub fn observation_pda(pool: &Pubkey) -> Pubkey {
         let program = parse_pk(CLMM_PROGRAM).expect("clmm const");
         Pubkey::find_program_address(&[b"observation", pool.as_ref()], &program).0
@@ -343,6 +363,13 @@ pub mod real {
             (pk_at(pool_data, off::VAULT_1)?, pk_at(pool_data, off::VAULT_0)?)
         };
 
+        let observation_key = pk_at(pool_data, off::OBSERVATION_KEY)?;
+        if observation_key == Pubkey::default() {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "clmm observation_key is zero on pool {pool}"
+            )));
+        }
+
         let starts =
             resolve_array_starts_from_bitmap(pool_data, tick_current, tick_spacing, zero_for_one);
         // Passing `sqrt_price_limit_x64 = 0` matches `arb-quote-exact` (Raydium CLMM maps 0 to
@@ -358,7 +385,7 @@ pub mod real {
             AccountMeta::new(*output_ata, false),
             AccountMeta::new(in_vault, false),
             AccountMeta::new(out_vault, false),
-            AccountMeta::new(observation_pda(pool), false),
+            AccountMeta::new(observation_key, false),
             AccountMeta::new_readonly(token_program, false),
         ];
         let mut remaining = vec![
@@ -464,6 +491,13 @@ pub mod real {
             )));
         }
 
+        let observation_key = pk_at(pool_data, off::OBSERVATION_KEY)?;
+        if observation_key == Pubkey::default() {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "clmm observation_key is zero on pool {pool}"
+            )));
+        }
+
         let sqrt_price_limit = 0u128;
         let token_program = parse_pk("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")?;
 
@@ -475,7 +509,7 @@ pub mod real {
             AccountMeta::new(*output_ata, false),
             AccountMeta::new(in_vault, false),
             AccountMeta::new(out_vault, false),
-            AccountMeta::new(observation_pda(pool), false),
+            AccountMeta::new(observation_key, false),
             AccountMeta::new_readonly(token_program, false),
             AccountMeta::new(tick_array_pda(pool, starts[0]), false),
         ];
@@ -490,6 +524,120 @@ pub mod real {
             program_id: parse_pk(CLMM_PROGRAM)?,
             accounts,
             data: swap_data(amount_in, minimum_amount_out, sqrt_price_limit, true),
+        })
+    }
+
+    /// Monta `swap_v2` CLMM (13 contas fixas + bitmap_ext opcional + tick_arrays inicializados)
+    /// para suporte completo a Token-2022 e pools SPL padrão.
+    #[allow(clippy::too_many_arguments)]
+    pub fn swap_v2_ix_bounded(
+        pool: &Pubkey,
+        pool_data: &[u8],
+        payer: &Pubkey,
+        input_mint: &Pubkey,
+        output_mint: &Pubkey,
+        input_ata: &Pubkey,
+        output_ata: &Pubkey,
+        amount_in: u64,
+        minimum_amount_out: u64,
+        bitmap_ext: Option<Pubkey>,
+    ) -> Result<Instruction, DexCpiError> {
+        if amount_in == 0 {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "clmm swap_v2 amount_in=0 on pool {pool}"
+            )));
+        }
+        if pool_data.len() < off::POOL_LEN {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "clmm PoolState len {} < {}",
+                pool_data.len(),
+                off::POOL_LEN
+            )));
+        }
+        if input_mint == output_mint {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        }
+
+        let mint_0 = pk_at(pool_data, off::MINT_0)?;
+        let mint_1 = pk_at(pool_data, off::MINT_1)?;
+        let zero_for_one = if input_mint == &mint_0 && output_mint == &mint_1 {
+            true
+        } else if input_mint == &mint_1 && output_mint == &mint_0 {
+            false
+        } else if input_mint != &mint_0 && input_mint != &mint_1 {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        } else {
+            return Err(DexCpiError::MintMismatch(
+                output_mint.to_string(),
+                pool.to_string(),
+            ));
+        };
+
+        let tick_spacing_u16 = u16_at(pool_data, off::TICK_SPACING)?;
+        if tick_spacing_u16 == 0 {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "clmm tick_spacing == 0 on pool {pool}"
+            )));
+        }
+        let tick_spacing = i32::from(tick_spacing_u16);
+        let tick_current = i32_at(pool_data, off::TICK_CURRENT)?;
+        let (in_vault, out_vault) = if zero_for_one {
+            (pk_at(pool_data, off::VAULT_0)?, pk_at(pool_data, off::VAULT_1)?)
+        } else {
+            (pk_at(pool_data, off::VAULT_1)?, pk_at(pool_data, off::VAULT_0)?)
+        };
+
+        let starts = resolve_initialized_array_starts_from_bitmap(
+            pool_data,
+            tick_current,
+            tick_spacing,
+            zero_for_one,
+        );
+        if starts.is_empty() {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "clmm pool {pool} has zero initialized tick arrays in direction zero_for_one={zero_for_one}"
+            )));
+        }
+
+        let observation_key = pk_at(pool_data, off::OBSERVATION_KEY)?;
+        if observation_key == Pubkey::default() {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "clmm observation_key is zero on pool {pool}"
+            )));
+        }
+
+        let mut accounts = vec![
+            AccountMeta::new_readonly(*payer, true),
+            AccountMeta::new_readonly(pk_at(pool_data, off::AMM_CONFIG)?, false),
+            AccountMeta::new(*pool, false),
+            AccountMeta::new(*input_ata, false),
+            AccountMeta::new(*output_ata, false),
+            AccountMeta::new(in_vault, false),
+            AccountMeta::new(out_vault, false),
+            AccountMeta::new(observation_key, false),
+            AccountMeta::new_readonly(parse_pk("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")?, false),
+            AccountMeta::new_readonly(parse_pk(TOKEN_2022_PROGRAM)?, false),
+            AccountMeta::new_readonly(parse_pk(MEMO_PROGRAM)?, false),
+            AccountMeta::new_readonly(*input_mint, false),
+            AccountMeta::new_readonly(*output_mint, false),
+        ];
+        if let Some(ext) = bitmap_ext {
+            accounts.push(AccountMeta::new_readonly(ext, false));
+        }
+        for s in starts {
+            accounts.push(AccountMeta::new(tick_array_pda(pool, s), false));
+        }
+
+        Ok(Instruction {
+            program_id: parse_pk(CLMM_PROGRAM)?,
+            accounts,
+            data: swap_v2_data(amount_in, minimum_amount_out, 0u128, true),
         })
     }
 }
@@ -540,5 +688,46 @@ mod tests {
             resolve_array_starts_from_bitmap(&pool_data, -24025, 60, true),
             [-25200, -32400, -39600]
         );
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn swap_ix_reads_explicit_observation_key_not_pda() {
+        use solana_sdk::pubkey::Pubkey;
+
+        let pool = Pubkey::new_unique();
+        let payer = Pubkey::new_unique();
+        let m0 = Pubkey::new_unique();
+        let m1 = Pubkey::new_unique();
+        let explicit_obs = Pubkey::new_unique();
+        assert_ne!(explicit_obs, real::observation_pda(&pool));
+
+        let mut pdata = vec![0u8; off::POOL_LEN];
+        pdata[off::AMM_CONFIG..off::AMM_CONFIG + 32].copy_from_slice(Pubkey::new_unique().as_ref());
+        pdata[off::MINT_0..off::MINT_0 + 32].copy_from_slice(m0.as_ref());
+        pdata[off::MINT_1..off::MINT_1 + 32].copy_from_slice(m1.as_ref());
+        pdata[off::VAULT_0..off::VAULT_0 + 32].copy_from_slice(Pubkey::new_unique().as_ref());
+        pdata[off::VAULT_1..off::VAULT_1 + 32].copy_from_slice(Pubkey::new_unique().as_ref());
+        pdata[off::OBSERVATION_KEY..off::OBSERVATION_KEY + 32]
+            .copy_from_slice(explicit_obs.as_ref());
+        pdata[off::TICK_SPACING..off::TICK_SPACING + 2].copy_from_slice(&1u16.to_le_bytes());
+        let word8_off = off::TICK_ARRAY_BITMAP + 8 * 8;
+        pdata[word8_off..word8_off + 8].copy_from_slice(&1u64.to_le_bytes());
+
+        let ata_in = Pubkey::new_unique();
+        let ata_out = Pubkey::new_unique();
+        let ix1 = real::swap_ix_bounded(&pool, &pdata, &payer, &m0, &m1, &ata_in, &ata_out, 1_000, 1, None)
+            .expect("swap_ix_bounded must read observation_key");
+        assert_eq!(ix1.accounts[7].pubkey, explicit_obs);
+        assert!(ix1.accounts[7].is_writable);
+
+        let ext = real::bitmap_extension_pda(&pool);
+        let ix2 = real::swap_v2_ix_bounded(&pool, &pdata, &payer, &m0, &m1, &ata_in, &ata_out, 1_000, 1, Some(ext))
+            .expect("swap_v2_ix_bounded must compile");
+        assert_eq!(ix2.data[..8], SWAP_V2_DISC);
+        assert_eq!(ix2.accounts[7].pubkey, explicit_obs);
+        assert_eq!(ix2.accounts[9].pubkey.to_string(), TOKEN_2022_PROGRAM);
+        assert_eq!(ix2.accounts[10].pubkey.to_string(), MEMO_PROGRAM);
+        assert_eq!(ix2.accounts[13].pubkey, ext);
     }
 }

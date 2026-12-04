@@ -59,6 +59,9 @@ pub struct SelectedCycle {
     /// `amount_in`. `Some` only when every leg was quoted bit-exact
     /// (`SizingMethod::ExactInteger`); `None` for f64-sized cycles.
     pub leg_amounts_raw: Option<Vec<u64>>,
+    /// [MULTI-POOL FALLBACK] Exact per-leg pool addresses selected during
+    /// sizing when a runner-up pool on `(u, v)` replaced the spot top-1 edge.
+    pub leg_pools: Option<Vec<String>>,
 }
 
 /// Candidate input for post-sizing pure `0-1` set-packing portfolio selection.
@@ -425,6 +428,7 @@ fn try_dantzig_bnb_mip(
                 pnl_net_sol: pnl,
                 path: c.path.clone(),
                 leg_amounts_raw: None,
+                leg_pools: None,
             });
         }
     }
@@ -545,6 +549,7 @@ fn solve_mip_core(
                 pnl_net_sol: pnl,
                 path: c.path.clone(),
                 leg_amounts_raw: None,
+                leg_pools: None,
             }],
             status: "optimal".into(),
             time_ms: t0.elapsed().as_secs_f64() * 1_000.0,
@@ -708,6 +713,7 @@ fn solve_mip_core(
                             pnl_net_sol: pnl,
                             path: c.path.clone(),
                             leg_amounts_raw: None,
+                            leg_pools: None,
                         });
                     }
                 }
@@ -883,6 +889,7 @@ fn solve_mip_core(
                         pnl_net_sol: pnl,
                         path: c.path.clone(),
                         leg_amounts_raw: None,
+                        leg_pools: None,
                     });
                 }
             }
@@ -1594,6 +1601,7 @@ pub fn tropical_top1_fallback(
                     pnl_net_sol: pnl,
                     path: c.path.clone(),
                     leg_amounts_raw: None,
+                    leg_pools: None,
                 }],
                 status: "timeout_fallback".into(),
                 time_ms: 0.0,

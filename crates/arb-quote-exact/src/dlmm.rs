@@ -66,6 +66,8 @@ pub mod off {
     pub const REWARD_INFOS: usize = 264; // 2 × 144, mint @0
     pub const BIN_ARRAY_BITMAP: usize = 584;
     pub const ACTIVATION_POINT: usize = 816;
+    pub const TOKEN_MINT_X_PROGRAM_FLAG: usize = 880;
+    pub const TOKEN_MINT_Y_PROGRAM_FLAG: usize = 881;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -106,6 +108,8 @@ pub struct DlmmPool {
     /// Bitmap extension account exists (we do not parse it → fail-closed
     /// when the walk leaves the default ±512-array range).
     pub has_bitmap_extension: bool,
+    pub token_x_is_2022: bool,
+    pub token_y_is_2022: bool,
     /// Clock of the slot the swap lands in (fees decay with time).
     pub now_ts: i64,
     pub now_slot: u64,
@@ -306,6 +310,8 @@ impl DlmmPool {
             bin_array_bitmap: bitmap,
             bin_arrays: arrays,
             has_bitmap_extension,
+            token_x_is_2022: u8_at(d, off::TOKEN_MINT_X_PROGRAM_FLAG).ok_or(e)? != 0,
+            token_y_is_2022: u8_at(d, off::TOKEN_MINT_Y_PROGRAM_FLAG).ok_or(e)? != 0,
             now_ts,
             now_slot,
             max_arrays: usize::MAX,
@@ -325,34 +331,44 @@ impl DlmmPool {
             _ => false,
         }
     }
-    fn fee_on_input(&self, swap_for_y: bool) -> bool {
+    fn fee_on_input(&self, swap_for_y: bool) -> Result<bool, QuoteError> {
         match self.collect_fee_mode {
-            0 => true,
-            1 => !swap_for_y,
-            _ => true,
+            0 => Ok(true),
+            1 => Ok(!swap_for_y),
+            _ => Err(QuoteError::Unsupported("dlmm unknown collect_fee_mode")),
         }
     }
     pub fn base_fee(&self) -> u128 {
         let pow10 = 10u128.saturating_pow(u32::from(self.base_fee_power_factor));
         (u128::from(self.base_factor) * u128::from(self.bin_step) * 10).saturating_mul(pow10)
     }
-    fn variable_fee(&self, va: u32) -> u128 {
+    fn variable_fee(&self, va: u32) -> Result<u128, QuoteError> {
         if self.variable_fee_control == 0 {
-            return 0;
+            return Ok(0);
         }
-        let sq = (u128::from(va) * u128::from(self.bin_step)).pow(2);
-        (u128::from(self.variable_fee_control) * sq + 99_999_999_999) / 100_000_000_000
+        let v = U256::from(va) * U256::from(self.bin_step);
+        let sq = v.checked_mul(v).ok_or(QuoteError::Math)?;
+        let num = U256::from(self.variable_fee_control)
+            .checked_mul(sq)
+            .and_then(|p| p.checked_add(U256::from(99_999_999_999u128)))
+            .ok_or(QuoteError::Math)?;
+        let res = num / U256::from(100_000_000_000u128);
+        if res >= U256::from(MAX_FEE_RATE) {
+            Ok(MAX_FEE_RATE)
+        } else {
+            Ok(res.low_u128())
+        }
     }
-    fn total_fee(&self, va: u32) -> u128 {
-        (self.base_fee() + self.variable_fee(va)).min(MAX_FEE_RATE)
+    fn total_fee(&self, va: u32) -> Result<u128, QuoteError> {
+        Ok(self.base_fee().saturating_add(self.variable_fee(va)?).min(MAX_FEE_RATE))
     }
     fn compute_fee(&self, va: u32, amount: u64) -> Result<u64, QuoteError> {
-        let rate = self.total_fee(va);
+        let rate = self.total_fee(va)?;
         let den = FEE_PRECISION - rate;
         to_u64(Some((u128::from(amount) * rate + den - 1) / den))
     }
     fn compute_fee_from_amount(&self, va: u32, amount: u64) -> Result<u64, QuoteError> {
-        let rate = self.total_fee(va);
+        let rate = self.total_fee(va)?;
         to_u64(Some((u128::from(amount) * rate + FEE_PRECISION - 1) / FEE_PRECISION))
     }
 
@@ -428,6 +444,9 @@ impl DlmmPool {
         if amount_in == 0 {
             return Err(QuoteError::ZeroAmount);
         }
+        if self.token_x_is_2022 || self.token_y_is_2022 {
+            return Err(QuoteError::Unsupported("dlmm token-2022 transfer fee"));
+        }
         if max_arrays == 0 {
             return Err(QuoteError::InsufficientLiquidity);
         }
@@ -435,8 +454,12 @@ impl DlmmPool {
         if self.status != 0 {
             return Err(QuoteError::Disabled);
         }
-        if self.pair_type == 1 || self.pair_type == 2 {
-            let point = if self.activation_type == 0 { self.now_slot } else { self.now_ts as u64 };
+        if matches!(self.pair_type, 1 | 2 | 3) {
+            let point = if self.activation_type == 0 {
+                self.now_slot
+            } else {
+                u64::try_from(self.now_ts).unwrap_or(0)
+            };
             if point < self.activation_point {
                 return Err(QuoteError::Disabled);
             }
@@ -455,7 +478,7 @@ impl DlmmPool {
             }
         }
         let lo = self.support_limit_order();
-        let fee_on_input = self.fee_on_input(swap_for_y);
+        let fee_on_input = self.fee_on_input(swap_for_y)?;
         let mut active_id = self.active_id;
         let mut left = amount_in;
         let mut total_out: u64 = 0;
@@ -595,6 +618,8 @@ mod tests {
             bin_array_bitmap: [0; 16],
             bin_arrays: BTreeMap::new(),
             has_bitmap_extension: false,
+            token_x_is_2022: false,
+            token_y_is_2022: false,
             now_ts: 0,
             now_slot: 0,
             max_arrays: usize::MAX,
@@ -602,9 +627,9 @@ mod tests {
         // base = 10000·10·10·10^1 = 10_000_000 / 1e9 = 1 %
         assert_eq!(p.base_fee(), 10_000_000);
         // va = 10_000 (one bin away): var = ceil(7500·(1e4·10)²/1e11) = 750
-        assert_eq!(p.variable_fee(10_000), 750);
+        assert_eq!(p.variable_fee(10_000).unwrap(), 750);
         p.base_fee_power_factor = 0;
-        assert_eq!(p.total_fee(10_000), 1_000_000 + 750);
+        assert_eq!(p.total_fee(10_000).unwrap(), 1_000_000 + 750);
     }
 
     #[test]
@@ -650,6 +675,8 @@ mod tests {
             bin_array_bitmap: bitmap,
             bin_arrays,
             has_bitmap_extension: false,
+            token_x_is_2022: false,
+            token_y_is_2022: false,
             now_ts: 0,
             now_slot: 0,
             max_arrays: usize::MAX,
@@ -663,5 +690,41 @@ mod tests {
         );
         // Smaller trade staying within 3 arrays succeeds under budget=3:
         assert!(p.quote_exact_in_bounded(2_500, false, MAX_TX_ARRAYS).is_ok());
+    }
+
+    #[test]
+    fn variable_fee_extreme_inputs_never_panic() {
+        let p = DlmmPool {
+            base_factor: 1_000,
+            filter_period: 30,
+            decay_period: 600,
+            reduction_factor: 5000,
+            variable_fee_control: u32::MAX,
+            max_volatility_accumulator: u32::MAX,
+            protocol_share: 0,
+            base_fee_power_factor: 0,
+            function_type: 1,
+            collect_fee_mode: 0,
+            volatility_accumulator: u32::MAX,
+            volatility_reference: 0,
+            index_reference: 0,
+            last_update_timestamp: 0,
+            pair_type: 0,
+            active_id: 0,
+            bin_step: 400,
+            status: 0,
+            activation_type: 0,
+            activation_point: 0,
+            rewards_unset: true,
+            bin_array_bitmap: [0; 16],
+            bin_arrays: BTreeMap::new(),
+            has_bitmap_extension: false,
+            token_x_is_2022: false,
+            token_y_is_2022: false,
+            now_ts: 0,
+            now_slot: 0,
+            max_arrays: usize::MAX,
+        };
+        assert_eq!(p.total_fee(u32::MAX).unwrap(), MAX_FEE_RATE);
     }
 }

@@ -224,6 +224,8 @@ pub struct GraphBuildResult {
     pub w: Vec<f64>,       // N×N flat row-major
     pub edge_types: Vec<u8>,
     pub edge_info: HashMap<(usize, usize), EdgeInfo>,
+    /// Top alternative routable pools per directed pair `(u, v)`, sorted descending by `log_rate`.
+    pub edge_alternatives: HashMap<(usize, usize), Vec<EdgeInfo>>,
     pub n: usize,
 }
 
@@ -354,6 +356,27 @@ where
     let mut et = vec![0u8; n * n];
     let mut edge_routable = vec![false; n * n];
     let mut edge_info: HashMap<(usize, usize), EdgeInfo> = HashMap::new();
+    let mut edge_alternatives: HashMap<(usize, usize), Vec<EdgeInfo>> = HashMap::new();
+
+    let push_alt = |alts: &mut HashMap<(usize, usize), Vec<EdgeInfo>>,
+                    pair: (usize, usize),
+                    info: EdgeInfo| {
+        const MAX_ALTS_PER_PAIR: usize = 3;
+        let list = alts.entry(pair).or_default();
+        if let Some(existing) = list.iter_mut().find(|e| e.pool_ref == info.pool_ref) {
+            if info.log_rate > existing.log_rate {
+                *existing = info;
+            }
+        } else {
+            list.push(info);
+        }
+        list.sort_by(|a, b| {
+            b.log_rate
+                .partial_cmp(&a.log_rate)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        list.truncate(MAX_ALTS_PER_PAIR);
+    };
 
     // Direct edges from pools (keep best routable rate per direction;
     // valuation-only pools can never eclipse routable pools)
@@ -470,6 +493,18 @@ where
             // [AUDIT #5] MLOFI penalty priced in before clamping — the
             // probe size `ref_a` and reserve `ra` share input-token units.
             let w_ab = clamp_log_rate(w_ab - mlofi_log_penalty(ref_a, ra, mlofi_k));
+            let info_ab = EdgeInfo {
+                log_rate: w_ab,
+                dex: p.dex.clone(),
+                pool_ref: p.pool_address.clone(),
+                edge_type: 1,
+                fee_rate: p.fee_rate,
+                reserve_in: ra,
+                synth_hub_idx: None,
+            };
+            if p_routable && arb_math::is_live_edge(w_ab) {
+                push_alt(&mut edge_alternatives, (ia, ib), info_ab.clone());
+            }
             let idx_ab = ia * n + ib;
             let beats_ab = arb_math::is_live_edge(w_ab)
                 && match (p_routable, edge_routable[idx_ab]) {
@@ -481,18 +516,7 @@ where
                 w[idx_ab] = w_ab;
                 et[idx_ab] = 1;
                 edge_routable[idx_ab] = p_routable;
-                edge_info.insert(
-                    (ia, ib),
-                    EdgeInfo {
-                        log_rate: w_ab,
-                        dex: p.dex.clone(),
-                        pool_ref: p.pool_address.clone(),
-                        edge_type: 1,
-                        fee_rate: p.fee_rate,
-                        reserve_in: ra,
-                        synth_hub_idx: None,
-                    },
-                );
+                edge_info.insert((ia, ib), info_ab);
             }
 
             // B → A
@@ -541,6 +565,18 @@ where
             // [JX/M5 PROD 2026-04-27 PHASE G' — TR2 fix] Same clamp as A→B.
             // [AUDIT #5] Same per-edge MLOFI penalty on the B→A leg.
             let w_ba = clamp_log_rate(w_ba - mlofi_log_penalty(ref_b, rb, mlofi_k));
+            let info_ba = EdgeInfo {
+                log_rate: w_ba,
+                dex: p.dex.clone(),
+                pool_ref: p.pool_address.clone(),
+                edge_type: 1,
+                fee_rate: p.fee_rate,
+                reserve_in: rb,
+                synth_hub_idx: None,
+            };
+            if p_routable && arb_math::is_live_edge(w_ba) {
+                push_alt(&mut edge_alternatives, (ib, ia), info_ba.clone());
+            }
             let idx_ba = ib * n + ia;
             let beats_ba = arb_math::is_live_edge(w_ba)
                 && match (p_routable, edge_routable[idx_ba]) {
@@ -552,18 +588,7 @@ where
                 w[idx_ba] = w_ba;
                 et[idx_ba] = 1;
                 edge_routable[idx_ba] = p_routable;
-                edge_info.insert(
-                    (ib, ia),
-                    EdgeInfo {
-                        log_rate: w_ba,
-                        dex: p.dex.clone(),
-                        pool_ref: p.pool_address.clone(),
-                        edge_type: 1,
-                        fee_rate: p.fee_rate,
-                        reserve_in: rb,
-                        synth_hub_idx: None,
-                    },
-                );
+                edge_info.insert((ib, ia), info_ba);
             }
         }
     }
@@ -625,6 +650,7 @@ where
         w,
         edge_types: et,
         edge_info,
+        edge_alternatives,
         n,
     }
 }

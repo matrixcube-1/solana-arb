@@ -58,13 +58,14 @@ const DECIMALS_WARMUP_BURST: u64 = 2;
 const DECIMALS_WARMUP_INTERVAL_SECS: u64 = 10;
 const DECIMALS_STEADY_INTERVAL_SECS: u64 = 900;
 
-const EXACT_FETCH_WARMUP_BURST: u64 = 24;
+const EXACT_FETCH_WARMUP_BURST: u64 = 12;
 const EXACT_FETCH_WARMUP_INTERVAL_SECS: u64 = 5;
 const EXACT_FETCH_STEADY_INTERVAL_SECS: u64 = 180;
 const EXACT_FETCH_URGENT_INTERVAL_SECS: u64 = 5;
-const EXACT_FETCH_URGENT_MAX_PER_HOUR: u64 = 60;
+const EXACT_FETCH_URGENT_MAX_PER_HOUR: u64 = 30;
 const EXACT_FETCH_BATCH_SIZE: usize = 100;
-const EXACT_FETCH_MIN_WARMUP_COUNT_KEYS: usize = 20;
+const EXACT_FETCH_PACK_TARGET_KEYS: usize = 80;
+const EXACT_FETCH_WARMUP_MAX_WAIT_SECS: u64 = 25;
 const EXACT_PENDING_KEYS_CAP: usize = 600;
 
 pub(crate) fn merge_priority_exact_keys(
@@ -114,18 +115,79 @@ fn should_dispatch_urgent_cold_start(
     urgent_dispatches_in_window < max_per_hour && elapsed >= Duration::from_secs(min_interval_secs)
 }
 
+pub(crate) fn prune_exact_pending_keys(
+    pending: &mut Vec<String>,
+    store: &arb_quote_exact::store::AccountStore,
+    inflight: &std::collections::HashSet<String>,
+) {
+    pending.retain(|k| {
+        if inflight.contains(k) {
+            return false;
+        }
+        match arb_quote_exact::pda::from_b58(k) {
+            Some(pk) => !store.contains_or_absent(&pk),
+            None => false,
+        }
+    });
+}
+
+fn should_dispatch_exact_paced(
+    elapsed: Duration,
+    pending_len: usize,
+    dispatches_done: u64,
+) -> bool {
+    if pending_len == 0 {
+        return false;
+    }
+    if dispatches_done < EXACT_FETCH_WARMUP_BURST {
+        (pending_len >= EXACT_FETCH_PACK_TARGET_KEYS
+            && elapsed >= Duration::from_secs(EXACT_FETCH_WARMUP_INTERVAL_SECS))
+            || elapsed >= Duration::from_secs(EXACT_FETCH_WARMUP_MAX_WAIT_SECS)
+    } else {
+        elapsed >= Duration::from_secs(EXACT_FETCH_STEADY_INTERVAL_SECS)
+    }
+}
+
+struct InflightKeysGuard {
+    keys: Vec<String>,
+    inflight: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for InflightKeysGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.inflight.lock() {
+            for k in &self.keys {
+                set.remove(k);
+            }
+        }
+        self.flag.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_exact_fetch_batch(
     batch: Vec<String>,
     store: std::sync::Arc<std::sync::RwLock<arb_quote_exact::store::AccountStore>>,
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    inflight_keys: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     client: reqwest::Client,
     backoff_until: std::sync::Arc<std::sync::atomic::AtomicU64>,
     fail_streak: std::sync::Arc<std::sync::atomic::AtomicU32>,
     fee_tx: mpsc::Sender<(String, u32)>,
     url: String,
 ) {
+    if let Ok(mut set) = inflight_keys.lock() {
+        for k in &batch {
+            set.insert(k.clone());
+        }
+    }
     tokio::spawn(async move {
+        let _guard = InflightKeysGuard {
+            keys: batch.clone(),
+            inflight: inflight_keys,
+            flag,
+        };
         match arb_network::fetch_accounts_with_nulls(&client, &url, &batch).await {
             Some((slot, accts)) => {
                 fail_streak.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -169,7 +231,6 @@ fn spawn_exact_fetch_batch(
                 );
             }
         }
-        flag.store(false, std::sync::atomic::Ordering::Release);
     });
 }
 
@@ -424,6 +485,11 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     // exponential backoff across transport/429/401 failures so cold-start
     // `getMultipleAccounts` never hammers Edge 5x/sec.
     let exact_fetch_inflight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exact_inflight_keys: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashSet<String>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::with_capacity(
+        128,
+    )));
     let exact_fetch_backoff_until_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let exact_fetch_fail_streak = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let credit_guard_hard_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -538,6 +604,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         let ldr_cell = std::sync::Arc::clone(&leader_cache);
         let slot_bg = std::sync::Arc::clone(&latest_svc_slot);
         let rpc_bg = std::sync::Arc::clone(rpc_client_arc);
+        let http_bg = http_client.clone();
+        let rpc_url_bg = config.effective_rpc_url();
         let guard_bg = std::sync::Arc::clone(&credit_guard_hard_flag);
         let fetch_bh = !config.execution.dry_run;
         let fetch_leaders = config.erpc.poll_slot_leaders;
@@ -558,8 +626,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             continue;
                         }
                         if fetch_bh {
-                            arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
-                            match rpc_bg.get_latest_blockhash().await {
+                            match fetch_blockhash_http2(&http_bg, &rpc_url_bg).await {
                                 Ok(h) => {
                                     if let Ok(mut g) = bh_cell.write() {
                                         *g = Some((h, Instant::now()));
@@ -567,8 +634,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 }
                                 Err(e) => {
                                     tracing::debug!(
-                                        "[BLOCKHASH] background refresh failed: {}",
-                                        redact_rpc_str(&e.to_string())
+                                        "[BLOCKHASH] background HTTP/2 refresh failed: {}",
+                                        redact_rpc_str(&e)
                                     );
                                 }
                             }
@@ -717,6 +784,47 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
     let mut urgent_exact_window_start = Instant::now();
     let mut urgent_exact_dispatches: u64 = 0;
 
+    // [CHANTIER 2/3/4] Runtime ATA budget, HTTP/2 [SIM] cooldown, and wall-clock gates.
+    let mut open_intermediate_ata_mints: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    #[cfg(feature = "solana")]
+    if !config.execution.dry_run {
+        if let Some(kp) = keypair_arc.as_ref() {
+            let discovered =
+                arb_executor::confirmation::real::fetch_open_intermediate_atas(
+                    rpc_client_arc,
+                    &kp.pubkey(),
+                )
+                .await;
+            open_intermediate_ata_mints.extend(discovered);
+            info!(
+                "[ATA-GUARD] initial open non-wSOL intermediate ATAs={} (max={})",
+                open_intermediate_ata_mints.len(),
+                config.execution.max_open_intermediate_atas
+            );
+        }
+    }
+    let ata_reclaim_inflight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ata_reclaim_refresh: std::sync::Arc<
+        std::sync::Mutex<Option<std::collections::HashSet<String>>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut last_ata_reclaim_at = Instant::now();
+    let mut failed_sim_cooldown: std::collections::HashMap<String, (Option<u64>, Instant)> =
+        std::collections::HashMap::with_capacity(128);
+    let mut last_settle_check = Instant::now() - Duration::from_millis(250);
+    let full_scan_interval = Duration::from_millis(
+        config
+            .scanner
+            .poll_interval_ms
+            .saturating_mul(config.execution.full_scan_every.max(1)),
+    );
+    let mut last_full_scan_at = Instant::now() - full_scan_interval;
+    let mut force_initial_full_scan = true;
+    let mut last_status_log = Instant::now();
+    let mut last_lmax_warn = Instant::now() - Duration::from_secs(30);
+    let mut last_watchdog_warn = Instant::now() - Duration::from_secs(30);
+    let mut pending_first_update: Option<PoolUpdate> = None;
+
     loop {
         let t0 = Instant::now();
         tick_count += 1;
@@ -783,9 +891,55 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         );
         let tx_fee_sol = tx_fee_lamports as f64 / 1_000_000_000.0;
 
-        // [AUDIT-FIX E] Settle submitted txs against the cluster.
+        // Sync any completed background ATA dust reclamation result without blocking.
+        if let Ok(mut guard) = ata_reclaim_refresh.lock() {
+            if let Some(refreshed) = guard.take() {
+                open_intermediate_ata_mints = refreshed;
+            }
+        }
         #[cfg(feature = "solana")]
-        if !pending_txs.is_empty() && !config.execution.dry_run {
+        if !config.execution.dry_run
+            && !credit_soft_throttled
+            && !open_intermediate_ata_mints.is_empty()
+            && last_ata_reclaim_at.elapsed() >= Duration::from_secs(300)
+            && !ata_reclaim_inflight.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Some(kp) = keypair_arc.clone() {
+                last_ata_reclaim_at = Instant::now();
+                let rpc_reclaim = rpc_client_arc.clone();
+                let refresh_cell = ata_reclaim_refresh.clone();
+                let flag = ata_reclaim_inflight.clone();
+                tokio::spawn(async move {
+                    let closed = arb_executor::confirmation::real::reclaim_dust_intermediate_atas(
+                        &rpc_reclaim,
+                        &kp,
+                        8,
+                    )
+                    .await;
+                    if closed > 0 {
+                        let remaining = arb_executor::confirmation::real::fetch_open_intermediate_atas(
+                            &rpc_reclaim,
+                            &kp.pubkey(),
+                        )
+                        .await;
+                        if let Ok(mut g) = refresh_cell.lock() {
+                            *g = Some(remaining);
+                        }
+                    }
+                    flag.store(false, std::sync::atomic::Ordering::Release);
+                });
+            } else {
+                ata_reclaim_inflight.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        // [AUDIT-FIX E] Settle submitted txs against the cluster (wall-clock >= 250 ms).
+        #[cfg(feature = "solana")]
+        if !pending_txs.is_empty()
+            && !config.execution.dry_run
+            && last_settle_check.elapsed() >= Duration::from_millis(250)
+        {
+            last_settle_check = Instant::now();
             let payer_pk = keypair_arc.as_ref().map(|k| k.pubkey());
             settle_pending_txs_once(
                 &mut pending_txs,
@@ -801,8 +955,12 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             .await;
         }
 
-        // 5a. Drain Yellowstone updates (non-blocking) + cold-start AmmConfig fees
+        // 5a. Drain Yellowstone updates (event-woken + non-blocking coalesce) + cold-start AmmConfig fees
         let mut updates_this_tick = 0u32;
+        if let Some(first_update) = pending_first_update.take() {
+            snapshot_svc.apply_update(&first_update);
+            updates_this_tick += 1;
+        }
         while let Ok(update) = ys_rx.try_recv() {
             snapshot_svc.apply_update(&update);
             updates_this_tick += 1;
@@ -824,7 +982,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             if let Some(rx) = vault_data_rx {
                 while rx.try_recv().is_ok() {}
             }
-            sleep_remaining(t0, interval, &mut shutdown_rx).await;
+            pending_first_update = wait_for_geyser_or_fallback(interval, ys_rx, &mut shutdown_rx).await;
             continue;
         }
 
@@ -945,10 +1103,12 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             }
         }
         // Balances arrive from the Geyser vault subscription…
+        let mut vault_updates_this_tick: u32 = 0;
         if let Some(rx) = vault_data_rx {
             while let Ok((addr, bytes)) = rx.try_recv() {
                 if snapshot_svc.apply_vault_account(&addr, &bytes) {
                     vault_updates_applied += 1;
+                    vault_updates_this_tick += 1;
                 } else {
                     vault_updates_unparsed += 1;
                 }
@@ -964,7 +1124,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         // …or (fallback path only) from the RPC poller.
         while let Ok(datas) = vault_res_rx.try_recv() {
             for (addr, bytes) in datas {
-                snapshot_svc.apply_vault_account(&addr, &bytes);
+                if snapshot_svc.apply_vault_account(&addr, &bytes) {
+                    vault_updates_this_tick += 1;
+                }
             }
         }
 
@@ -1013,9 +1175,11 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
             let last_ms = last_grpc_event_ms.load(std::sync::atomic::Ordering::Relaxed);
-            if last_ms > 0 && now_ms - last_ms > 30_000 && tick_count % 150 == 0
-            // ~30 s @ 200 ms tick = log every 150 ticks
+            if last_ms > 0
+                && now_ms - last_ms > 30_000
+                && last_watchdog_warn.elapsed() >= Duration::from_secs(30)
             {
+                last_watchdog_warn = Instant::now();
                 warn!(
                     "[WATCHDOG] No PoolUpdate received for {} s — stream may be stalled",
                     (now_ms - last_ms) / 1000
@@ -1025,7 +1189,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
 
         // 5b. Check snapshot size (M6 FIX: use ref accessors, no clone)
         if snapshot_svc.mints_ref().len() < config.brain.l_min + 1 {
-            sleep_remaining(t0, interval, &mut shutdown_rx).await;
+            pending_first_update = wait_for_geyser_or_fallback(interval, ys_rx, &mut shutdown_rx).await;
             continue;
         }
 
@@ -1040,19 +1204,18 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 std::time::Duration::from_millis(config.execution.stale_pool_ttl_ms),
             )
         });
-        // [AUDIT: shred-following latency] The full n×n tropical build
-        // costs ~30 s — any spread it sees is already closed. Ordinary
-        // ticks rescan only the star neighbourhood of pools whose price
-        // moved recently (their mints + every pool sharing those mints);
-        // the full sweep still runs every `full_scan_every` ticks to
-        // catch standing gaps and refresh the map. All three knobs are
-        // ExecutionConfig fields (Optuna winner params); defaults equal
-        // the former constants.
         let hot_window = std::time::Duration::from_millis(config.execution.hot_window_ms);
         let hot_pool_cap = config.execution.hot_pool_cap;
-        let full_scan_every = config.execution.full_scan_every.max(1);
 
-        let full_scan = tick_count % full_scan_every == 0;
+        let full_scan = force_initial_full_scan || last_full_scan_at.elapsed() >= full_scan_interval;
+        if updates_this_tick == 0 && vault_updates_this_tick == 0 && !full_scan {
+            pending_first_update = wait_for_geyser_or_fallback(interval, ys_rx, &mut shutdown_rx).await;
+            continue;
+        }
+        if full_scan {
+            force_initial_full_scan = false;
+            last_full_scan_at = Instant::now();
+        }
         let mut scoped_mints: Vec<String> = Vec::new();
         let mut scoped_pools: std::collections::HashMap<String, Vec<arb_graph::PoolReserves>> =
             std::collections::HashMap::new();
@@ -1075,7 +1238,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 .map(|(a, _)| a.as_str())
                 .collect();
             if hot_addrs.is_empty() {
-                sleep_remaining(t0, interval, &mut shutdown_rx).await;
+                pending_first_update = wait_for_geyser_or_fallback(interval, ys_rx, &mut shutdown_rx).await;
                 continue;
             }
             let mut hot_mints: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -1164,20 +1327,17 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         // oracle rather than anchoring DFS on an unrelated mint.
         let Some(hub_idx) = mints_view.iter().position(|m| m == &config.hub.sol_mint) else {
             arb_metrics::record_latency(t0.elapsed().as_secs_f64() * 1000.0);
-            sleep_remaining(t0, interval, &mut shutdown_rx).await;
+            pending_first_update = wait_for_geyser_or_fallback(interval, ys_rx, &mut shutdown_rx).await;
             continue;
         };
         let mut candidates: Vec<arb_tropical::CycleCandidate> = Vec::new();
         let oracle_budget: u64 = if full_scan { 20_000_000 } else { 4_000_000 };
-        // [LMAX-CU FIX] Never enumerate cycles that cannot fit in the TX:
-        // every leg costs ~120k CU, so l_max beyond cu_max_swaps produces
-        // only guaranteed-dead candidates that can evict live ones from
-        // the top-k. If the cap drops below l_min the config is dead.
         let l_max_eff = config
             .brain
             .l_max
             .min(pipeline::cu_max_swaps(config.execution.compute_unit_limit));
-        if l_max_eff < config.brain.l_min && tick_count % 100 == 0 {
+        if l_max_eff < config.brain.l_min && last_lmax_warn.elapsed() >= Duration::from_secs(30) {
+            last_lmax_warn = Instant::now();
             tracing::warn!(
                 "[BRAIN] l_max capped to {} by compute_unit_limit={} < l_min={} — no cycle can execute",
                 l_max_eff,
@@ -1244,7 +1404,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
 
         if candidates.is_empty() {
             arb_metrics::record_latency(t0.elapsed().as_secs_f64() * 1000.0);
-            sleep_remaining(t0, interval, &mut shutdown_rx).await;
+            pending_first_update = wait_for_geyser_or_fallback(interval, ys_rx, &mut shutdown_rx).await;
             continue;
         }
 
@@ -1310,7 +1470,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         );
 
         if solver_inputs.is_empty() {
-            sleep_remaining(t0, interval, &mut shutdown_rx).await;
+            pending_first_update = wait_for_geyser_or_fallback(interval, ys_rx, &mut shutdown_rx).await;
             continue;
         }
 
@@ -1471,27 +1631,24 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 }
             }
             merge_priority_exact_keys(&mut exact_pending_keys, want, EXACT_PENDING_KEYS_CAP);
+            if let Ok(st) = store.read() {
+                if let Ok(inflight) = exact_inflight_keys.lock() {
+                    prune_exact_pending_keys(&mut exact_pending_keys, &st, &inflight);
+                }
+            }
             let now_ms_u64 = epoch_ms_now();
-            if !exact_pending_keys.is_empty()
-                && !credit_soft_throttled
-                && should_dispatch_paced_rpc(
-                    last_exact_fetch_dispatch.elapsed(),
-                    exact_fetch_dispatches,
-                    EXACT_FETCH_WARMUP_BURST,
-                    Duration::from_secs(EXACT_FETCH_WARMUP_INTERVAL_SECS),
-                    Duration::from_secs(EXACT_FETCH_STEADY_INTERVAL_SECS),
-                )
+            if should_dispatch_exact_paced(
+                last_exact_fetch_dispatch.elapsed(),
+                exact_pending_keys.len(),
+                exact_fetch_dispatches,
+            ) && !credit_soft_throttled
                 && now_ms_u64 >= exact_fetch_backoff_until_ms.load(std::sync::atomic::Ordering::Relaxed)
                 && !exact_fetch_inflight.swap(true, std::sync::atomic::Ordering::AcqRel)
             {
                 let split_at = exact_pending_keys.len().min(EXACT_FETCH_BATCH_SIZE);
                 let remaining = exact_pending_keys.split_off(split_at);
                 let batch = std::mem::replace(&mut exact_pending_keys, remaining);
-                let counts_toward_warmup = exact_fetch_dispatches >= EXACT_FETCH_WARMUP_BURST
-                    || batch.len() >= EXACT_FETCH_MIN_WARMUP_COUNT_KEYS;
-                if counts_toward_warmup {
-                    exact_fetch_dispatches += 1;
-                }
+                exact_fetch_dispatches += 1;
                 last_exact_fetch_dispatch = Instant::now();
                 info!(
                     "[EXACT] dispatching priority batch #{} ({} keys, {} deferred)",
@@ -1503,6 +1660,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                     batch,
                     store.clone(),
                     exact_fetch_inflight.clone(),
+                    exact_inflight_keys.clone(),
                     http_client.clone(),
                     exact_fetch_backoff_until_ms.clone(),
                     exact_fetch_fail_streak.clone(),
@@ -1592,11 +1750,16 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         } else {
             config.brain.max_simultaneous_cycles.max(1)
         };
-        let attempt_plan = arb_graph::sizing::plan_attempts_exact_portfolio(
+        let cascade_guard = arb_graph::sizing::CascadeGuard::from_bps(
+            config.execution.inter_leg_safety_bps,
+            config.execution.inter_leg_atomic_guard,
+        );
+        let attempt_plan = arb_graph::sizing::plan_attempts_exact_portfolio_with_options(
             &result.cycles,
             &latency_ok,
             mints_view,
             &graph.edge_info,
+            Some(&graph.edge_alternatives),
             |a| snapshot_svc.get_pool_reserves(a),
             exact_of,
             &cost_model,
@@ -1605,6 +1768,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             config.solver.latency_budget_ms,
             config.solver.mip_time_limit * 1_000.0,
             config.solver.mip_rel_gap,
+            cascade_guard,
         );
         info!(
             "[SIZE] attempts={} exact={} portfolio={:?}({}) (milp_selected={:?}) unsizable={} unprofitable_at_q*={} top={} exact_pools={}/{}/{}/{}",
@@ -1676,17 +1840,24 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 if !urgent_want.is_empty() {
                     let urgent_count = urgent_want.len();
                     merge_priority_exact_keys(&mut exact_pending_keys, urgent_want, EXACT_PENDING_KEYS_CAP);
+                    if let Ok(st) = store.read() {
+                        if let Ok(inflight) = exact_inflight_keys.lock() {
+                            prune_exact_pending_keys(&mut exact_pending_keys, &st, &inflight);
+                        }
+                    }
                     if urgent_exact_window_start.elapsed() >= Duration::from_secs(3600) {
                         urgent_exact_window_start = Instant::now();
                         urgent_exact_dispatches = 0;
                     }
-                    if should_dispatch_urgent_cold_start(
-                        last_exact_fetch_dispatch.elapsed(),
-                        urgent_exact_dispatches,
-                        EXACT_FETCH_URGENT_INTERVAL_SECS,
-                        EXACT_FETCH_URGENT_MAX_PER_HOUR,
-                    ) && epoch_ms_now()
-                        >= exact_fetch_backoff_until_ms.load(std::sync::atomic::Ordering::Relaxed)
+                    if !exact_pending_keys.is_empty()
+                        && should_dispatch_urgent_cold_start(
+                            last_exact_fetch_dispatch.elapsed(),
+                            urgent_exact_dispatches,
+                            EXACT_FETCH_URGENT_INTERVAL_SECS,
+                            EXACT_FETCH_URGENT_MAX_PER_HOUR,
+                        )
+                        && epoch_ms_now()
+                            >= exact_fetch_backoff_until_ms.load(std::sync::atomic::Ordering::Relaxed)
                         && !exact_fetch_inflight.swap(true, std::sync::atomic::Ordering::AcqRel)
                     {
                         let split_at = exact_pending_keys.len().min(EXACT_FETCH_BATCH_SIZE);
@@ -1707,6 +1878,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             batch,
                             store.clone(),
                             exact_fetch_inflight.clone(),
+                            exact_inflight_keys.clone(),
                             http_client.clone(),
                             exact_fetch_backoff_until_ms.clone(),
                             exact_fetch_fail_streak.clone(),
@@ -1944,16 +2116,26 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // leg carries "poolA|poolB" — both underlying pools must count),
             // then reject the cycle if any pool was already claimed this
             // tick or is still in the cross-tick recent window.
+            let leg_pool_override = selected
+                .leg_pools
+                .as_ref()
+                .filter(|lp| lp.len() == expanded_path.len().saturating_sub(1));
             let mut cycle_pools: Vec<String> = Vec::with_capacity(expanded_path.len());
             for i in 0..expanded_path.len().saturating_sub(1) {
-                let key = (expanded_path[i] as usize, expanded_path[i + 1] as usize);
-                if let Some(ei) = graph.edge_info.get(&key) {
-                    if ei.edge_type == 2 {
-                        for part in ei.pool_ref.split('|') {
-                            cycle_pools.push(part.to_string());
+                if let Some(lp) = leg_pool_override {
+                    for part in lp[i].split('|').filter(|s| !s.is_empty()) {
+                        cycle_pools.push(part.to_string());
+                    }
+                } else {
+                    let key = (expanded_path[i] as usize, expanded_path[i + 1] as usize);
+                    if let Some(ei) = graph.edge_info.get(&key) {
+                        if ei.edge_type == 2 {
+                            for part in ei.pool_ref.split('|') {
+                                cycle_pools.push(part.to_string());
+                            }
+                        } else {
+                            cycle_pools.push(ei.pool_ref.clone());
                         }
-                    } else {
-                        cycle_pools.push(ei.pool_ref.clone());
                     }
                 }
             }
@@ -1971,11 +2153,6 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             }
 
             if still_synth {
-                // [JX/M5 PROD 2026-04-27 PHASE H — H-3] Once the H-3 builder
-                // fix lands, this branch should fire ~never. Promote to warn
-                // so any residual case is visible without RUST_LOG changes;
-                // the count tells us if the builder still has a corner case
-                // (e.g. multi-hub topology) worth investigating.
                 warn!(
                     "[G1] skip cycle {}: synthetic residue after expansion ({} → {} hops)",
                     selected.id,
@@ -1985,21 +2162,21 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 continue;
             }
 
-            // [AUDIT 2026-11-02] Pre-block staleness gate: any leg pool
-            // observed in a pre-block tx within the skip window AND not
-            // yet re-confirmed by Geyser may have stale reserves — the
-            // MILP priced the pre-swap state. Fail closed this tick; the
-            // confirmed update lands within ~500 ms and the cycle is
-            // re-evaluated on fresh state.
             let preblock_win =
                 std::time::Duration::from_millis(config.execution.preblock_skip_window_ms);
             if preblock_win > std::time::Duration::ZERO {
                 let stale_legs = (0..expanded_path.len().saturating_sub(1))
                     .filter(|&i| {
-                        let e = graph
-                            .edge_info
-                            .get(&(expanded_path[i] as usize, expanded_path[i + 1] as usize));
-                        e.map(|ei| snapshot_svc.preblock_stale(&ei.pool_ref, preblock_win))
+                        let pool_ref = if let Some(lp) = leg_pool_override {
+                            Some(lp[i].as_str())
+                        } else {
+                            graph
+                                .edge_info
+                                .get(&(expanded_path[i] as usize, expanded_path[i + 1] as usize))
+                                .map(|ei| ei.pool_ref.as_str())
+                        };
+                        pool_ref
+                            .map(|p| snapshot_svc.preblock_stale(p, preblock_win))
                             .unwrap_or(false)
                     })
                     .count();
@@ -2012,11 +2189,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 }
             }
 
-            // [`SYN-H09`] Cycle-Level Joint-Freshness Gate (`JOINT_FRESHNESS_STALE`):
-            // Enforce watermark coherence across all cycle legs AND require at least
-            // one leg to have mutated within `exact_max_slot_lag` slots of the live
-            // Geyser watermark (preventing mixed-vintage and motionless standing phantoms).
-            if config.execution.exact_max_slot_lag > 0 {
+            let mut cycle_max_slot: Option<u64> = None;
+            {
                 let mut leg_ver_slots: Vec<Option<u64>> = Vec::with_capacity(cycle_pools.len());
                 let mut leg_write_slots: Vec<Option<u64>> = Vec::with_capacity(cycle_pools.len());
                 let wm_slot = if let Some(store) = exact_store.as_ref() {
@@ -2032,6 +2206,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 (None, Some(b)) => Some(b),
                                 (None, None) => None,
                             };
+                            if let Some(s) = wr {
+                                cycle_max_slot = Some(cycle_max_slot.map_or(s, |cur| cur.max(s)));
+                            }
                             leg_ver_slots.push(ver);
                             leg_write_slots.push(wr);
                         }
@@ -2042,12 +2219,15 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 } else {
                     for p_addr in &cycle_pools {
                         let s = snapshot_svc.pool_last_updated_slot(p_addr);
+                        if let Some(sv) = s {
+                            cycle_max_slot = Some(cycle_max_slot.map_or(sv, |cur| cur.max(sv)));
+                        }
                         leg_ver_slots.push(s);
                         leg_write_slots.push(s);
                     }
                     snapshot_svc.last_slot()
                 };
-                if wm_slot > 0 {
+                if config.execution.exact_max_slot_lag > 0 && wm_slot > 0 {
                     if let Err(code) = arb_graph::check_cycle_joint_freshness(
                         &leg_ver_slots,
                         &leg_write_slots,
@@ -2156,10 +2336,17 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             let mut leg_dex_types: Vec<String> = Vec::with_capacity(swap_pairs.len());
             let mut dex_resolvable = true;
             for i in 0..expanded_path.len().saturating_sub(1) {
-                let key = (expanded_path[i] as usize, expanded_path[i + 1] as usize);
-                let ei = graph.edge_info.get(&key);
-                match ei
-                    .and_then(|e| arb_executor::canonical_plan_dex_name(&e.dex))
+                let dex_str = if let Some(lp) = leg_pool_override {
+                    snapshot_svc
+                        .get_pool_reserves(&lp[i])
+                        .map(|p| p.dex)
+                } else {
+                    let key = (expanded_path[i] as usize, expanded_path[i + 1] as usize);
+                    graph.edge_info.get(&key).map(|e| e.dex.clone())
+                };
+                match dex_str
+                    .as_deref()
+                    .and_then(arb_executor::canonical_plan_dex_name)
                 {
                     Some(name) => leg_dex_types.push(name.to_string()),
                     None => {
@@ -2167,7 +2354,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             "[ROUTE] leg {}/{} dex='{}' has no router mapping — cycle skipped",
                             i,
                             swap_pairs.len(),
-                            ei.map(|e| e.dex.as_str()).unwrap_or("<edge-miss>"),
+                            dex_str.as_deref().unwrap_or("<edge-miss>"),
                         );
                         dex_resolvable = false;
                         break;
@@ -2282,12 +2469,64 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             // Passing `pnl_net` (`< tip + tx_fee` whenever `tip_share > 50%`) let slipped swaps
             // in `[repay + pnl_net, repay + tx_fee + tip)` SUCCEED on-chain and lose real SOL.
             // Enforce `min_return = repay + tx_fee_lamports + dynamic_tip + ceil(min_profit * 1e9)`.
+            // [ATA-GUARD] Cap open intermediate non-wSOL ATAs & protect rent SOL headroom.
+            let mut cycle_intermediate_mints: Vec<String> = Vec::new();
+            for (in_m, out_m) in &swap_pairs {
+                for m in [in_m, out_m] {
+                    if m != arb_executor::solana_tx::WSOL_MINT
+                        && !cycle_intermediate_mints.contains(m)
+                    {
+                        cycle_intermediate_mints.push(m.clone());
+                    }
+                }
+            }
+            let new_atas_needed = cycle_intermediate_mints
+                .iter()
+                .filter(|m| !open_intermediate_ata_mints.contains(*m))
+                .count();
+            if open_intermediate_ata_mints.len() + new_atas_needed
+                > config.execution.max_open_intermediate_atas
+            {
+                warn!(
+                    "[ATA-GUARD] skip cycle {}: open({}) + new({}) > max_open_intermediate_atas={}",
+                    selected.id,
+                    open_intermediate_ata_mints.len(),
+                    new_atas_needed,
+                    config.execution.max_open_intermediate_atas,
+                );
+                continue;
+            }
+            let native_lamports = (risk.balance().max(0.0) * 1_000_000_000.0).floor() as u64;
+            let min_hub_lamports =
+                (config.risk.min_hub_balance_sol.max(0.0) * 1_000_000_000.0).ceil() as u64;
+            let rent_reserve_lamports = ((new_atas_needed
+                + usize::from(config.execution.inline_close_wsol_ata))
+                as u64)
+                .saturating_mul(arb_executor::confirmation::ATA_RENT_LAMPORTS);
+            let required_liquid_lamports = min_hub_lamports
+                .saturating_add(rent_reserve_lamports)
+                .saturating_add(tx_fee_lamports)
+                .saturating_add(dynamic_tip);
+            if native_lamports < required_liquid_lamports {
+                warn!(
+                    "[ATA-GUARD] skip cycle {}: native={} < required={} (min_hub={} + rent={} + fee={} + tip={})",
+                    selected.id,
+                    native_lamports,
+                    required_liquid_lamports,
+                    min_hub_lamports,
+                    rent_reserve_lamports,
+                    tx_fee_lamports,
+                    dynamic_tip,
+                );
+                continue;
+            }
+
             let min_gross_surplus_lamports = arb_executor::compute_min_last_leg_surplus_lamports(
                 tx_fee_lamports,
                 dynamic_tip,
                 cost_model.min_profit,
             );
-            let tx_plan = match arb_executor::build_tx_plan_for_provider_with_dex(
+            let tx_plan = match arb_executor::build_tx_plan_for_provider_with_guards(
                 &swap_pairs,
                 &leg_dex_types,
                 borrow_lamports,
@@ -2297,15 +2536,11 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 &flash_provider_name,
                 flash_fee_bps,
                 arb_executor::solana_tx::WSOL_MINT,
-                // [PRIORITY-FEE FIX] config.fees.priority_fee_micro_lamports finally
-                // reaches the builder (was declared, forwarded, dropped).
                 config.fees.priority_fee_micro_lamports,
-                // [BUG-A4 FIX] Minimum gross wSOL surplus (`tx_fee + tip + min_profit`).
                 min_gross_surplus_lamports,
-                // [DEX-CPI] Per-leg raw input amounts from the exact
-                // sizing chain (None → cascade-0 → direct CPI compiles
-                // leg 0 only; legs >0 revert on-chain — fail-closed).
                 selected.leg_amounts_raw.as_deref(),
+                true,
+                config.execution.inline_close_wsol_ata,
             ) {
                 Ok(plan) => plan,
                 Err(e) => {
@@ -2378,6 +2613,20 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             #[allow(unused_mut)]
             let mut real_signed_fallback: Option<arb_executor::SignedTxResult> = None;
 
+            let mut t_compile_us: u128 = 0;
+            let mut t_sim_ms: f64 = 0.0;
+            let sim_cooldown_key = cycle_pools.join(",");
+            if !config.execution.dry_run
+                && config.execution.simulate_before_send
+                && should_skip_failed_sim(
+                    failed_sim_cooldown.get(&sim_cooldown_key),
+                    cycle_max_slot,
+                    Instant::now(),
+                )
+            {
+                continue;
+            }
+
             #[cfg(feature = "solana")]
             if let Some(ref kamino_arc) = kamino_static {
                 let mut pool_infos: Vec<arb_executor::PoolInfo> =
@@ -2391,25 +2640,24 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                 for i in 0..expanded_path.len().saturating_sub(1) {
                     let from = expanded_path[i] as usize;
                     let to = expanded_path[i + 1] as usize;
-                    // [JX/M5 PROD 2026-04-27 PHASE H — G1-DIAG] Keep edge_type
-                    // alongside pool_ref so the snapshot-miss log can tell the
-                    // operator whether the lookup was on a direct edge (bug is
-                    // on the snapshot side, e.g. eviction) or on a surviving
-                    // synthetic edge (bug is in expand_synthetic_path).
-                    let (pool_ref, edge_type) = match graph.edge_info.get(&(from, to)) {
-                        Some(ei) => (ei.pool_ref.clone(), ei.edge_type),
-                        None => {
-                            warn!(
-                                "[G1-DIAG] edge_info miss: cycle_id={} leg_idx={}/{} from={} to={} expanded_len={}",
-                                selected.id,
-                                i,
-                                expanded_path.len().saturating_sub(1),
-                                from,
-                                to,
-                                expanded_path.len(),
-                            );
-                            all_resolved = false;
-                            break;
+                    let (pool_ref, edge_type) = if let Some(lp) = leg_pool_override {
+                        (lp[i].clone(), 1u8)
+                    } else {
+                        match graph.edge_info.get(&(from, to)) {
+                            Some(ei) => (ei.pool_ref.clone(), ei.edge_type),
+                            None => {
+                                warn!(
+                                    "[G1-DIAG] edge_info miss: cycle_id={} leg_idx={}/{} from={} to={} expanded_len={}",
+                                    selected.id,
+                                    i,
+                                    expanded_path.len().saturating_sub(1),
+                                    from,
+                                    to,
+                                    expanded_path.len(),
+                                );
+                                all_resolved = false;
+                                break;
+                            }
                         }
                     };
                     match snapshot_svc.get_pool_reserves(&pool_ref) {
@@ -2570,6 +2818,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             let payer_pk = kp_ref.pubkey();
                             let payer_str = payer_pk.to_string();
 
+                            let compile_t0 = Instant::now();
                             // Compile Direct-CPI instructions ONCE up front for both dry_run & live
                             // so lock counts, ALT candidates, and exact V0 wire bytes are 100% real.
                             let ixs = match arb_executor::tx_compiler::real::plan_to_instructions(
@@ -2852,7 +3101,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                             } else {
                                 match get_cached_or_fresh_blockhash(
                                     &blockhash_cache,
-                                    rpc_client_arc,
+                                    http_client,
+                                    &config.effective_rpc_url(),
                                 )
                                 .await
                                 {
@@ -2874,6 +3124,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 &alts_vec,
                             ) {
                                 Ok(r) => {
+                                    t_compile_us = compile_t0.elapsed().as_micros();
                                     dry_exact_with_alt_size = Some(r.tx_size_bytes);
                                     if config.execution.max_accounts_per_tx > 0
                                         && r.num_accounts > config.execution.max_accounts_per_tx
@@ -2999,11 +3250,22 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 dry_no_alt, r.tx_size_bytes
                             );
                         } else {
-                            match simulate_dry_run_b64(&rpc_client_arc, &r.base64_tx).await {
-                                Ok(()) => info!(
-                                    "[DRY-SIM] PASS sig={} ({} B)",
+                            match simulate_signed_b64_http2(
+                                http_client,
+                                &config.effective_rpc_url(),
+                                &r.base64_tx,
+                                cycle_max_slot,
+                                true,
+                            )
+                            .await
+                            {
+                                Ok(m) => info!(
+                                    "[DRY-SIM] PASS sig={} ({} B) t_compile_us={} t_sim_ms={:.2} cu={:?}",
                                     &r.signature[..r.signature.len().min(16)],
-                                    r.tx_size_bytes
+                                    r.tx_size_bytes,
+                                    t_compile_us,
+                                    m.sim_ms,
+                                    m.units_consumed,
                                 ),
                                 Err(e) => warn!(
                                     "[DRY-SIM] REVERT sig={}: {}",
@@ -3038,17 +3300,43 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                         );
                         #[cfg(feature = "solana")]
                         if config.execution.simulate_before_send {
-                            if let Err(e) =
-                                simulate_signed_b64(&rpc_client_arc, &result.base64_tx).await
+                            match simulate_signed_b64_http2(
+                                http_client,
+                                &config.effective_rpc_url(),
+                                &result.base64_tx,
+                                cycle_max_slot,
+                                false,
+                            )
+                            .await
                             {
-                                warn!(
-                                    "[SIM] pre-send check failed ({}) — cycle skipped, trying runner-up",
-                                    redact_rpc_str(&e)
-                                );
-                                continue;
+                                Ok(m) => {
+                                    t_sim_ms = m.sim_ms;
+                                    info!(
+                                        "[SIM] PASS cycle={} slot={:?} t_compile_us={} t_sim_ms={:.2} cu={:?} retry={}",
+                                        selected.id,
+                                        cycle_max_slot,
+                                        t_compile_us,
+                                        t_sim_ms,
+                                        m.units_consumed,
+                                        m.retried_min_context,
+                                    );
+                                }
+                                Err(e) => {
+                                    if failed_sim_cooldown.len() >= 512 {
+                                        failed_sim_cooldown.clear();
+                                    }
+                                    failed_sim_cooldown
+                                        .insert(sim_cooldown_key.clone(), (cycle_max_slot, Instant::now()));
+                                    warn!(
+                                        "[SIM] pre-send check failed ({}) — cycle skipped, trying runner-up",
+                                        redact_rpc_str(&e)
+                                    );
+                                    continue;
+                                }
                             }
                         }
 
+                        let send_t0 = Instant::now();
                         // [AUDIT-4 P0.4] Pools are claimed and the cycle
                         // counted ONLY after the dispatch outcome is known —
                         // see `dispatch_accounting` below the submit match.
@@ -3086,13 +3374,19 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                                 );
                                                 #[cfg(feature = "solana")]
                                                 let fb_sim_ok = if need_fb_sim && config.execution.simulate_before_send {
-                                                    match simulate_signed_b64(
-                                                        &rpc_client_arc,
+                                                    match simulate_signed_b64_http2(
+                                                        http_client,
+                                                        &config.effective_rpc_url(),
                                                         &rfb.base64_tx,
+                                                        cycle_max_slot,
+                                                        false,
                                                     )
                                                     .await
                                                     {
-                                                        Ok(()) => true,
+                                                        Ok(m) => {
+                                                            t_sim_ms += m.sim_ms;
+                                                            true
+                                                        }
                                                         Err(sim_e) => {
                                                             warn!(
                                                                 "[SIM] Jito fallback TX failed simulation ({}) — aborting fallback send",
@@ -3172,8 +3466,12 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                         }
                         count_this_cycle = acct.count_executed;
 
+                        let t_send_ms = send_t0.elapsed().as_secs_f64() * 1000.0;
                         match submit_outcome {
                             Ok(sig) => {
+                                for m in &cycle_intermediate_mints {
+                                    open_intermediate_ata_mints.insert(m.clone());
+                                }
                                 let relay_type = if via.starts_with("blockrazor") {
                                     arb_metrics::RelayType::Blockrazor
                                 } else {
@@ -3182,8 +3480,8 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
                                 arb_metrics::record_tx(relay_type, false, false);
                                 info!(
                                     "[EXEC] ✓ TX submitted via {}: {} — awaiting confirmation \
-                                     (expected_pnl={:+.6} gross={:+.6} NOT credited yet)",
-                                    via, sig, real_net_sol, selected.pnl_gross_sol
+                                     (expected_pnl={:+.6} gross={:+.6} t_compile_us={} t_sim_ms={:.2} t_send_ms={:.2})",
+                                    via, sig, real_net_sol, selected.pnl_gross_sol, t_compile_us, t_sim_ms, t_send_ms
                                 );
                                 #[cfg(feature = "solana")]
                                 {
@@ -3238,8 +3536,9 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
             }
         }
 
-        // 5i. Status log
-        if tick_count % 100 == 0 {
+        // 5i. Status log (wall-clock >= 20 s)
+        if last_status_log.elapsed() >= Duration::from_secs(20) {
+            last_status_log = Instant::now();
             info!(
                 "\n[STATUS] ── tick {} ──\n  Tokens:     {}\n  Pools:      {}\n  Candidates: {}\n  Executed:   {}\n  PnL:        {:+.6} SOL\n  Sim PnL:    {:+.6} SOL ({} cycles)\n  Balance:    {:.4} SOL\n  Win rate:   {:.1}%",
                 tick_count,
@@ -3260,7 +3559,7 @@ pub async fn run(ctx: &mut HotLoopCtx) -> Result<()> {
         // the empty-candidate early return so the dashboard sees every
         // active tick, regardless of whether it reached the solver.
         arb_metrics::record_latency(t0.elapsed().as_secs_f64() * 1000.0);
-        sleep_remaining(t0, interval, &mut shutdown_rx).await;
+        pending_first_update = wait_for_geyser_or_fallback(interval, ys_rx, &mut shutdown_rx).await;
     }
 
     // [`SYN-M11`] Drain in-flight `pending_txs` on graceful shutdown (kill-switch
@@ -3467,9 +3766,44 @@ fn lookup_cached_slot_leader(
 /// the Tokio worker, falling back to an async `get_latest_blockhash` fetch
 /// when the cache is cold or stale (never holding a lock across `.await`).
 #[cfg(feature = "solana")]
+async fn fetch_blockhash_http2(
+    client: &reqwest::Client,
+    rpc_url: &str,
+) -> Result<solana_sdk::hash::Hash, String> {
+    arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getLatestBlockhash",
+        "params": [{ "commitment": "confirmed" }]
+    });
+    let resp = client
+        .post(rpc_url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("getLatestBlockhash http2: {}", redact_rpc_str(&e.to_string())))?;
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("getLatestBlockhash json: {}", redact_rpc_str(&e.to_string())))?;
+    if let Some(err) = val.get("error") {
+        return Err(format!("getLatestBlockhash rpc err: {}", redact_rpc_str(&err.to_string())));
+    }
+    let bh_str = val
+        .pointer("/result/value/blockhash")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "getLatestBlockhash missing result.value.blockhash".to_string())?;
+    bh_str
+        .parse::<solana_sdk::hash::Hash>()
+        .map_err(|e| format!("getLatestBlockhash parse: {e}"))
+}
+
+#[cfg(feature = "solana")]
 async fn get_cached_or_fresh_blockhash(
     cache: &std::sync::RwLock<Option<(solana_sdk::hash::Hash, Instant)>>,
-    rpc: &solana_client::nonblocking::rpc_client::RpcClient,
+    http_client: &reqwest::Client,
+    rpc_url: &str,
 ) -> Result<solana_sdk::hash::Hash, String> {
     {
         if let Ok(guard) = cache.read() {
@@ -3480,78 +3814,120 @@ async fn get_cached_or_fresh_blockhash(
             }
         }
     }
-    arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
-    let fresh = rpc
-        .get_latest_blockhash()
-        .await
-        .map_err(|e| format!("get_latest_blockhash: {}", redact_rpc_str(&e.to_string())))?;
+    let fresh = fetch_blockhash_http2(http_client, rpc_url).await?;
     if let Ok(mut guard) = cache.write() {
         *guard = Some((fresh, Instant::now()));
     }
     Ok(fresh)
 }
 
-/// [`SYN-H07`] Pre-send transaction simulator using `Processed` commitment and
-/// cryptographic signature verification (`sig_verify: true`), shared across
-/// primary and Jito fallback signed transactions.
-#[cfg(feature = "solana")]
-async fn simulate_signed_b64(
-    rpc: &solana_client::nonblocking::rpc_client::RpcClient,
-    base64_tx: &str,
-) -> Result<(), String> {
-    simulate_b64_with_opts(rpc, base64_tx, true, false).await
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SimMetrics {
+    pub sim_ms: f64,
+    pub units_consumed: Option<u64>,
+    pub retried_min_context: bool,
 }
 
-/// Shadow dry-run transaction simulator (`sig_verify: false`,
-/// `replace_recent_blockhash: true`) for optional live-shadow verification.
-#[cfg(feature = "solana")]
-async fn simulate_dry_run_b64(
-    rpc: &solana_client::nonblocking::rpc_client::RpcClient,
-    base64_tx: &str,
-) -> Result<(), String> {
-    simulate_b64_with_opts(rpc, base64_tx, false, true).await
-}
-
-#[cfg(feature = "solana")]
-async fn simulate_b64_with_opts(
-    rpc: &solana_client::nonblocking::rpc_client::RpcClient,
-    base64_tx: &str,
-    sig_verify: bool,
-    replace_recent_blockhash: bool,
-) -> Result<(), String> {
-    use base64::Engine as _;
-    arb_metrics::count_rpc(arb_metrics::RpcMethod::SimulateTransaction);
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(base64_tx)
-        .map_err(|e| format!("b64 decode: {e}"))?;
-    let vtx: solana_sdk::transaction::VersionedTransaction =
-        bincode::deserialize(&raw).map_err(|e| format!("bincode: {e}"))?;
-    let sim_cfg = solana_client::rpc_config::RpcSimulateTransactionConfig {
-        sig_verify,
-        replace_recent_blockhash,
-        commitment: Some(solana_sdk::commitment_config::CommitmentConfig::processed()),
-        ..Default::default()
+#[allow(dead_code)]
+pub(crate) fn should_skip_failed_sim(
+    entry: Option<&(Option<u64>, Instant)>,
+    cycle_max_slot: Option<u64>,
+    now: Instant,
+) -> bool {
+    let Some(&(prev_slot, prev_at)) = entry else {
+        return false;
     };
-    match rpc.simulate_transaction_with_config(&vtx, sim_cfg).await {
-        Ok(res) => match res.value.err {
-            Some(err) => {
-                let log_tail = res
-                    .value
-                    .logs
-                    .as_ref()
-                    .filter(|logs| !logs.is_empty())
-                    .map(|logs| {
-                        let tail: Vec<&str> =
-                            logs.iter().rev().take(3).rev().map(|s| s.as_str()).collect();
-                        format!(" logs=[{}]", tail.join(" | "))
-                    })
-                    .unwrap_or_default();
-                Err(format!("simulated revert: {err:?}{log_tail}"))
-            }
-            None => Ok(()),
-        },
-        Err(e) => Err(format!("simulate rpc: {}", redact_rpc_str(&e.to_string()))),
+    let elapsed = now.saturating_duration_since(prev_at);
+    if elapsed < Duration::from_millis(400) {
+        return true;
     }
+    cycle_max_slot.is_some() && prev_slot == cycle_max_slot && elapsed < Duration::from_secs(5)
+}
+
+#[cfg(feature = "solana")]
+async fn simulate_signed_b64_http2(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    base64_tx: &str,
+    min_context_slot: Option<u64>,
+    replace_recent_blockhash: bool,
+) -> Result<SimMetrics, String> {
+    let t0 = Instant::now();
+    let mut cfg = serde_json::json!({
+        "encoding": "base64",
+        "sigVerify": false,
+        "replaceRecentBlockhash": replace_recent_blockhash,
+        "commitment": "processed"
+    });
+    if let Some(slot) = min_context_slot {
+        if slot > 0 {
+            cfg["minContextSlot"] = serde_json::json!(slot);
+        }
+    }
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "simulateTransaction",
+        "params": [base64_tx, cfg]
+    });
+
+    let mut retried_min_context = false;
+    for attempt in 0..2 {
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::SimulateTransaction);
+        let resp = client
+            .post(rpc_url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("simulate http2: {}", redact_rpc_str(&e.to_string())))?;
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("simulate json: {}", redact_rpc_str(&e.to_string())))?;
+
+        if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
+            let code = err_obj.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+            if code == -32016 && attempt == 0 {
+                retried_min_context = true;
+                tokio::time::sleep(Duration::from_millis(6)).await;
+                continue;
+            }
+            return Err(format!(
+                "simulate rpc error ({}): {}",
+                code,
+                redact_rpc_str(&err_obj.to_string())
+            ));
+        }
+
+        let value = val
+            .pointer("/result/value")
+            .ok_or_else(|| "simulate missing result.value".to_string())?;
+        if let Some(sim_err) = value.get("err").filter(|v| !v.is_null()) {
+            let log_tail = value
+                .get("logs")
+                .and_then(|l| l.as_array())
+                .filter(|logs| !logs.is_empty())
+                .map(|logs| {
+                    let tail: Vec<&str> = logs
+                        .iter()
+                        .rev()
+                        .take(3)
+                        .rev()
+                        .filter_map(|s| s.as_str())
+                        .collect();
+                    format!(" logs=[{}]", tail.join(" | "))
+                })
+                .unwrap_or_default();
+            return Err(format!("simulated revert: {sim_err}{log_tail}"));
+        }
+        let units_consumed = value.get("unitsConsumed").and_then(|u| u.as_u64());
+        return Ok(SimMetrics {
+            sim_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            units_consumed,
+            retried_min_context,
+        });
+    }
+    Err("simulate MinContextSlotNotReached after retry".to_string())
 }
 
 /// [`SYN-M11`] Single non-blocking settlement sweep over `pending_txs`, shared
@@ -3687,17 +4063,24 @@ fn save_risk_state(risk: &arb_gate::RiskManager, path: &str) {
     }
 }
 
-async fn sleep_remaining(
-    t0: Instant,
+async fn wait_for_geyser_or_fallback(
     interval: std::time::Duration,
+    ys_rx: &mut mpsc::Receiver<PoolUpdate>,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
-) {
-    let elapsed = t0.elapsed();
-    if elapsed < interval && !*shutdown_rx.borrow() {
-        tokio::select! {
-            _ = tokio::time::sleep(interval - elapsed) => {}
-            _ = shutdown_rx.changed() => {}
+) -> Option<PoolUpdate> {
+    if *shutdown_rx.borrow() {
+        return None;
+    }
+    tokio::select! {
+        maybe_msg = ys_rx.recv() => {
+            if maybe_msg.is_some() {
+                // Coalesce sibling slot accounts (12 ms window) before scanning.
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+            maybe_msg
         }
+        _ = tokio::time::sleep(interval) => None,
+        _ = shutdown_rx.changed() => None,
     }
 }
 
@@ -4045,15 +4428,138 @@ mod tests {
         ));
         assert!(should_dispatch_urgent_cold_start(
             Duration::from_secs(60),
-            59,
+            29,
             EXACT_FETCH_URGENT_INTERVAL_SECS,
             EXACT_FETCH_URGENT_MAX_PER_HOUR,
         ));
         assert!(!should_dispatch_urgent_cold_start(
             Duration::from_secs(60),
-            60,
+            30,
             EXACT_FETCH_URGENT_INTERVAL_SECS,
             EXACT_FETCH_URGENT_MAX_PER_HOUR,
+        ));
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn alt_candidates_includes_explicit_clmm_observation_key() {
+        use solana_sdk::pubkey::Pubkey;
+        use std::collections::HashSet;
+        use std::str::FromStr;
+
+        // Real legacy CLMM pool 8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj
+        // whose PoolState[201..233] stores 3MsJXVvievxA... (NOT the PDA caNpYLaj...).
+        let pool = Pubkey::from_str("8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj").unwrap();
+        let explicit_obs =
+            Pubkey::from_str("3MsJXVvievxAbsM8541sJ1rW1M5x6aQ7G4p1Q7xM1Z1q").unwrap_or_else(|_| Pubkey::new_unique());
+        let payer = Pubkey::new_unique();
+        let m0 = Pubkey::new_unique();
+        let m1 = Pubkey::new_unique();
+        let mut pdata = vec![0u8; arb_executor::dex_cpi::raydium_clmm::off::POOL_LEN];
+        pdata[9..41].copy_from_slice(Pubkey::new_unique().as_ref());
+        pdata[73..105].copy_from_slice(m0.as_ref());
+        pdata[105..137].copy_from_slice(m1.as_ref());
+        pdata[137..169].copy_from_slice(Pubkey::new_unique().as_ref());
+        pdata[169..201].copy_from_slice(Pubkey::new_unique().as_ref());
+        pdata[201..233].copy_from_slice(explicit_obs.as_ref());
+        pdata[arb_executor::dex_cpi::raydium_clmm::off::TICK_SPACING
+            ..arb_executor::dex_cpi::raydium_clmm::off::TICK_SPACING + 2]
+            .copy_from_slice(&1u16.to_le_bytes());
+        let word8 = arb_executor::dex_cpi::raydium_clmm::off::TICK_ARRAY_BITMAP + 64;
+        pdata[word8..word8 + 8].copy_from_slice(&1u64.to_le_bytes());
+
+        let ata_in = Pubkey::new_unique();
+        let ata_out = Pubkey::new_unique();
+        let ix = arb_executor::dex_cpi::raydium_clmm::real::swap_ix_bounded(
+            &pool, &pdata, &payer, &m0, &m1, &ata_in, &ata_out, 10_000, 1, None,
+        )
+        .unwrap();
+        let excluded = HashSet::from([payer]);
+        let cands = alt_candidates_from_ixs(&[ix], &excluded);
+        assert!(
+            cands.contains(&explicit_obs),
+            "ALT candidates must include explicit PoolState[201..233] observation_key"
+        );
+    }
+
+    #[test]
+    fn exact_fetch_dedup_pruning_and_warmup_progression() {
+        let mut store = arb_quote_exact::store::AccountStore::new();
+        let k_held = [1u8; 32];
+        let k_absent = [2u8; 32];
+        let k_inflight = [3u8; 32];
+        let k_needed = [4u8; 32];
+
+        store.upsert(k_held, 100, &[1u8; 8]);
+        store.mark_absent(k_absent);
+
+        let inflight =
+            std::collections::HashSet::from([arb_quote_exact::pda::b58(&k_inflight)]);
+        let mut pending = vec![
+            arb_quote_exact::pda::b58(&k_held),
+            arb_quote_exact::pda::b58(&k_absent),
+            arb_quote_exact::pda::b58(&k_inflight),
+            arb_quote_exact::pda::b58(&k_needed),
+        ];
+        prune_exact_pending_keys(&mut pending, &store, &inflight);
+        assert_eq!(pending, vec![arb_quote_exact::pda::b58(&k_needed)]);
+
+        // Warmup requires packing >= 80 keys at short interval, OR flushes on 25s timer.
+        assert!(!should_dispatch_exact_paced(
+            Duration::from_secs(10),
+            12,
+            0,
+        ));
+        assert!(should_dispatch_exact_paced(
+            Duration::from_secs(EXACT_FETCH_WARMUP_INTERVAL_SECS),
+            EXACT_FETCH_PACK_TARGET_KEYS,
+            0,
+        ));
+        assert!(should_dispatch_exact_paced(
+            Duration::from_secs(EXACT_FETCH_WARMUP_MAX_WAIT_SECS),
+            1,
+            0,
+        ));
+        // Past warmup burst, steady 180s interval applies even on >= 80 pending keys.
+        assert!(!should_dispatch_exact_paced(
+            Duration::from_secs(60),
+            90,
+            EXACT_FETCH_WARMUP_BURST,
+        ));
+        assert!(should_dispatch_exact_paced(
+            Duration::from_secs(EXACT_FETCH_STEADY_INTERVAL_SECS),
+            1,
+            EXACT_FETCH_WARMUP_BURST,
+        ));
+    }
+
+    #[test]
+    fn failed_sim_cooldown_blocks_duplicate_slot_and_expires() {
+        let t0 = Instant::now();
+        let entry = (Some(420_000_000), t0);
+        // Immediate duplicate within 400ms blocked even on new slot:
+        assert!(should_skip_failed_sim(
+            Some(&entry),
+            Some(420_000_001),
+            t0 + Duration::from_millis(100),
+        ));
+        // Same slot within 5s blocked:
+        assert!(should_skip_failed_sim(
+            Some(&entry),
+            Some(420_000_000),
+            t0 + Duration::from_secs(2),
+        ));
+        // New slot after 400ms allowed:
+        assert!(!should_skip_failed_sim(
+            Some(&entry),
+            Some(420_000_001),
+            t0 + Duration::from_millis(500),
+        ));
+        // Same slot after 5s allowed:
+        assert!(!should_skip_failed_sim(
+            Some(&entry),
+            Some(420_000_000),
+            t0 + Duration::from_secs(6),
         ));
     }
 

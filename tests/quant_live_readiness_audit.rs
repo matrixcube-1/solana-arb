@@ -46,6 +46,8 @@ fn proof_01_clmm_and_dlmm_never_pad_uninitialized_arrays_or_missing_bitmap_ext()
         .copy_from_slice(vault_0.as_ref());
     clmm_data[raydium_clmm::off::VAULT_1..raydium_clmm::off::VAULT_1 + 32]
         .copy_from_slice(vault_1.as_ref());
+    clmm_data[raydium_clmm::off::OBSERVATION_KEY..raydium_clmm::off::OBSERVATION_KEY + 32]
+        .copy_from_slice(Pubkey::new_from_array([0xAA; 32]).as_ref());
     clmm_data[raydium_clmm::off::TICK_SPACING..raydium_clmm::off::TICK_SPACING + 2]
         .copy_from_slice(&64u16.to_le_bytes());
     clmm_data[raydium_clmm::off::TICK_CURRENT..raydium_clmm::off::TICK_CURRENT + 4]
@@ -135,6 +137,8 @@ fn proof_01_clmm_and_dlmm_never_pad_uninitialized_arrays_or_missing_bitmap_ext()
         .copy_from_slice(vault_0.as_ref());
     dlmm_data[meteora_dlmm::off::RESERVE_Y..meteora_dlmm::off::RESERVE_Y + 32]
         .copy_from_slice(vault_1.as_ref());
+    dlmm_data[meteora_dlmm::off::ORACLE..meteora_dlmm::off::ORACLE + 32]
+        .copy_from_slice(Pubkey::new_from_array([0xBB; 32]).as_ref());
 
     for idx in [-35i32, -40i32] {
         let bit_pos = (idx + meteora_dlmm::BIN_ARRAY_BITMAP_SIZE) as usize;

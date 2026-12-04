@@ -361,6 +361,7 @@ async fn run_engine(config_path: String, config: AppConfig) -> Result<()> {
         .iter()
         .any(|d| d == "pumpswap" || d == "meteora_pools");
     snapshot_svc.set_exclude_valuation_only_vaults(exclude_valuation_only);
+    snapshot_svc.set_require_min_degree_two(true);
     if config.scanner.max_tokens >= 64 {
         let seeded = snapshot_svc.seed_curated_spl_tokens();
         info!(

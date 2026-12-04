@@ -25,9 +25,9 @@ pub mod flashloan;
 pub use route_mapper::RouteMapper;
 pub use tx_builder::{
     TxPlan, TxInstruction, TxBuildError, build_tx_plan, build_tx_plan_for_provider,
-    build_tx_plan_for_provider_with_dex, compute_flash_fee_lamports,
-    compute_min_last_leg_surplus_lamports, compute_priority_fee_lamports,
-    compute_tx_fee_lamports, KAMINO_PROVIDER_NAME, KAMINO_FEE_BPS,
+    build_tx_plan_for_provider_with_dex, build_tx_plan_for_provider_with_guards,
+    compute_flash_fee_lamports, compute_min_last_leg_surplus_lamports,
+    compute_priority_fee_lamports, compute_tx_fee_lamports, KAMINO_PROVIDER_NAME, KAMINO_FEE_BPS,
 };
 pub use keypair::load_keypair_path;
 pub use solana_tx::{
@@ -65,6 +65,7 @@ pub use alt_manager::{
 };
 pub use confirmation::{
     realized_delta_sol, realized_delta_sol_with_ata_rent, OwnedTokenDelta, CONFIRM_TIMEOUT,
+    ATA_RENT_LAMPORTS, ATA_RENT_SOL,
 };
 pub use flashloan::{
     FlashloanError, FlashloanProvider, FlashloanRouter, KaminoProvider,

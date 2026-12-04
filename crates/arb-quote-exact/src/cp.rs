@@ -53,6 +53,9 @@ impl V4Pool {
 impl ExactQuote for V4Pool {
     /// `a_to_b` = coin → pc (`SwapDirection::Coin2PC`).
     fn quote_exact_in(&self, amount_in: u64, a_to_b: bool) -> Result<Quote, QuoteError> {
+        if amount_in == 0 {
+            return Err(QuoteError::ZeroAmount);
+        }
         // AmmStatus::swap_permission: Initialized(1) | SwapOnly(6) | WaitingTrade(7)
         match self.status {
             1 | 6 => {}
@@ -86,7 +89,7 @@ impl ExactQuote for V4Pool {
             return Err(QuoteError::Math);
         }
         let out = reserve_out as u128 * in_after_fee / denom;
-        if out == 0 || amount_in == 0 {
+        if out == 0 {
             return Err(QuoteError::ZeroAmount);
         }
         // program: `swap_amount_out >= total_*_without_take_pnl` → error
@@ -203,12 +206,6 @@ fn ceil_div(a: u128, num: u128, den: u128) -> Option<u128> {
     }
     a.checked_mul(num)?.checked_add(den)?.checked_sub(1)?.checked_div(den)
 }
-fn floor_div(a: u128, num: u128, den: u128) -> Option<u128> {
-    if den == 0 {
-        return None;
-    }
-    a.checked_mul(num)?.checked_div(den)
-}
 
 impl ExactQuote for CpmmPool {
     /// `a_to_b` = token_0 → token_1 (`TradeDirection::ZeroForOne`).
@@ -225,6 +222,9 @@ impl ExactQuote for CpmmPool {
         if amount_in == 0 {
             return Err(QuoteError::ZeroAmount);
         }
+        if self.token_0_is_2022 || self.token_1_is_2022 {
+            return Err(QuoteError::Unsupported("raydium_cpmm token-2022 transfer fee"));
+        }
         let (r0, r1) = self.swap_reserves()?;
         if r0 == 0 || r1 == 0 {
             return Err(QuoteError::InsufficientLiquidity);
@@ -240,17 +240,12 @@ impl ExactQuote for CpmmPool {
         let creator_rate = if self.enable_creator_fee { self.creator_fee_rate } else { 0 };
         let d = CPMM_FEE_DENOMINATOR as u128;
         let input = amount_in as u128;
-        let (in_less_fees, trade_fee) = if creator_on_input {
+        let (in_less_fees, charged_fee) = if creator_on_input {
             let total_rate = (self.trade_fee_rate as u128)
                 .checked_add(creator_rate as u128)
                 .ok_or(QuoteError::Math)?;
             let total = ceil_div(input, total_rate, d).ok_or(QuoteError::Math)?;
-            let creator = if creator_rate == 0 {
-                0
-            } else {
-                floor_div(total, creator_rate as u128, total_rate).ok_or(QuoteError::Math)?
-            };
-            (input.checked_sub(total).ok_or(QuoteError::Math)?, total - creator)
+            (input.checked_sub(total).ok_or(QuoteError::Math)?, total)
         } else {
             let t = ceil_div(input, self.trade_fee_rate as u128, d).ok_or(QuoteError::Math)?;
             (input.checked_sub(t).ok_or(QuoteError::Math)?, t)
@@ -273,7 +268,7 @@ impl ExactQuote for CpmmPool {
         if out == 0 {
             return Err(QuoteError::ZeroAmount); // require_gt!(amount_received, 0)
         }
-        Ok(Quote { amount_in, amount_out: out as u64, fee: trade_fee as u64 })
+        Ok(Quote { amount_in, amount_out: out as u64, fee: charged_fee as u64 })
     }
 }
 
@@ -380,8 +375,8 @@ mod tests {
         // b_to_a → creator fee on input: total=ceil(in*(2500+1000)/1e6)
         let q = p.quote_exact_in(10_000, false).unwrap();
         let total = (10_000u128 * 3500 + 999_999) / 1_000_000; // 35
-        let creator = total * 1000 / 3500; // 10
-        assert_eq!(q.fee as u128, total - creator);
+        let _creator = total * 1000 / 3500; // 10
+        assert_eq!(q.fee as u128, total);
         assert_eq!(q.amount_out as u128, (10_000 - total) * 1_000_000 / (1_000_000 + 10_000 - total));
     }
 
@@ -390,5 +385,15 @@ mod tests {
         let mut p = cpmm(1_000_000, 1_000_000);
         p.status = 0b100;
         assert_eq!(p.quote_exact_in(100, true), Err(QuoteError::Disabled));
+    }
+
+    #[test]
+    fn cpmm_rejects_token_2022_transfer_fee() {
+        let mut p = cpmm(1_000_000, 1_000_000);
+        p.token_0_is_2022 = true;
+        assert_eq!(
+            p.quote_exact_in(100, true),
+            Err(QuoteError::Unsupported("raydium_cpmm token-2022 transfer fee"))
+        );
     }
 }

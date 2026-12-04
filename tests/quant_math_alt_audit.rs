@@ -380,6 +380,8 @@ fn quant_raydium_clmm_max_sqrt_price_and_zero_limit() {
         pdata[off::MINT_1..off::MINT_1 + 32].copy_from_slice(m1.as_ref());
         pdata[off::VAULT_0..off::VAULT_0 + 32].copy_from_slice(v0.as_ref());
         pdata[off::VAULT_1..off::VAULT_1 + 32].copy_from_slice(v1.as_ref());
+        let obs_key = keypair_from_seed(&[10u8; 32]).unwrap().pubkey();
+        pdata[off::OBSERVATION_KEY..off::OBSERVATION_KEY + 32].copy_from_slice(obs_key.as_ref());
         pdata[off::TICK_SPACING..off::TICK_SPACING + 2].copy_from_slice(&10u16.to_le_bytes());
 
         let ix = arb_executor::dex_cpi::raydium_clmm::real::swap_ix(

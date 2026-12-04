@@ -436,6 +436,7 @@ pub fn estimate_unique_accounts(plan: &TxPlan) -> usize {
             TxInstruction::FlashBorrow { .. } => 8,
             TxInstruction::DexRouterSwap { dex_type, .. } => estimate_swap_leg_accounts(dex_type),
             TxInstruction::FlashRepay { .. } => 2,
+            TxInstruction::CloseWsolAta => 0,
             TxInstruction::JitoTip { .. } => 2,
         };
     }
@@ -455,6 +456,7 @@ pub fn estimate_ix_data(plan: &TxPlan) -> usize {
             TxInstruction::FlashBorrow { .. } => 16,
             TxInstruction::DexRouterSwap { dex_type, .. } => estimate_swap_leg_ix_bytes(dex_type),
             TxInstruction::FlashRepay { .. } => 17,
+            TxInstruction::CloseWsolAta => 1,
             TxInstruction::JitoTip { .. } => 12,
         })
         .sum()

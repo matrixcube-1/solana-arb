@@ -131,8 +131,15 @@ impl ClmmPool {
             arrays.insert(start, ticks);
         }
         let ts = u16_at(pool, off::TICK_SPACING).ok_or(e)?;
+        if ts == 0 {
+            return Err(QuoteError::BadAccount("raydium_clmm tick_spacing == 0"));
+        }
         if u16_at(config, off::CFG_TICK_SPACING).ok_or(e)? != ts {
             return Err(QuoteError::BadAccount("raydium_clmm config/pool tick_spacing mismatch"));
+        }
+        let trade_fee_rate = u32_at(config, off::CFG_TRADE_FEE_RATE).ok_or(e)?;
+        if trade_fee_rate >= 1_000_000 {
+            return Err(QuoteError::BadAccount("raydium_clmm trade_fee_rate >= 1e6"));
         }
         Ok(Self {
             tick_spacing: ts,
@@ -144,7 +151,7 @@ impl ClmmPool {
             open_time: u64_at(pool, off::OPEN_TIME).ok_or(e)?,
             tick_array_bitmap: bitmap,
             dynamic_fee_enabled: dfi.iter().any(|b| *b != 0),
-            trade_fee_rate: u32_at(config, off::CFG_TRADE_FEE_RATE).ok_or(e)?,
+            trade_fee_rate,
             protocol_fee_rate: u32_at(config, off::CFG_PROTOCOL_FEE_RATE).ok_or(e)?,
             fund_fee_rate: u32_at(config, off::CFG_FUND_FEE_RATE).ok_or(e)?,
             tick_arrays: arrays,
@@ -162,12 +169,12 @@ impl ClmmPool {
         vendor::shim::TickArrayState::get_array_start_index(tick, tick_spacing)
     }
 
-    fn is_fee_on_input(&self, zero_for_one: bool) -> bool {
+    fn is_fee_on_input(&self, zero_for_one: bool) -> Result<bool, QuoteError> {
         match self.fee_on {
-            0 => true,
-            1 => zero_for_one,
-            2 => !zero_for_one,
-            _ => true,
+            0 => Ok(true),
+            1 => Ok(zero_for_one),
+            2 => Ok(!zero_for_one),
+            _ => Err(QuoteError::Unsupported("raydium_clmm unknown fee_on")),
         }
     }
 
@@ -309,6 +316,7 @@ impl ClmmPool {
         if self.dynamic_fee_enabled {
             return Err(QuoteError::Unsupported("raydium_clmm dynamic fee"));
         }
+        let _fee_in = self.is_fee_on_input(zero_for_one)?;
         let limit = if sqrt_price_limit_x64 != 0 {
             sqrt_price_limit_x64
         } else if zero_for_one {
@@ -345,7 +353,7 @@ impl ClmmPool {
         self.array(cur_start)?;
         let mut arrays_used: usize = 1;
 
-        let is_fee_on_input = self.is_fee_on_input(zero_for_one);
+        let is_fee_on_input = self.is_fee_on_input(zero_for_one)?;
         let fee_rate = self.trade_fee_rate;
         let mut remaining = amount_in;
         let mut calculated: u64 = 0;

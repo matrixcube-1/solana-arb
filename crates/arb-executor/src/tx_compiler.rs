@@ -458,6 +458,16 @@ pub mod real {
                         }
                     }
                 }
+                TxInstruction::CloseWsolAta => {
+                    let wsol_ata = crate::account_resolver::real::derive_ata_real(
+                        &payer.to_string(),
+                        crate::solana_tx::WSOL_MINT,
+                    )
+                    .map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;
+                    let wsol_ata_pk = Pubkey::from_str(&wsol_ata)
+                        .map_err(|e| TxCompileError::CompileFailed(format!("wsol ata: {e}")))?;
+                    ixs.push(crate::confirmation::real::close_wsol_ata_ix(payer, &wsol_ata_pk));
+                }
                 TxInstruction::JitoTip { lamports, .. } => {
                     let tip_pk = Pubkey::from_str(jito_tip_account)
                         .map_err(|e| TxCompileError::CompileFailed(e.to_string()))?;

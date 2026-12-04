@@ -37,8 +37,20 @@ pub mod off {
     pub const MINT_Y: usize = 120;
     pub const RESERVE_X: usize = 152;
     pub const RESERVE_Y: usize = 184;
+    pub const ORACLE: usize = 552;
     pub const BIN_ARRAY_BITMAP: usize = 584;
+    pub const TOKEN_MINT_X_PROGRAM_FLAG: usize = 880;
+    pub const TOKEN_MINT_Y_PROGRAM_FLAG: usize = 881;
     pub const POOL_LEN: usize = 904;
+}
+
+/// Map `LbPair.token_mint_{x,y}_program_flag` (`0 = SPL Token`, `1 = Token-2022`) to program ID.
+pub fn token_program_from_flag(flag: u8) -> Option<&'static str> {
+    match flag {
+        0 => Some("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+        1 => Some("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"),
+        _ => None,
+    }
 }
 
 /// Instruction data: `[disc][amount_in u64][min_out u64][u32 = 0]`
@@ -301,6 +313,12 @@ pub mod real {
         };
 
         let active_id = i32_at(pool_data, off::ACTIVE_ID)?;
+        let oracle = pk_at(pool_data, off::ORACLE)?;
+        if oracle == Pubkey::default() {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "dlmm oracle is zero on pool {pool}"
+            )));
+        }
         let indexes = resolve_bin_indexes_from_bitmap(pool_data, active_id, swap_for_y);
         let dlmm_pk: Pubkey = DLMM_PROGRAM
             .parse()
@@ -322,9 +340,9 @@ pub mod real {
             AccountMeta::new(*output_ata, false),
             AccountMeta::new_readonly(mint_x, false),
             AccountMeta::new_readonly(mint_y, false),
-            AccountMeta::new(oracle_pda(pool), false),
+            AccountMeta::new(oracle, false),
             AccountMeta::new_readonly(dlmm_pk, false), // host_fee_in: no host fee
-            AccountMeta::new(*payer, true),
+            AccountMeta::new_readonly(*payer, true),
             AccountMeta::new_readonly(*token_x_program, false),
             AccountMeta::new_readonly(*token_y_program, false),
             AccountMeta::new_readonly(parse_pk(MEMO_PROGRAM)?, false),
@@ -429,6 +447,13 @@ pub mod real {
             )));
         }
 
+        let oracle = pk_at(pool_data, off::ORACLE)?;
+        if oracle == Pubkey::default() {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "dlmm oracle is zero on pool {pool}"
+            )));
+        }
+
         let dlmm_pk: Pubkey = DLMM_PROGRAM
             .parse()
             .map_err(|_| DexCpiError::InvalidPubkey(DLMM_PROGRAM.into()))?;
@@ -446,9 +471,9 @@ pub mod real {
             AccountMeta::new(*output_ata, false),
             AccountMeta::new_readonly(mint_x, false),
             AccountMeta::new_readonly(mint_y, false),
-            AccountMeta::new(oracle_pda(pool), false),
+            AccountMeta::new(oracle, false),
             AccountMeta::new_readonly(dlmm_pk, false),
-            AccountMeta::new(*payer, true),
+            AccountMeta::new_readonly(*payer, true),
             AccountMeta::new_readonly(*token_x_program, false),
             AccountMeta::new_readonly(*token_y_program, false),
             AccountMeta::new_readonly(parse_pk(MEMO_PROGRAM)?, false),
@@ -504,5 +529,18 @@ mod tests {
             resolve_bin_indexes_from_bitmap(&pool_data, -2406, true),
             [-35, -38, -41]
         );
+    }
+
+    #[test]
+    fn dlmm_reads_explicit_oracle_and_token_program_flags() {
+        assert_eq!(
+            token_program_from_flag(0),
+            Some("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
+        );
+        assert_eq!(
+            token_program_from_flag(1),
+            Some("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+        );
+        assert_eq!(token_program_from_flag(2), None);
     }
 }

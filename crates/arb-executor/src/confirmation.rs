@@ -24,6 +24,10 @@ use std::time::Duration;
 /// status. Solana transactions expire ~150 slots (~60-75 s) after their
 /// blockhash; past this window a missing status means "never landed".
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(90);
+/// Standard SPL Token account (165 B) rent-exempt minimum in lamports.
+pub const ATA_RENT_LAMPORTS: u64 = 2_039_280;
+/// Standard SPL Token account (165 B) rent-exempt minimum in SOL.
+pub const ATA_RENT_SOL: f64 = 0.002_039_280;
 
 /// A token-account balance change attributed to one account in a tx.
 /// `delta_ui` is `post - pre` in UI (decimal-adjusted) units — SOL units
@@ -342,6 +346,158 @@ pub mod real {
         }
     }
 
+    /// Build an SPL Token `Burn` instruction (`tag = 8`) to clear sub-cent residual
+    /// intermediate dust prior to `CloseAccount` rent reclamation.
+    pub fn burn_spl_token_ix(
+        ata: &Pubkey,
+        mint: &Pubkey,
+        owner: &Pubkey,
+        amount: u64,
+    ) -> solana_sdk::instruction::Instruction {
+        use solana_sdk::instruction::{AccountMeta, Instruction};
+        let token_program: Pubkey = crate::solana_tx::TOKEN_PROGRAM
+            .parse()
+            .expect("valid SPL Token program constant");
+        let mut data = Vec::with_capacity(9);
+        data.push(8u8); // spl_token::instruction::TokenInstruction::Burn
+        data.extend_from_slice(&amount.to_le_bytes());
+        Instruction {
+            program_id: token_program,
+            accounts: vec![
+                AccountMeta::new(*ata, false),
+                AccountMeta::new(*mint, false),
+                AccountMeta::new_readonly(*owner, true),
+            ],
+            data,
+        }
+    }
+
+    /// Fetch all open non-wSOL SPL Token accounts owned by `payer`:
+    /// returns `(ata_pubkey, mint_pubkey, raw_token_amount, lamports)`.
+    pub async fn fetch_open_intermediate_atas(
+        rpc: &RpcClient,
+        payer: &Pubkey,
+        wsol_mint: &Pubkey,
+    ) -> Result<Vec<(Pubkey, Pubkey, u64, u64)>, String> {
+        use base64::Engine as _;
+        let token_program: Pubkey = crate::solana_tx::TOKEN_PROGRAM
+            .parse()
+            .expect("valid SPL Token program constant");
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
+        let keyed_accts = rpc
+            .get_token_accounts_by_owner(
+                payer,
+                solana_rpc_client_api::request::TokenAccountsFilter::ProgramId(token_program),
+            )
+            .await
+            .map_err(|e| format!("getTokenAccountsByOwner: {}", arb_config::redact_url(&e.to_string())))?;
+
+        let mut out = Vec::with_capacity(keyed_accts.len());
+        for keyed in keyed_accts {
+            let Ok(ata_pk) = keyed.pubkey.parse::<Pubkey>() else {
+                continue;
+            };
+            let Ok(val) = serde_json::to_value(&keyed.account) else {
+                continue;
+            };
+            let lamports = val.get("lamports").and_then(|v| v.as_u64()).unwrap_or(0);
+            let parsed_info = val.pointer("/data/parsed/info");
+            let (mint_pk, raw_amt) = if let Some(info) = parsed_info {
+                let Some(mint_str) = info.get("mint").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Ok(mint) = mint_str.parse::<Pubkey>() else {
+                    continue;
+                };
+                let amt = info
+                    .pointer("/tokenAmount/amount")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                (mint, amt)
+            } else if let Some(b64_str) = val
+                .get("data")
+                .and_then(|d| d.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_str())
+            {
+                let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64_str) else {
+                    continue;
+                };
+                if raw.len() < 72 {
+                    continue;
+                }
+                let Ok(mint_bytes) = <[u8; 32]>::try_from(&raw[0..32]) else {
+                    continue;
+                };
+                let Ok(amt_bytes) = <[u8; 8]>::try_from(&raw[64..72]) else {
+                    continue;
+                };
+                (Pubkey::from(mint_bytes), u64::from_le_bytes(amt_bytes))
+            } else {
+                continue;
+            };
+            if &mint_pk == wsol_mint {
+                continue;
+            }
+            out.push((ata_pk, mint_pk, raw_amt, lamports));
+        }
+        Ok(out)
+    }
+
+    /// Reclaim SOL rent from open intermediate ATAs holding `<= max_dust_raw_units`
+    /// by issuing SPL Token `Burn` (when `amt > 0`) + `CloseAccount` in batches.
+    /// Returns `(atas_closed, lamports_reclaimed)`.
+    pub async fn reclaim_dust_intermediate_atas(
+        rpc: &RpcClient,
+        payer_kp: &solana_sdk::signer::keypair::Keypair,
+        wsol_mint: &Pubkey,
+        max_dust_raw_units: u64,
+    ) -> Result<(usize, u64), String> {
+        use solana_sdk::signer::Signer;
+        let payer = payer_kp.pubkey();
+        let atas = fetch_open_intermediate_atas(rpc, &payer, wsol_mint).await?;
+        let eligible: Vec<(Pubkey, Pubkey, u64, u64)> = atas
+            .into_iter()
+            .filter(|(_, _, amt, _)| *amt <= max_dust_raw_units)
+            .collect();
+        if eligible.is_empty() {
+            return Ok((0, 0));
+        }
+
+        let mut total_closed = 0usize;
+        let mut total_reclaimed = 0u64;
+        for chunk in eligible.chunks(6) {
+            let mut ixs = Vec::with_capacity(chunk.len() * 2);
+            let mut chunk_lamports = 0u64;
+            for (ata, mint, amt, lamports) in chunk {
+                if *amt > 0 {
+                    ixs.push(burn_spl_token_ix(ata, mint, &payer, *amt));
+                }
+                ixs.push(close_wsol_ata_ix(&payer, ata));
+                chunk_lamports = chunk_lamports.saturating_add(*lamports);
+            }
+            arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
+            let bh = rpc
+                .get_latest_blockhash()
+                .await
+                .map_err(|e| format!("getLatestBlockhash (reclaim): {}", arb_config::redact_url(&e.to_string())))?;
+            let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
+                &ixs,
+                Some(&payer),
+                &[payer_kp],
+                bh,
+            );
+            arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
+            rpc.send_and_confirm_transaction(&tx)
+                .await
+                .map_err(|e| format!("reclaim dust ATA tx: {}", arb_config::redact_url(&e.to_string())))?;
+            total_closed += chunk.len();
+            total_reclaimed = total_reclaimed.saturating_add(chunk_lamports);
+        }
+        Ok((total_closed, total_reclaimed))
+    }
+
     /// Auto-unwrap accumulated wSOL back to Native SOL whenever Native SOL drops
     /// below `min_native_sol` and `user_wsol_ata` holds at least 0.05 SOL,
     /// preventing Native SOL starvation while flashloan profits compound in wSOL.
@@ -373,7 +529,7 @@ pub mod real {
             return Ok(None);
         };
         let raw_wsol = bal.amount.trim().parse::<u64>().unwrap_or(0);
-        if raw_wsol < 50_000_000 {
+        if raw_wsol < 5_000_000 {
             return Ok(None);
         }
 

@@ -10,9 +10,12 @@
 //! Oracle: PDA `["oracle", pool]` — exigido mesmo quando não inicializado.
 
 pub const WHIRLPOOL_PROGRAM: &str = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
+pub const MEMO_PROGRAM: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 
 /// sha256("global:swap")[0..8].
 pub const SWAP_DISC: [u8; 8] = [0xf8, 0xc6, 0x9e, 0x91, 0xe1, 0x75, 0x87, 0xc8];
+/// sha256("global:swap_v2")[0..8].
+pub const SWAP_V2_DISC: [u8; 8] = [0x2b, 0x04, 0xed, 0x0b, 0x1a, 0xc9, 0x1e, 0x62];
 
 /// Limites de sqrt_price (Q64.64) — "sem limite" em cada direção.
 pub const MIN_SQRT_PRICE_X64: u128 = 4_295_048_016;
@@ -28,6 +31,7 @@ pub const MAX_TICK_INDEX: i32 = 443_636;
 /// Offsets Whirlpool (Anchor, 653 bytes) — espelha `arb_dex_parsers::orca_whirlpool`.
 pub mod off {
     pub const TICK_SPACING: usize = 41;
+    pub const FEE_TIER_INDEX_SEED: usize = 43;
     pub const SQRT_PRICE: usize = 65;
     pub const TICK_CURRENT_INDEX: usize = 81;
     pub const MINT_A: usize = 101;
@@ -54,6 +58,25 @@ pub fn swap_data(
     data.extend_from_slice(&sqrt_price_limit.to_le_bytes());
     data.push(amount_specified_is_input as u8);
     data.push(a_to_b as u8);
+    data
+}
+
+/// Instruction data for Whirlpool `swap_v2` (Borsh LE, empty remaining_accounts_info Option::None = 0u8).
+pub fn swap_v2_data(
+    amount: u64,
+    other_amount_threshold: u64,
+    sqrt_price_limit: u128,
+    amount_specified_is_input: bool,
+    a_to_b: bool,
+) -> Vec<u8> {
+    let mut data = Vec::with_capacity(43);
+    data.extend_from_slice(&SWAP_V2_DISC);
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.extend_from_slice(&other_amount_threshold.to_le_bytes());
+    data.extend_from_slice(&sqrt_price_limit.to_le_bytes());
+    data.push(amount_specified_is_input as u8);
+    data.push(a_to_b as u8);
+    data.push(0u8); // remaining_accounts_info: None
     data
 }
 
@@ -190,6 +213,12 @@ pub mod real {
                 "whirlpool tick_spacing == 0 on pool {pool}"
             )));
         }
+        let fee_tier_index = u16_at(pool_data, off::FEE_TIER_INDEX_SEED)?;
+        if fee_tier_index != tick_spacing_u16 {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "whirlpool adaptive fee unsupported on pool {pool} (fee_tier_index={fee_tier_index} != tick_spacing={tick_spacing_u16})"
+            )));
+        }
         let tick_spacing = i32::from(tick_spacing_u16);
         let tick_current = i32_at(pool_data, off::TICK_CURRENT_INDEX)?;
         let starts = traversed_array_starts(tick_current, tick_spacing, a_to_b);
@@ -215,6 +244,101 @@ pub mod real {
                 AccountMeta::new_readonly(oracle_pda(pool), false),
             ],
             data: swap_data(amount_in, minimum_amount_out, sqrt_price_limit, true, a_to_b),
+        })
+    }
+
+    /// Monta `swap_v2` Orca Whirlpool (15 contas fixas para SPL / Token-2022 + Memo).
+    #[allow(clippy::too_many_arguments)]
+    pub fn swap_v2_ix(
+        pool: &Pubkey,
+        pool_data: &[u8],
+        payer: &Pubkey,
+        input_mint: &Pubkey,
+        output_mint: &Pubkey,
+        owner_ata_a: &Pubkey,
+        owner_ata_b: &Pubkey,
+        amount_in: u64,
+        minimum_amount_out: u64,
+        token_program_a: &Pubkey,
+        token_program_b: &Pubkey,
+    ) -> Result<Instruction, DexCpiError> {
+        if amount_in == 0 {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "whirlpool swap_v2 amount_in=0 on pool {pool}"
+            )));
+        }
+        if pool_data.len() < off::POOL_LEN {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "whirlpool len {} < {}",
+                pool_data.len(),
+                off::POOL_LEN
+            )));
+        }
+        if input_mint == output_mint {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        }
+
+        let mint_a = pk_at(pool_data, off::MINT_A)?;
+        let mint_b = pk_at(pool_data, off::MINT_B)?;
+        let a_to_b = if input_mint == &mint_a && output_mint == &mint_b {
+            true
+        } else if input_mint == &mint_b && output_mint == &mint_a {
+            false
+        } else if input_mint != &mint_a && input_mint != &mint_b {
+            return Err(DexCpiError::MintMismatch(
+                input_mint.to_string(),
+                pool.to_string(),
+            ));
+        } else {
+            return Err(DexCpiError::MintMismatch(
+                output_mint.to_string(),
+                pool.to_string(),
+            ));
+        };
+
+        let tick_spacing_u16 = u16_at(pool_data, off::TICK_SPACING)?;
+        if tick_spacing_u16 == 0 {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "whirlpool tick_spacing == 0 on pool {pool}"
+            )));
+        }
+        let fee_tier_index = u16_at(pool_data, off::FEE_TIER_INDEX_SEED)?;
+        if fee_tier_index != tick_spacing_u16 {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "whirlpool adaptive fee unsupported on pool {pool}"
+            )));
+        }
+        let tick_current = i32_at(pool_data, off::TICK_CURRENT_INDEX)?;
+        let starts = traversed_array_starts(tick_current, i32::from(tick_spacing_u16), a_to_b);
+        let sqrt_price_limit = if a_to_b {
+            MIN_SQRT_PRICE_X64
+        } else {
+            MAX_SQRT_PRICE_X64
+        };
+
+        Ok(Instruction {
+            program_id: parse_pk(WHIRLPOOL_PROGRAM)?,
+            accounts: vec![
+                AccountMeta::new_readonly(*token_program_a, false),
+                AccountMeta::new_readonly(*token_program_b, false),
+                AccountMeta::new_readonly(parse_pk(MEMO_PROGRAM)?, false),
+                AccountMeta::new_readonly(*payer, true),
+                AccountMeta::new(*pool, false),
+                AccountMeta::new_readonly(mint_a, false),
+                AccountMeta::new_readonly(mint_b, false),
+                AccountMeta::new(*owner_ata_a, false),
+                AccountMeta::new(pk_at(pool_data, off::VAULT_A)?, false),
+                AccountMeta::new(*owner_ata_b, false),
+                AccountMeta::new(pk_at(pool_data, off::VAULT_B)?, false),
+                AccountMeta::new(tick_array_pda(pool, starts[0]), false),
+                AccountMeta::new(tick_array_pda(pool, starts[1]), false),
+                AccountMeta::new(tick_array_pda(pool, starts[2]), false),
+                AccountMeta::new_readonly(oracle_pda(pool), false),
+            ],
+            data: swap_v2_data(amount_in, minimum_amount_out, sqrt_price_limit, true, a_to_b),
         })
     }
 
@@ -244,5 +368,32 @@ mod tests {
         assert_eq!(array_start_index(-1, 64), -5632);
         assert_eq!(array_start_index(100, 0), 0);
         assert_eq!(traversed_array_starts(100, 0, true), [0, 0, 0]);
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn adaptive_fee_rejected_and_swap_v2_builds() {
+        use solana_sdk::pubkey::Pubkey;
+
+        let pool = Pubkey::new_unique();
+        let payer = Pubkey::new_unique();
+        let ma = Pubkey::new_unique();
+        let mb = Pubkey::new_unique();
+        let mut pdata = vec![0u8; off::POOL_LEN];
+        pdata[off::TICK_SPACING..off::TICK_SPACING + 2].copy_from_slice(&64u16.to_le_bytes());
+        pdata[off::FEE_TIER_INDEX_SEED..off::FEE_TIER_INDEX_SEED + 2]
+            .copy_from_slice(&128u16.to_le_bytes());
+        pdata[off::MINT_A..off::MINT_A + 32].copy_from_slice(ma.as_ref());
+        pdata[off::MINT_B..off::MINT_B + 32].copy_from_slice(mb.as_ref());
+        assert!(real::swap_ix(&pool, &pdata, &payer, &ma, &mb, &payer, &payer, 1000, 1).is_err());
+
+        pdata[off::FEE_TIER_INDEX_SEED..off::FEE_TIER_INDEX_SEED + 2]
+            .copy_from_slice(&64u16.to_le_bytes());
+        let tok = solana_sdk::pubkey::Pubkey::new_unique();
+        let ix2 = real::swap_v2_ix(&pool, &pdata, &payer, &ma, &mb, &payer, &payer, 1000, 1, &tok, &tok)
+            .expect("swap_v2_ix must build when non-adaptive");
+        assert_eq!(ix2.data[..8], SWAP_V2_DISC);
+        assert_eq!(ix2.accounts.len(), 15);
+        assert_eq!(ix2.accounts[2].pubkey.to_string(), MEMO_PROGRAM);
     }
 }

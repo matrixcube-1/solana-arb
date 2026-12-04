@@ -131,6 +131,20 @@ impl AppConfig {
                 "execution.dry_run=false with execution.exact_quotes=true requires execution.exact_max_slot_lag > 0 (recommended: 2)"
             );
         }
+        if !(0.0..=25.0).contains(&self.execution.inter_leg_safety_bps)
+            || !self.execution.inter_leg_safety_bps.is_finite()
+        {
+            anyhow::bail!(
+                "execution.inter_leg_safety_bps must be within [0.0, 25.0] (got {})",
+                self.execution.inter_leg_safety_bps
+            );
+        }
+        if self.execution.inter_leg_atomic_guard > 1_000 {
+            anyhow::bail!(
+                "execution.inter_leg_atomic_guard must be <= 1000 (got {})",
+                self.execution.inter_leg_atomic_guard
+            );
+        }
 
         Ok(())
     }
@@ -616,6 +630,29 @@ pub struct ExecutionConfig {
     /// on-chain owner/authority/active verification).
     #[serde(default)]
     pub alt_table_pubkey: String,
+    /// Inter-leg safety cushion in basis points applied strictly in cascade
+    /// during exact quoting (`in_{k+1} = floor(out_k * (1 - bps/10_000)) - atomic_guard`).
+    #[serde(default = "default_inter_leg_safety_bps")]
+    pub inter_leg_safety_bps: f64,
+    /// Fixed atomic base-unit guard subtracted from each intermediate leg output.
+    #[serde(default = "default_inter_leg_atomic_guard")]
+    pub inter_leg_atomic_guard: u64,
+    /// Maximum simultaneous non-wSOL intermediate SPL ATAs allowed to avoid rent starvation.
+    #[serde(default = "default_max_open_intermediate_atas")]
+    pub max_open_intermediate_atas: usize,
+    /// Close payer's wSOL ATA inline inside the atomic arb V0 TX (`FlashRepay -> CloseWsolAta -> Tip`).
+    #[serde(default = "default_true")]
+    pub inline_close_wsol_ata: bool,
+}
+
+fn default_inter_leg_safety_bps() -> f64 {
+    0.5
+}
+fn default_inter_leg_atomic_guard() -> u64 {
+    2
+}
+fn default_max_open_intermediate_atas() -> usize {
+    6
 }
 
 fn default_true() -> bool {
@@ -1455,6 +1492,10 @@ mod tests {
             skip_cold_start_cycles: true,
             exact_max_slot_lag: 2,
             alt_table_pubkey: String::new(),
+            inter_leg_safety_bps: 0.5,
+            inter_leg_atomic_guard: 2,
+            max_open_intermediate_atas: 6,
+            inline_close_wsol_ata: true,
         }
     }
 
@@ -1848,6 +1889,30 @@ stale_pool_ttl_ms=0"#,
             cfg_set.execution.alt_table_pubkey,
             "2ByuMi1Hh8bKZB2ZJh7U7KYHbVcoMskmwfdjZkSnnqE8"
         );
+    }
+
+    #[test]
+    fn cascade_and_ata_guard_defaults_parse_and_validate() {
+        let base_toml = include_str!("../../../config_mainnet_canary.toml");
+        let mut cfg: AppConfig = toml::from_str(base_toml).expect("base toml");
+        assert!((cfg.execution.inter_leg_safety_bps - 0.5).abs() < 1e-12);
+        assert_eq!(cfg.execution.inter_leg_atomic_guard, 2);
+        assert_eq!(cfg.execution.max_open_intermediate_atas, 6);
+        assert!(cfg.execution.inline_close_wsol_ata);
+
+        cfg.network.rpc_url = "https://rpc.example.invalid".into();
+        cfg.network.rpc_ws_url = "wss://rpc.example.invalid".into();
+        cfg.erpc.grpc_endpoint = "https://grpc.example.invalid".into();
+        cfg.erpc.rpc_endpoint = "https://rpc.example.invalid".into();
+        cfg.erpc.shredstream_endpoint = "".into();
+        cfg.blockrazor.enabled = false;
+        assert!(cfg.validate_live_ready().is_ok());
+
+        cfg.execution.inter_leg_safety_bps = 30.0;
+        assert!(cfg.validate_live_ready().is_err());
+        cfg.execution.inter_leg_safety_bps = 1.0;
+        cfg.execution.inter_leg_atomic_guard = 1001;
+        assert!(cfg.validate_live_ready().is_err());
     }
 }
 

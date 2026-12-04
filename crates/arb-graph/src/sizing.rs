@@ -182,11 +182,55 @@ where
     Ok(legs)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CascadeGuard {
+    /// Inter-leg safety cushion in parts per million (`1 bps = 100 ppm`; `0.50 bps = 50 ppm`).
+    pub inter_leg_safety_ppm: u64,
+    /// Fixed base-unit atomic guard subtracted from each intermediate leg output.
+    pub atomic_guard: u64,
+}
+
+impl CascadeGuard {
+    pub const fn zero() -> Self {
+        Self { inter_leg_safety_ppm: 0, atomic_guard: 0 }
+    }
+
+    pub fn from_bps(bps: f64, atomic_guard: u64) -> Self {
+        let ppm = if bps.is_finite() {
+            (bps.clamp(0.0, 25.0) * 100.0).round() as u64
+        } else {
+            0
+        };
+        Self { inter_leg_safety_ppm: ppm, atomic_guard }
+    }
+
+    #[inline]
+    pub fn next_leg_input(&self, out_k: u64) -> u64 {
+        if out_k == 0 {
+            return 0;
+        }
+        let keep_ppm = 1_000_000u64.saturating_sub(self.inter_leg_safety_ppm);
+        let scaled = ((u128::from(out_k) * u128::from(keep_ppm)) / 1_000_000u128) as u64;
+        scaled.saturating_sub(self.atomic_guard)
+    }
+}
+
 /// Optimal input size for the chained legs (input = first leg's mint,
 /// normally SOL). `beta` = per-unit cost (flash-loan fee rate);
 /// `q_max` = hard cap (flash budget).
 pub fn size_legs(legs: &[LegCurve<'_>], beta: f64, q_max: f64) -> Sized {
-    if let Some(s) = size_legs_exact(legs, beta, q_max) {
+    size_legs_with_cascade(legs, beta, q_max, CascadeGuard::zero())
+}
+
+/// Like [`size_legs`] with explicit [`CascadeGuard`] propagated strictly through
+/// every intermediate exact leg (`in_{k+1} = floor(out_k * (1 - ppm/1e6)) - atomic_guard`).
+pub fn size_legs_with_cascade(
+    legs: &[LegCurve<'_>],
+    beta: f64,
+    q_max: f64,
+    cascade: CascadeGuard,
+) -> Sized {
+    if let Some(s) = size_legs_exact_with_cascade(legs, beta, q_max, cascade) {
         return s;
     }
     let all_cp = legs.iter().all(|l| matches!(l, LegCurve::Cp { .. }));
@@ -206,20 +250,18 @@ pub fn size_legs(legs: &[LegCurve<'_>], beta: f64, q_max: f64) -> Sized {
     )
 }
 
-/// All legs exact → integer golden-section in base units of the cycle
-/// mint (lamports for SOL). `None` if any leg is not exact.
-///
-/// Monotone 3-region bracketing (`TooSmall` · `Valid` · `TooLarge`):
-/// - `TooSmall`: some leg returned `QuoteError::ZeroAmount` or `amount_out == 0`
-///   (e.g. 1 lamport of 9-dec SOL rounding to 0 raw units of a 6-dec token).
-/// - `Valid(out)`: every leg produced a positive output within `MAX_TX_ARRAYS`.
-/// - `TooLarge`: some leg exhausted its 3-array liquidity window (`InsufficientLiquidity`
-///   or other capacity error).
-///
-/// Exact binary search isolates `[lo_ok, hi_ok]` before running
-/// `size_on_int_curve_range`, so thin 3-array CLMM/DLMM pools at `q_max = 100 SOL`
-/// never step over a narrow profitable interval.
 pub fn size_legs_exact(legs: &[LegCurve<'_>], beta: f64, q_max: f64) -> Option<Sized> {
+    size_legs_exact_with_cascade(legs, beta, q_max, CascadeGuard::zero())
+}
+
+/// Exact integer chained resizing with strict per-leg [`CascadeGuard`] propagation
+/// (`out_k - in_{k+1}` residual dust valued at strictly 0 lamports).
+pub fn size_legs_exact_with_cascade(
+    legs: &[LegCurve<'_>],
+    beta: f64,
+    q_max: f64,
+    cascade: CascadeGuard,
+) -> Option<Sized> {
     let mut chain = Vec::with_capacity(legs.len());
     for l in legs {
         match l {
@@ -246,8 +288,13 @@ pub fn size_legs_exact(legs: &[LegCurve<'_>], beta: f64, q_max: f64) -> Option<S
     }
     let classify = |q: u64| -> ChainQuote {
         let mut amt = q;
-        for (p, dir, _, _) in &chain {
-            if amt == 0 {
+        for (idx, (p, dir, _, _)) in chain.iter().enumerate() {
+            if idx > 0 {
+                amt = cascade.next_leg_input(amt);
+                if amt == 0 {
+                    return ChainQuote::TooSmall;
+                }
+            } else if amt == 0 {
                 return ChainQuote::TooSmall;
             }
             match p.quote_exact_in(amt, *dir) {
@@ -388,7 +435,19 @@ pub fn resize_cycle(
     tip_floor: f64,
     tip_share: f64,
 ) -> Resized {
-    let sized = size_legs(legs, beta, q_max);
+    resize_cycle_with_cascade(legs, beta, q_max, base_fee, tip_floor, tip_share, CascadeGuard::zero())
+}
+
+pub fn resize_cycle_with_cascade(
+    legs: &[LegCurve<'_>],
+    beta: f64,
+    q_max: f64,
+    base_fee: f64,
+    tip_floor: f64,
+    tip_share: f64,
+    cascade: CascadeGuard,
+) -> Resized {
+    let sized = size_legs_with_cascade(legs, beta, q_max, cascade);
     let pnl_net = if sized.method == SizingMethod::NoProfitableSize {
         f64::NEG_INFINITY
     } else {
@@ -550,8 +609,110 @@ where
     F: Fn(&str) -> Option<&'a PoolReserves>,
     E: Fn(&PoolReserves) -> Option<Arc<ExactPool>>,
 {
+    plan_attempts_exact_portfolio_with_options(
+        milp_selected,
+        solver_inputs,
+        mints,
+        edge_info,
+        None,
+        pool_of,
+        exact_of,
+        cost,
+        max_attempts,
+        max_simul,
+        latency_budget_ms,
+        mip_time_limit_ms,
+        mip_rel_gap,
+        CascadeGuard::zero(),
+    )
+}
+
+/// Evaluate exact leg inputs (`in_0..in_{L-1}`) and final SOL output (`out_{L-1}`)
+/// under strict `cascade` propagation with zero dust valuation.
+pub fn eval_exact_cascade_amounts(
+    legs: &[LegCurve<'_>],
+    q_sol: f64,
+    q_raw: Option<u64>,
+    cascade: CascadeGuard,
+) -> Option<(Vec<u64>, u64)> {
+    let dec0 = match legs.first() {
+        Some(LegCurve::Exact { dec_in, .. }) => *dec_in,
+        _ => return None,
+    };
+    let scale = 10f64.powi(dec0 as i32);
+    let mut cur = q_raw.unwrap_or_else(|| (q_sol * scale).round() as u64);
+    let mut amts = Vec::with_capacity(legs.len());
+    for (idx, l) in legs.iter().enumerate() {
+        if idx > 0 {
+            cur = cascade.next_leg_input(cur);
+            if cur == 0 {
+                return None;
+            }
+        } else if cur == 0 {
+            return None;
+        }
+        amts.push(cur);
+        match l {
+            LegCurve::Exact { pool, a_to_b, .. } => {
+                cur = pool.quote_exact_in(cur, *a_to_b).ok()?.amount_out;
+            }
+            _ => return None,
+        }
+    }
+    Some((amts, cur))
+}
+
+/// Exact integer solvency guard matching on-chain Kamino repay + fee + tip + min_profit.
+fn exact_integer_is_solvent(
+    amts: &[u64],
+    out_last: u64,
+    cost: &CostModel,
+) -> bool {
+    let Some(&borrow_lam) = amts.first() else {
+        return false;
+    };
+    let fee_bps = cost.beta * 10_000.0;
+    let repay_lam = if fee_bps > 0.0 && fee_bps.is_finite() {
+        let bps_scaled = (fee_bps * 1_000.0).round() as u128;
+        let flash_fee = (u128::from(borrow_lam) * bps_scaled).div_ceil(10_000_000);
+        borrow_lam.saturating_add(u64::try_from(flash_fee).unwrap_or(u64::MAX))
+    } else {
+        borrow_lam
+    };
+    if out_last <= repay_lam {
+        return false;
+    }
+    let gross_lam = out_last - repay_lam;
+    let base_lam = (cost.base_fee.max(0.0) * 1e9).round() as u64;
+    let floor_lam = (cost.tip_floor.max(0.0) * 1e9).round() as u64;
+    let share_lam = ((gross_lam as f64) * cost.tip_share.clamp(0.0, 0.95)).ceil() as u64;
+    let tip_lam = floor_lam.max(share_lam);
+    let min_profit_lam = (cost.min_profit.max(0.0) * 1e9).ceil() as u64;
+    out_last >= repay_lam.saturating_add(base_lam).saturating_add(tip_lam).saturating_add(min_profit_lam)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_attempts_exact_portfolio_with_options<'a, F, E>(
+    milp_selected: &[arb_solver::SelectedCycle],
+    solver_inputs: &[arb_solver::CycleInput],
+    mints: &[String],
+    edge_info: &HashMap<(usize, usize), EdgeInfo>,
+    edge_alternatives: Option<&HashMap<(usize, usize), Vec<EdgeInfo>>>,
+    pool_of: F,
+    exact_of: E,
+    cost: &CostModel,
+    max_attempts: usize,
+    max_simul: usize,
+    latency_budget_ms: f64,
+    mip_time_limit_ms: f64,
+    mip_rel_gap: f64,
+    cascade: CascadeGuard,
+) -> AttemptPlan
+where
+    F: Fn(&str) -> Option<&'a PoolReserves>,
+    E: Fn(&PoolReserves) -> Option<Arc<ExactPool>>,
+{
     let mut plan = AttemptPlan { milp_ids: milp_selected.iter().map(|c| c.id).collect(), ..Default::default() };
-    // MILP picks first so a stable sort keeps them ahead on ties.
     let mut order: Vec<&arb_solver::CycleInput> = Vec::with_capacity(solver_inputs.len());
     for id in &plan.milp_ids {
         if let Some(c) = solver_inputs.iter().find(|c| c.id == *id) {
@@ -563,73 +724,196 @@ where
             order.push(c);
         }
     }
+
+    let cands_for = |u: usize, v: usize| -> Vec<EdgeInfo> {
+        if let Some(alts) = edge_alternatives.and_then(|m| m.get(&(u, v))) {
+            if !alts.is_empty() {
+                return alts.clone();
+            }
+        }
+        edge_info.get(&(u, v)).cloned().into_iter().collect()
+    };
+
     let mut sized: Vec<arb_solver::SelectedCycle> = Vec::with_capacity(order.len());
     let mut portfolio_inputs: Vec<arb_solver::PortfolioCandidate> = Vec::with_capacity(order.len());
     for c in order {
         let expanded = crate::expand_synthetic_path(&c.path, edge_info);
-        let legs = match cycle_curves_exact(&expanded, mints, edge_info, &pool_of, &exact_of) {
-            Ok(l) => l,
+        if expanded.len() < 3 {
+            plan.unsizable.push((c.id, "PATH_TOO_SHORT"));
+            continue;
+        }
+
+        // Stage 1: Pick exact-ready cycle-disjoint pool per directed edge (falling back
+        // to top-ranked edge_info when exact isn't available yet).
+        let mut chosen_edges: Vec<EdgeInfo> = Vec::with_capacity(expanded.len() - 1);
+        let mut used_pools: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut stage_err: Option<&'static str> = None;
+        for w in expanded.windows(2) {
+            let (u, v) = (w[0] as usize, w[1] as usize);
+            let candidates = cands_for(u, v);
+            if candidates.is_empty() {
+                stage_err = Some("EDGE_MISSING");
+                break;
+            }
+            let picked = candidates
+                .iter()
+                .find(|ei| {
+                    ei.edge_type == 1
+                        && !used_pools.contains(&ei.pool_ref)
+                        && pool_of(&ei.pool_ref).is_some_and(|p| exact_of(p).is_some())
+                })
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .find(|ei| ei.edge_type == 1 && !used_pools.contains(&ei.pool_ref) && pool_of(&ei.pool_ref).is_some())
+                })
+                .or_else(|| candidates.first());
+            let Some(ei) = picked.cloned() else {
+                stage_err = Some("EDGE_MISSING");
+                break;
+            };
+            used_pools.insert(ei.pool_ref.clone());
+            chosen_edges.push(ei);
+        }
+        if let Some(e) = stage_err {
+            plan.unsizable.push((c.id, e));
+            continue;
+        }
+
+        let build_legs = |edges: &[EdgeInfo]| -> Result<Vec<LegCurve<'a>>, &'static str> {
+            let mut legs = Vec::with_capacity(edges.len());
+            for (idx, ei) in edges.iter().enumerate() {
+                if ei.edge_type != 1 {
+                    return Err("EDGE_SYNTHETIC");
+                }
+                let pool = pool_of(&ei.pool_ref).ok_or("POOL_MISSING")?;
+                let mint_in = mints.get(expanded[idx] as usize).ok_or("MINT_INDEX")?;
+                legs.push(leg_curve_with_exact(pool, mint_in, exact_of(pool))?);
+            }
+            Ok(legs)
+        };
+
+        let eval_candidate = |edges: &[EdgeInfo]| -> Result<(Resized, Option<Vec<u64>>), &'static str> {
+            let legs = build_legs(edges)?;
+            let q_max = cost.budget.min(c.depth);
+            let r = resize_cycle_with_cascade(
+                &legs,
+                cost.beta,
+                q_max,
+                cost.base_fee,
+                cost.tip_floor,
+                cost.tip_share,
+                cascade,
+            );
+            if r.sized.method == SizingMethod::ExactInteger {
+                let Some((amts, out_last)) = eval_exact_cascade_amounts(&legs, r.sized.q, r.sized.q_raw, cascade) else {
+                    return Ok((
+                        Resized {
+                            sized: Sized { q: 0.0, q_raw: None, out: 0.0, gross: 0.0, evals: r.sized.evals, method: SizingMethod::NoProfitableSize },
+                            pnl_net: f64::NEG_INFINITY,
+                        },
+                        None,
+                    ));
+                };
+                if !exact_integer_is_solvent(&amts, out_last, cost) {
+                    return Ok((
+                        Resized {
+                            sized: Sized { q: 0.0, q_raw: None, out: 0.0, gross: 0.0, evals: r.sized.evals, method: SizingMethod::NoProfitableSize },
+                            pnl_net: f64::NEG_INFINITY,
+                        },
+                        None,
+                    ));
+                }
+                Ok((r, Some(amts)))
+            } else {
+                Ok((r, None))
+            }
+        };
+
+        let (mut best_r, mut best_amts) = match eval_candidate(&chosen_edges) {
+            Ok(res) => res,
             Err(e) => {
                 plan.unsizable.push((c.id, e));
                 continue;
             }
         };
-        let q_max = cost.budget.min(c.depth);
-        let r = resize_cycle(&legs, cost.beta, q_max, cost.base_fee, cost.tip_floor, cost.tip_share);
-        if !r.is_profitable(cost.min_profit) {
+        let mut best_edges = chosen_edges.clone();
+
+        // Stage 2: Runner-up pool substitution on `(u, v)` if primary collapsed or lacks exact quotes.
+        if edge_alternatives.is_some()
+            && (!best_r.is_profitable(cost.min_profit) || best_r.sized.method != SizingMethod::ExactInteger)
+        {
+            for leg_idx in 0..expanded.len() - 1 {
+                let (u, v) = (expanded[leg_idx] as usize, expanded[leg_idx + 1] as usize);
+                let alts = cands_for(u, v);
+                if alts.len() <= 1 {
+                    continue;
+                }
+                let other_used: std::collections::HashSet<String> = chosen_edges
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| *idx != leg_idx)
+                    .map(|(_, ei)| ei.pool_ref.clone())
+                    .collect();
+                for alt_ei in alts {
+                    if alt_ei.pool_ref == chosen_edges[leg_idx].pool_ref
+                        || alt_ei.edge_type != 1
+                        || other_used.contains(&alt_ei.pool_ref)
+                    {
+                        continue;
+                    }
+                    let Some(alt_pool) = pool_of(&alt_ei.pool_ref) else { continue };
+                    if exact_of(alt_pool).is_none() {
+                        continue;
+                    }
+                    let mut trial_edges = chosen_edges.clone();
+                    trial_edges[leg_idx] = alt_ei;
+                    if let Ok((trial_r, trial_amts)) = eval_candidate(&trial_edges) {
+                        if trial_r.is_profitable(cost.min_profit)
+                            && trial_r.sized.method == SizingMethod::ExactInteger
+                            && (!best_r.is_profitable(cost.min_profit)
+                                || trial_r.pnl_net > best_r.pnl_net)
+                        {
+                            best_r = trial_r;
+                            best_amts = trial_amts;
+                            best_edges = trial_edges;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !best_r.is_profitable(cost.min_profit) {
             plan.unprofitable += 1;
             continue;
         }
-        if r.sized.method == SizingMethod::ExactInteger {
+        if best_r.sized.method == SizingMethod::ExactInteger {
             plan.exact_ids.push(c.id);
         }
-        // [DEX-CPI] Per-leg raw input amounts for the direct-CPI path:
-        // `leg_amounts_raw[i]` = amount_in of swap i in base units of its
-        // input mint. Only the ExactInteger chain can produce raw u64s —
-        // re-run the fold at sized.q and collect the intermediate values.
-        let leg_amounts_raw = if r.sized.method == SizingMethod::ExactInteger {
-            (|| {
-                let dec0 = match legs.first() {
-                    Some(LegCurve::Exact { dec_in, .. }) => *dec_in,
-                    _ => return None,
-                };
-                let scale = 10f64.powi(dec0 as i32);
-                let mut cur = r
-                    .sized
-                    .q_raw
-                    .unwrap_or_else(|| (r.sized.q * scale).round() as u64);
-                let mut amts = Vec::with_capacity(legs.len());
-                for l in &legs {
-                    amts.push(cur);
-                    match l {
-                        LegCurve::Exact { pool, a_to_b, .. } => {
-                            cur = pool.quote_exact_in(cur, *a_to_b).ok()?.amount_out;
-                        }
-                        _ => return None,
-                    }
-                }
-                Some(amts)
-            })()
-        } else {
-            None
-        };
+        let leg_pools_vec: Vec<String> = best_edges.iter().map(|ei| ei.pool_ref.clone()).collect();
         let idx = sized.len();
-        let pools = crate::pipeline::extract_cycle_pools(c, edge_info);
+        let mut pools_dedup: Vec<String> = Vec::with_capacity(leg_pools_vec.len());
+        for addr in &leg_pools_vec {
+            if !pools_dedup.contains(addr) {
+                pools_dedup.push(addr.clone());
+            }
+        }
         portfolio_inputs.push(arb_solver::PortfolioCandidate {
             index: idx,
             id: c.id,
-            q_sol: r.sized.q,
-            pnl_net_sol: r.pnl_net,
+            q_sol: best_r.sized.q,
+            pnl_net_sol: best_r.pnl_net,
             latency_ms: c.latency_ms,
-            pools,
+            pools: pools_dedup,
         });
         sized.push(arb_solver::SelectedCycle {
             id: c.id,
-            quantity_sol: r.sized.q,
-            pnl_gross_sol: r.sized.gross,
-            pnl_net_sol: r.pnl_net,
+            quantity_sol: best_r.sized.q,
+            pnl_gross_sol: best_r.sized.gross,
+            pnl_net_sol: best_r.pnl_net,
             path: c.path.clone(),
-            leg_amounts_raw,
+            leg_amounts_raw: best_amts,
+            leg_pools: Some(leg_pools_vec),
         });
     }
 
@@ -812,7 +1096,7 @@ mod tests {
             id, alpha: 0.01, beta: 0.0009, gamma: 0.0, depth: 1_000.0, latency_ms: 80.0, path: vec![0, mid, 0],
         };
         let inputs = vec![ci(0, 1), ci(1, 2), ci(2, 3)];
-        let milp = vec![arb_solver::SelectedCycle { id: 0, quantity_sol: 10.0, pnl_gross_sol: 0.2, pnl_net_sol: 0.1, path: vec![0, 1, 0], leg_amounts_raw: None }];
+        let milp = vec![arb_solver::SelectedCycle { id: 0, quantity_sol: 10.0, pnl_gross_sol: 0.2, pnl_net_sol: 0.1, path: vec![0, 1, 0], leg_amounts_raw: None, leg_pools: None }];
         let cost = CostModel { beta: 0.0009, budget: 10.0, base_fee: 5e-6, tip_floor: 1e-5, tip_share: 0.5, min_profit: 0.0 };
         let plan = plan_attempts(&milp, &inputs, &mints, &ei, |a| pools.iter().find(|p| p.pool_address == a), &cost, 16);
         assert_eq!(plan.unsizable, vec![(0, "UNSIZABLE_DLMM")]);
@@ -939,6 +1223,8 @@ mod tests {
             bin_array_bitmap: bitmap,
             bin_arrays,
             has_bitmap_extension: false,
+            token_x_is_2022: false,
+            token_y_is_2022: false,
             now_ts: 1_700_000_010,
             now_slot: 100,
             max_arrays: arb_quote_exact::MAX_TX_ARRAYS,
@@ -1003,6 +1289,104 @@ mod tests {
         assert_eq!(
             sel.leg_amounts_raw.as_ref().unwrap()[0],
             (sel.quantity_sol * 1e9).round() as u64
+        );
+    }
+
+    #[test]
+    fn cascade_guard_re_quotes_strictly_and_values_dust_at_zero() {
+        // Leg 0: SOL (9-dec) -> USDC (6-dec)
+        // Leg 1: USDC -> RAY (6-dec)
+        // Leg 2: RAY -> SOL
+        let p0 = v4_exact(50_000_000_000, 10_000_000_000);
+        let p1 = v4_exact(10_000_000_000, 20_000_000_000);
+        let p2 = v4_exact(19_000_000_000, 60_000_000_000);
+        let legs = [
+            LegCurve::Exact { pool: p0.clone(), a_to_b: true, dec_in: 9, dec_out: 6 },
+            LegCurve::Exact { pool: p1.clone(), a_to_b: true, dec_in: 6, dec_out: 6 },
+            LegCurve::Exact { pool: p2.clone(), a_to_b: true, dec_in: 6, dec_out: 9 },
+        ];
+        let zero = CascadeGuard::zero();
+        let tight = CascadeGuard::from_bps(0.5, 2);
+        let s0 = size_legs_exact_with_cascade(&legs, 0.00001, 5.0, zero).unwrap();
+        let st = size_legs_exact_with_cascade(&legs, 0.00001, 5.0, tight).unwrap();
+        let (in_t, out_t) = eval_exact_cascade_amounts(&legs, st.q, st.q_raw, tight).unwrap();
+        assert_eq!(in_t.len(), 3);
+        let out0 = p0.quote_exact_in(in_t[0], true).unwrap().amount_out;
+        let out1 = p1.quote_exact_in(in_t[1], true).unwrap().amount_out;
+        let out2 = p2.quote_exact_in(in_t[2], true).unwrap().amount_out;
+        assert_eq!(in_t[1], tight.next_leg_input(out0));
+        assert_eq!(in_t[2], tight.next_leg_input(out1));
+        assert_eq!(out_t, out2);
+        // Residual dust strictly reduces terminal SOL vs uncushioned cascade (valued at 0).
+        let (_, out_zero_at_same_q) = eval_exact_cascade_amounts(&legs, st.q, st.q_raw, zero).unwrap();
+        assert!(out_t < out_zero_at_same_q);
+        assert!(s0.gross >= st.gross);
+    }
+
+    #[test]
+    fn multi_pool_edge_fallback_selects_runner_up_and_populates_leg_pools() {
+        let mut p_dead = cp_pool("p_dead", "SOL", "USDC", 100.0, 10_000.0, 0.0025);
+        (p_dead.decimals_a, p_dead.decimals_b) = (Some(9), Some(6));
+        let mut p_live = cp_pool("p_live", "SOL", "USDC", 100.0, 10_200.0, 0.0025);
+        (p_live.decimals_a, p_live.decimals_b) = (Some(9), Some(6));
+        let mut p_back = cp_pool("p_back", "USDC", "SOL", 9_700.0, 105.0, 0.0025);
+        (p_back.decimals_a, p_back.decimals_b) = (Some(6), Some(9));
+
+        let e_live = v4_exact(100_000_000_000, 10_200_000_000);
+        let e_back = v4_exact(9_700_000_000, 105_000_000_000);
+
+        let mints = vec!["SOL".to_string(), "USDC".to_string()];
+        let mut ei = HashMap::new();
+        ei.insert((0, 1), edge("p_dead"));
+        ei.insert((1, 0), edge("p_back"));
+        let mut alts = HashMap::new();
+        alts.insert((0, 1), vec![edge("p_dead"), edge("p_live")]);
+        alts.insert((1, 0), vec![edge("p_back")]);
+
+        let pools = [p_dead, p_live, p_back];
+        let ci = vec![arb_solver::CycleInput {
+            id: 1,
+            alpha: 0.04,
+            beta: 0.00001,
+            gamma: 0.00005,
+            depth: 100.0,
+            latency_ms: 80.0,
+            path: vec![0, 1, 0],
+        }];
+        let cost = CostModel {
+            beta: 0.00001,
+            budget: 5.0,
+            base_fee: 0.000005,
+            tip_floor: 0.00001,
+            tip_share: 0.5,
+            min_profit: 0.0001,
+        };
+        let plan = plan_attempts_exact_portfolio_with_options(
+            &[],
+            &ci,
+            &mints,
+            &ei,
+            Some(&alts),
+            |a| pools.iter().find(|p| p.pool_address == a),
+            // p_dead lacks exact snapshot -> runner-up p_live must be chosen!
+            |p| match p.pool_address.as_str() {
+                "p_live" => Some(e_live.clone()),
+                "p_back" => Some(e_back.clone()),
+                _ => None,
+            },
+            &cost,
+            16,
+            1,
+            500.0,
+            10.0,
+            0.01,
+            CascadeGuard::from_bps(0.5, 2),
+        );
+        assert_eq!(plan.attempts.len(), 1);
+        assert_eq!(plan.exact_ids, vec![1]);
+        assert_eq!(
+            plan.attempts[0].leg_pools.as_deref(),
+            Some(&["p_live".to_string(), "p_back".to_string()][..])
         );
     }
 }

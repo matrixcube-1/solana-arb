@@ -184,9 +184,24 @@ pub mod real {
                 }
             }
             DexVenue::MeteoraDlmm => {
+                if accts.pool_data.len() < meteora_dlmm::off::POOL_LEN {
+                    return Err(DexCpiError::InvalidPoolData(format!(
+                        "dlmm LbPair len {} < {}",
+                        accts.pool_data.len(),
+                        meteora_dlmm::off::POOL_LEN
+                    )));
+                }
                 let ext = accts.dlmm_bitmap_ext.as_deref().map(pk).transpose()?;
-                let spl = Pubkey::from_str("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
-                    .map_err(|_| DexCpiError::InvalidPubkey("spl token const".into()))?;
+                let flag_x = accts.pool_data[meteora_dlmm::off::TOKEN_MINT_X_PROGRAM_FLAG];
+                let flag_y = accts.pool_data[meteora_dlmm::off::TOKEN_MINT_Y_PROGRAM_FLAG];
+                let prog_x_str = meteora_dlmm::token_program_from_flag(flag_x).ok_or_else(|| {
+                    DexCpiError::InvalidPoolData(format!("dlmm unsupported token_x flag {flag_x}"))
+                })?;
+                let prog_y_str = meteora_dlmm::token_program_from_flag(flag_y).ok_or_else(|| {
+                    DexCpiError::InvalidPoolData(format!("dlmm unsupported token_y flag {flag_y}"))
+                })?;
+                let prog_x = pk(prog_x_str)?;
+                let prog_y = pk(prog_y_str)?;
                 meteora_dlmm::real::swap2_ix_bounded(
                     &pool,
                     &accts.pool_data,
@@ -198,8 +213,8 @@ pub mod real {
                     leg.amount_in,
                     leg.min_return,
                     ext,
-                    &spl,
-                    &spl,
+                    &prog_x,
+                    &prog_y,
                     accts.strict_initialized_arrays,
                 )
             }

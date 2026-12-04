@@ -326,6 +326,10 @@ impl AccountStore {
         }
     }
 
+    pub fn contains_or_absent(&self, key: &Pubkey) -> bool {
+        self.accounts.contains_key(key) || self.absent.contains(key)
+    }
+
     /// `getMultipleAccounts` returned null: the account does not exist.
     pub fn mark_absent(&mut self, key: Pubkey) {
         if !self.accounts.contains_key(&key) {
@@ -562,6 +566,9 @@ impl AccountStore {
         bitmap_per_side: usize,
     ) -> Vec<Pubkey> {
         self.tracked.insert(*pool);
+        if self.absent.contains(pool) {
+            return Vec::new();
+        }
         let Some(d) = self.get(pool).map(<[u8]>::to_vec) else {
             return vec![*pool];
         };

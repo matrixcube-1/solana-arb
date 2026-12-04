@@ -157,6 +157,9 @@ pub enum TxInstruction {
         /// Must match the borrow's `provider` — enforced by `build_tx_plan_for_provider`.
         provider: String,
     },
+    /// Close payer's wSOL ATA inline right after `FlashRepay` so net wSOL profits
+    /// sweep back to native SOL immediately to fund `JitoTip` and `base_tx_fee`.
+    CloseWsolAta,
     JitoTip { lamports: u64, tip_account: String },
 }
 
@@ -287,6 +290,47 @@ pub fn build_tx_plan_for_provider_with_dex(
     min_last_leg_surplus_lamports: u64,
     leg_amounts: Option<&[u64]>,
 ) -> Result<TxPlan, TxBuildError> {
+    build_tx_plan_for_provider_with_guards(
+        swap_pairs,
+        dex_types,
+        borrow_lamports,
+        jito_tip_lamports,
+        tip_account,
+        compute_unit_limit,
+        provider_name,
+        fee_bps,
+        hub_mint,
+        priority_fee_micro_lamports,
+        min_last_leg_surplus_lamports,
+        leg_amounts,
+        false,
+        false,
+    )
+}
+
+/// Live-execution guarded plan builder adding:
+/// - **Invariant C (`chain_inter_leg_min_returns`)**: intermediate leg `k < L - 1`
+///   enforces `minimum_amount_out = leg_amounts[k + 1]` on-chain so any unfavorable
+///   drift fails fast at leg `k` rather than triggering downstream `0x28` or burning dust.
+/// - **Invariant D (`inline_close_wsol_ata`)**: closes payer's wSOL ATA right after
+///   `FlashRepay` and before `JitoTip` so profits return immediately as native SOL.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tx_plan_for_provider_with_guards(
+    swap_pairs: &[(String, String)],
+    dex_types: &[String],
+    borrow_lamports: u64,
+    jito_tip_lamports: u64,
+    tip_account: &str,
+    compute_unit_limit: u32,
+    provider_name: &str,
+    fee_bps: f64,
+    hub_mint: &str,
+    priority_fee_micro_lamports: u64,
+    min_last_leg_surplus_lamports: u64,
+    leg_amounts: Option<&[u64]>,
+    chain_inter_leg_min_returns: bool,
+    inline_close_wsol_ata: bool,
+) -> Result<TxPlan, TxBuildError> {
     if swap_pairs.is_empty() {
         return Err(TxBuildError::EmptyRoute);
     }
@@ -381,6 +425,11 @@ pub fn build_tx_plan_for_provider_with_dex(
             && output == hub_mint
         {
             repay_amount.saturating_add(min_last_leg_surplus_lamports)
+        } else if chain_inter_leg_min_returns {
+            leg_amounts
+                .and_then(|v| v.get(i + 1).copied())
+                .filter(|&next_in| next_in > 0)
+                .unwrap_or(1)
         } else {
             1
         };
@@ -414,6 +463,10 @@ pub fn build_tx_plan_for_provider_with_dex(
         amount_lamports: borrow_lamports,
         provider: provider_name.to_string(),
     });
+
+    if inline_close_wsol_ata && hub_mint == crate::solana_tx::WSOL_MINT {
+        instructions.push(TxInstruction::CloseWsolAta);
+    }
 
     // 5. Jito tip
     instructions.push(TxInstruction::JitoTip {
@@ -862,5 +915,96 @@ mod tests {
         let min_realized_net_lamports =
             (min_return as i128 - repay as i128) - (tx_fee as i128 + dynamic_tip as i128);
         assert_eq!(min_realized_net_lamports, 100_000);
+    }
+
+    #[test]
+    fn guarded_plan_chains_intermediate_min_returns_and_closes_wsol_inline() {
+        let pairs = vec![
+            (crate::solana_tx::WSOL_MINT.into(), "MINT_A".into()),
+            ("MINT_A".into(), "MINT_B".into()),
+            ("MINT_B".into(), crate::solana_tx::WSOL_MINT.into()),
+        ];
+        let dexes = vec![
+            "RaydiumAmm".into(),
+            "RaydiumClmm".into(),
+            "OrcaWhirlpool".into(),
+        ];
+        let leg_amounts = [50_000_000u64, 123_456u64, 789_012u64];
+        let plan = build_tx_plan_for_provider_with_guards(
+            &pairs,
+            &dexes,
+            50_000_000,
+            100_000,
+            "TIP",
+            600_000,
+            "kamino",
+            KAMINO_FEE_BPS,
+            crate::solana_tx::WSOL_MINT,
+            0,
+            150_000,
+            Some(&leg_amounts),
+            true,
+            true,
+        )
+        .unwrap();
+
+        let swaps: Vec<(u64, u64)> = plan
+            .instructions
+            .iter()
+            .filter_map(|ix| match ix {
+                TxInstruction::DexRouterSwap {
+                    amount_in,
+                    min_return,
+                    ..
+                } => Some((*amount_in, *min_return)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(swaps.len(), 3);
+        assert_eq!(swaps[0], (50_000_000, 123_456));
+        assert_eq!(swaps[1], (123_456, 789_012));
+        assert_eq!(swaps[2], (789_012, plan.flash_repay_amount + 150_000));
+
+        // Verify FlashRepay -> CloseWsolAta -> JitoTip strict ordering:
+        let pos_repay = plan
+            .instructions
+            .iter()
+            .position(|ix| matches!(ix, TxInstruction::FlashRepay { .. }))
+            .unwrap();
+        let pos_close = plan
+            .instructions
+            .iter()
+            .position(|ix| matches!(ix, TxInstruction::CloseWsolAta))
+            .unwrap();
+        let pos_tip = plan
+            .instructions
+            .iter()
+            .position(|ix| matches!(ix, TxInstruction::JitoTip { .. }))
+            .unwrap();
+        assert!(pos_repay < pos_close && pos_close < pos_tip);
+
+        // Non-wSOL hub must NOT inject CloseWsolAta even if flag is true:
+        let non_wsol_pairs = vec![("MINT_A".into(), "MINT_B".into())];
+        let non_wsol_plan = build_tx_plan_for_provider_with_guards(
+            &non_wsol_pairs,
+            &["RaydiumAmm".into()],
+            50_000_000,
+            100_000,
+            "TIP",
+            600_000,
+            "kamino",
+            KAMINO_FEE_BPS,
+            "MINT_A",
+            0,
+            10_000,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(!non_wsol_plan
+            .instructions
+            .iter()
+            .any(|ix| matches!(ix, TxInstruction::CloseWsolAta)));
     }
 }
