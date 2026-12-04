@@ -133,11 +133,56 @@ fn create_idempotent_ata_ix(payer: &Pubkey, owner: &Pubkey, mint: &Pubkey) -> In
     }
 }
 
-async fn get_multiple_accounts_with_slot(
+async fn post_rpc_json(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    payload: &Value,
+) -> Result<(Value, f64), String> {
+    let mut last_err = String::new();
+    for attempt in 0..5 {
+        let t0 = Instant::now();
+        let resp = client
+            .post(rpc_url)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("rpc send: {e}"))?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            last_err = "rpc http 429 Too Many Requests".to_string();
+            if attempt < 4 {
+                tokio::time::sleep(std::time::Duration::from_millis(600 * (attempt + 1) as u64)).await;
+                continue;
+            }
+            return Err(last_err);
+        }
+        let resp = resp
+            .error_for_status()
+            .map_err(|e| format!("rpc http status: {e}"))?;
+        let val: Value = resp.json().await.map_err(|e| format!("rpc json: {e}"))?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+            let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+            last_err = format!("rpc err ({code}): {err}");
+            if code == -32016 && attempt == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(6)).await;
+                continue;
+            }
+            if code == -32000 && attempt < 4 {
+                tokio::time::sleep(std::time::Duration::from_millis(300 * (attempt + 1) as u64)).await;
+                continue;
+            }
+            return Ok((val, elapsed_ms));
+        }
+        return Ok((val, elapsed_ms));
+    }
+    Err(last_err)
+}
+
+async fn get_multiple_accounts_full_with_slot(
     client: &reqwest::Client,
     rpc_url: &str,
     keys: &[Pubkey],
-) -> Result<(u64, Vec<Option<(Vec<u8>, Pubkey)>>), String> {
+) -> Result<(u64, Vec<Option<(Vec<u8>, Pubkey, u64)>>), String> {
     if keys.is_empty() {
         return Ok((0, Vec::new()));
     }
@@ -148,57 +193,54 @@ async fn get_multiple_accounts_with_slot(
         "method": "getMultipleAccounts",
         "params": [addrs, { "encoding": "base64", "commitment": "processed" }]
     });
-    let mut last_err = String::new();
-    for attempt in 0..3 {
-        let resp = client
-            .post(rpc_url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| format!("rpc send: {e}"))?
-            .error_for_status()
-            .map_err(|e| format!("rpc http status: {e}"))?;
-        let val: Value = resp.json().await.map_err(|e| format!("rpc json: {e}"))?;
-        if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
-            let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
-            last_err = format!("getMultipleAccounts err: {err}");
-            if code == -32000 && attempt < 2 {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                continue;
-            }
-            return Err(last_err);
-        }
-        let slot = val
-            .pointer("/result/context/slot")
-            .and_then(|v| v.as_u64())
-            .ok_or("missing context.slot")?;
-        let arr = val
-            .pointer("/result/value")
-            .and_then(|v| v.as_array())
-            .ok_or("missing value array")?;
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            if item.is_null() {
-                out.push(None);
-                continue;
-            }
-            let b64 = item
-                .pointer("/data/0")
-                .and_then(|v| v.as_str())
-                .ok_or("missing account data[0]")?;
-            let data = base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .map_err(|e| format!("b64: {e}"))?;
-            let owner_s = item
-                .get("owner")
-                .and_then(|v| v.as_str())
-                .ok_or("missing owner")?;
-            let owner = Pubkey::from_str(owner_s).map_err(|e| format!("owner pk: {e}"))?;
-            out.push(Some((data, owner)));
-        }
-        return Ok((slot, out));
+    let (val, _) = post_rpc_json(client, rpc_url, &payload).await?;
+    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+        return Err(format!("getMultipleAccounts err: {err}"));
     }
-    Err(last_err)
+    let slot = val
+        .pointer("/result/context/slot")
+        .and_then(|v| v.as_u64())
+        .ok_or("missing context.slot")?;
+    let arr = val
+        .pointer("/result/value")
+        .and_then(|v| v.as_array())
+        .ok_or("missing value array")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if item.is_null() {
+            out.push(None);
+            continue;
+        }
+        let lamports = item.get("lamports").and_then(|v| v.as_u64()).unwrap_or(0);
+        let b64 = item
+            .pointer("/data/0")
+            .and_then(|v| v.as_str())
+            .ok_or("missing account data[0]")?;
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| format!("b64: {e}"))?;
+        let owner_s = item
+            .get("owner")
+            .and_then(|v| v.as_str())
+            .ok_or("missing owner")?;
+        let owner = Pubkey::from_str(owner_s).map_err(|e| format!("owner pk: {e}"))?;
+        out.push(Some((data, owner, lamports)));
+    }
+    Ok((slot, out))
+}
+
+async fn get_multiple_accounts_with_slot(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    keys: &[Pubkey],
+) -> Result<(u64, Vec<Option<(Vec<u8>, Pubkey)>>), String> {
+    let (slot, full) = get_multiple_accounts_full_with_slot(client, rpc_url, keys).await?;
+    Ok((
+        slot,
+        full.into_iter()
+            .map(|x| x.map(|(d, o, _)| (d, o)))
+            .collect(),
+    ))
 }
 
 #[derive(Debug)]
@@ -271,75 +313,55 @@ async fn simulate_v0_http2(
         "params": [b64_tx, cfg]
     });
 
-    for attempt in 0..3 {
-        let t0 = Instant::now();
-        let resp = client
-            .post(rpc_url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| format!("sim send: {e}"))?;
-        let val: Value = resp.json().await.map_err(|e| format!("sim json: {e}"))?;
-        let sim_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
-            let code = err_obj.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
-            if code == -32016 && attempt == 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(6)).await;
-                continue;
-            }
-            if code == -32000 && attempt < 2 {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                continue;
-            }
-            return Err(format!("sim rpc error ({code}): {err_obj}"));
-        }
-
-        let sim_slot = val
-            .pointer("/result/context/slot")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let value = val.pointer("/result/value").ok_or("missing result.value")?;
-        let err = value.get("err").filter(|v| !v.is_null()).cloned();
-        let units_consumed = value.get("unitsConsumed").and_then(|v| v.as_u64());
-        let logs = value
-            .get("logs")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(ToString::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let accounts = value
-            .get("accounts")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .map(|item| {
-                        if item.is_null() {
-                            return None;
-                        }
-                        let lamports = item.get("lamports").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let b64 = item.pointer("/data/0").and_then(|v| v.as_str())?;
-                        let data = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-                        Some((lamports, data))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        return Ok(SimInspectResult {
-            sim_ms,
-            sim_slot,
-            wire_size,
-            units_consumed,
-            err,
-            logs,
-            accounts,
-        });
+    let (val, sim_ms) = post_rpc_json(client, rpc_url, &payload).await?;
+    if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
+        let code = err_obj.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+        return Err(format!("sim rpc error ({code}): {err_obj}"));
     }
-    Err("simulateTransaction MinContextSlotNotReached after retry".into())
+
+    let sim_slot = val
+        .pointer("/result/context/slot")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let value = val.pointer("/result/value").ok_or("missing result.value")?;
+    let err = value.get("err").filter(|v| !v.is_null()).cloned();
+    let units_consumed = value.get("unitsConsumed").and_then(|v| v.as_u64());
+    let logs = value
+        .get("logs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let accounts = value
+        .get("accounts")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|item| {
+                    if item.is_null() {
+                        return None;
+                    }
+                    let lamports = item.get("lamports").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let b64 = item.pointer("/data/0").and_then(|v| v.as_str())?;
+                    let data = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+                    Some((lamports, data))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(SimInspectResult {
+        sim_ms,
+        sim_slot,
+        wire_size,
+        units_consumed,
+        err,
+        logs,
+        accounts,
+    })
 }
 
 struct HydratedPool {
@@ -403,6 +425,17 @@ async fn hydrate_pool_exact(
     venue: Venue,
     pool: Pubkey,
 ) -> Result<HydratedPool, String> {
+    let (hp, _) = hydrate_pool_exact_with_extra(client, rpc_url, venue, pool, &[]).await?;
+    Ok(hp)
+}
+
+async fn hydrate_pool_exact_with_extra(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    venue: Venue,
+    pool: Pubkey,
+    extra_keys: &[Pubkey],
+) -> Result<(HydratedPool, Vec<Option<(Vec<u8>, Pubkey, u64)>>), String> {
     let mut store = AccountStore::new();
     let pool_ex = to_exact_pk(&pool);
 
@@ -417,39 +450,41 @@ async fn hydrate_pool_exact(
         }
     }
 
-    // Round 2: fetch pool + ALL deps (vaults, amm_config, tick/bin arrays, bitmap ext) atomically in one RPC
+    // Round 2: fetch pool + ALL deps + any extra_keys (e.g. pre-balance of out_ata) atomically in one RPC
     let mut keys2: Vec<Pubkey> = store
         .wanted_keys_with_bitmap_depth(venue, &pool_ex, 3, MAX_TX_ARRAYS)
         .iter()
         .map(from_exact_pk)
         .collect();
-    // Always re-fetch the pool key itself alongside deps so all bytes come from ONE identical slot!
     if !keys2.contains(&pool) {
         keys2.push(pool);
     }
-    let clmm_ext_pk = (venue == Venue::RaydiumClmm)
-        .then(|| raydium_clmm::real::bitmap_extension_pda(&pool));
+    let clmm_ext_pk =
+        (venue == Venue::RaydiumClmm).then(|| raydium_clmm::real::bitmap_extension_pda(&pool));
     if let Some(ext) = clmm_ext_pk {
         if !keys2.contains(&ext) {
             keys2.push(ext);
         }
     }
-    let dlmm_ext_pk = (venue == Venue::MeteoraDlmm)
-        .then(|| meteora_dlmm::real::bitmap_extension_pda(&pool));
+    let dlmm_ext_pk =
+        (venue == Venue::MeteoraDlmm).then(|| meteora_dlmm::real::bitmap_extension_pda(&pool));
     if let Some(ext) = dlmm_ext_pk {
         if !keys2.contains(&ext) {
             keys2.push(ext);
         }
     }
+    let dep_len = keys2.len();
+    keys2.extend_from_slice(extra_keys);
 
-    let (slot2, vals2) = get_multiple_accounts_with_slot(client, rpc_url, &keys2).await?;
-    for (pk, val) in keys2.iter().zip(vals2) {
+    let (slot2, vals2) = get_multiple_accounts_full_with_slot(client, rpc_url, &keys2).await?;
+    for (pk, val) in keys2[..dep_len].iter().zip(vals2[..dep_len].iter()) {
         match val {
-            Some((d, _)) => store.upsert(to_exact_pk(pk), slot2, &d),
+            Some((d, _owner, _lamports)) => store.upsert(to_exact_pk(pk), slot2, d),
             None => store.mark_absent(to_exact_pk(pk)),
         }
     }
     store.advance_watermark(slot2);
+    let extra_out = vals2[dep_len..].to_vec();
 
     let pool_data = store
         .get(&pool_ex)
@@ -464,18 +499,110 @@ async fn hydrate_pool_exact(
     let clmm_ext = clmm_ext_pk.filter(|ext| store.get(&to_exact_pk(ext)).is_some());
     let dlmm_ext = dlmm_ext_pk.filter(|ext| store.get(&to_exact_pk(ext)).is_some());
 
-    Ok(HydratedPool {
-        venue,
-        pool,
-        pool_data,
-        mint_a,
-        mint_b,
-        exact,
-        clmm_ext,
-        dlmm_ext,
-        _store: store,
-        slot: slot2,
-    })
+    Ok((
+        HydratedPool {
+            venue,
+            pool,
+            pool_data,
+            mint_a,
+            mint_b,
+            exact,
+            clmm_ext,
+            dlmm_ext,
+            _store: store,
+            slot: slot2,
+        },
+        extra_out,
+    ))
+}
+
+async fn hydrate_route_atomic(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    route: &[(Venue, Pubkey, Pubkey, Pubkey)],
+    extra_keys: &[Pubkey],
+) -> Result<(Vec<HydratedPool>, u64, Vec<Option<(Vec<u8>, Pubkey, u64)>>), String> {
+    let mut store = AccountStore::new();
+    let mut r1_keys = Vec::with_capacity(route.len());
+    for &(venue, pool, _, _) in route {
+        for k in store.wanted_keys_with_bitmap_depth(venue, &to_exact_pk(&pool), 3, MAX_TX_ARRAYS) {
+            let pk = from_exact_pk(&k);
+            if !r1_keys.contains(&pk) {
+                r1_keys.push(pk);
+            }
+        }
+    }
+    let (slot1, vals1) = get_multiple_accounts_with_slot(client, rpc_url, &r1_keys).await?;
+    for (pk, val) in r1_keys.iter().zip(vals1) {
+        match val {
+            Some((d, _)) => store.upsert(to_exact_pk(pk), slot1, &d),
+            None => store.mark_absent(to_exact_pk(pk)),
+        }
+    }
+
+    let mut r2_keys = Vec::new();
+    let mut push_unique = |pk: Pubkey| {
+        if !r2_keys.contains(&pk) {
+            r2_keys.push(pk);
+        }
+    };
+    for &(venue, pool, _, _) in route {
+        for k in store.wanted_keys_with_bitmap_depth(venue, &to_exact_pk(&pool), 3, MAX_TX_ARRAYS) {
+            push_unique(from_exact_pk(&k));
+        }
+        push_unique(pool);
+        if venue == Venue::RaydiumClmm {
+            push_unique(raydium_clmm::real::bitmap_extension_pda(&pool));
+        } else if venue == Venue::MeteoraDlmm {
+            push_unique(meteora_dlmm::real::bitmap_extension_pda(&pool));
+        }
+    }
+    let dep_len = r2_keys.len();
+    r2_keys.extend_from_slice(extra_keys);
+
+    let (slot2, vals2) = get_multiple_accounts_full_with_slot(client, rpc_url, &r2_keys).await?;
+    for (pk, val) in r2_keys[..dep_len].iter().zip(vals2[..dep_len].iter()) {
+        match val {
+            Some((d, _, _)) => store.upsert(to_exact_pk(pk), slot2, d),
+            None => store.mark_absent(to_exact_pk(pk)),
+        }
+    }
+    store.advance_watermark(slot2);
+    let extra_out = vals2[dep_len..].to_vec();
+
+    let now_ts = epoch_secs();
+    let mut hps = Vec::with_capacity(route.len());
+    for &(venue, pool, _, _) in route {
+        let pool_ex = to_exact_pk(&pool);
+        let pool_data = store
+            .get(&pool_ex)
+            .ok_or_else(|| format!("pool {pool} missing after route fetch"))?
+            .to_vec();
+        let (mint_a, mint_b) = pool_mints(venue, &pool_data);
+        let exact = store
+            .build_at_slot(venue, &pool_ex, 3, now_ts, slot2, 10)
+            .map(|p| p.with_max_arrays(MAX_TX_ARRAYS))
+            .map_err(|e| format!("build_at_slot {pool}: {e:?}"))?;
+        let clmm_ext = (venue == Venue::RaydiumClmm)
+            .then(|| raydium_clmm::real::bitmap_extension_pda(&pool))
+            .filter(|ext| store.get(&to_exact_pk(ext)).is_some());
+        let dlmm_ext = (venue == Venue::MeteoraDlmm)
+            .then(|| meteora_dlmm::real::bitmap_extension_pda(&pool))
+            .filter(|ext| store.get(&to_exact_pk(ext)).is_some());
+        hps.push(HydratedPool {
+            venue,
+            pool,
+            pool_data,
+            mint_a,
+            mint_b,
+            exact,
+            clmm_ext,
+            dlmm_ext,
+            _store: AccountStore::new(),
+            slot: slot2,
+        });
+    }
+    Ok((hps, slot2, extra_out))
 }
 
 fn build_leg_swap_ix(
@@ -538,22 +665,29 @@ async fn verify_one_leg_zero_ulp(
 ) -> Result<(HydratedPool, u64, f64), String> {
     let payer = Pubkey::from_str(CANARY_PAYER).unwrap();
     for attempt in 0..3 {
-        let hp = hydrate_pool_exact(client, rpc_url, venue, pool).await?;
-        let out_mint = if hp.mint_a == in_mint {
-            hp.mint_b
-        } else if hp.mint_b == in_mint {
-            hp.mint_a
+        // Determine out_mint from a quick initial hydration and include out_ata atomically on retry or Round 2:
+        let hp0 = hydrate_pool_exact(client, rpc_url, venue, pool).await?;
+        let out_mint = if hp0.mint_a == in_mint {
+            hp0.mint_b
+        } else if hp0.mint_b == in_mint {
+            hp0.mint_a
         } else {
             return Err(format!("pool {pool} mints mismatch {in_mint}"));
         };
+        let in_ata = derive_ata(&payer, &in_mint);
+        let out_ata = derive_ata(&payer, &out_mint);
+        let (hp, extra_vals) =
+            hydrate_pool_exact_with_extra(client, rpc_url, venue, pool, &[out_ata]).await?;
+        let pre_out = extra_vals
+            .first()
+            .and_then(|v| v.as_ref())
+            .map(|(d, _, _)| spl_amount_from_bytes(d))
+            .unwrap_or(0);
         let a_to_b = in_mint == hp.mint_a;
         let expected = hp
             .exact
             .quote_exact_in(amount_in, a_to_b)
             .map_err(|e| format!("quote_exact_in {pool}: {e:?}"))?;
-
-        let in_ata = derive_ata(&payer, &in_mint);
-        let out_ata = derive_ata(&payer, &out_mint);
 
         let mut ixs = vec![
             ComputeBudgetInstruction::set_compute_unit_limit(400_000),
@@ -573,14 +707,6 @@ async fn verify_one_leg_zero_ulp(
             expected.amount_out,
             use_clmm_v2,
         )?);
-
-        // Read pre-existing out_ata balance so delta is exact even if ATA existed.
-        let (_, pre_vals) = get_multiple_accounts_with_slot(client, rpc_url, &[out_ata]).await?;
-        let pre_out = pre_vals
-            .first()
-            .and_then(|v| v.as_ref())
-            .map(|(d, _)| spl_amount_from_bytes(d))
-            .unwrap_or(0);
 
         let sim = simulate_v0_http2(client, rpc_url, &payer, &ixs, &[], Some(hp.slot), &[out_ata]).await?;
         if let Some(err) = sim.err {
@@ -661,12 +787,16 @@ async fn mainnet_sim_clmm_legacy_pda_and_swap_v2() {
         "8sLbNZoA... must store explicit non-PDA observation_key"
     );
 
-    let (_, out_leg_v2, ms2) = verify_one_leg_zero_ulp(
-        &client, &rpc_url, Venue::RaydiumClmm, p_leg, wsol, 10_000_000, true,
-    )
-    .await
-    .expect("legacy non-PDA observation_key CLMM swap_v2 must pass Mainnet [SIM] with 0-ULP");
+    let (_, out_leg_v2, ms2) = {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        verify_one_leg_zero_ulp(
+            &client, &rpc_url, Venue::RaydiumClmm, p_leg, wsol, 10_000_000, true,
+        )
+        .await
+        .expect("legacy non-PDA observation_key CLMM swap_v2 must pass Mainnet [SIM] with 0-ULP")
+    };
 
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     // 2. Standard PDA pool 3ucNos4N... swap v1 + swap_v2
     let p_pda = Pubkey::from_str(CLMM_PDA_SOL_USDC).unwrap();
     let (_, out_pda_v1, ms3) = verify_one_leg_zero_ulp(
@@ -703,6 +833,7 @@ async fn mainnet_sim_all_5_dexes_0_ulp_and_dlmm_ext() {
         ("OrcaWhirlpool", Venue::Whirlpool, whirl_pool),
         ("MeteoraDlmm", Venue::MeteoraDlmm, dlmm_pool),
     ] {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let (hp, svm_out, sim_ms) = verify_one_leg_zero_ulp(
             &client, &rpc_url, venue, pool, wsol, 10_000_000, false,
         )
@@ -715,6 +846,7 @@ async fn mainnet_sim_all_5_dexes_0_ulp_and_dlmm_ext() {
     }
 
     if let Some(ext_pool) = dlmm_ext_pool {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let (hp, svm_out, sim_ms) = verify_one_leg_zero_ulp(
             &client, &rpc_url, Venue::MeteoraDlmm, ext_pool, wsol, 10_000_000, false,
         )
@@ -772,17 +904,22 @@ async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
     let guard = CascadeGuard::from_bps(0.5, 2);
 
     for (tag, route) in [("L=3", legs_l3), ("L=4", legs_l4)] {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let mut passed = false;
         for attempt in 0..3 {
-            let mut hps = Vec::with_capacity(route.len());
-            let mut dirs = Vec::with_capacity(route.len());
-            let mut max_slot = 0u64;
-            for &(venue, pool, in_m, _) in &route {
-                let hp = hydrate_pool_exact(&client, &rpc_url, venue, pool).await.unwrap();
-                max_slot = max_slot.max(hp.slot);
-                dirs.push(in_m == hp.mint_a);
-                hps.push(hp);
-            }
+            let (hps, max_slot, extra_vals) = hydrate_route_atomic(
+                &client,
+                &rpc_url,
+                &route,
+                &[payer, derive_ata(&payer, &usdc), derive_ata(&payer, &usdt)],
+            )
+            .await
+            .unwrap();
+            let dirs: Vec<bool> = route
+                .iter()
+                .zip(hps.iter())
+                .map(|(&(_, _, in_m, _), hp)| in_m == hp.mint_a)
+                .collect();
             let arcs: Vec<std::sync::Arc<ExactPool>> =
                 hps.iter().map(|hp| std::sync::Arc::new(hp.exact.clone())).collect();
             let leg_curves: Vec<LegCurve<'_>> = arcs
@@ -840,32 +977,11 @@ async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
                 *min_return = out_last;
             }
 
-            let balance_resp = client
-                .post(&rpc_url)
-                .json(&json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "getBalance",
-                    "params": [payer.to_string(), { "commitment": "processed" }]
-                }))
-                .send()
-                .await
-                .unwrap()
-                .json::<Value>()
-                .await
-                .unwrap();
-            let pre_payer_lamports = balance_resp
-                .pointer("/result/value")
-                .and_then(|v| v.as_u64())
-                .expect("getBalance(payer) lamports");
-            let (_, pre_atas) = get_multiple_accounts_with_slot(
-                &client,
-                &rpc_url,
-                &[derive_ata(&payer, &usdc), derive_ata(&payer, &usdt)],
-            )
-            .await
-            .unwrap();
-            let missing_atas = pre_atas.iter().filter(|a| a.is_none()).count() as u64;
+            let pre_payer_lamports = extra_vals[0]
+                .as_ref()
+                .map(|(_, _, l)| *l)
+                .expect("payer lamports in route fetch");
+            let missing_atas = extra_vals[1..].iter().filter(|a| a.is_none()).count() as u64;
 
             let mut ixs = vec![
                 ComputeBudgetInstruction::set_compute_unit_limit(900_000),
