@@ -178,6 +178,22 @@ async fn post_rpc_json(
     Err(last_err)
 }
 
+async fn get_rent_exemption_165(client: &reqwest::Client, rpc_url: &str) -> Result<u64, String> {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getMinimumBalanceForRentExemption",
+        "params": [165]
+    });
+    let (val, _) = post_rpc_json(client, rpc_url, &payload).await?;
+    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+        return Err(format!("getMinimumBalanceForRentExemption err: {err}"));
+    }
+    val.get("result")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "missing rent exemption result".to_string())
+}
+
 async fn get_multiple_accounts_full_with_slot(
     client: &reqwest::Client,
     rpc_url: &str,
@@ -874,6 +890,9 @@ async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
     let canary_alt = load_onchain_alt(&client, &rpc_url, CANARY_ALT_STR)
         .await
         .expect("canary ALT 2ByuMi1H... must exist on Mainnet");
+    let ata_rent = get_rent_exemption_165(&client, &rpc_url)
+        .await
+        .expect("getMinimumBalanceForRentExemption(165)");
 
     let whirl_usdc_usdt = Pubkey::from_str(WHIRL_USDC_USDT).unwrap();
     let clmm_usdc_usdt = Pubkey::from_str(CLMM_USDC_USDT).unwrap();
@@ -1054,7 +1073,6 @@ async fn mainnet_sim_multihop_l3_l4_cascade_and_wsol_close() {
             );
             let (post_payer_lamports, _) =
                 sim.accounts[0].as_ref().expect("payer account returned");
-            let ata_rent = arb_executor::confirmation::ATA_RENT_LAMPORTS;
             let base_tx_fee = 5_000u64;
             let min_expected_post =
                 pre_payer_lamports - base_tx_fee - missing_atas * ata_rent - cover_needed - tip;
