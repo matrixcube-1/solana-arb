@@ -885,6 +885,139 @@ mod tests {
             |pid| states[usize::from(pid)].clone(),
         )
         .is_none());
+
+        // Adaptive intermediate-leg safety cushion relaxes leg-0 min_out while preserving zero-loss final floor
+        let mut wide_uni = PoolUniverse::build_from_curated_pools(
+            vec![
+                CuratedPoolMeta {
+                    pool_pk: p1,
+                    pool_b58: p1.to_string(),
+                    dex: ExecutableDex::RaydiumV4,
+                    program_id: ExecutableDex::RaydiumV4.program_id_str().parse().unwrap(),
+                    token_a_mint: wsol,
+                    token_b_mint: meme,
+                    token_a_program: tok,
+                    token_b_program: tok,
+                    decimals_a: 9,
+                    decimals_b: 6,
+                    vault_a: None,
+                    vault_b: None,
+                    amm_config: None,
+                    prewarmed_arrays: Vec::new(),
+                    base_fee_ppm: 2_500,
+                    empirical_leg_cu_p99: 66_000,
+                    mev_score_scaled: 1,
+                },
+                CuratedPoolMeta {
+                    pool_pk: p2,
+                    pool_b58: p2.to_string(),
+                    dex: ExecutableDex::RaydiumV4,
+                    program_id: ExecutableDex::RaydiumV4.program_id_str().parse().unwrap(),
+                    token_a_mint: meme,
+                    token_b_mint: wsol,
+                    token_a_program: tok,
+                    token_b_program: tok,
+                    decimals_a: 6,
+                    decimals_b: 9,
+                    vault_a: None,
+                    vault_b: None,
+                    amm_config: None,
+                    prewarmed_arrays: Vec::new(),
+                    base_fee_ppm: 2_500,
+                    empirical_leg_cu_p99: 66_000,
+                    mev_score_scaled: 1,
+                },
+            ],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let _ = &mut wide_uni;
+        let wsol_route = &wide_uni.routes_by_mint[&meme][0];
+        let v_in = V4Pool {
+            status: 1,
+            coin_vault_amount: 100_000_000_000,
+            pc_vault_amount: 150_000_000_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            swap_fee_numerator: 25,
+            swap_fee_denominator: 10_000,
+            pool_open_time: 0,
+            now: None,
+        };
+        let v_out = V4Pool {
+            coin_vault_amount: 100_000_000_000,
+            pc_vault_amount: 100_000_000_000,
+            ..v_in
+        };
+        let wide_states = [
+            PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(v_in))),
+            PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(v_out))),
+        ];
+        let adapt_cfg = SolverConfigInt {
+            inter_leg_safety_ppm: 0,
+            adaptive_inter_leg_safety_max_ppm: 1_200,
+            relay_tip_share_bps: 6_500,
+            relay_tip_min_protocol_lamports: 1_000,
+            min_net_profit_wsol_raw: 25_000,
+            ..def
+        };
+        let adapt_policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
+            rev_recv_address: Pubkey::new_unique(),
+            priority_micro_lamports: 2_500,
+        });
+        let opp_adapt = optimize_route_exact_int(
+            &wide_uni,
+            wsol_route,
+            100,
+            &wsol,
+            &adapt_cfg,
+            &adapt_policy,
+            |pid| wide_states[usize::from(pid)].clone(),
+        )
+        .expect("adaptive safety keeps profitable opportunity");
+        assert!(opp_adapt.legs[0].min_out_raw < opp_adapt.legs[0].expected_out_raw);
+        assert_eq!(opp_adapt.legs[0].min_out_raw, opp_adapt.legs[1].amount_in_raw);
+        assert!(
+            opp_adapt.legs[1].min_out_raw
+                >= opp_adapt.flash_borrow_raw
+                    + opp_adapt.kamino_fee_raw
+                    + opp_adapt.base_tx_fee_lamports
+                    + opp_adapt.relay_tip_lamports
+                    + adapt_cfg.min_net_profit_wsol_raw
+        );
+
+        // Fallback to 0-ppm when thin spread cannot sustain adaptive cushion
+        let thin_in = V4Pool {
+            pc_vault_amount: 100_800_000_000,
+            ..v_in
+        };
+        let thin_states = [
+            PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(thin_in))),
+            PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(v_out))),
+        ];
+        let thin_cfg = SolverConfigInt {
+            max_borrow_wsol_raw: 1_000_000_000,
+            min_net_profit_wsol_raw: 500_000,
+            relay_tip_share_bps: 0,
+            relay_tip_min_protocol_lamports: 0,
+            adaptive_inter_leg_safety_max_ppm: 50_000,
+            ..def
+        };
+        let opp_thin = optimize_route_exact_int(
+            &wide_uni,
+            wsol_route,
+            100,
+            &wsol,
+            &thin_cfg,
+            &B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::BackrunOnlySignal {
+                rev_recv_address: Pubkey::new_unique(),
+            }),
+            |pid| thin_states[usize::from(pid)].clone(),
+        );
+        if let Some(o) = opp_thin {
+            assert!(o.legs[0].min_out_raw <= o.legs[0].expected_out_raw);
+        }
     }
 
     #[test]

@@ -146,6 +146,10 @@ pub struct SolverConfigInt {
     pub kamino_fee_ppm: u128,
     /// Inter-leg cascade safety in ppm (`0` for atomic single-TX exact-in, or `10..50` if desired).
     pub inter_leg_safety_ppm: u64,
+    /// Dynamic upper bound in ppm (pure integer, 0 = disabled) applied per intermediate leg when
+    /// `inter_leg_safety_ppm == 0` so intra-slot drift never trips intermediate `min_out_raw`,
+    /// capped to `1/8` of estimated gross spread in ppm while keeping final repayment zero-loss.
+    pub adaptive_inter_leg_safety_max_ppm: u64,
     /// Fixed atomic dust guard subtracted between legs (`0..=10`).
     pub inter_leg_atomic_guard: u64,
     /// Minimum net profit kept by our wallet (in borrow_mint base units) to trigger execution.
@@ -181,6 +185,7 @@ impl Default for SolverConfigInt {
             max_borrow_usdc_raw: 35_000_000_000,  // 35,000 USDC
             kamino_fee_ppm: KAMINO_DEFAULT_FEE_PPM,
             inter_leg_safety_ppm: 0,
+            adaptive_inter_leg_safety_max_ppm: 0,
             inter_leg_atomic_guard: 0,
             min_net_profit_wsol_raw: 15_000, // 0.000015 SOL
             min_net_profit_usdc_raw: 3_000,  // $0.003 USDC
@@ -1660,7 +1665,7 @@ fn optimize_route_exact_int_impl<'a>(
     }
 
     let kamino_fee_raw = kamino_fee_ceil_raw(best_q, cfg.kamino_fee_ppm)?;
-    let gross_profit_raw = u64::try_from(best_gross).ok()?;
+    let init_gross_profit_raw = u64::try_from(best_gross).ok()?;
     let complexity = if (is_wsol && best_q >= WHALE_BORROW_THRESHOLD_RAW)
         || (!is_wsol && best_q >= 2_500_000_000)
     {
@@ -1669,17 +1674,11 @@ fn optimize_route_exact_int_impl<'a>(
         route.complexity
     };
 
-    let (
-        partner_rebate_lamports,
-        rebate_in_borrow_raw,
-        relay_tip_lamports,
-        relay_tip_in_borrow_raw,
-        tx_fee_in_borrow_raw,
-        net_profit_raw,
-        base_tx_fee_lamports,
-        priority_micro_lamports,
-    ) = apply_bid_policy_int(
-        gross_profit_raw,
+    let mut eff_safety_ppm = cfg.inter_leg_safety_ppm;
+    let mut eff_out = best_out;
+    let mut eff_gross_profit_raw = init_gross_profit_raw;
+    let mut bid = apply_bid_policy_int(
+        init_gross_profit_raw,
         is_wsol,
         complexity,
         calibrated_cu_limit,
@@ -1692,9 +1691,74 @@ fn optimize_route_exact_int_impl<'a>(
     } else {
         cfg.min_net_profit_usdc_raw
     };
-    if net_profit_raw < min_net {
+    if bid.5 < min_net {
         return None;
     }
+
+    // Pure-integer adaptive intermediate-leg slippage cushion (`0-f64`):
+    // relaxes `min_out_raw` on legs `0..N-1` (capped at `1/8` of gross bps and `adaptive_inter_leg_safety_max_ppm`)
+    // so intra-slot reserve movement does not trigger `6018`/`6036`/`6040` on intermediate hops,
+    // while strictly enforcing zero-loss full repayment + tip + min_net on the final leg.
+    if cfg.inter_leg_safety_ppm == 0
+        && cfg.adaptive_inter_leg_safety_max_ppm > 0
+        && route.legs.len() >= 2
+    {
+        let gross_ppm =
+            ((init_gross_profit_raw as u128).saturating_mul(PPM_DENOM)) / (best_q.max(1) as u128);
+        let cand_ppm =
+            ((gross_ppm / 8).min(cfg.adaptive_inter_leg_safety_max_ppm as u128)) as u64;
+        if cand_ppm > 0 {
+            let mut safe_cfg = *cfg;
+            safe_cfg.inter_leg_safety_ppm = cand_ppm;
+            if let EvalClass::Ok {
+                out: s_out,
+                gross_after_kamino: s_gross,
+            } = eval_route_chain(route, leg_states, &safe_cfg, best_q, None)
+            {
+                if s_gross > 0 {
+                    if let Ok(s_gross_u64) = u64::try_from(s_gross) {
+                        if let Some(s_bid) = apply_bid_policy_int(
+                            s_gross_u64,
+                            is_wsol,
+                            complexity,
+                            calibrated_cu_limit,
+                            &safe_cfg,
+                            policy,
+                        ) {
+                            let s_floor_ok = s_bid.5 >= min_net
+                                && best_q
+                                    .checked_add(kamino_fee_raw)
+                                    .and_then(|v| v.checked_add(s_bid.4))
+                                    .and_then(|v| v.checked_add(s_bid.1))
+                                    .and_then(|v| v.checked_add(s_bid.3))
+                                    .and_then(|v| v.checked_add(min_net.max(1)))
+                                    .is_some_and(|floor| floor <= s_out);
+                            if s_floor_ok {
+                                eff_safety_ppm = cand_ppm;
+                                eff_out = s_out;
+                                eff_gross_profit_raw = s_gross_u64;
+                                bid = s_bid;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (
+        partner_rebate_lamports,
+        _rebate_in_borrow_raw,
+        relay_tip_lamports,
+        _relay_tip_in_borrow_raw,
+        _tx_fee_in_borrow_raw,
+        net_profit_raw,
+        base_tx_fee_lamports,
+        priority_micro_lamports,
+    ) = bid;
+    let gross_profit_raw = eff_gross_profit_raw;
+    let (rebate_in_borrow_raw, relay_tip_in_borrow_raw, tx_fee_in_borrow_raw) =
+        (bid.1, bid.3, bid.4);
 
     // Reconstruct exact per-leg `amount_in_raw`, `expected_out_raw`, and STRICT ZERO-LOSS final-leg
     // `minimum_amount_out = flash_borrow_raw + kamino_fee_raw + tx_fee_in_borrow_raw + rebate_in_borrow_raw + relay_tip_in_borrow_raw + min_net`
@@ -1705,7 +1769,7 @@ fn optimize_route_exact_int_impl<'a>(
     let last_idx = route.legs.len() - 1;
     for (idx, leg) in route.legs.iter().enumerate() {
         if idx > 0 {
-            cur_in = apply_cascade_int(cur_in, cfg.inter_leg_safety_ppm, cfg.inter_leg_atomic_guard);
+            cur_in = apply_cascade_int(cur_in, eff_safety_ppm, cfg.inter_leg_atomic_guard);
         }
         let q_leg = quote_pool_state_exact(leg_states[idx], cur_in, leg.a_to_b).ok()?;
         let min_out_raw = if idx == last_idx {
@@ -1722,7 +1786,7 @@ fn optimize_route_exact_int_impl<'a>(
         } else {
             apply_cascade_int(
                 q_leg.amount_out,
-                cfg.inter_leg_safety_ppm,
+                eff_safety_ppm,
                 cfg.inter_leg_atomic_guard,
             )
             .max(1)
@@ -1739,7 +1803,7 @@ fn optimize_route_exact_int_impl<'a>(
         cur_in = q_leg.amount_out;
     }
 
-    if cur_in != best_out {
+    if cur_in != eff_out {
         return None;
     }
 
@@ -1749,7 +1813,7 @@ fn optimize_route_exact_int_impl<'a>(
         borrow_mint: route.borrow_mint,
         flash_borrow_raw: best_q,
         kamino_fee_raw,
-        expected_out_raw: best_out,
+        expected_out_raw: eff_out,
         gross_profit_raw,
         base_tx_fee_lamports,
         partner_rebate_lamports,

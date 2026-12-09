@@ -956,12 +956,12 @@ fn compile_v0_message_with_cache(
                 };
                 const GCFG_PK: Pubkey =
                     Pubkey::from_str_const(arb_quote_exact::pumpswap::PUMPSWAP_GLOBAL_CONFIG_STR);
-                let recipient_override = exact_store
+                let buyback_override = exact_store
                     .get(&GCFG_PK.to_bytes())
-                    .and_then(|b| arb_quote_exact::pumpswap::parse_protocol_fee_recipients(b).ok())
-                    .and_then(|recips| recips.first().copied())
+                    .and_then(|b| arb_quote_exact::pumpswap::parse_buyback_fee_recipients(b).ok())
+                    .and_then(|recips| recips.last().copied())
                     .map(Pubkey::new_from_array);
-                dex_cpi::pumpswap::real::swap_exact_in_ix(
+                dex_cpi::pumpswap::real::swap_exact_in_v2_ix(
                     &meta.pool_pk,
                     pool_raw,
                     &payer_pk,
@@ -973,7 +973,7 @@ fn compile_v0_message_with_cache(
                     leg.min_out_raw,
                     Some(&base_prog),
                     Some(&quote_prog),
-                    recipient_override.as_ref(),
+                    buyback_override.as_ref(),
                 )
                 .ok()?
             }

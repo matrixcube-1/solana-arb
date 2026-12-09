@@ -27,7 +27,10 @@ pub use grpc_stream::{
     ExactFeedControl, VaultFeed,
 };
 pub use http_client::{build_router_client, fetch_router_quote};
-pub use jito_submitter::{send_transaction, submit_bundle, JitoSubmitError};
+pub use jito_submitter::{
+    get_inflight_bundle_status, parse_inflight_bundle_status, send_transaction, submit_bundle,
+    JitoSubmitError,
+};
 pub use mint_decimals::{
     fetch_account_datas, fetch_accounts_with_nulls, fetch_mint_decimals, spl_mint_decimals,
     spl_mint_decimals_checked, try_fetch_mint_decimals, try_fetch_mint_info, ResolvedMintInfo,

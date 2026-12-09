@@ -20,14 +20,18 @@ use crate::bytes::{key_at, u64_at, u8_at};
 use crate::{ExactQuote, Quote, QuoteError};
 
 pub const PUMPSWAP_PROGRAM_STR: &str = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
+pub const PUMP_PROGRAM_STR: &str = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
 pub const PUMPSWAP_GLOBAL_CONFIG_STR: &str = "ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCVXvJKqw";
 pub const PUMPSWAP_FEE_CONFIG_STR: &str = "5PHirr8joyTMp9JMm6nW7hNDVyEYdkzDqazxPD7RaTjx";
 pub const PUMPSWAP_DEFAULT_PROTOCOL_FEE_RECIPIENT_STR: &str =
     "2aSWZ3QXsNLVVBr1UB1HxSw7sqMRR2pv2qa5ohsTi5Gp";
+pub const PUMPSWAP_DEFAULT_BUYBACK_FEE_RECIPIENT_STR: &str =
+    "A7hAgCzFw14fejgCp387JUJRMNyz4j89JKnhtKU8piqW";
 
 pub const POOL_DISC: [u8; 8] = [0xf1, 0x9a, 0x6d, 0x04, 0x11, 0xb1, 0x6d, 0xbc];
 pub const MIN_POOL_LEN: usize = 211;
 
+pub const OFF_POOL_CREATOR: usize = 11;
 pub const OFF_BASE_MINT: usize = 43;
 pub const OFF_QUOTE_MINT: usize = 75;
 pub const OFF_BASE_VAULT: usize = 139;
@@ -48,6 +52,7 @@ pub const GLOBAL_CFG_OFF_PROTO_FEE_BPS: usize = 48;
 pub const GLOBAL_CFG_OFF_DISABLE_FLAGS: usize = 56;
 pub const GLOBAL_CFG_OFF_PROTOCOL_FEE_RECIPIENTS: usize = 57; // [Pubkey; 8] = 256 bytes
 pub const GLOBAL_CFG_OFF_CREATOR_FEE_BPS: usize = 313;
+pub const GLOBAL_CFG_OFF_BUYBACK_FEE_RECIPIENTS: usize = 643; // [Pubkey; 8] = 256 bytes (ends @899)
 
 /// Mainnet `FeeConfig` (`5PHirr8joyTMp9JMm6nW7hNDVyEYdkzDqazxPD7RaTjx`) offsets.
 pub const FEE_CONFIG_DISC: [u8; 8] = [0x8f, 0x34, 0x92, 0xbb, 0xdb, 0x7b, 0x4c, 0x9b];
@@ -74,12 +79,15 @@ pub struct PumpSwapFeeConfig {
 
 impl PumpSwapFeeConfig {
     /// Select `(lp_fee_bps, protocol_fee_bps, creator_fee_bps)` per PumpSwap `FeeConfig` tiers:
-    /// canonical pools (`!has_coin_creator`), empty tier lists, or unknown market cap use flat fees;
-    /// creator coins with market cap use the highest tier whose threshold `<= market_cap_lamports`.
-    pub fn select_fees(&self, market_cap_lamports: Option<u128>, has_coin_creator: bool) -> (u64, u64, u64) {
-        if !has_coin_creator || self.tiers.is_empty() {
-            let cr = if has_coin_creator { self.flat_creator_fee_bps } else { 0 };
-            return (self.flat_lp_fee_bps, self.flat_protocol_fee_bps, cr);
+    /// non-canonical pools (`!is_pump_pool`), empty tier lists, or unknown market cap use flat fees;
+    /// canonical pump pools with market cap use the highest tier whose threshold `<= market_cap_lamports`.
+    pub fn select_fees(&self, market_cap_lamports: Option<u128>, is_pump_pool: bool) -> (u64, u64, u64) {
+        if !is_pump_pool || self.tiers.is_empty() {
+            return (
+                self.flat_lp_fee_bps,
+                self.flat_protocol_fee_bps,
+                self.flat_creator_fee_bps,
+            );
         }
         let Some(mc) = market_cap_lamports else {
             return (
@@ -112,6 +120,48 @@ pub fn parse_protocol_fee_recipients(global_cfg: &[u8]) -> Result<Vec<[u8; 32]>,
         }
     }
     Ok(out)
+}
+
+/// Extract active non-zero `buyback_fee_recipients` pubkeys from `GlobalConfig` (`@643..899`).
+pub fn parse_buyback_fee_recipients(global_cfg: &[u8]) -> Result<Vec<[u8; 32]>, QuoteError> {
+    if global_cfg.len() < GLOBAL_CFG_OFF_BUYBACK_FEE_RECIPIENTS + 8 * 32 {
+        return Err(QuoteError::BadAccount("pumpswap GlobalConfig too short for buyback recipients"));
+    }
+    let mut out = Vec::with_capacity(8);
+    for i in 0..8 {
+        if let Some(pk) = key_at(global_cfg, GLOBAL_CFG_OFF_BUYBACK_FEE_RECIPIENTS + i * 32) {
+            if pk != [0u8; 32] {
+                out.push(pk);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Return `true` iff `pool_creator` equals `PDA([b"pool-authority", base_mint], PUMP_PROGRAM)`
+/// (canonical PumpSwap pool eligible for dynamic `FeeConfig::fee_tiers` instead of `flat_fees`).
+pub fn is_canonical_pump_pool(base_mint: &[u8; 32], pool_creator: &[u8; 32]) -> bool {
+    use parking_lot::RwLock;
+    use rustc_hash::FxHashMap;
+    use std::sync::OnceLock;
+
+    static AUTH_CACHE: OnceLock<RwLock<FxHashMap<[u8; 32], [u8; 32]>>> = OnceLock::new();
+    let cache = AUTH_CACHE.get_or_init(|| RwLock::new(FxHashMap::default()));
+    if let Some(auth) = cache.read().get(base_mint).copied() {
+        return auth == *pool_creator;
+    }
+    let Some(pump_prog) = crate::pda::from_b58(PUMP_PROGRAM_STR) else {
+        return false;
+    };
+    let Some((auth, _)) = crate::pda::find_program_address(&[b"pool-authority", base_mint], &pump_prog) else {
+        return false;
+    };
+    let mut w = cache.write();
+    if w.len() >= 4_096 {
+        w.clear();
+    }
+    w.insert(*base_mint, auth);
+    auth == *pool_creator
 }
 
 /// Parse Mainnet PumpSwap `FeeConfig` flat fees (`@41..65`) and dynamic cap-tier schedule (`@65..`).
@@ -275,6 +325,8 @@ impl PumpSwapPool {
         if lp_supply == 0 {
             return Err(QuoteError::Disabled);
         }
+        let pool_creator =
+            key_at(pool, OFF_POOL_CREATOR).ok_or(QuoteError::BadAccount("pumpswap pool_creator"))?;
         let base_mint = key_at(pool, OFF_BASE_MINT).ok_or(QuoteError::BadAccount("pumpswap base_mint"))?;
         let quote_mint = key_at(pool, OFF_QUOTE_MINT).ok_or(QuoteError::BadAccount("pumpswap quote_mint"))?;
         let coin_creator = if pool.len() >= OFF_COIN_CREATOR + 32 {
@@ -325,6 +377,7 @@ impl PumpSwapPool {
             0
         };
         let has_creator = coin_creator != [0u8; 32];
+        let is_pump_pool = is_canonical_pump_pool(&base_mint, &pool_creator);
         let mut lp_fee_bps = gf.lp_fee_bps;
         let mut protocol_fee_bps = gf.protocol_fee_bps;
         let mut dynamic_creator_bps = gf.creator_fee_bps;
@@ -335,7 +388,7 @@ impl PumpSwapPool {
                     let mc = (eff_check as u128)
                         .checked_mul(supply as u128)
                         .and_then(|num| num.checked_div(base_vault as u128));
-                    let (t_lp, t_proto, t_cr) = fcfg.select_fees(mc, has_creator);
+                    let (t_lp, t_proto, t_cr) = fcfg.select_fees(mc, is_pump_pool);
                     lp_fee_bps = t_lp;
                     protocol_fee_bps = t_proto;
                     dynamic_creator_bps = t_cr;
@@ -670,5 +723,30 @@ mod tests {
         assert_eq!(parsed.tiers[0].protocol_fee_bps, 93);
         assert_eq!(parsed.tiers[0].creator_fee_bps, 30);
         assert_eq!(parsed.tiers[1].market_cap_lamports_threshold, 1_000_000);
+
+        // Canonical PumpSwap pool selects tiers vs permissionless pool uses flat_fees
+        assert_eq!(parsed.select_fees(Some(2_000_000), true), (20, 5, 5));
+        assert_eq!(parsed.select_fees(Some(2_000_000), false), (25, 5, 0));
+
+        // Canonical pool authority check
+        let sample_mint = [11u8; 32];
+        let pump_prog = crate::pda::from_b58(PUMP_PROGRAM_STR).unwrap();
+        let (canonical_creator, _) =
+            crate::pda::find_program_address(&[b"pool-authority", &sample_mint], &pump_prog)
+                .unwrap();
+        assert!(is_canonical_pump_pool(&sample_mint, &canonical_creator));
+        assert!(!is_canonical_pump_pool(&sample_mint, &[99u8; 32]));
+
+        // Parse buyback fee recipients (@643..899)
+        let mut gcfg_bb = vec![0u8; GLOBAL_CFG_OFF_BUYBACK_FEE_RECIPIENTS + 8 * 32];
+        gcfg_bb[GLOBAL_CFG_OFF_BUYBACK_FEE_RECIPIENTS..GLOBAL_CFG_OFF_BUYBACK_FEE_RECIPIENTS + 32]
+            .copy_from_slice(&[5u8; 32]);
+        gcfg_bb[GLOBAL_CFG_OFF_BUYBACK_FEE_RECIPIENTS + 224
+            ..GLOBAL_CFG_OFF_BUYBACK_FEE_RECIPIENTS + 256]
+            .copy_from_slice(&[6u8; 32]);
+        assert_eq!(
+            parse_buyback_fee_recipients(&gcfg_bb).unwrap(),
+            vec![[5u8; 32], [6u8; 32]]
+        );
     }
 }

@@ -511,6 +511,7 @@ fn build_solver_config_int(config: &AppConfig) -> SolverConfigInt {
         kamino_fee_ppm,
         allow_usdc_borrow: config.b2b.allow_usdc_borrow,
         inter_leg_safety_ppm,
+        adaptive_inter_leg_safety_max_ppm: if inter_leg_safety_ppm == 0 { 1_200 } else { 0 },
         inter_leg_atomic_guard,
         max_cu_limit: config.execution.compute_unit_limit,
         max_priority_fee_lamports: config.fees.max_priority_fee_lamports,
@@ -1365,6 +1366,133 @@ fn try_claim_jito_interval(last_jito_ms: &AtomicU64, min_interval_ms: u64) -> bo
         .is_ok()
 }
 
+#[inline]
+fn extract_first_tx_sig(raw_tx: &[u8]) -> Option<[u8; 64]> {
+    if raw_tx.len() < 65 || !(1..=127).contains(&raw_tx[0]) {
+        return None;
+    }
+    raw_tx[1..65].try_into().ok()
+}
+
+fn build_jito_eu_endpoints(primary: &str) -> Vec<(String, AtomicU64)> {
+    let trimmed = primary.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut urls: Vec<String> = vec![trimmed.to_string()];
+    if trimmed.contains("block-engine.jito.wtf") {
+        for regional in [
+            "https://amsterdam.mainnet.block-engine.jito.wtf",
+            "https://london.mainnet.block-engine.jito.wtf",
+            "https://dublin.mainnet.block-engine.jito.wtf",
+            "https://frankfurt.mainnet.block-engine.jito.wtf",
+        ] {
+            if !urls.iter().any(|u| u.eq_ignore_ascii_case(regional)) {
+                urls.push(regional.to_string());
+            }
+        }
+    }
+    urls.into_iter().map(|u| (u, AtomicU64::new(0))).collect()
+}
+
+fn claim_jito_endpoints(
+    pool: &[(String, AtomicU64)],
+    min_interval_ms: u64,
+    max_targets: usize,
+) -> Vec<String> {
+    let mut chosen = Vec::with_capacity(max_targets.min(pool.len()));
+    for (url, last_ms) in pool {
+        if chosen.len() >= max_targets {
+            break;
+        }
+        if try_claim_jito_interval(last_ms, min_interval_ms) {
+            chosen.push(url.clone());
+        }
+    }
+    chosen
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_jito_eu_fanout(
+    j_cl: &reqwest::Client,
+    pool: &[(String, AtomicU64)],
+    tip_strs: &[String],
+    base64_tx: &str,
+    min_interval_ms: u64,
+    max_targets: usize,
+    source: &'static str,
+    detect_slot: u64,
+    tip_lamports: u64,
+    sig_b58: &str,
+) -> (bool, bool, Option<arb_network::JitoSubmitError>) {
+    if pool.is_empty() || tip_strs.is_empty() || tip_lamports < 1_000 {
+        return (false, false, None);
+    }
+    let targets = claim_jito_endpoints(pool, min_interval_ms, max_targets);
+    if targets.is_empty() {
+        return (false, false, None);
+    }
+    let mut results: Vec<(String, Result<String, arb_network::JitoSubmitError>)> =
+        Vec::with_capacity(targets.len());
+    match targets.as_slice() {
+        [ep0] => {
+            let r0 = arb_network::submit_bundle(j_cl, ep0, tip_strs, base64_tx, 0).await;
+            results.push((ep0.clone(), r0));
+        }
+        [ep0, ep1, ..] => {
+            let (r0, r1) = tokio::join!(
+                arb_network::submit_bundle(j_cl, ep0, tip_strs, base64_tx, 0),
+                arb_network::submit_bundle(j_cl, ep1, tip_strs, base64_tx, 0),
+            );
+            results.push((ep0.clone(), r0));
+            results.push((ep1.clone(), r1));
+        }
+        [] => {}
+    }
+
+    let mut any_ok = false;
+    let mut first_err: Option<arb_network::JitoSubmitError> = None;
+    for (ep, res) in results {
+        match res {
+            Ok(bundle_id) => {
+                any_ok = true;
+                let cl_st = j_cl.clone();
+                let sig_st = sig_b58.to_string();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(3_000)).await;
+                    match arb_network::get_inflight_bundle_status(&cl_st, &ep, &bundle_id).await {
+                        Ok(status) => info!(
+                            source,
+                            detect_slot,
+                            endpoint = %ep,
+                            bundle_id = %bundle_id,
+                            %status,
+                            tip_lamports,
+                            sig = %sig_st,
+                            "[JITO BUNDLE STATUS] Post-send inflight bundle status"
+                        ),
+                        Err(e) => debug!(
+                            source,
+                            detect_slot,
+                            endpoint = %ep,
+                            bundle_id = %bundle_id,
+                            err = ?e,
+                            sig = %sig_st,
+                            "[JITO BUNDLE STATUS] Query failed"
+                        ),
+                    }
+                });
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    (true, any_ok, first_err)
+}
+
 async fn seed_known_open_atas(
     http_client: &reqwest::Client,
     rpc_url: &str,
@@ -1858,6 +1986,15 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         .iter()
         .filter_map(|s| Pubkey::from_str(s.trim()).ok())
         .collect();
+    let jito_tip_strs: Arc<Vec<String>> = Arc::new(
+        config
+            .network
+            .jito_tip_accounts
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    );
 
     let min_sol_lamports = (config.risk.min_hub_balance_sol.max(0.0) * 1_000_000_000.0) as u64;
     let initial_bal_lamports: u64 = match rpc_client.get_balance(&payer_pk).await {
@@ -1986,7 +2123,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         };
     let jito_tip_floor_lamports = Arc::new(AtomicU64::new(initial_tip_floor_lamports));
     let jito_tip_cursor = Arc::new(AtomicUsize::new(0));
-    let last_jito_sent_ms = Arc::new(AtomicU64::new(0));
+    let jito_eu_endpoints = Arc::new(build_jito_eu_endpoints(&jito_url));
 
     // Seed canonical `confirmed` blockhash synchronously at boot (zero processed contamination).
     if let Some((slot, bh, height)) =
@@ -2593,11 +2730,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     let relay_tipping_active = solver_cfg.relay_tip_min_protocol_lamports > 0;
     let jitodontfront_enabled = config.execution.jitodontfront_enabled;
     let effective_rate_limit_ms = config.execution.bundle_rate_limit_ms.max(25);
-    let jito_min_interval_ms = config.execution.jito_bundle_min_interval_ms.max(250);
+    let jito_min_interval_ms = config.execution.jito_bundle_min_interval_ms.max(1_050);
     let jito_direct_enabled = !dry_run
         && !config.b2b.ofa.backrun_only
         && config.execution.jito_bundle_enabled
-        && !jito_url.is_empty()
+        && !jito_eu_endpoints.is_empty()
         && !jito_tip_pubkeys.is_empty()
         && jito_http_client.is_some();
     let has_revert_protected_relay = (config.b2b.ofa.enabled
@@ -2654,9 +2791,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let tip_floor_ing = Arc::clone(&jito_tip_floor_lamports);
         let tip_cursor_ing = Arc::clone(&jito_tip_cursor);
         let tip_pks_ing = jito_tip_pubkeys.clone();
+        let jito_tip_strs_ing = Arc::clone(&jito_tip_strs);
         let jito_http_ing = jito_http_client.clone();
-        let jito_url_ing = jito_url.clone();
-        let last_jito_ing = Arc::clone(&last_jito_sent_ms);
+        let jito_pool_ing = Arc::clone(&jito_eu_endpoints);
         let atas_ing = Arc::clone(&known_open_atas);
         let last_disp_ing = Arc::clone(&last_dispatch_ms);
         let wal_lamports_ing = Arc::clone(&wallet_lamports);
@@ -2713,6 +2850,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     }
                     let mut touched_mints: Vec<Pubkey> = Vec::with_capacity(32);
                     let mut last_eval_slot_by_mint: HashMap<Pubkey, (u64, u64)> = HashMap::new();
+                    let mut seen_shred_sigs: std::collections::VecDeque<[u8; 64]> =
+                        std::collections::VecDeque::with_capacity(4_096);
+                    let mut seen_shred_sig_set: HashSet<[u8; 64]> = HashSet::with_capacity(4_096);
                     loop {
                         let wake = tokio::select! {
                             biased;
@@ -2766,11 +2906,25 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             let st = store_ing.read();
                                             st.watermark_slot().max(st.max_slot())
                                         };
-                                        if shred_slot <= cur_slot {
+                                        if shred_slot < cur_slot {
+                                            shred_gate_ing.fetch_add(1, Ordering::Relaxed);
+                                        } else if extract_first_tx_sig(&raw_tx)
+                                            .is_some_and(|s| seen_shred_sig_set.contains(&s))
+                                        {
                                             shred_gate_ing.fetch_add(1, Ordering::Relaxed);
                                         } else if let Some(bh_bytes) = global_confirmed_blockhash_cache()
                                             .load_fresh_with_ttl(cur_slot, 90, 45_000)
                                         {
+                                            if let Some(shred_sig) = extract_first_tx_sig(&raw_tx) {
+                                                if seen_shred_sigs.len() >= 4_096 {
+                                                    if let Some(old) = seen_shred_sigs.pop_front() {
+                                                        seen_shred_sig_set.remove(&old);
+                                                    }
+                                                }
+                                                if seen_shred_sig_set.insert(shred_sig) {
+                                                    seen_shred_sigs.push_back(shred_sig);
+                                                }
+                                            }
                                             let decoded_precheck = {
                                                 let alt_guard = alts_ing.load();
                                                 let warm = alt_guard.active_lookup_accounts_at_slot(cur_slot);
@@ -2893,33 +3047,50 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             let ofa_s_cl = Arc::clone(&ofa_sent_ing);
                                                             let ofa_e_cl = Arc::clone(&ofa_err_ing);
                                                             let jito_http_opt = jito_http_ing.clone();
-                                                            let jito_url_cl = jito_url_ing.clone();
-                                                            let last_jito_cl = Arc::clone(&last_jito_ing);
+                                                            let jito_pool_cl = Arc::clone(&jito_pool_ing);
+                                                            let jito_tips_cl = Arc::clone(&jito_tip_strs_ing);
                                                             let sim_cl = sim_http_ing.clone();
                                                             let rpc_cl = rpc_url_ing.clone();
                                                             let chan_name = cl.channel_name();
                                                             io_handle.spawn(async move {
                                                                 let _http_guard = http_guard;
-                                                                let send_jito = jito_direct_enabled
-                                                                    && signed.opportunity.relay_tip_lamports >= 1_000
-                                                                    && jito_http_opt.is_some()
-                                                                    && try_claim_jito_interval(&last_jito_cl, jito_min_interval_ms);
-                                                                let (kol_res, jito_res) = if send_jito {
-                                                                    let j_cl = jito_http_opt.as_ref().expect("checked");
-                                                                    tokio::join!(
-                                                                        cl.submit_signed_v0(&signed),
-                                                                        arb_network::send_transaction(j_cl, &jito_url_cl, &signed.base64_tx, true),
-                                                                    )
+                                                                let max_targets = if signed.opportunity.relay_tip_lamports >= 500_000 {
+                                                                    2
                                                                 } else {
-                                                                    (cl.submit_signed_v0(&signed).await, Err(arb_network::JitoSubmitError::NoTipAccounts))
+                                                                    1
                                                                 };
+                                                                let (kol_res, jito_fanout) = if jito_direct_enabled
+                                                                    && signed.opportunity.relay_tip_lamports >= 1_000
+                                                                {
+                                                                    if let Some(ref j_cl) = jito_http_opt {
+                                                                        tokio::join!(
+                                                                            cl.submit_signed_v0(&signed),
+                                                                            submit_jito_eu_fanout(
+                                                                                j_cl,
+                                                                                &jito_pool_cl,
+                                                                                &jito_tips_cl,
+                                                                                &signed.base64_tx,
+                                                                                jito_min_interval_ms,
+                                                                                max_targets,
+                                                                                "SHRED",
+                                                                                shred_slot,
+                                                                                signed.opportunity.relay_tip_lamports,
+                                                                                &signed.signature_b58,
+                                                                            ),
+                                                                        )
+                                                                    } else {
+                                                                        (cl.submit_signed_v0(&signed).await, (false, false, None))
+                                                                    }
+                                                                } else {
+                                                                    (cl.submit_signed_v0(&signed).await, (false, false, None))
+                                                                };
+                                                                let (send_jito, jito_ok, jito_err_opt) = jito_fanout;
                                                                 let kol_ok = matches!(&kol_res, Ok(r) if r.accepted);
-                                                                let jito_ok = jito_res.is_ok();
                                                                 if kol_ok || jito_ok {
                                                                     if send_jito && !jito_ok {
                                                                         warn!(
                                                                             shred_slot,
-                                                                            jito_err = ?jito_res.as_ref().err(),
+                                                                            jito_err = ?jito_err_opt,
                                                                             sig = %signed.signature_b58,
                                                                             "[SHRED JITO] Direct fan-out failed while Kolibrio accepted"
                                                                         );
@@ -2964,7 +3135,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                         shred_slot,
                                                                         %route,
                                                                         kol_err = ?kol_res.as_ref().err(),
-                                                                        jito_err = ?jito_res.as_ref().err(),
+                                                                        jito_err = ?jito_err_opt,
                                                                         sig = %signed.signature_b58,
                                                                         "[SHRED OFA ERROR] Pre-block submission failed on relay(s)"
                                                                     );
@@ -3352,8 +3523,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         let sim_cl = sim_http_ing.clone();
                                         let rpc_cl = rpc_url_ing.clone();
                                         let jito_http_opt = jito_http_ing.clone();
-                                        let jito_url_cl = jito_url_ing.clone();
-                                        let last_jito_cl = Arc::clone(&last_jito_ing);
+                                        let jito_pool_cl = Arc::clone(&jito_pool_ing);
+                                        let jito_tips_cl = Arc::clone(&jito_tip_strs_ing);
                                         let chan_name = ofa_client.channel_name();
                                         let sg_pass_cl = Arc::clone(&simgate_pass_ing);
                                         let sg_abort_cl = Arc::clone(&simgate_abort_ing);
@@ -3429,39 +3600,40 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 last_d_cl.store(now_unix_ms(), Ordering::Relaxed);
                                             }
                                             sg_pass_cl.fetch_add(1, Ordering::Relaxed);
-                                            let send_jito = jito_direct_enabled
+                                            let max_targets = if tip_lamports >= 500_000 { 2 } else { 1 };
+                                            let (kol_res, jito_fanout) = if jito_direct_enabled
                                                 && tip_lamports >= 1_000
-                                                && jito_http_opt.is_some()
-                                                && try_claim_jito_interval(
-                                                    &last_jito_cl,
-                                                    jito_min_interval_ms,
-                                                );
-                                            let (kol_res, jito_res) = if send_jito {
-                                                let j_cl =
-                                                    jito_http_opt.as_ref().expect("checked");
-                                                tokio::join!(
-                                                    client_cl.submit_signed_v0(&signed),
-                                                    arb_network::send_transaction(
-                                                        j_cl,
-                                                        &jito_url_cl,
-                                                        &signed.base64_tx,
-                                                        true,
-                                                    ),
-                                                )
+                                            {
+                                                if let Some(ref j_cl) = jito_http_opt {
+                                                    tokio::join!(
+                                                        client_cl.submit_signed_v0(&signed),
+                                                        submit_jito_eu_fanout(
+                                                            j_cl,
+                                                            &jito_pool_cl,
+                                                            &jito_tips_cl,
+                                                            &signed.base64_tx,
+                                                            jito_min_interval_ms,
+                                                            max_targets,
+                                                            "GEYSER",
+                                                            detect_slot,
+                                                            tip_lamports,
+                                                            &signed.signature_b58,
+                                                        ),
+                                                    )
+                                                } else {
+                                                    (client_cl.submit_signed_v0(&signed).await, (false, false, None))
+                                                }
                                             } else {
-                                                (
-                                                    client_cl.submit_signed_v0(&signed).await,
-                                                    Err(arb_network::JitoSubmitError::NoTipAccounts),
-                                                )
+                                                (client_cl.submit_signed_v0(&signed).await, (false, false, None))
                                             };
+                                            let (send_jito, jito_ok, jito_err_opt) = jito_fanout;
                                             let kol_ok =
                                                 matches!(&kol_res, Ok(receipt) if receipt.accepted);
-                                            let jito_ok = jito_res.is_ok();
                                             if kol_ok || jito_ok {
                                                 if send_jito && !jito_ok {
                                                     warn!(
                                                         slot = detect_slot,
-                                                        jito_err = ?jito_res.as_ref().err(),
+                                                        jito_err = ?jito_err_opt,
                                                         sig = %signed.signature_b58,
                                                         "[JITO] Direct fan-out failed while Kolibrio accepted"
                                                     );
@@ -3525,11 +3697,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             } else if let Err(e) = kol_res {
                                                 ofa_err_cl.fetch_add(1, Ordering::Relaxed);
                                                 tel_cl.record_solve_us(solve_us);
-                                                warn!(
+                                                    warn!(
                                                     slot = detect_slot,
                                                     route = %route_lbl,
                                                     solve_us,
-                                                    jito_err = ?(send_jito.then(|| jito_res.as_ref().err())).flatten(),
+                                                    jito_err = ?jito_err_opt,
                                                     sig = %signed.signature_b58,
                                                     "[OFA ERROR] Submit error: {}",
                                                     arb_config::redact_url(&e.to_string())
@@ -3541,7 +3713,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     slot = detect_slot,
                                                     route = %route_lbl,
                                                     solve_us,
-                                                    jito_err = ?(send_jito.then(|| jito_res.as_ref().err())).flatten(),
+                                                    jito_err = ?jito_err_opt,
                                                     sig = %signed.signature_b58,
                                                     "[OFA REJECTED] Endpoint did not accept submission (accepted=false)"
                                                 );

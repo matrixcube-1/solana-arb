@@ -123,6 +123,59 @@ pub fn build_bundle_payload(base64_tx: &str) -> serde_json::Value {
     })
 }
 
+/// Parse a `getInflightBundleStatuses` JSON-RPC response into a compact status string.
+pub fn parse_inflight_bundle_status(resp: &serde_json::Value) -> Result<String, JitoSubmitError> {
+    if let Some(err) = resp.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("Unknown Jito error");
+        return Err(JitoSubmitError::Rejected(msg.to_string()));
+    }
+    let Some(entry) = resp
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+    else {
+        return Ok("Empty".to_string());
+    };
+    if entry.is_null() {
+        return Ok("Null".to_string());
+    }
+    let status = entry
+        .get("status")
+        .and_then(|s| s.as_str())
+        .unwrap_or("Unknown");
+    if let Some(slot) = entry.get("landed_slot").and_then(|s| s.as_u64()) {
+        Ok(format!("{status}(slot={slot})"))
+    } else {
+        Ok(status.to_string())
+    }
+}
+
+/// Query Jito `getInflightBundleStatuses` for a submitted bundle UUID.
+pub async fn get_inflight_bundle_status(
+    client: &Client,
+    jito_url: &str,
+    bundle_id: &str,
+) -> Result<String, JitoSubmitError> {
+    let url = format!("{}/api/v1/bundles", jito_url.trim_end_matches('/'));
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getInflightBundleStatuses",
+        "params": [[bundle_id]]
+    });
+    let resp = client.post(&url).json(&payload).send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(JitoSubmitError::BadStatus(status.as_u16()));
+    }
+    let json_resp = resp.json::<serde_json::Value>().await?;
+    parse_inflight_bundle_status(&json_resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +234,35 @@ mod tests {
             .and_then(|e| e.get("message").and_then(|m| m.as_str()))
             .unwrap_or("unknown");
         assert_eq!(msg, "bundle too old");
+    }
+
+    #[test]
+    fn test_parse_inflight_bundle_status_variants() {
+        let landed: serde_json::Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","result":{"context":{"slot":100},"value":[{"bundle_id":"abc","status":"Landed","landed_slot":479512345}]},"id":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_inflight_bundle_status(&landed).unwrap(),
+            "Landed(slot=479512345)"
+        );
+
+        let failed: serde_json::Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","result":{"context":{"slot":100},"value":[{"bundle_id":"abc","status":"Failed","landed_slot":null}]},"id":1}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_inflight_bundle_status(&failed).unwrap(), "Failed");
+
+        let invalid: serde_json::Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","result":{"context":{"slot":100},"value":[{"bundle_id":"abc","status":"Invalid"}]},"id":1}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_inflight_bundle_status(&invalid).unwrap(), "Invalid");
+
+        let pending: serde_json::Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","result":{"context":{"slot":100},"value":[{"bundle_id":"abc","status":"Pending"}]},"id":1}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_inflight_bundle_status(&pending).unwrap(), "Pending");
     }
 }
