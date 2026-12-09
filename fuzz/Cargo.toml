@@ -1,0 +1,66 @@
+[package]
+name = "solana-arb-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+solana-sdk = "2.1"
+bincode = "1.3"
+serde_json = "1.0"
+arb-config = { path = "../crates/arb-config" }
+arb-math = { path = "../crates/arb-math" }
+arb-dex-parsers = { path = "../crates/arb-dex-parsers" }
+arb-network = { path = "../crates/arb-network", features = ["grpc"] }
+arb-tropical = { path = "../crates/arb-tropical" }
+arb-solver = { path = "../crates/arb-solver" }
+arb-gate = { path = "../crates/arb-gate" }
+arb-quote-exact = { path = "../crates/arb-quote-exact" }
+arb-executor = { path = "../crates/arb-executor", features = ["solana"] }
+arb-b2b-engine = { path = "../crates/arb-b2b-engine", features = ["solana"] }
+arb-graph-curator = { path = "../crates/arb-graph-curator" }
+arb-ofa-b2b = { path = "../crates/arb-ofa-b2b", features = ["solana"] }
+arb-monitor = { path = "../crates/arb-monitor" }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "fuzz_parsers_and_quoters"
+path = "fuzz_targets/fuzz_parsers_and_quoters.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_client_tx_wire_decoder"
+path = "fuzz_targets/fuzz_client_tx_wire_decoder.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_token2022_tlv_and_topology"
+path = "fuzz_targets/fuzz_token2022_tlv_and_topology.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_solver_and_v0_compiler"
+path = "fuzz_targets/fuzz_solver_and_v0_compiler.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_dex_cpi_and_kamino"
+path = "fuzz_targets/fuzz_dex_cpi_and_kamino.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_ofa_ws_and_config_redact"
+path = "fuzz_targets/fuzz_ofa_ws_and_config_redact.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_highs_ffi_and_tropical"
+path = "fuzz_targets/fuzz_highs_ffi_and_tropical.rs"
+doc = false

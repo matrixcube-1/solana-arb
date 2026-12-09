@@ -53,6 +53,25 @@ pub const FLASH_REPAY_DISCRIMINATOR: [u8; 8] = [0xb9, 0x75, 0x00, 0xcb, 0x60, 0x
 //   5: reserve_destination_liquidity (== reserve's supply vault, receives repay)
 //   6: user_source_liquidity (== user ATA, sends repay)
 
+/// Pre-resolved WSOL + USDC Kamino flash-loan account bundles for zero-allocation hot-path selection.
+#[derive(Debug, Clone)]
+pub struct KaminoReservePair {
+    pub wsol: KaminoFlashAccounts,
+    pub usdc: KaminoFlashAccounts,
+}
+
+impl KaminoReservePair {
+    pub fn for_mint_str(&self, mint: &str) -> Option<&KaminoFlashAccounts> {
+        if mint == self.wsol.reserve_liquidity_mint {
+            Some(&self.wsol)
+        } else if mint == self.usdc.reserve_liquidity_mint {
+            Some(&self.usdc)
+        } else {
+            None
+        }
+    }
+}
+
 /// Accounts needed to build Kamino flash loan instructions.
 #[derive(Debug, Clone)]
 pub struct KaminoFlashAccounts {
@@ -132,6 +151,7 @@ pub mod real {
     pub(crate) const SYSTEM_PROGRAM_ID: &str = "11111111111111111111111111111111";
     pub(crate) const ATA_PROGRAM_ID: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
     pub(crate) const WSOL_MINT_STR: &str = "So11111111111111111111111111111111111111112";
+    pub(crate) const USDC_MINT_STR: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 
     fn parse_pk(s: &str) -> Result<Pubkey, KaminoError> {
         Pubkey::from_str(s).map_err(|_| KaminoError::InvalidPubkey(s.to_string()))
@@ -203,6 +223,50 @@ pub mod real {
         })
     }
 
+    /// Resolve a full [`KaminoFlashAccounts`] bundle for the Kamino Main Market USDC reserve.
+    pub fn build_usdc_accounts_for_payer(
+        payer: &Pubkey,
+        cfg: &arb_config::KaminoConfig,
+    ) -> Result<KaminoFlashAccounts, KaminoError> {
+        let market = parse_pk(&cfg.main_market)?;
+        let lma = derive_lending_market_authority(&market)?;
+        let spl_token = parse_pk(TOKEN_PROGRAM_ID)?;
+        let ata_program = parse_pk(ATA_PROGRAM_ID)?;
+        let usdc_mint = parse_pk(USDC_MINT_STR)?;
+
+        let (user_usdc_ata, _bump) = Pubkey::find_program_address(
+            &[payer.as_ref(), spl_token.as_ref(), usdc_mint.as_ref()],
+            &ata_program,
+        );
+
+        let _ = parse_pk(&cfg.program)?;
+        let _ = parse_pk(&cfg.usdc_reserve)?;
+        let _ = parse_pk(&cfg.usdc_supply_vault)?;
+        let _ = parse_pk(&cfg.usdc_fee_vault)?;
+
+        Ok(KaminoFlashAccounts {
+            user_authority: payer.to_string(),
+            lending_market_authority: lma.to_string(),
+            lending_market: cfg.main_market.clone(),
+            reserve: cfg.usdc_reserve.clone(),
+            reserve_liquidity_mint: USDC_MINT_STR.to_string(),
+            reserve_source_liquidity: cfg.usdc_supply_vault.clone(),
+            user_destination_liquidity: user_usdc_ata.to_string(),
+            reserve_liquidity_fee_receiver: cfg.usdc_fee_vault.clone(),
+        })
+    }
+
+    /// Pre-resolve both WSOL and USDC Kamino Flash Loan account bundles at boot.
+    pub fn build_reserve_pair_for_payer(
+        payer: &Pubkey,
+        cfg: &arb_config::KaminoConfig,
+    ) -> Result<KaminoReservePair, KaminoError> {
+        Ok(KaminoReservePair {
+            wsol: build_accounts_for_payer(payer, cfg)?,
+            usdc: build_usdc_accounts_for_payer(payer, cfg)?,
+        })
+    }
+
     /// Build a real flash_borrow_reserve_liquidity Instruction.
     pub fn flash_borrow_ix(
         accounts: &KaminoFlashAccounts,
@@ -229,7 +293,7 @@ pub mod real {
             AccountMeta::new_readonly(parse_pk(&accounts.lending_market_authority)?, false), // 1: lending_market_authority (PDA)
             AccountMeta::new_readonly(parse_pk(&accounts.lending_market)?, false), // 2: lending_market
             AccountMeta::new(parse_pk(&accounts.reserve)?, false),                 // 3: reserve (WRITABLE)
-            AccountMeta::new(parse_pk(&accounts.reserve_liquidity_mint)?, false),  // 4: reserve_liquidity_mint (WRITABLE)
+            AccountMeta::new_readonly(parse_pk(&accounts.reserve_liquidity_mint)?, false), // 4: reserve_liquidity_mint (READONLY)
             AccountMeta::new(parse_pk(&accounts.reserve_source_liquidity)?, false), // 5: reserve_source_liquidity
             AccountMeta::new(parse_pk(&accounts.user_destination_liquidity)?, false), // 6: user_destination_liquidity
             AccountMeta::new(parse_pk(&accounts.reserve_liquidity_fee_receiver)?, false), // 7: reserve_liquidity_fee_receiver
@@ -275,7 +339,7 @@ pub mod real {
             AccountMeta::new_readonly(parse_pk(&accounts.lending_market_authority)?, false), // 1: lending_market_authority
             AccountMeta::new_readonly(parse_pk(&accounts.lending_market)?, false), // 2: lending_market
             AccountMeta::new(parse_pk(&accounts.reserve)?, false),                 // 3: reserve (WRITABLE)
-            AccountMeta::new(parse_pk(&accounts.reserve_liquidity_mint)?, false),  // 4: reserve_liquidity_mint (WRITABLE)
+            AccountMeta::new_readonly(parse_pk(&accounts.reserve_liquidity_mint)?, false), // 4: reserve_liquidity_mint (READONLY)
             AccountMeta::new(parse_pk(&accounts.reserve_source_liquidity)?, false), // 5: reserve_destination_liquidity (== supply_vault, receives repay)
             AccountMeta::new(parse_pk(&accounts.user_destination_liquidity)?, false), // 6: user_source_liquidity (== user ATA, debited)
             AccountMeta::new(parse_pk(&accounts.reserve_liquidity_fee_receiver)?, false), // 7: reserve_liquidity_fee_receiver

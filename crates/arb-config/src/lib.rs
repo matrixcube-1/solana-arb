@@ -46,6 +46,9 @@ pub struct AppConfig {
     /// Cycle whitelist / cascade routing configuration — optional.
     #[serde(default)]
     pub cycles: CyclesConfig,
+    /// Frankfurt Pure-Integer (`0-ULP`) B2B WebSocket + OFA Dual-Mode configuration — optional.
+    #[serde(default)]
+    pub b2b: B2bEngineConfig,
 }
 
 impl AppConfig {
@@ -78,6 +81,15 @@ impl AppConfig {
         self.pallas.ops_url = expand_env_placeholders(&self.pallas.ops_url);
 
         self.yellowstone.endpoint = expand_env_placeholders(&self.yellowstone.endpoint);
+
+        self.b2b.pinax_endpoint = expand_env_placeholders(&self.b2b.pinax_endpoint);
+        self.b2b.pinax_jwt = expand_env_placeholders(&self.b2b.pinax_jwt);
+        self.b2b.ofa.endpoint_url = expand_env_placeholders(&self.b2b.ofa.endpoint_url);
+        self.b2b.ofa.auth_header = expand_env_placeholders(&self.b2b.ofa.auth_header);
+        for ws in &mut self.b2b.ws_partners {
+            ws.ws_url = expand_env_placeholders(&ws.ws_url);
+            ws.auth_bearer = expand_env_placeholders(&ws.auth_bearer);
+        }
     }
 
     /// Validate that no live endpoint URL still carries an unexpanded `{...}`
@@ -180,7 +192,7 @@ impl AppConfig {
     pub fn unwired_field_warnings(&self) -> Vec<String> {
         let mut w = Vec::new();
         if !self.erpc.shredstream_endpoint.is_empty() {
-            w.push("erpc.shredstream_endpoint is set but no Shredstream client is wired".into());
+            // Wired into `frankfurt_b2b_engine` pre-block Jito ShredstreamProxy consumer.
         }
         if self.pallas.enabled {
             w.push("[pallas] enabled=true but PallasClient is not wired into the runtime".into());
@@ -216,10 +228,7 @@ impl AppConfig {
             w.push("network.rpc_ws_url is set but no WebSocket consumer is wired".into());
         }
         if self.execution.preblock_skip_window_ms > 0 {
-            w.push(format!(
-                "execution.preblock_skip_window_ms={} is set but the pre-block filter is inactive (no Shredstream client feeds mark_preblock_touched)",
-                self.execution.preblock_skip_window_ms
-            ));
+            // Enforced via `ShredDirtySet` pre-block write-lock collision guard in `arb-b2b-engine`.
         }
         w
     }
@@ -297,7 +306,8 @@ fn redact_secret_kv(s: &str) -> String {
         if boundary_ok {
             for key in KEYS {
                 let klen = key.len();
-                if i + klen <= bytes.len() && s[i..i + klen].eq_ignore_ascii_case(key) {
+                if i + klen <= bytes.len() && bytes[i..i + klen].eq_ignore_ascii_case(key.as_bytes())
+                {
                     matched_key_len = Some(klen);
                     break;
                 }
@@ -693,6 +703,16 @@ pub struct ExecutionConfig {
     /// Output path for the per-opportunity JSONL capture journal (empty string disables).
     #[serde(default = "default_capture_journal_path")]
     pub capture_journal_path: String,
+    /// Stage-2 sim-gate micro-retry delay (ms) when RPC returns `-32016` / `-32000` (`MinContextSlotNotReached`).
+    #[serde(default = "default_simgate_min_slot_retry_ms")]
+    pub simgate_min_slot_retry_ms: u64,
+    /// Whether Stage-2 may dispatch ShredStream `PreBlockClientSwap` candidates directly before RPC simulation (`false` = shadow+ShredDirtySet guard only).
+    #[serde(default)]
+    pub shredstream_preblock_live_send: bool,
+}
+
+fn default_simgate_min_slot_retry_ms() -> u64 {
+    12
 }
 
 fn default_jito_bundle_min_interval_ms() -> u64 {
@@ -1250,6 +1270,21 @@ pub struct KaminoConfig {
     /// flash-loan fee on every successful Kamino flash loan.
     #[serde(default = "default_kamino_wsol_fee_vault")]
     pub wsol_fee_vault: String,
+
+    /// USDC reserve account inside `main_market` —
+    /// `D6q6wuQSrifJKZYpR1M8R4YawnLDtDsMmWM1NbBmgJ59` (~39.5M USDC liquidity).
+    #[serde(default = "default_kamino_usdc_reserve")]
+    pub usdc_reserve: String,
+
+    /// Reserve's USDC supply vault —
+    /// `Bgq7trRgVMeq33yt235zM2onQ4bRDBsY5EWiTetF4qw6`.
+    #[serde(default = "default_kamino_usdc_supply_vault")]
+    pub usdc_supply_vault: String,
+
+    /// Reserve's USDC fee receiver vault —
+    /// `BbDUrk1bVtSixgQsPLBJFZEF7mwGstnD5joA1WzYvYFX`.
+    #[serde(default = "default_kamino_usdc_fee_vault")]
+    pub usdc_fee_vault: String,
 }
 
 impl Default for KaminoConfig {
@@ -1260,6 +1295,9 @@ impl Default for KaminoConfig {
             wsol_reserve: default_kamino_wsol_reserve(),
             wsol_supply_vault: default_kamino_wsol_supply_vault(),
             wsol_fee_vault: default_kamino_wsol_fee_vault(),
+            usdc_reserve: default_kamino_usdc_reserve(),
+            usdc_supply_vault: default_kamino_usdc_supply_vault(),
+            usdc_fee_vault: default_kamino_usdc_fee_vault(),
         }
     }
 }
@@ -1278,6 +1316,15 @@ fn default_kamino_wsol_supply_vault() -> String {
 }
 fn default_kamino_wsol_fee_vault() -> String {
     "3JNof8s453bwG5UqiXBLJc77NRQXezYYEBbk3fqnoKph".into()
+}
+fn default_kamino_usdc_reserve() -> String {
+    "D6q6wuQSrifJKZYpR1M8R4YawnLDtDsMmWM1NbBmgJ59".into()
+}
+fn default_kamino_usdc_supply_vault() -> String {
+    "Bgq7trRgVMeq33yt235zM2onQ4bRDBsY5EWiTetF4qw6".into()
+}
+fn default_kamino_usdc_fee_vault() -> String {
+    "BbDUrk1bVtSixgQsPLBJFZEF7mwGstnD5joA1WzYvYFX".into()
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -1305,6 +1352,474 @@ impl Default for MetricsConfig {
 
 fn default_metrics_bind() -> String {
     "127.0.0.1:9091".into()
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// Frankfurt Pure-Integer (`0-ULP`) B2B WebSocket + OFA Dual-Mode Config
+// ═════════════════════════════════════════════════════════════════════════
+
+/// Official Kolibrio Solana Orderflow Service regional endpoint in Frankfurt (`docs.kolibrio.xyz`).
+pub const KOLIBRIO_OFA_ENDPOINT_FRA: &str = "https://fra-sol-rpc.kolibr.io/";
+/// Official Kolibrio Solana Orderflow Service main/global endpoint in Amsterdam (`docs.kolibrio.xyz`).
+pub const KOLIBRIO_OFA_ENDPOINT_GLOBAL: &str = "https://sol-rpc.kolibr.io/";
+/// Official Kolibrio Solana Orderflow Service regional endpoint in New York (`docs.kolibrio.xyz`).
+pub const KOLIBRIO_OFA_ENDPOINT_NY: &str = "https://ny-sol-rpc.kolibr.io/";
+/// Official Kolibrio Solana Orderflow Service regional endpoint in Salt Lake City (`docs.kolibrio.xyz`).
+pub const KOLIBRIO_OFA_ENDPOINT_SLC: &str = "https://slc-sol-rpc.kolibr.io/";
+/// Official Kolibrio Solana Orderflow Service regional endpoint in Tokyo (`docs.kolibrio.xyz`).
+pub const KOLIBRIO_OFA_ENDPOINT_TOKYO: &str = "https://tokyo-sol-rpc.kolibr.io/";
+
+fn normalize_kolibrio_cfg_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return KOLIBRIO_OFA_ENDPOINT_FRA.to_string();
+    }
+    let upgraded = trimmed
+        .replacen("://fra-solana.kolibr.io", "://fra-sol-rpc.kolibr.io", 1)
+        .replacen("://sol-rpc.kolibri.io", "://sol-rpc.kolibr.io", 1);
+    if let Some(scheme_idx) = upgraded.find("://") {
+        let after_scheme = &upgraded[scheme_idx + 3..];
+        let q_idx = after_scheme.find(['?', '#']);
+        let authority_and_path = match q_idx {
+            Some(pos) => &after_scheme[..pos],
+            None => after_scheme,
+        };
+        if !authority_and_path.contains('/') {
+            return match q_idx {
+                Some(pos) => {
+                    let abs_q = scheme_idx + 3 + pos;
+                    format!("{}/{}", &upgraded[..abs_q], &upgraded[abs_q..])
+                }
+                None => format!("{upgraded}/"),
+            };
+        }
+    }
+    upgraded
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct B2bEngineConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_pinax_endpoint")]
+    pub pinax_endpoint: String,
+    #[serde(default)]
+    pub pinax_jwt: String,
+    #[serde(default = "default_pinax_jwt_env")]
+    pub pinax_jwt_env: String,
+    #[serde(default = "default_curator_refresh_secs")]
+    pub curator_refresh_secs: u64,
+    #[serde(default = "default_curator_max_pools")]
+    pub max_curated_pools: usize,
+    #[serde(default)]
+    pub revshare_default_recipient: String,
+    #[serde(default)]
+    pub allow_usdc_borrow: bool,
+    #[serde(default)]
+    pub ws_partners: Vec<B2bWsPartnerConfig>,
+    #[serde(default)]
+    pub ofa: B2bOfaConfig,
+    #[serde(default)]
+    pub monitor: B2bMonitorConfig,
+}
+
+impl Default for B2bEngineConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pinax_endpoint: default_pinax_endpoint(),
+            pinax_jwt: String::new(),
+            pinax_jwt_env: default_pinax_jwt_env(),
+            curator_refresh_secs: default_curator_refresh_secs(),
+            max_curated_pools: default_curator_max_pools(),
+            revshare_default_recipient: String::new(),
+            allow_usdc_borrow: false,
+            ws_partners: Vec::new(),
+            ofa: B2bOfaConfig::default(),
+            monitor: B2bMonitorConfig::default(),
+        }
+    }
+}
+
+impl B2bEngineConfig {
+    pub fn resolve_pinax_jwt(&self) -> String {
+        if !self.pinax_jwt.trim().is_empty() {
+            return self.pinax_jwt.clone();
+        }
+        if !self.pinax_jwt_env.trim().is_empty() {
+            if let Ok(v) = std::env::var(&self.pinax_jwt_env) {
+                if !v.trim().is_empty() {
+                    return v;
+                }
+            }
+        }
+        String::new()
+    }
+
+    /// Validate B2B OFA + WS partner endpoints and credential placeholders.
+    pub fn validate_ready(&self, dry_run: bool) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !dry_run {
+            if contains_unexpanded_placeholder(&self.pinax_endpoint) {
+                anyhow::bail!(
+                    "unexpanded environment placeholder in b2b.pinax_endpoint: {}",
+                    redact_url(&self.pinax_endpoint)
+                );
+            }
+            if contains_unexpanded_placeholder(&self.pinax_jwt) {
+                anyhow::bail!("unexpanded environment placeholder in b2b.pinax_jwt");
+            }
+        }
+        self.ofa.validate_ready(dry_run)?;
+        for (idx, ws) in self.ws_partners.iter().enumerate() {
+            ws.validate_ready(dry_run)
+                .map_err(|e| anyhow::anyhow!("b2b.ws_partners[{idx}]: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for B2bEngineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("B2bEngineConfig")
+            .field("enabled", &self.enabled)
+            .field("pinax_endpoint", &redact_url(&self.pinax_endpoint))
+            .field(
+                "pinax_jwt",
+                &if self.pinax_jwt.is_empty() { "" } else { "<REDACTED>" },
+            )
+            .field("pinax_jwt_env", &self.pinax_jwt_env)
+            .field("curator_refresh_secs", &self.curator_refresh_secs)
+            .field("max_curated_pools", &self.max_curated_pools)
+            .field("revshare_default_recipient", &self.revshare_default_recipient)
+            .field("allow_usdc_borrow", &self.allow_usdc_borrow)
+            .field("ws_partners", &self.ws_partners)
+            .field("ofa", &self.ofa)
+            .field("monitor", &self.monitor)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct B2bWsPartnerConfig {
+    /// `"kolibrio"`, `"flowra"`, or `"bilateral"`
+    pub kind: String,
+    pub ws_url: String,
+    #[serde(default)]
+    pub auth_bearer: String,
+    #[serde(default)]
+    pub revshare_recipient: String,
+    #[serde(default = "default_flowra_max_bps")]
+    pub flowra_max_rebate_bps: u16,
+    #[serde(default = "default_bilateral_bps")]
+    pub bilateral_partner_rebate_bps: u16,
+}
+
+impl Default for B2bWsPartnerConfig {
+    fn default() -> Self {
+        Self {
+            kind: "kolibrio".to_string(),
+            ws_url: String::new(),
+            auth_bearer: String::new(),
+            revshare_recipient: String::new(),
+            flowra_max_rebate_bps: default_flowra_max_bps(),
+            bilateral_partner_rebate_bps: default_bilateral_bps(),
+        }
+    }
+}
+
+impl B2bWsPartnerConfig {
+    pub fn is_kolibrio(&self) -> bool {
+        matches!(
+            self.kind.trim().to_ascii_lowercase().as_str(),
+            "kolibrio" | "kolibrio_ws" | "kolibrio_ofa" | "kolibrio_fra"
+        )
+    }
+
+    /// Resolve literal `auth_bearer`, falling back to `KOLIBRIO_WS_TOKEN` / `KOLIBRIO_AUTH_HEADER`
+    /// environment variables for Kolibrio partners when `auth_bearer` is unset.
+    pub fn resolve_auth_bearer(&self) -> Option<String> {
+        let trimmed = self.auth_bearer.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+        if self.is_kolibrio() {
+            for env_key in ["KOLIBRIO_WS_TOKEN", "KOLIBRIO_AUTH_HEADER"] {
+                if let Ok(val) = std::env::var(env_key) {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        return Some(v.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn validate_ready(&self, dry_run: bool) -> Result<()> {
+        let k = self.kind.trim().to_ascii_lowercase();
+        if !matches!(
+            k.as_str(),
+            "kolibrio"
+                | "kolibrio_ws"
+                | "kolibrio_ofa"
+                | "kolibrio_fra"
+                | "flowra"
+                | "flowra_ooa"
+                | "bilateral"
+                | "sender"
+                | "tg_bot"
+        ) {
+            anyhow::bail!("unknown B2B WS partner kind '{}'", self.kind);
+        }
+        let url = self.ws_url.trim();
+        if !(url.starts_with("wss://") || url.starts_with("ws://")) {
+            anyhow::bail!(
+                "B2B WS partner '{}' requires ws:// or wss:// URL (got {})",
+                self.kind,
+                redact_url(url)
+            );
+        }
+        if !dry_run {
+            if contains_unexpanded_placeholder(url) {
+                anyhow::bail!(
+                    "unexpanded environment placeholder in ws_url: {}",
+                    redact_url(url)
+                );
+            }
+            if has_empty_secret_param(url) {
+                anyhow::bail!(
+                    "empty credential query parameter in ws_url: {}",
+                    redact_url(url)
+                );
+            }
+            if contains_unexpanded_placeholder(&self.auth_bearer) {
+                anyhow::bail!("unexpanded environment placeholder in auth_bearer");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for B2bWsPartnerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("B2bWsPartnerConfig")
+            .field("kind", &self.kind)
+            .field("ws_url", &redact_url(&self.ws_url))
+            .field(
+                "auth_bearer",
+                &if self.auth_bearer.is_empty() { "" } else { "<REDACTED>" },
+            )
+            .field("revshare_recipient", &self.revshare_recipient)
+            .field("flowra_max_rebate_bps", &self.flowra_max_rebate_bps)
+            .field("bilateral_partner_rebate_bps", &self.bilateral_partner_rebate_bps)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct B2bOfaConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// `"kolibrio"`, `"helius"`, or `"bloxroute"`
+    #[serde(default = "default_ofa_provider")]
+    pub provider: String,
+    #[serde(default = "default_ofa_endpoint")]
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub auth_header: String,
+    #[serde(default)]
+    pub rev_recv_address: String,
+    #[serde(default)]
+    pub backrun_only: bool,
+    #[serde(default = "default_ofa_prio_micro")]
+    pub priority_micro_lamports: u64,
+    #[serde(default = "default_ofa_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl Default for B2bOfaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: default_ofa_provider(),
+            endpoint_url: default_ofa_endpoint(),
+            auth_header: String::new(),
+            rev_recv_address: String::new(),
+            backrun_only: false,
+            priority_micro_lamports: default_ofa_prio_micro(),
+            timeout_ms: default_ofa_timeout_ms(),
+        }
+    }
+}
+
+impl B2bOfaConfig {
+    pub fn is_kolibrio(&self) -> bool {
+        matches!(
+            self.provider.trim().to_ascii_lowercase().as_str(),
+            "kolibrio" | "kolibrio_fra" | "kolibrio_ofa"
+        )
+    }
+
+    /// Return the normalized OFA endpoint URL (upgrading legacy `fra-solana.kolibr.io`
+    /// hostnames to the official `https://fra-sol-rpc.kolibr.io/` endpoint when `is_kolibrio()`).
+    pub fn normalized_endpoint_url(&self) -> String {
+        if self.is_kolibrio() {
+            normalize_kolibrio_cfg_url(&self.endpoint_url)
+        } else {
+            self.endpoint_url.trim().to_string()
+        }
+    }
+
+    /// Resolve literal `auth_header` (Kolibrio `Authorization` GUID / Bearer / API key),
+    /// falling back to `KOLIBRIO_AUTH_HEADER` or `KOLIBRIO_API_KEY` env vars when `is_kolibrio()`.
+    pub fn resolve_auth_header(&self) -> Option<String> {
+        let trimmed = self.auth_header.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+        if self.is_kolibrio() {
+            for env_key in ["KOLIBRIO_AUTH_HEADER", "KOLIBRIO_API_KEY"] {
+                if let Ok(val) = std::env::var(env_key) {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        return Some(v.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn validate_ready(&self, dry_run: bool) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let prov = self.provider.trim().to_ascii_lowercase();
+        if !matches!(
+            prov.as_str(),
+            "kolibrio" | "kolibrio_fra" | "kolibrio_ofa" | "helius" | "bloxroute"
+        ) {
+            anyhow::bail!(
+                "unknown b2b.ofa.provider '{}' (expected 'kolibrio', 'helius', or 'bloxroute')",
+                self.provider
+            );
+        }
+        if prov == "helius" && self.backrun_only {
+            anyhow::bail!(
+                "b2b.ofa.provider='helius' does not support backrun_only=true (no server-side hold queue)"
+            );
+        }
+        let url = self.normalized_endpoint_url();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            anyhow::bail!(
+                "b2b.ofa.endpoint_url must start with https:// or http:// (got {})",
+                redact_url(&url)
+            );
+        }
+        if !dry_run {
+            if contains_unexpanded_placeholder(&url) {
+                anyhow::bail!(
+                    "unexpanded environment placeholder in b2b.ofa.endpoint_url: {}",
+                    redact_url(&url)
+                );
+            }
+            if has_empty_secret_param(&url) {
+                anyhow::bail!(
+                    "empty credential query parameter in b2b.ofa.endpoint_url: {}",
+                    redact_url(&url)
+                );
+            }
+            if contains_unexpanded_placeholder(&self.auth_header) {
+                anyhow::bail!("unexpanded environment placeholder in b2b.ofa.auth_header");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for B2bOfaConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("B2bOfaConfig")
+            .field("enabled", &self.enabled)
+            .field("provider", &self.provider)
+            .field("endpoint_url", &redact_url(&self.endpoint_url))
+            .field(
+                "auth_header",
+                &if self.auth_header.is_empty() { "" } else { "<REDACTED>" },
+            )
+            .field("rev_recv_address", &self.rev_recv_address)
+            .field("backrun_only", &self.backrun_only)
+            .field("priority_micro_lamports", &self.priority_micro_lamports)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct B2bMonitorConfig {
+    #[serde(default = "default_b2b_wal_jsonl")]
+    pub wal_jsonl_path: String,
+    #[serde(default = "default_b2b_sqlite_sql")]
+    pub sqlite_sql_log_path: String,
+    #[serde(default = "default_b2b_tui_interval_secs")]
+    pub tui_refresh_secs: u64,
+}
+
+impl Default for B2bMonitorConfig {
+    fn default() -> Self {
+        Self {
+            wal_jsonl_path: default_b2b_wal_jsonl(),
+            sqlite_sql_log_path: default_b2b_sqlite_sql(),
+            tui_refresh_secs: default_b2b_tui_interval_secs(),
+        }
+    }
+}
+
+fn default_pinax_endpoint() -> String {
+    "https://api.pinax.network".into()
+}
+fn default_pinax_jwt_env() -> String {
+    "THEGRAPH_TOKEN_API_JWT".into()
+}
+fn default_curator_refresh_secs() -> u64 {
+    480
+}
+fn default_curator_max_pools() -> usize {
+    1_500
+}
+fn default_flowra_max_bps() -> u16 {
+    9_000
+}
+fn default_bilateral_bps() -> u16 {
+    8_000
+}
+fn default_ofa_provider() -> String {
+    "kolibrio".into()
+}
+fn default_ofa_endpoint() -> String {
+    KOLIBRIO_OFA_ENDPOINT_FRA.into()
+}
+fn default_ofa_prio_micro() -> u64 {
+    1_000
+}
+fn default_ofa_timeout_ms() -> u64 {
+    250
+}
+fn default_b2b_wal_jsonl() -> String {
+    "logs/trades_b2b_wal.jsonl".into()
+}
+fn default_b2b_sqlite_sql() -> String {
+    "logs/trades_b2b_sqlite.sql".into()
+}
+fn default_b2b_tui_interval_secs() -> u64 {
+    15
 }
 
 // ── Constants ──
@@ -1567,6 +2082,8 @@ mod tests {
             jito_bundle_enabled: true,
             jito_bundle_min_interval_ms: 1_050,
             capture_journal_path: "capture_journal.jsonl".into(),
+            simgate_min_slot_retry_ms: 12,
+            shredstream_preblock_live_send: false,
         }
     }
 
@@ -1836,7 +2353,6 @@ stale_pool_ttl_ms=0"#,
         app.network.rpc_ws_url = "ws://x".into();
         let w = app.unwired_field_warnings();
         for needle in [
-            "shredstream_endpoint",
             "pallas",
             "cycles",
             "pyth_sol_usd_feed",
@@ -1845,10 +2361,12 @@ stale_pool_ttl_ms=0"#,
             "okx_router_url",
             "scanner.mode",
             "rpc_ws_url",
-            "preblock_skip_window_ms",
         ] {
             assert!(w.iter().any(|m| m.contains(needle)), "missing warning for {needle}: {w:?}");
         }
+        // `shredstream_endpoint` and `preblock_skip_window_ms` are wired in `frankfurt_b2b_engine`:
+        assert!(!w.iter().any(|m| m.contains("shredstream_endpoint")));
+        assert!(!w.iter().any(|m| m.contains("preblock_skip_window_ms")));
         // Defaults → no warnings.
         let mut quiet = app.clone();
         quiet.erpc.shredstream_endpoint = String::new();
@@ -1988,6 +2506,68 @@ stale_pool_ttl_ms=0"#,
         cfg.execution.inter_leg_atomic_guard = 1001;
         assert!(cfg.validate_live_ready().is_err());
     }
+
+    #[test]
+    fn test_b2b_kolibrio_config_defaults_normalization_validation_and_redaction() {
+        let ofa_def = B2bOfaConfig::default();
+        assert_eq!(ofa_def.provider, "kolibrio");
+        assert_eq!(ofa_def.endpoint_url, KOLIBRIO_OFA_ENDPOINT_FRA);
+        assert_eq!(
+            ofa_def.normalized_endpoint_url(),
+            "https://fra-sol-rpc.kolibr.io/"
+        );
+
+        let legacy = B2bOfaConfig {
+            enabled: true,
+            provider: "kolibrio".into(),
+            endpoint_url: "https://fra-solana.kolibr.io?delay_ms=50&api_key=TOP_SECRET_KOL_1".into(),
+            auth_header: "SUPER_SECRET_GUID_2".into(),
+            rev_recv_address: String::new(),
+            backrun_only: true,
+            priority_micro_lamports: 1_000,
+            timeout_ms: 250,
+        };
+        assert_eq!(
+            legacy.normalized_endpoint_url(),
+            "https://fra-sol-rpc.kolibr.io/?delay_ms=50&api_key=TOP_SECRET_KOL_1"
+        );
+        assert!(legacy.validate_ready(false).is_ok());
+
+        let dbg = format!("{legacy:?}");
+        assert!(!dbg.contains("TOP_SECRET_KOL_1"), "leaked url key: {dbg}");
+        assert!(!dbg.contains("SUPER_SECRET_GUID_2"), "leaked auth guid: {dbg}");
+        assert!(dbg.contains("<REDACTED>"));
+
+        let unexpanded_live = B2bOfaConfig {
+            endpoint_url: "https://fra-sol-rpc.kolibr.io/?api_key={MISSING_KOL_KEY}".into(),
+            ..legacy.clone()
+        };
+        assert!(unexpanded_live.validate_ready(true).is_ok());
+        assert!(unexpanded_live.validate_ready(false).is_err());
+
+        let ws_cfg = B2bWsPartnerConfig {
+            kind: "kolibrio".into(),
+            ws_url: "wss://fra-sol-rpc.kolibr.io/ws?token=SECRET_WS_TOK_3".into(),
+            auth_bearer: "SECRET_BEARER_4".into(),
+            ..B2bWsPartnerConfig::default()
+        };
+        assert!(ws_cfg.is_kolibrio());
+        assert!(ws_cfg.validate_ready(false).is_ok());
+        let ws_dbg = format!("{ws_cfg:?}");
+        assert!(!ws_dbg.contains("SECRET_WS_TOK_3"));
+        assert!(!ws_dbg.contains("SECRET_BEARER_4"));
+        assert!(ws_dbg.contains("<REDACTED>"));
+    }
+
+    #[test]
+    fn redact_url_handles_multibyte_utf8_without_char_boundary_panic() {
+        let input = "HTTP 402 — échec https://edge.erpc.global?api-key=sec123&x=🦀";
+        let out = redact_url(input);
+        assert!(!out.contains("sec123"), "secret leaked: {out}");
+        assert!(out.contains("api-key=<REDACTED>"));
+        assert!(out.contains("échec"));
+        assert!(out.contains("🦀"));
+    }
 }
 
 #[cfg(test)]
@@ -1998,5 +2578,8 @@ impl PartialEq for KaminoConfig {
             && self.wsol_reserve == other.wsol_reserve
             && self.wsol_supply_vault == other.wsol_supply_vault
             && self.wsol_fee_vault == other.wsol_fee_vault
+            && self.usdc_reserve == other.usdc_reserve
+            && self.usdc_supply_vault == other.usdc_supply_vault
+            && self.usdc_fee_vault == other.usdc_fee_vault
     }
 }

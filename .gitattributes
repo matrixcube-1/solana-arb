@@ -1,1 +1,5 @@
 *.sh text eol=lf
+*.service text eol=lf
+.clusterfuzzlite/* text eol=lf
+*.pdf binary
+

@@ -1,0 +1,4080 @@
+//! `frankfurt_b2b_engine` — Turnkey Production Orchestrator for the Pure-Integer (`0-ULP`)
+//! Frankfurt B2B WebSocket Solver & Dual-Mode Kolibrio OFA Kamino V0 Engine.
+//!
+//! Wires all 8 production runtime seams end-to-end without touching the legacy `src/main.rs` core:
+//! 1. `[b2b]` TOML config + `arb_rt::init_rt` (`mlockall` with `RLIMIT_MEMLOCK`/`CAP_IPC_LOCK` guard,
+//!    `SCHED_FIFO` brain core with graceful `CAP_SYS_NICE` fallback, `SCHED_OTHER` workers)
+//! 2. Dedicated OS-thread `arb-monitor` WAL/SQLite journal (with `SIGTERM`/`SIGINT` `fdatasync` flush)
+//!    & periodic zero-float TUI dashboard
+//! 3. Dual-hub `KaminoReservePair` (`WSOL` + `USDC`), `SharedPoolUniverse`, `AccountStore` (with PumpSwap),
+//!    `ShredDirtySet` (`131,072` buckets), and `LockFreeWarmAltCache` (`S+1` warmup)
+//! 4. Off-core `GraphCurator` (`PinaxTokenApiSource` + RPC Stage-2 hydration -> `ArcSwap<PoolUniverse>`
+//!    -> dynamic Yellowstone/ERPC `new_vaults_tx` subscription)
+//! 5. Geyser `AccountStore` consumer + differential `EvalTrigger::MintUpdated` -> `solve_and_build_v0`
+//!    -> `OfaDualModeHttpTransport` (strictly skipping live HTTP broadcast when `dry_run = true`)
+//! 6. Background `alt_miss_rx` ALT warmer (strictly skipping on-chain ALT TXs when `dry_run = true`)
+//!    & `Confirmed` blockhash safety refresher
+//! 7. Concurrent `TCP_NODELAY` supervised B2B WebSocket sessions (`Kolibrio`, `FLOWRA 200ms OOA`,
+//!    `Frankfurt 80/20 Tx Senders`) -> `EvalTrigger::PreBlockClientSwap` -> `< 2 ms` V0 WS reply
+//!    (strictly skipping live WS replies when `dry_run = true`)
+//! 8. Off-core on-chain signature reconciler (`getSignatureStatuses` -> `ExecutionReconciled`)
+//!    + `--check-only [CONFIG_PATH]` zero-network pre-flight CLI verifier.
+
+use anyhow::{bail, Context, Result};
+use arb_b2b_engine::{
+    new_shared_pool_universe, solve_and_build_v0, B2bBidPolicy, EvalTrigger, ExecutableDex,
+    OfaSubmissionConfig, PoolUniverse, SharedPoolUniverse, SignedV0Payload, SolverConfigInt,
+    DEFAULT_CALIBRATED_REBATE_BPS, KAMINO_DEFAULT_FEE_PPM, SYSVAR_CLOCK_B58,
+};
+use arb_config::{AppConfig, B2bOfaConfig, B2bWsPartnerConfig, SOL_MINT, USDC_MINT};
+use arb_executor::{
+    estimate_alt_provisioning_cost_sol, kamino_flash, load_keypair_path,
+    parse_onchain_alt_account_readonly, AltManager, LockFreeWarmAltCache, WarmAltSnapshot,
+    ALT_MAX_ADDRESSES, MAX_TX_SIZE,
+};
+use arb_gate::RiskManager;
+use arb_graph_curator::{
+    CuratorFilterConfig, GraphCurator, PinaxTokenApiSource, PoolDiscoverySource,
+};
+use arb_monitor::{
+    render_hft_tui_frame, spawn_offcore_telemetry_worker, TelemetryEvent, TelemetryHandle,
+    TelemetryWorkerConfig,
+};
+use arb_network::{
+    for_each_shred_tx, global_blockhash_cache, run_shredstream_with_shutdown,
+    run_yellowstone_stream_with_control, ExactAccountUpdate, ExactFeedControl, PoolUpdate,
+    ShredBatch, ShredDirtySet, VaultFeed,
+};
+use arb_ofa_b2b::{
+    prepare_outbound_b2b_reply, run_b2b_websocket_supervisor_with_dry_run, B2bPartnerKind,
+    B2bWsSessionConfig, KolibrioQueryOptions, OfaAndB2bTransport, OfaDualModeHttpTransport,
+    OfaProviderFlavor,
+};
+use arb_quote_exact::pumpswap::{
+    PUMPSWAP_FEE_CONFIG_STR, PUMPSWAP_GLOBAL_CONFIG_STR, PUMPSWAP_PROGRAM_STR,
+};
+use arb_quote_exact::store::{AccountStore, StreamScope};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use solana_client::nonblocking::rpc_client::RpcClient as NonblockingRpcClient;
+use solana_sdk::address_lookup_table::AddressLookupTableAccount;
+use solana_sdk::commitment_config::CommitmentConfig;
+use solana_sdk::hash::Hash;
+use solana_sdk::pubkey::Pubkey;
+use solana_sdk::signature::{read_keypair_file, Signature, Signer};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use parking_lot::RwLock as PlRwLock;
+use rustc_hash::FxHashSet;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, watch, Mutex as TokioMutex};
+use tokio::task::JoinHandle;
+use tracing::{debug, error, info, warn};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliMode {
+    Help,
+    CheckOnly { config_path: String },
+    Run { config_path: String },
+}
+
+fn parse_cli_args<I>(args: I) -> Result<CliMode>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut check_only = false;
+    let mut config_path: Option<String> = None;
+
+    for arg in args.into_iter().skip(1) {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliMode::Help),
+            "--check-only" => check_only = true,
+            flag if flag.starts_with('-') => {
+                bail!(
+                    "unknown CLI flag '{}' (expected '--check-only' or '--help')",
+                    flag
+                );
+            }
+            positional => {
+                if let Some(prev) = &config_path {
+                    bail!(
+                        "unexpected extra argument '{}' (config path already set to '{}')",
+                        positional,
+                        prev
+                    );
+                }
+                config_path = Some(positional.to_string());
+            }
+        }
+    }
+
+    let resolved = config_path.unwrap_or_else(|| "config.toml".to_string());
+    if check_only {
+        Ok(CliMode::CheckOnly {
+            config_path: resolved,
+        })
+    } else {
+        Ok(CliMode::Run {
+            config_path: resolved,
+        })
+    }
+}
+
+fn print_usage() {
+    println!(
+        "Usage:\n  \
+         frankfurt_b2b_engine [CONFIG_TOML_PATH]\n  \
+         frankfurt_b2b_engine --check-only [CONFIG_TOML_PATH]\n\n\
+         Options:\n  \
+         --check-only   Validate TOML schema, Kamino WSOL/USDC reserves, keypair, and\n                 \
+                        Kolibrio/ERPC/Pinax URLs without opening any network streams.\n  \
+         -h, --help     Print this help message and exit."
+    );
+}
+
+const DEFAULT_ALT_PERSIST_PATH: &str = "/var/lib/solana-arb/alt_tables.txt";
+const MAX_MANAGED_ALTS: usize = 2;
+const ATA_RENT_LAMPORTS: u64 = 2_039_280;
+const SPL_TOKEN_PROGRAM_STR: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_2022_PROGRAM_STR: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+const ATA_PROGRAM_STR: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+
+#[derive(Clone)]
+struct DispatchedPending {
+    sig: Signature,
+    sig_b58: String,
+    slot: u64,
+    is_wsol: bool,
+    expected_net_raw: u64,
+    rebate_lamports: u64,
+    fee_lamports: u64,
+    out_atas: Vec<Pubkey>,
+}
+
+struct ShutdownSignals {
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            let sigterm =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        warn!(
+                            "[SHUTDOWN] Failed to install Unix SIGTERM handler ({}) — falling back to Ctrl-C / kill-switch",
+                            e
+                        );
+                        None
+                    }
+                };
+            Self { sigterm }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    async fn recv_sigterm(&mut self) {
+        #[cfg(unix)]
+        {
+            match self.sigterm.as_mut() {
+                Some(s) => {
+                    let _ = s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::future::pending::<()>().await
+        }
+    }
+}
+
+/// Replace `{VAR}` / `${VAR}` placeholders with a syntactic token so `reqwest::Url::parse`
+/// can verify scheme + host + path structure in Stage-1 `--check-only` even before secrets
+/// are exported into the shell environment.
+fn sanitize_placeholders_for_url_parse(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'{' {
+            if let Some(close_rel) = raw[i + 2..].find('}') {
+                let inner = &raw[i + 2..i + 2 + close_rel];
+                if !inner.is_empty()
+                    && inner
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    out.push_str("ENV_PLACEHOLDER");
+                    i += 2 + close_rel + 1;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'{' {
+            if let Some(close_rel) = raw[i + 1..].find('}') {
+                let inner = &raw[i + 1..i + 1 + close_rel];
+                if !inner.is_empty()
+                    && inner
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    out.push_str("ENV_PLACEHOLDER");
+                    i += 1 + close_rel + 1;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn validate_endpoint_url(label: &str, raw_url: &str, allowed_schemes: &[&str]) -> Result<()> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        bail!("{} cannot be empty", label);
+    }
+    let sanitized = sanitize_placeholders_for_url_parse(trimmed);
+    let parsed = reqwest::Url::parse(&sanitized).map_err(|e| {
+        anyhow::anyhow!(
+            "invalid URL in {} ('{}'): {}",
+            label,
+            arb_config::redact_url(trimmed),
+            e
+        )
+    })?;
+    if !allowed_schemes
+        .iter()
+        .any(|s| parsed.scheme().eq_ignore_ascii_case(s))
+    {
+        bail!(
+            "{} must use {:?} scheme (got '{}' in '{}')",
+            label,
+            allowed_schemes,
+            parsed.scheme(),
+            arb_config::redact_url(trimmed)
+        );
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if host.is_empty() {
+        bail!(
+            "{} is missing a hostname ('{}')",
+            label,
+            arb_config::redact_url(trimmed)
+        );
+    }
+    Ok(())
+}
+
+fn collect_configured_alt_pubkeys(config: &AppConfig) -> Result<Vec<Pubkey>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let single = config.execution.alt_table_pubkey.trim();
+    if !single.is_empty() {
+        let pk = Pubkey::from_str(single).with_context(|| {
+            format!(
+                "invalid execution.alt_table_pubkey '{}'",
+                config.execution.alt_table_pubkey
+            )
+        })?;
+        if seen.insert(pk) {
+            out.push(pk);
+        }
+    }
+    for raw in &config.execution.alt_table_pubkeys {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let pk = Pubkey::from_str(s)
+            .with_context(|| format!("invalid execution.alt_table_pubkeys entry '{}'", raw))?;
+        if seen.insert(pk) {
+            out.push(pk);
+        }
+    }
+    Ok(out)
+}
+
+fn build_ws_session_configs(
+    partners: &[B2bWsPartnerConfig],
+    fallback_recipient: Pubkey,
+    calibrated_bps: [u16; 4],
+) -> Result<Vec<B2bWsSessionConfig>> {
+    let mut out = Vec::with_capacity(partners.len());
+    for (idx, p) in partners.iter().enumerate() {
+        validate_endpoint_url(
+            &format!("b2b.ws_partners[{idx}].ws_url"),
+            &p.ws_url,
+            &["ws", "wss"],
+        )?;
+        let kind = B2bPartnerKind::from_config_str(&p.kind).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown b2b.ws_partners[{idx}].kind '{}' (expected 'kolibrio', 'flowra', or 'bilateral')",
+                p.kind
+            )
+        })?;
+        let recipient = if p.revshare_recipient.trim().is_empty() {
+            fallback_recipient
+        } else {
+            Pubkey::from_str(p.revshare_recipient.trim()).with_context(|| {
+                format!(
+                    "invalid b2b.ws_partners[{idx}].revshare_recipient '{}'",
+                    p.revshare_recipient
+                )
+            })?
+        };
+        let auth_bearer = p.resolve_auth_bearer();
+        out.push(B2bWsSessionConfig {
+            partner: kind,
+            ws_url: p.ws_url.trim().to_string(),
+            auth_bearer,
+            default_revshare_recipient: recipient,
+            calibrated_rebate_bps: calibrated_bps,
+            flowra_max_rebate_bps: p.flowra_max_rebate_bps.min(9_800),
+            bilateral_partner_rebate_bps: p.bilateral_partner_rebate_bps.min(9_800),
+        });
+    }
+    Ok(out)
+}
+
+fn build_ofa_transport(
+    ofa_cfg: &B2bOfaConfig,
+    payer_pk: Pubkey,
+    dry_run: bool,
+) -> Result<Option<(Arc<OfaDualModeHttpTransport>, OfaSubmissionConfig)>> {
+    if !ofa_cfg.enabled {
+        return Ok(None);
+    }
+    let flavor = match ofa_cfg.provider.trim().to_ascii_lowercase().as_str() {
+        "kolibrio" | "kolibrio_fra" | "kolibrio_ofa" => OfaProviderFlavor::KolibrioFrankfurt,
+        "helius" => OfaProviderFlavor::HeliusBackrunRebate,
+        "bloxroute" => OfaProviderFlavor::BloxrouteOfa,
+        other => bail!(
+            "unknown b2b.ofa.provider '{}' (expected 'kolibrio', 'helius', or 'bloxroute')",
+            other
+        ),
+    };
+    let endpoint_url = ofa_cfg.normalized_endpoint_url();
+    validate_endpoint_url("b2b.ofa.endpoint_url", &endpoint_url, &["http", "https"])?;
+
+    let rev_recv = if ofa_cfg.rev_recv_address.trim().is_empty() {
+        payer_pk
+    } else {
+        Pubkey::from_str(ofa_cfg.rev_recv_address.trim()).with_context(|| {
+            format!(
+                "invalid b2b.ofa.rev_recv_address '{}'",
+                ofa_cfg.rev_recv_address
+            )
+        })?
+    };
+    let mode = if ofa_cfg.backrun_only {
+        OfaSubmissionConfig::BackrunOnlySignal {
+            rev_recv_address: rev_recv,
+        }
+    } else {
+        OfaSubmissionConfig::FullAtomicCapture {
+            rev_recv_address: rev_recv,
+            priority_micro_lamports: ofa_cfg.priority_micro_lamports,
+        }
+    };
+    let auth = ofa_cfg.resolve_auth_header();
+    let mut transport = OfaDualModeHttpTransport::new(
+        flavor,
+        endpoint_url,
+        auth,
+        mode,
+        ofa_cfg.timeout_ms,
+    )?
+    .with_dry_run(dry_run);
+    if flavor == OfaProviderFlavor::KolibrioFrankfurt {
+        transport = transport.with_kolibrio_options(KolibrioQueryOptions {
+            atomic_broadcast_mode: None,
+            frontrun_protection: Some(true),
+            delay_ms: Some(0),
+        });
+    }
+    Ok(Some((Arc::new(transport), mode)))
+}
+
+/// Dual master gate: live execution is armed ONLY when `dry_run = false` AND `live_enabled = true`.
+#[inline]
+fn effective_dry_run(config: &AppConfig) -> bool {
+    config.execution.dry_run || !config.execution.live_enabled
+}
+
+fn parse_enabled_dexes(dex_names: &[String]) -> Vec<ExecutableDex> {
+    let mut out = Vec::new();
+    for raw in dex_names {
+        let dex = match raw.trim().to_ascii_lowercase().as_str() {
+            "raydium_v4" | "raydium" => Some(ExecutableDex::RaydiumV4),
+            "raydium_cpmm" | "cpmm" => Some(ExecutableDex::RaydiumCpmm),
+            "raydium_clmm" | "clmm" => Some(ExecutableDex::RaydiumClmm),
+            "orca_whirlpool" | "orca" | "whirlpool" => Some(ExecutableDex::OrcaWhirlpool),
+            "meteora_dlmm" | "dlmm" | "meteora" => Some(ExecutableDex::MeteoraDlmm),
+            "pumpswap" => Some(ExecutableDex::PumpSwap),
+            _ => None,
+        };
+        if let Some(d) = dex {
+            if !out.contains(&d) {
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
+fn build_solver_config_int(config: &AppConfig) -> SolverConfigInt {
+    let defaults = SolverConfigInt::default();
+    let min_net_wsol = config.fees.min_profit_margin_lamports.max(1_000);
+    let kamino_fee_ppm = if config.fees.kamino_flash_fee_bps > 0.0
+        && config.fees.kamino_flash_fee_bps.is_finite()
+    {
+        ((config.fees.kamino_flash_fee_bps * 100.0).round().max(1.0)) as u128
+    } else {
+        KAMINO_DEFAULT_FEE_PPM
+    };
+    let max_borrow_wsol_raw = if config.brain.budget_sol > 0.0 && config.brain.budget_sol.is_finite()
+    {
+        ((config.brain.budget_sol * 1_000_000_000.0).round() as u64).max(100_000_000)
+    } else {
+        defaults.max_borrow_wsol_raw
+    };
+    let inter_leg_safety_ppm = if config.execution.inter_leg_safety_bps.is_finite()
+        && config.execution.inter_leg_safety_bps > 0.0
+    {
+        (config.execution.inter_leg_safety_bps.clamp(0.0, 25.0) * 100.0).round() as u64
+    } else {
+        0
+    };
+    let inter_leg_atomic_guard = config.execution.inter_leg_atomic_guard.min(1_000);
+    SolverConfigInt {
+        max_borrow_wsol_raw,
+        min_net_profit_wsol_raw: min_net_wsol,
+        kamino_fee_ppm,
+        allow_usdc_borrow: config.b2b.allow_usdc_borrow,
+        inter_leg_safety_ppm,
+        inter_leg_atomic_guard,
+        max_cu_limit: config.execution.compute_unit_limit,
+        max_priority_fee_lamports: config.fees.max_priority_fee_lamports,
+        ..defaults
+    }
+}
+
+#[inline]
+fn derive_ata_pubkey(owner: &Pubkey, tok_prog: &Pubkey, mint: &Pubkey) -> Pubkey {
+    let ata_prog = Pubkey::from_str(ATA_PROGRAM_STR).expect("ATA program const");
+    Pubkey::find_program_address(&[owner.as_ref(), tok_prog.as_ref(), mint.as_ref()], &ata_prog).0
+}
+
+fn collect_non_wsol_output_atas(
+    snap: &PoolUniverse,
+    signed: &SignedV0Payload,
+    payer_pk: &Pubkey,
+    wsol_mint: &Pubkey,
+) -> Vec<Pubkey> {
+    let mut out = Vec::new();
+    for leg in &signed.opportunity.legs {
+        if &leg.output_mint == wsol_mint {
+            continue;
+        }
+        if let Some(meta) = snap.pools.get(usize::from(leg.pool_id)) {
+            let tok_prog = if leg.output_mint == meta.token_a_mint {
+                meta.token_a_program
+            } else {
+                meta.token_b_program
+            };
+            let ata = derive_ata_pubkey(payer_pk, &tok_prog, &leg.output_mint);
+            if !out.contains(&ata) {
+                out.push(ata);
+            }
+        }
+    }
+    out
+}
+
+fn build_alt_account_from_record(
+    rec: &arb_executor::AltRecord,
+) -> Option<AddressLookupTableAccount> {
+    let key = Pubkey::from_str(&rec.table_pubkey).ok()?;
+    let mut addresses = Vec::with_capacity(rec.addresses.len());
+    for a in &rec.addresses {
+        addresses.push(Pubkey::from_str(a).ok()?);
+    }
+    Some(AddressLookupTableAccount { key, addresses })
+}
+
+#[inline]
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[inline]
+fn push_touched_mints(snap: &PoolUniverse, key_b58: &str, out: &mut Vec<Pubkey>) {
+    if let Ok(pk) = Pubkey::from_str(key_b58) {
+        out.extend_from_slice(snap.mints_for_account(&pk));
+    }
+}
+
+async fn send_rpc_json_with_fallback(
+    http_client: &reqwest::Client,
+    endpoint: &str,
+    body: &serde_json::Value,
+) -> std::result::Result<serde_json::Value, String> {
+    let mut last_err: Option<String> = None;
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(1_500 * u64::from(attempt))).await;
+        }
+        match http_client.post(endpoint).json(body).send().await {
+            Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                last_err = Some("HTTP 429 Too Many Requests".to_string());
+                continue;
+            }
+            Ok(r) => match r.error_for_status() {
+                Ok(ok_r) => match ok_r.json::<serde_json::Value>().await {
+                    Ok(v) => return Ok(v),
+                    Err(e) => last_err = Some(e.to_string()),
+                },
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    break;
+                }
+            },
+            Err(e) => last_err = Some(e.to_string()),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "RPC request failed".to_string()))
+}
+
+/// Fast direct `reqwest` JSON-RPC `getMultipleAccounts` hydration (`10s` timeout, `120ms` pacing,
+/// max 1 short `1.5s` retry on HTTP 429 — never sleeps 60s inside `solana-rpc-client`).
+/// Retries any key whose `verified_slot < tracked_since` once after `1200ms` so RPC slot lag behind
+/// Frankfurt Yellowstone Geyser cannot permanently lock out newly tracked static accounts, and
+/// automatically fails over to `fallback_rpc_url` on HTTP 402/403/429/transport errors.
+async fn hydrate_missing_accounts_into_store(
+    http_client: &reqwest::Client,
+    rpc_url: &str,
+    fallback_rpc_url: Option<&str>,
+    exact_store: &Arc<PlRwLock<AccountStore>>,
+    keys: &[Pubkey],
+) -> (usize, usize) {
+    let mut hydrated = 0usize;
+    let mut marked_absent = 0usize;
+    let mut active_url = rpc_url;
+    let mut fallback_logged = false;
+    for pass in 0..2u32 {
+        if pass > 0 {
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+        }
+        let missing: Vec<Pubkey> = {
+            let st = exact_store.read();
+            keys.iter()
+                .copied()
+                .filter(|pk| !st.is_hydrated_and_promotable(&pk.to_bytes()))
+                .collect()
+        };
+        if missing.is_empty() {
+            break;
+        }
+
+        for (idx, chunk) in missing.chunks(100).enumerate() {
+            if idx > 0 {
+                let pace_ms = if active_url == rpc_url { 120 } else { 250 };
+                tokio::time::sleep(Duration::from_millis(pace_ms)).await;
+            }
+            let str_keys: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getMultipleAccounts",
+                "params": [
+                    str_keys,
+                    { "encoding": "base64", "commitment": "processed" }
+                ]
+            });
+            let resp = match send_rpc_json_with_fallback(http_client, active_url, &body).await {
+                Ok(v) => v,
+                Err(primary_err) => {
+                    if let Some(fb) = fallback_rpc_url {
+                        if active_url != fb {
+                            if !fallback_logged {
+                                warn!(
+                                    "[CURATOR] Primary RPC hydration failed ({}) — falling back to secondary RPC",
+                                    arb_config::redact_url(&primary_err)
+                                );
+                                fallback_logged = true;
+                            }
+                            active_url = fb;
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            match send_rpc_json_with_fallback(http_client, active_url, &body).await {
+                                Ok(v) => v,
+                                Err(fb_err) => {
+                                    warn!(
+                                        "[CURATOR] Fallback getMultipleAccounts hydration failed ({} keys): {}",
+                                        chunk.len(),
+                                        arb_config::redact_url(&fb_err)
+                                    );
+                                    continue;
+                                }
+                            }
+                        } else {
+                            warn!(
+                                "[CURATOR] Stage-2 getMultipleAccounts hydration failed ({} keys): {}",
+                                chunk.len(),
+                                arb_config::redact_url(&primary_err)
+                            );
+                            continue;
+                        }
+                    } else {
+                        warn!(
+                            "[CURATOR] Stage-2 getMultipleAccounts hydration failed ({} keys): {}",
+                            chunk.len(),
+                            arb_config::redact_url(&primary_err)
+                        );
+                        continue;
+                    }
+                }
+            };
+            let Some(result) = resp.get("result") else {
+                continue;
+            };
+            let rpc_slot = result
+                .get("context")
+                .and_then(|c| c.get("slot"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let Some(vals) = result.get("value").and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            // Decode Base64 payloads outside `exact_store.write()` so hot-path readers on brain CPU never wait on HTTP parsing.
+            let mut decoded_batch: Vec<([u8; 32], Option<Vec<u8>>)> =
+                Vec::with_capacity(chunk.len());
+            for (pk, entry) in chunk.iter().zip(vals.iter()) {
+                if entry.is_null() {
+                    decoded_batch.push((pk.to_bytes(), None));
+                    continue;
+                }
+                let b64_str = entry
+                    .get("data")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                decoded_batch.push((pk.to_bytes(), B64.decode(b64_str).ok()));
+            }
+            {
+                let mut st = exact_store.write();
+                for (pk_bytes, raw_opt) in decoded_batch {
+                    if let Some(raw) = raw_opt {
+                        st.upsert_from_rpc(pk_bytes, rpc_slot, &raw);
+                        hydrated += 1;
+                    } else {
+                        st.mark_absent(pk_bytes);
+                        marked_absent += 1;
+                    }
+                }
+            }
+        }
+    }
+    (hydrated, marked_absent)
+}
+
+#[derive(Debug)]
+enum SimGateFailure {
+    StaleRpcMinContextSlot {
+        detect_slot: u64,
+        rpc_context_slot: Option<u64>,
+    },
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for SimGateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StaleRpcMinContextSlot {
+                detect_slot,
+                rpc_context_slot,
+            } => write!(
+                f,
+                "RPC behind minContextSlot={} (rpc_context_slot={:?})",
+                detect_slot, rpc_context_slot
+            ),
+            Self::Other(e) => write!(f, "{}", e),
+        }
+    }
+}
+
+/// Parse Solana `-32016` (`MinContextSlotNotReached`) AND eRPC proxy `-32000` (`ERPC_UPSTREAM_ERROR`).
+fn parse_min_context_slot_not_reached(rpc_err: &serde_json::Value) -> Option<Option<u64>> {
+    let code = rpc_err.get("code").and_then(serde_json::Value::as_i64);
+    let msg = rpc_err
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let is_erpc_wrapped = code == Some(-32000)
+        && (msg.contains("Minimum context slot")
+            || msg.contains("MinContextSlot")
+            || rpc_err.to_string().contains("ERPC_UPSTREAM_ERROR"));
+    if code == Some(-32016) || is_erpc_wrapped {
+        let ctx_slot = rpc_err
+            .pointer("/data/contextSlot")
+            .and_then(serde_json::Value::as_u64);
+        Some(ctx_slot)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn simulate_v0_rpc_opts(
+    http_client: &reqwest::Client,
+    rpc_url: &str,
+    base64_tx: &str,
+    cu_limit: u32,
+    replace_recent_blockhash: bool,
+    min_context_slot: Option<u64>,
+    max_min_slot_retries: u32,
+    retry_delay_ms: u64,
+) -> std::result::Result<u64, SimGateFailure> {
+    let mut cfg = serde_json::Map::new();
+    cfg.insert("encoding".to_string(), serde_json::json!("base64"));
+    cfg.insert("sigVerify".to_string(), serde_json::json!(false));
+    cfg.insert(
+        "replaceRecentBlockhash".to_string(),
+        serde_json::json!(replace_recent_blockhash),
+    );
+    cfg.insert("commitment".to_string(), serde_json::json!("processed"));
+    if let Some(min_slot) = min_context_slot.filter(|&s| s > 0) {
+        cfg.insert("minContextSlot".to_string(), serde_json::json!(min_slot));
+    }
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "simulateTransaction",
+        "params": [base64_tx, serde_json::Value::Object(cfg)]
+    });
+
+    for attempt in 0..=max_min_slot_retries {
+        let resp = http_client
+            .post(rpc_url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                SimGateFailure::Other(anyhow::anyhow!(
+                    "simulateTransaction HTTP error: {}",
+                    arb_config::redact_err_str(&e.to_string())
+                ))
+            })?;
+        let resp = resp
+            .error_for_status()
+            .map_err(|e| SimGateFailure::Other(anyhow::Error::new(e)))?;
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| SimGateFailure::Other(anyhow::Error::new(e)))?;
+        if let Some(rpc_err) = v.get("error") {
+            if let Some(ctx_slot_opt) = parse_min_context_slot_not_reached(rpc_err) {
+                let target_slot = min_context_slot.unwrap_or(0);
+                let within_catchup = ctx_slot_opt
+                    .is_none_or(|cs| target_slot.saturating_sub(cs) <= 2);
+                if attempt < max_min_slot_retries && within_catchup && retry_delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(retry_delay_ms)).await;
+                    continue;
+                }
+                return Err(SimGateFailure::StaleRpcMinContextSlot {
+                    detect_slot: target_slot,
+                    rpc_context_slot: ctx_slot_opt,
+                });
+            }
+            return Err(SimGateFailure::Other(anyhow::anyhow!(
+                "simulateTransaction JSON-RPC error: {}",
+                arb_config::redact_err_str(&rpc_err.to_string())
+            )));
+        }
+        let val = v
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .ok_or_else(|| {
+                SimGateFailure::Other(anyhow::anyhow!(
+                    "simulateTransaction missing result.value"
+                ))
+            })?;
+        if let Some(sim_err) = val.get("err").filter(|e| !e.is_null()) {
+            return Err(SimGateFailure::Other(anyhow::anyhow!(
+                "simulateTransaction runtime err: {}",
+                sim_err
+            )));
+        }
+        let units = val
+            .get("unitsConsumed")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if units > u64::from(cu_limit) {
+            return Err(SimGateFailure::Other(anyhow::anyhow!(
+                "simulateTransaction unitsConsumed {} > calibrated cu_limit {}",
+                units,
+                cu_limit
+            )));
+        }
+        return Ok(units);
+    }
+
+    Err(SimGateFailure::StaleRpcMinContextSlot {
+        detect_slot: min_context_slot.unwrap_or(0),
+        rpc_context_slot: None,
+    })
+}
+
+async fn simulate_v0_rpc(
+    http_client: &reqwest::Client,
+    rpc_url: &str,
+    base64_tx: &str,
+    cu_limit: u32,
+    min_context_slot: Option<u64>,
+    retry_delay_ms: u64,
+) -> std::result::Result<u64, SimGateFailure> {
+    simulate_v0_rpc_opts(
+        http_client,
+        rpc_url,
+        base64_tx,
+        cu_limit,
+        false,
+        min_context_slot,
+        1,
+        retry_delay_ms,
+    )
+    .await
+}
+
+async fn resolve_funded_sim_payer_pubkey(
+    http_client: &reqwest::Client,
+    rpc_url: &str,
+) -> Option<Pubkey> {
+    const CANARY_PAYER: &str = "HNZT1MmhRzetvtaUZ8h2cbBcD618GuYeABxVDTsPNfqq";
+    const SYSTEM_PROGRAM: &str = "11111111111111111111111111111111";
+
+    async fn pick_system_funded(
+        client: &reqwest::Client,
+        rpc_url: &str,
+        candidates: &[Pubkey],
+    ) -> Option<Pubkey> {
+        let str_keys: Vec<String> = candidates.iter().map(ToString::to_string).collect();
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getMultipleAccounts",
+            "params": [str_keys, { "encoding": "base64", "commitment": "processed" }]
+        });
+        let resp = client.post(rpc_url).json(&body).send().await.ok()?;
+        let val: serde_json::Value = resp.error_for_status().ok()?.json().await.ok()?;
+        let arr = val.pointer("/result/value")?.as_array()?;
+        for (pk, entry) in candidates.iter().zip(arr.iter()) {
+            let lamports = entry.get("lamports").and_then(|v| v.as_u64()).unwrap_or(0);
+            let owner = entry
+                .get("owner")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let data_empty = entry
+                .pointer("/data/0")
+                .and_then(|v| v.as_str())
+                .map(str::is_empty)
+                .unwrap_or(false);
+            if lamports >= 100_000_000 && owner == SYSTEM_PROGRAM && data_empty {
+                return Some(*pk);
+            }
+        }
+        None
+    }
+
+    if let Ok(pref) = Pubkey::from_str(CANARY_PAYER) {
+        if let Some(pk) = pick_system_funded(http_client, rpc_url, &[pref]).await {
+            return Some(pk);
+        }
+    }
+
+    let vote_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getVoteAccounts",
+        "params": [{ "commitment": "confirmed" }]
+    });
+    let resp = http_client.post(rpc_url).json(&vote_body).send().await.ok()?;
+    let val: serde_json::Value = resp.error_for_status().ok()?.json().await.ok()?;
+    let candidates: Vec<Pubkey> = val
+        .pointer("/result/current")?
+        .as_array()?
+        .iter()
+        .take(20)
+        .filter_map(|x| x.get("nodePubkey").and_then(|v| v.as_str()))
+        .filter_map(|s| Pubkey::from_str(s).ok())
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    pick_system_funded(http_client, rpc_url, &candidates).await
+}
+
+/// Remaps an already-compiled V0 payload from the zero-SOL live bot wallet (`real_payer`)
+/// onto a funded Mainnet canary fee-payer (`sim_payer`) solely for zero-cost `simulateTransaction`
+/// (`sigVerify: false`), preserving exact wire length (`<= 1232 B`) and zeroing signatures.
+fn rewrite_signed_v0_for_sim_payer(
+    signed: &SignedV0Payload,
+    real_payer: Pubkey,
+    sim_payer: Pubkey,
+) -> Option<String> {
+    use solana_sdk::message::VersionedMessage;
+    use solana_sdk::transaction::VersionedTransaction;
+
+    let mut vtx: VersionedTransaction = bincode::deserialize(&signed.raw_tx_bytes).ok()?;
+    if real_payer != sim_payer {
+        let ata_prog = Pubkey::from_str_const(ATA_PROGRAM_STR);
+        let spl_prog = Pubkey::from_str_const(SPL_TOKEN_PROGRAM_STR);
+        let t22_prog = Pubkey::from_str_const(TOKEN_2022_PROGRAM_STR);
+        let derive_ata = |owner: &Pubkey, tok_prog: &Pubkey, mint: &Pubkey| -> Pubkey {
+            Pubkey::find_program_address(
+                &[owner.as_ref(), tok_prog.as_ref(), mint.as_ref()],
+                &ata_prog,
+            )
+            .0
+        };
+
+        let mut mints: Vec<Pubkey> = Vec::with_capacity(1 + signed.opportunity.legs.len() * 2);
+        let mut push_unique_mint = |m: Pubkey| {
+            if !mints.contains(&m) {
+                mints.push(m);
+            }
+        };
+        push_unique_mint(signed.opportunity.borrow_mint);
+        for leg in &signed.opportunity.legs {
+            push_unique_mint(leg.input_mint);
+            push_unique_mint(leg.output_mint);
+        }
+
+        let mut remap: Vec<(Pubkey, Pubkey)> = Vec::with_capacity(1 + mints.len() * 2);
+        remap.push((real_payer, sim_payer));
+        for mint in &mints {
+            for tok_prog in [&spl_prog, &t22_prog] {
+                remap.push((
+                    derive_ata(&real_payer, tok_prog, mint),
+                    derive_ata(&sim_payer, tok_prog, mint),
+                ));
+            }
+        }
+
+        let VersionedMessage::V0(ref mut msg) = vtx.message else {
+            return None;
+        };
+        if msg.account_keys.first() != Some(&real_payer) {
+            return None;
+        }
+        for key in &mut msg.account_keys {
+            if let Some((_, new_k)) = remap.iter().find(|(old_k, _)| old_k == key) {
+                *key = *new_k;
+            }
+        }
+        for i in 0..msg.account_keys.len() {
+            for j in (i + 1)..msg.account_keys.len() {
+                if msg.account_keys[i] == msg.account_keys[j] {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let sig_len = vtx.signatures.len().max(1);
+    vtx.signatures = vec![Signature::default(); sig_len];
+    let raw = bincode::serialize(&vtx).ok()?;
+    if raw.len() != signed.raw_tx_bytes.len() || raw.len() > MAX_TX_SIZE {
+        return None;
+    }
+    Some(B64.encode(&raw))
+}
+
+async fn fetch_confirmed_balance_delta_lamports(
+    http_client: &reqwest::Client,
+    rpc_url: &str,
+    sig_b58: &str,
+) -> Option<i64> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getTransaction",
+        "params": [
+            sig_b58,
+            {
+                "encoding": "json",
+                "maxSupportedTransactionVersion": 0,
+                "commitment": "confirmed"
+            }
+        ]
+    });
+    let resp = http_client.post(rpc_url).json(&body).send().await.ok()?;
+    let v: serde_json::Value = resp.error_for_status().ok()?.json().await.ok()?;
+    let meta = v.get("result")?.get("meta")?;
+    let pre = meta.get("preBalances")?.get(0)?.as_i64()?;
+    let post = meta.get("postBalances")?.get(0)?.as_i64()?;
+    Some(post.saturating_sub(pre))
+}
+
+async fn seed_known_open_atas(
+    http_client: &reqwest::Client,
+    rpc_url: &str,
+    owner: &Pubkey,
+) -> HashSet<Pubkey> {
+    let mut set = HashSet::new();
+    let owner_str = owner.to_string();
+    for tok_prog in [SPL_TOKEN_PROGRAM_STR, TOKEN_2022_PROGRAM_STR] {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getTokenAccountsByOwner",
+            "params": [
+                owner_str,
+                { "programId": tok_prog },
+                { "encoding": "base64", "dataSlice": { "offset": 0, "length": 0 }, "commitment": "confirmed" }
+            ]
+        });
+        if let Ok(resp) = http_client.post(rpc_url).json(&body).send().await {
+            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = v
+                    .get("result")
+                    .and_then(|r| r.get("value"))
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for item in arr {
+                        if let Some(pk_s) = item.get("pubkey").and_then(serde_json::Value::as_str) {
+                            if let Ok(pk) = Pubkey::from_str(pk_s) {
+                                set.insert(pk);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    set
+}
+
+fn run_check_only(config_path: &str) -> Result<()> {
+    let config = AppConfig::load(Path::new(config_path))
+        .with_context(|| format!("failed to load TOML config '{}'", config_path))?;
+
+    let dry_run = effective_dry_run(&config);
+    for w in config.unwired_field_warnings() {
+        println!(" [WARN] UNWIRED CONFIG: {}", w);
+    }
+    if !config.execution.dry_run && !config.execution.live_enabled {
+        println!(
+            " [WARN] execution.dry_run=false while execution.live_enabled=false -> keeping STAGE-1 DRY-RUN (set BOTH dry_run=false and live_enabled=true for Stage-2)."
+        );
+    }
+    config.b2b.validate_ready(dry_run)?;
+    let live_env_check = config.validate_live_ready();
+    if !dry_run {
+        live_env_check
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("Stage-2 live validation failed: {}", e))?;
+    }
+
+    // 1. Validate canonical WSOL & USDC hub mints
+    let expected_wsol = Pubkey::from_str(SOL_MINT)?;
+    let expected_usdc = Pubkey::from_str(USDC_MINT)?;
+    let configured_wsol = Pubkey::from_str(config.hub.sol_mint.trim())
+        .with_context(|| format!("invalid hub.sol_mint '{}'", config.hub.sol_mint))?;
+    let configured_usdc = Pubkey::from_str(config.hub.usdc_mint.trim())
+        .with_context(|| format!("invalid hub.usdc_mint '{}'", config.hub.usdc_mint))?;
+    if configured_wsol != expected_wsol {
+        bail!(
+            "hub.sol_mint '{}' does not match canonical WSOL '{}'",
+            configured_wsol,
+            expected_wsol
+        );
+    }
+    if configured_usdc != expected_usdc {
+        bail!(
+            "hub.usdc_mint '{}' does not match canonical USDC '{}'",
+            configured_usdc,
+            expected_usdc
+        );
+    }
+
+    // 2. Check wallet keypair path (validate pubkey if present; report gracefully if missing in --check-only)
+    let synthetic_check_pk = Pubkey::new_from_array([1u8; 32]);
+    let (check_payer_pk, keypair_summary) = match load_keypair_path(&config.wallet.keypair_path) {
+        Ok(resolved_path) if Path::new(&resolved_path).exists() => {
+            let kp = read_keypair_file(&resolved_path).map_err(|e| {
+                anyhow::anyhow!(
+                    "keypair file '{}' exists but failed 64-byte Ed25519 validation: {}",
+                    resolved_path,
+                    e
+                )
+            })?;
+            let pk = kp.pubkey();
+            (
+                pk,
+                format!("VALIDATED ({pk}) [{}]", resolved_path),
+            )
+        }
+        Ok(resolved_path) => (
+            synthetic_check_pk,
+            format!(
+                "MISSING at '{}' (reported gracefully in --check-only; provision before engine boot)",
+                resolved_path
+            ),
+        ),
+        Err(_) => (
+            synthetic_check_pk,
+            format!(
+                "MISSING at '{}' (reported gracefully in --check-only; provision before engine boot)",
+                config.wallet.keypair_path
+            ),
+        ),
+    };
+
+    // 3. Validate Kamino Main Market WSOL + USDC Flash-Loan Reserve Resolution
+    let kamino_reserves =
+        kamino_flash::real::build_reserve_pair_for_payer(&check_payer_pk, &config.kamino)
+            .context("failed to resolve Kamino WSOL + USDC flash-loan reserves")?;
+
+    // 4. Validate RPC, ERPC/Yellowstone Geyser, Pinax, Kolibrio OFA, B2B WS & static ALT configs
+    let rpc_url = config.effective_rpc_url();
+    validate_endpoint_url("effective_rpc_url", &rpc_url, &["http", "https"])?;
+
+    let (geyser_provider, geyser_url, geyser_token_set) =
+        if config.erpc.enabled && !config.erpc.grpc_endpoint.trim().is_empty() {
+            (
+                "eRPC Frankfurt Geyser",
+                config.erpc.grpc_endpoint.trim().to_string(),
+                !config.erpc.resolve_api_key().trim().is_empty(),
+            )
+        } else {
+            (
+                "Yellowstone gRPC",
+                config.yellowstone.endpoint.trim().to_string(),
+                !config.yellowstone.x_token.trim().is_empty(),
+            )
+        };
+    validate_endpoint_url("geyser_endpoint", &geyser_url, &["http", "https"])?;
+
+    validate_endpoint_url(
+        "b2b.pinax_endpoint",
+        &config.b2b.pinax_endpoint,
+        &["http", "https"],
+    )?;
+    let pinax_jwt = config.b2b.resolve_pinax_jwt();
+    let _pinax_check =
+        PinaxTokenApiSource::new(config.b2b.pinax_endpoint.clone(), pinax_jwt.clone())
+            .context("failed to construct PinaxTokenApiSource client")?;
+
+    let fallback_revshare = if config.b2b.revshare_default_recipient.trim().is_empty() {
+        check_payer_pk
+    } else {
+        Pubkey::from_str(config.b2b.revshare_default_recipient.trim()).with_context(|| {
+            format!(
+                "invalid b2b.revshare_default_recipient '{}'",
+                config.b2b.revshare_default_recipient
+            )
+        })?
+    };
+    let ws_sessions = build_ws_session_configs(
+        &config.b2b.ws_partners,
+        fallback_revshare,
+        DEFAULT_CALIBRATED_REBATE_BPS,
+    )?;
+    let ofa_pair = build_ofa_transport(&config.b2b.ofa, check_payer_pk, dry_run)?;
+    let configured_alts = collect_configured_alt_pubkeys(&config)?;
+
+    // 5. Inspect OS / Linux Bare-Metal RT readiness (read-only, zero syscalls mutating process state)
+    let rt_rep = arb_rt::inspect_rt_platform();
+    let stage_banner = if dry_run {
+        "STAGE-1 SHADOW DRY-RUN (0 live HTTP OFA / 0 live WS replies / 0 on-chain ALT TXs)"
+    } else {
+        "STAGE-2 LIVE EXECUTION (Kolibrio OFA & B2B WS broadcast ARMED)"
+    };
+    let env_readiness = match &live_env_check {
+        Ok(()) => "READY (all live URL placeholders expanded)".to_string(),
+        Err(e) => format!(
+            "STAGE-1 ONLY ({} — export secrets before flipping dry_run=false)",
+            arb_config::redact_url(&e.to_string())
+        ),
+    };
+    let ofa_summary = match &ofa_pair {
+        Some((client, mode)) => {
+            let mode_desc = match mode {
+                OfaSubmissionConfig::FullAtomicCapture {
+                    rev_recv_address,
+                    priority_micro_lamports,
+                } => format!(
+                    "FullAtomicCapture (rev_recv={rev_recv_address}, prio={priority_micro_lamports} uLamports/CU)"
+                ),
+                OfaSubmissionConfig::BackrunOnlySignal { rev_recv_address } => {
+                    format!("BackrunOnlySignal (rev_recv={rev_recv_address}, tx_broadcast_mode=backrun_only)")
+                }
+            };
+            format!(
+                "ENABLED [{}] -> {} | {} | transport_dry_run={}",
+                client.channel_name(),
+                arb_config::redact_url(client.endpoint_url()),
+                mode_desc,
+                client.is_dry_run()
+            )
+        }
+        None => "DISABLED (b2b.ofa.enabled = false)".to_string(),
+    };
+    let memlock_str = if rt_rep.memlock_unlimited {
+        "unlimited".to_string()
+    } else if let Some(b) = rt_rep.memlock_soft_bytes {
+        format!("{} KiB", b / 1024)
+    } else {
+        "n/a".to_string()
+    };
+
+    println!("================================================================================");
+    println!(" SOLANA-ARB FRANKFURT B2B + KOLIBRIO OFA — PRE-FLIGHT READINESS (--check-only)");
+    println!("================================================================================");
+    println!(" Config File      : {}", config_path);
+    println!(" Launch Stage     : {}", stage_banner);
+    println!(" Live Env Secrets : {}", env_readiness);
+    println!(" Solver Wallet    : {}", keypair_summary);
+    println!(
+        " Kamino Market    : {} (LMA PDA: {})",
+        kamino_reserves.wsol.lending_market, kamino_reserves.wsol.lending_market_authority
+    );
+    println!(
+        " Kamino WSOL Resv : {} (vault: {})",
+        kamino_reserves.wsol.reserve, kamino_reserves.wsol.reserve_source_liquidity
+    );
+    println!(
+        " Kamino USDC Resv : {} (vault: {})",
+        kamino_reserves.usdc.reserve, kamino_reserves.usdc.reserve_source_liquidity
+    );
+    println!(
+        " Geyser Stream    : {} -> {} (token={})",
+        geyser_provider,
+        arb_config::redact_url(&geyser_url),
+        if geyser_token_set { "SET" } else { "UNSET/IP-ACL" }
+    );
+    println!(
+        " ShredStream      : {} (preblock_live_send={}, simgate_retry={}ms)",
+        if config.erpc.shredstream_endpoint.trim().is_empty() {
+            "DISABLED (erpc.shredstream_endpoint unset)".to_string()
+        } else {
+            arb_config::redact_url(config.erpc.shredstream_endpoint.trim())
+        },
+        config.execution.shredstream_preblock_live_send,
+        config.execution.simgate_min_slot_retry_ms.clamp(5, 50)
+    );
+    println!(
+        " Solana JSON-RPC  : {}",
+        arb_config::redact_url(&rpc_url)
+    );
+    println!(
+        " Pinax Curation   : {} (JWT={}, max_pools={}, refresh={}s)",
+        arb_config::redact_url(&config.b2b.pinax_endpoint),
+        if !pinax_jwt.trim().is_empty() {
+            "SET"
+        } else {
+            "UNSET"
+        },
+        config.b2b.max_curated_pools,
+        config.b2b.curator_refresh_secs.max(400)
+    );
+    println!(" Outbound OFA     : {}", ofa_summary);
+    println!(
+        " Inbound B2B WS   : {} configured session(s)",
+        ws_sessions.len()
+    );
+    println!(
+        " Static V0 ALTs   : {} pre-configured table(s) | max_slot_lag={}",
+        configured_alts.len(),
+        config.execution.exact_max_slot_lag.max(2)
+    );
+    println!(
+        " Host / Linux RT  : {}/{} ({} CPUs, kernel={}, PREEMPT_RT={}) | rt.enabled={} (CPUs=[{},{},{}], prio={}, mlockall={}) | CAP_SYS_NICE={} CAP_IPC_LOCK={} RLIMIT_MEMLOCK={}",
+        rt_rep.os,
+        rt_rep.arch,
+        rt_rep.online_cpus,
+        rt_rep.kernel_release,
+        rt_rep.preempt_rt,
+        config.rt.enabled,
+        config.rt.brain_cpu,
+        config.rt.network_cpu,
+        config.rt.execution_cpu,
+        config.rt.brain_priority,
+        config.rt.mlockall,
+        rt_rep.has_cap_sys_nice,
+        rt_rep.has_cap_ipc_lock,
+        memlock_str
+    );
+    if config.rt.enabled && config.rt.brain_cpu >= rt_rep.online_cpus {
+        println!(
+            " [WARN] rt.brain_cpu={} >= online_cpus={} (arb-rt will degrade gracefully without aborting boot)",
+            config.rt.brain_cpu, rt_rep.online_cpus
+        );
+    }
+    println!("================================================================================");
+    println!("[CHECK-ONLY] PASS — readiness verified cleanly (0 network streams opened).");
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let cli_mode = parse_cli_args(std::env::args())?;
+    match cli_mode {
+        CliMode::Help => {
+            print_usage();
+            Ok(())
+        }
+        CliMode::CheckOnly { config_path } => run_check_only(&config_path),
+        CliMode::Run { config_path } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                )
+                .with_target(false)
+                .init();
+
+            let config = AppConfig::load(Path::new(&config_path))?;
+            let dry_run = effective_dry_run(&config);
+
+            config.b2b.validate_ready(dry_run)?;
+            if !dry_run {
+                config.validate_live_ready()?;
+            }
+            if !config.execution.kill_switch_path.is_empty()
+                && Path::new(&config.execution.kill_switch_path).exists()
+            {
+                warn!(
+                    "[KILL_SWITCH] {} present at boot — exiting cleanly",
+                    config.execution.kill_switch_path
+                );
+                return Ok(());
+            }
+
+            arb_rt::init_rt_memory_lock_only(config.rt.enabled, config.rt.mlockall)?;
+            arb_rt::print_diagnostics();
+
+            let rt_enabled = config.rt.enabled;
+            let brain_cpu = config.rt.brain_cpu;
+            let prefault_bytes = config.rt.prefault_stack_bytes;
+
+            let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+            rt_builder
+                .worker_threads(3)
+                .thread_name("fra-b2b-io")
+                .enable_all();
+            if rt_enabled && prefault_bytes > 0 {
+                let clamped = prefault_bytes.min(arb_rt::MAX_PREFAULT_STACK_BYTES);
+                rt_builder
+                    .thread_stack_size(clamped.saturating_add(arb_rt::STACK_HEADROOM_BYTES));
+            }
+            rt_builder.on_thread_start(move || {
+                if rt_enabled {
+                    let _ = arb_rt::pin_thread_to_cpus_except(brain_cpu);
+                    let _ = arb_rt::set_sched_other();
+                }
+            });
+
+            let runtime = rt_builder.build()?;
+            if rt_enabled {
+                let _ = arb_rt::pin_thread_to_cpus_except(brain_cpu);
+                let _ = arb_rt::set_sched_other();
+            }
+            runtime.block_on(run_frankfurt_b2b_engine(config_path, config))
+        }
+    }
+}
+
+async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Result<()> {
+    let dry_run = effective_dry_run(&config);
+    info!("╔══════════════════════════════════════════════════════════════════════╗");
+    info!("║  SOLANA-ARB FRANKFURT — BLACK-BOX 0-ULP KAMINO B2B + KOLIBRIO OFA    ║");
+    info!("╚══════════════════════════════════════════════════════════════════════╝");
+    for w in config.unwired_field_warnings() {
+        warn!("[CONFIG] UNWIRED FIELD: {}", w);
+    }
+    if !config.execution.dry_run && !config.execution.live_enabled {
+        warn!(
+            "execution.dry_run=false while execution.live_enabled=false -> holding STAGE-1 SHADOW DRY-RUN until BOTH are armed for Stage-2"
+        );
+    }
+    if dry_run {
+        info!(
+            "Config: {} | STAGE-1 SHADOW (dry_run=true -> 0-ULP solve + V0 build + WAL telemetry ON; live HTTP OFA, live WS replies & on-chain ALT TXs OFF)",
+            config_path
+        );
+    } else {
+        warn!(
+            "Config: {} | STAGE-2 LIVE EXECUTION (dry_run=false & live_enabled=true -> Kolibrio OFA & B2B WS broadcast ARMED)",
+            config_path
+        );
+    }
+
+    let kp_path = load_keypair_path(&config.wallet.keypair_path)
+        .context("frankfurt_b2b_engine requires a valid wallet keypair path")?;
+    let payer = Arc::new(
+        read_keypair_file(&kp_path)
+            .map_err(|e| anyhow::anyhow!("failed to read keypair '{}': {}", kp_path, e))?,
+    );
+    let payer_pk = payer.pubkey();
+    info!("Solver Wallet: {}", payer_pk);
+
+    let wsol_mint = Pubkey::from_str(SOL_MINT)?;
+    let usdc_mint = Pubkey::from_str(USDC_MINT)?;
+    let kamino_reserves = Arc::new(
+        kamino_flash::real::build_reserve_pair_for_payer(&payer_pk, &config.kamino)
+            .context("failed to resolve Kamino WSOL + USDC reserves")?,
+    );
+
+    // 1. Dedicated OS-thread Telemetry + TUI Worker
+    let (telemetry, telemetry_thread) = spawn_offcore_telemetry_worker(TelemetryWorkerConfig {
+        excluded_brain_cpu: config.rt.enabled.then_some(config.rt.brain_cpu),
+        wal_jsonl_path: (!config.b2b.monitor.wal_jsonl_path.is_empty())
+            .then(|| PathBuf::from(&config.b2b.monitor.wal_jsonl_path)),
+        sqlite_sql_log_path: (!config.b2b.monitor.sqlite_sql_log_path.is_empty())
+            .then(|| PathBuf::from(&config.b2b.monitor.sqlite_sql_log_path)),
+        ..TelemetryWorkerConfig::default()
+    })?;
+
+    // 2. Lock-free Shared State (`SharedPoolUniverse`, `AccountStore`, `ShredDirtySet`, `LockFreeWarmAltCache`)
+    let enabled_dexes = parse_enabled_dexes(&config.scanner.dexes);
+    let pumpswap_enabled = enabled_dexes.contains(&ExecutableDex::PumpSwap);
+    let shared_universe: SharedPoolUniverse = new_shared_pool_universe();
+    let max_slot_lag = config.execution.exact_max_slot_lag.max(2);
+    let mut init_store = AccountStore::with_max_slot_lag(max_slot_lag);
+    let mut boot_static_keys: HashSet<String> = HashSet::new();
+    let mut boot_keys: Vec<&str> = vec![SYSVAR_CLOCK_B58];
+    if pumpswap_enabled {
+        boot_keys.push(PUMPSWAP_GLOBAL_CONFIG_STR);
+        boot_keys.push(PUMPSWAP_FEE_CONFIG_STR);
+    }
+    for gk in boot_keys {
+        boot_static_keys.insert(gk.to_string());
+        if let Some(pk_b) = arb_quote_exact::pda::from_b58(gk) {
+            init_store.track(pk_b);
+        }
+    }
+    let watch_arc: Arc<std::sync::RwLock<HashSet<String>>> =
+        Arc::new(std::sync::RwLock::new(boot_static_keys.clone()));
+    let bin_watch_init: FxHashSet<[u8; 32]> = boot_static_keys
+        .iter()
+        .filter_map(|s| arb_quote_exact::pda::from_b58(s))
+        .collect();
+    let bin_watch_arc: Arc<PlRwLock<FxHashSet<[u8; 32]>>> = Arc::new(PlRwLock::new(bin_watch_init));
+    init_store.set_stream_scope(Some(StreamScope {
+        static_keys: boot_static_keys.clone(),
+        dynamic: Arc::clone(&watch_arc),
+    }));
+    init_store.set_binary_dynamic_scope(Some(Arc::clone(&bin_watch_arc)));
+    let exact_store = Arc::new(PlRwLock::new(init_store));
+    let dirty_set = Arc::new(ShredDirtySet::new());
+    let warm_alt_cache = Arc::new(LockFreeWarmAltCache::new());
+
+    let rpc_url = config.effective_rpc_url();
+    validate_endpoint_url("effective_rpc_url", &rpc_url, &["http", "https"])?;
+    let fallback_rpc_url: Option<String> = {
+        let net_url = config.network.rpc_url.trim().to_string();
+        if !net_url.is_empty() && net_url != rpc_url && !net_url.contains('{') {
+            Some(net_url)
+        } else {
+            None
+        }
+    };
+    let rpc_client = Arc::new(NonblockingRpcClient::new_with_commitment(
+        rpc_url.clone(),
+        CommitmentConfig::confirmed(),
+    ));
+    let fallback_rpc_client: Option<Arc<NonblockingRpcClient>> = fallback_rpc_url.as_ref().map(|u| {
+        Arc::new(NonblockingRpcClient::new_with_commitment(
+            u.clone(),
+            CommitmentConfig::confirmed(),
+        ))
+    });
+    let curator_http_client = reqwest::Client::builder()
+        .user_agent("solana-arb-b2b/0.1.0")
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let sim_http_client = reqwest::Client::builder()
+        .user_agent("solana-arb-b2b/0.1.0")
+        .timeout(Duration::from_millis(if dry_run { 2_500 } else { 500 }))
+        .build()?;
+    let reconcile_http_client = reqwest::Client::builder()
+        .user_agent("solana-arb-b2b/0.1.0")
+        .timeout(Duration::from_secs(5))
+        .build()?;
+
+    let min_sol_lamports = (config.risk.min_hub_balance_sol.max(0.0) * 1_000_000_000.0) as u64;
+    let initial_bal_lamports: u64 = match rpc_client.get_balance(&payer_pk).await {
+        Ok(bal) if bal < min_sol_lamports => {
+            warn!(
+                "[WALLET] Native SOL balance {} lamports ({:.6} SOL) is below risk.min_hub_balance_sol ({:.6} SOL) — fund wallet for ATAs/ALTs/fees before Stage-2",
+                bal,
+                bal as f64 / 1_000_000_000.0,
+                config.risk.min_hub_balance_sol
+            );
+            bal
+        }
+        Ok(bal) => {
+            info!(
+                "[WALLET] Confirmed SOL balance: {} lamports ({:.6} SOL)",
+                bal,
+                bal as f64 / 1_000_000_000.0
+            );
+            bal
+        }
+        Err(e) => {
+            warn!(
+                "[WALLET] Initial SOL balance check skipped: {}",
+                arb_config::redact_url(&e.to_string())
+            );
+            0
+        }
+    };
+    let wallet_lamports = Arc::new(AtomicU64::new(initial_bal_lamports));
+    let initial_bal_sol = initial_bal_lamports as f64 / 1_000_000_000.0;
+
+    let risk_state_path = PathBuf::from(&config.risk.state_path);
+    let mut rm = RiskManager::load_state(
+        &risk_state_path,
+        config.risk.min_hub_balance_sol,
+        config.risk.max_consecutive_failures,
+        config.risk.failure_cooldown_ms,
+    )
+    .unwrap_or_else(|| {
+        RiskManager::new(
+            initial_bal_sol,
+            config.risk.min_hub_balance_sol,
+            config.risk.max_consecutive_failures,
+            config.risk.failure_cooldown_ms,
+        )
+    });
+    rm.set_hub_balance(initial_bal_sol);
+    rm.set_hard_circuit_breaker(config.risk.circuit_breaker_on_max_failures);
+    rm.set_max_daily_loss(config.risk.max_daily_loss_sol);
+    rm.set_max_revert_rate_pct(config.risk.max_revert_rate_pct);
+    let (rm_ok, rm_reason) = rm.can_trade();
+    info!(
+        "[RISK] Initialized RiskManager | state_path={} | balance={:.6} SOL | min_hub={:.6} SOL | max_revert={:.1}% | max_daily_loss={:.4} SOL | can_trade={} ({})",
+        config.risk.state_path,
+        initial_bal_sol,
+        config.risk.min_hub_balance_sol,
+        config.risk.max_revert_rate_pct,
+        config.risk.max_daily_loss_sol,
+        rm_ok,
+        rm_reason
+    );
+    let risk_mgr = Arc::new(StdMutex::new(rm));
+
+    let seeded_atas = seed_known_open_atas(&reconcile_http_client, &rpc_url, &payer_pk).await;
+    info!("[WALLET] Seeded {} open token ATA(s) on boot", seeded_atas.len());
+    let known_open_atas = Arc::new(StdRwLock::new(seeded_atas));
+    let inflight_txs = Arc::new(AtomicUsize::new(0));
+    let last_dispatch_ms = Arc::new(AtomicU64::new(0));
+
+    // Hydrate configured + persisted ALT tables (read-only `getAccountInfo`, zero on-chain mutation)
+    let mut alt_mgr = AltManager::new();
+    let mut boot_alt_pks: Vec<Pubkey> = collect_configured_alt_pubkeys(&config)?;
+    let mut seen_alt_pks: HashSet<Pubkey> = boot_alt_pks.iter().copied().collect();
+    for s in AltManager::load_table_pubkeys(Path::new(DEFAULT_ALT_PERSIST_PATH)) {
+        if let Ok(pk) = Pubkey::from_str(&s) {
+            if seen_alt_pks.insert(pk) {
+                boot_alt_pks.push(pk);
+            }
+        }
+    }
+    for alt_pk in boot_alt_pks {
+        let alt_pk_str = alt_pk.to_string();
+        match arb_executor::alt_manager::real::hydrate_alt_from_chain(
+            &rpc_client,
+            &alt_pk_str,
+            &payer_pk,
+        )
+        .await
+        {
+            Ok(record) => {
+                alt_mgr.insert(record);
+            }
+            Err(_) => {
+                if let Ok(acct) = rpc_client.get_account(&alt_pk).await {
+                    if let Ok(record) = parse_onchain_alt_account_readonly(&alt_pk_str, &acct.data)
+                    {
+                        if record.authority == payer_pk.to_string() {
+                            alt_mgr.insert(record);
+                        } else {
+                            alt_mgr.insert_readonly(record);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !alt_mgr.is_empty() {
+        warm_alt_cache.publish(WarmAltSnapshot::from_alt_manager(&alt_mgr));
+        info!(
+            "[ALT] Hydrated {} static/persisted on-chain ALT table(s) at boot",
+            alt_mgr.total_table_count()
+        );
+    }
+    let alt_mgr = Arc::new(TokioMutex::new(alt_mgr));
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (alt_miss_tx, mut alt_miss_rx) = mpsc::channel::<Vec<Pubkey>>(256);
+    let (reconcile_tx, mut reconcile_rx) = mpsc::channel::<DispatchedPending>(2_048);
+    let mut bg_tasks: Vec<JoinHandle<()>> = Vec::with_capacity(12);
+
+    // 3. Confirmed Blockhash Safety Refresher (keeps `global_blockhash_cache()` canonical & warm)
+    {
+        let rpc_bh = Arc::clone(&rpc_client);
+        let fb_bh = fallback_rpc_client.clone();
+        let mut s_rx = shutdown_rx.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(15));
+            loop {
+                tokio::select! {
+                    _ = s_rx.changed() => {
+                        if *s_rx.borrow() { break; }
+                    }
+                    _ = ticker.tick() => {
+                        match rpc_bh
+                            .get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
+                            .await
+                        {
+                            Ok((bh, _)) => {
+                                let slot = rpc_bh.get_slot().await.unwrap_or(0);
+                                global_blockhash_cache().store(slot, bh.to_bytes(), 0);
+                            }
+                            Err(_) => {
+                                if let Some(ref fb) = fb_bh {
+                                    if let Ok((bh, _)) = fb
+                                        .get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
+                                        .await
+                                    {
+                                        let slot = fb.get_slot().await.unwrap_or(0);
+                                        global_blockhash_cache().store(slot, bh.to_bytes(), 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    let array_radius = config.execution.exact_array_radius.clamp(2, 6);
+    let simgate_retry_ms = config.execution.simgate_min_slot_retry_ms.clamp(5, 50);
+    let shredstream_live_send = config.execution.shredstream_preblock_live_send;
+    let shred_endpoint = config.erpc.shredstream_endpoint.trim().to_string();
+    let shred_x_token = {
+        let k = config.erpc.resolve_api_key();
+        (!k.trim().is_empty()).then_some(k)
+    };
+
+    // 4. Off-Core GraphCurator Loop (`PinaxTokenApiSource` -> Stage -> Hydrate -> Prune/Swap -> Geyser replace_watch)
+    let simulate_in_dry_run = config.execution.simulate_in_dry_run;
+    let sim_payer_override: Option<Pubkey> = if dry_run && simulate_in_dry_run {
+        let resolved = resolve_funded_sim_payer_pubkey(&curator_http_client, &rpc_url).await;
+        info!(
+            "[SHADOW SIM-GATE] Stage-1 on-chain simulateTransaction ARMED against {} (canary_sim_payer={:?})",
+            arb_config::redact_url(&rpc_url),
+            resolved
+        );
+        resolved
+    } else {
+        None
+    };
+
+    let (_new_vaults_tx, new_vaults_rx) = mpsc::channel::<Vec<String>>(128);
+    let (replace_watch_tx, replace_watch_rx) = mpsc::channel::<Vec<String>>(16);
+    struct PreBlockShredSwap {
+        slot: u64,
+        raw_tx: Vec<u8>,
+        writable_watched: Vec<[u8; 32]>,
+    }
+    let (preblock_tx, mut preblock_rx) = mpsc::channel::<PreBlockShredSwap>(1_024);
+    let geyser_updates_total = Arc::new(AtomicU64::new(0));
+    let mint_evals_total = Arc::new(AtomicU64::new(0));
+    let shadow_sims_total = Arc::new(AtomicU64::new(0));
+    let onchain_sim_pass_total = Arc::new(AtomicU64::new(0));
+    let onchain_sim_fail_total = Arc::new(AtomicU64::new(0));
+    let dry_sim_inflight = Arc::new(AtomicU64::new(0));
+    let alt_misses_total = Arc::new(AtomicU64::new(0));
+    let live_cands_total = Arc::new(AtomicU64::new(0));
+    let simgate_pass_total = Arc::new(AtomicU64::new(0));
+    let simgate_abort_total = Arc::new(AtomicU64::new(0));
+    let simgate_stale_abort_total = Arc::new(AtomicU64::new(0));
+    let shred_watched_txs_total = Arc::new(AtomicU64::new(0));
+    let shred_preblock_cands_total = Arc::new(AtomicU64::new(0));
+    let ofa_sent_total = Arc::new(AtomicU64::new(0));
+    let ofa_err_total = Arc::new(AtomicU64::new(0));
+    let curated_promotable = Arc::new(AtomicU64::new(0));
+    let curated_total = Arc::new(AtomicU64::new(0));
+
+    if !shred_endpoint.is_empty() {
+        let (shred_batch_tx, mut shred_batch_rx) = mpsc::channel::<ShredBatch>(256);
+        let shred_ep_cl = shred_endpoint.clone();
+        let shred_tok_cl = shred_x_token.clone();
+        let shred_s_rx = shutdown_rx.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            run_shredstream_with_shutdown(shred_ep_cl, shred_tok_cl, shred_batch_tx, shred_s_rx)
+                .await;
+        }));
+
+        let enabled_dex_progs: FxHashSet<[u8; 32]> = enabled_dexes
+            .iter()
+            .filter_map(|d| match d {
+                ExecutableDex::RaydiumV4 => arb_quote_exact::pda::from_b58(arb_quote_exact::pda::RAYDIUM_V4),
+                ExecutableDex::RaydiumCpmm => arb_quote_exact::pda::from_b58(arb_quote_exact::pda::RAYDIUM_CPMM),
+                ExecutableDex::RaydiumClmm => arb_quote_exact::pda::from_b58(arb_quote_exact::pda::RAYDIUM_CLMM),
+                ExecutableDex::OrcaWhirlpool => arb_quote_exact::pda::from_b58(arb_quote_exact::pda::WHIRLPOOL),
+                ExecutableDex::MeteoraDlmm => arb_quote_exact::pda::from_b58(arb_quote_exact::pda::METEORA_DLMM),
+                ExecutableDex::PumpSwap => arb_quote_exact::pda::from_b58(PUMPSWAP_PROGRAM_STR),
+                _ => None,
+            })
+            .collect();
+        let watch_shred = Arc::clone(&bin_watch_arc);
+        let uni_shred = Arc::clone(&shared_universe);
+        let dirty_shred = Arc::clone(&dirty_set);
+        let watched_txs_shred = Arc::clone(&shred_watched_txs_total);
+        let preblock_tx_cl = preblock_tx.clone();
+        let mut dec_s_rx = shutdown_rx.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            let mut bad_batches = 0u64;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = dec_s_rx.changed() => {
+                        if *dec_s_rx.borrow() { break; }
+                    }
+                    maybe_batch = shred_batch_rx.recv() => {
+                        let Some(batch) = maybe_batch else { break; };
+                        let watch_ro = watch_shred.read();
+                        if watch_ro.is_empty() {
+                            continue;
+                        }
+                        let snap = uni_shred.load();
+                        if let Err(_stage) = for_each_shred_tx(&batch.entries, |tx_slice| {
+                            if !tx_slice.touches_any(|k| watch_ro.contains(k)) {
+                                return;
+                            }
+                            watched_txs_shred.fetch_add(1, Ordering::Relaxed);
+                            let mut writable_watched: Vec<[u8; 32]> = Vec::with_capacity(6);
+                            tx_slice.for_each_writable_key(|k| {
+                                if watch_ro.contains(&k) {
+                                    writable_watched.push(k);
+                                }
+                            });
+                            if writable_watched.is_empty() {
+                                return;
+                            }
+                            let touches_dex = tx_slice.touches_any(|k| enabled_dex_progs.contains(k));
+                            let touches_pool = touches_dex
+                                && tx_slice.touches_any(|k| {
+                                    snap.pool_index_by_pk.contains_key(&Pubkey::new_from_array(*k))
+                                });
+                            if touches_pool {
+                                if let Err(try_err) = preblock_tx_cl.try_send(PreBlockShredSwap {
+                                    slot: batch.slot,
+                                    raw_tx: tx_slice.raw_tx.to_vec(),
+                                    writable_watched,
+                                }) {
+                                    for k in try_err.into_inner().writable_watched {
+                                        dirty_shred.mark_write_locked(&k, batch.slot);
+                                    }
+                                }
+                            } else {
+                                for k in writable_watched {
+                                    dirty_shred.mark_write_locked(&k, batch.slot);
+                                }
+                            }
+                        }) {
+                            bad_batches = bad_batches.saturating_add(1);
+                            if bad_batches <= 5 || bad_batches % 100 == 0 {
+                                warn!("[SHRED] Entry walk skipped malformed batch (slot={}, total_bad={})", batch.slot, bad_batches);
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    drop(preblock_tx);
+
+    // Start off-core Prometheus /metrics HTTP server when enabled in TOML (`[metrics]`).
+    if config.metrics.enabled && !config.metrics.bind.trim().is_empty() {
+        let metrics_bind = config.metrics.bind.trim().to_string();
+        let mut s_rx = shutdown_rx.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            tokio::select! {
+                _ = s_rx.changed() => {}
+                res = arb_metrics::serve(&metrics_bind) => {
+                    if let Err(e) = res {
+                        warn!("[METRICS] Prometheus endpoint {} stopped: {}", metrics_bind, e);
+                    }
+                }
+            }
+        }));
+    }
+    {
+        let uni_cur = Arc::clone(&shared_universe);
+        let store_cur = Arc::clone(&exact_store);
+        let tel_cur = telemetry.clone();
+        let alt_cur = Arc::clone(&warm_alt_cache);
+        let rep_watch_tx = replace_watch_tx.clone();
+        let cur_prom_cnt = Arc::clone(&curated_promotable);
+        let cur_tot_cnt = Arc::clone(&curated_total);
+        let bin_watch_cur = Arc::clone(&bin_watch_arc);
+        let pinax_url = config.b2b.pinax_endpoint.clone();
+        let pinax_jwt = config.b2b.resolve_pinax_jwt();
+        let rpc_for_cur = rpc_url.clone();
+        let fb_rpc_for_cur = fallback_rpc_url.clone();
+        let rpc_hydr = Arc::clone(&rpc_client);
+        let fb_rpc_hydr = fallback_rpc_client.clone();
+        let http_hydr = curator_http_client.clone();
+        let max_pools = config.b2b.max_curated_pools;
+        let refresh_secs = config.b2b.curator_refresh_secs.max(400);
+        let dexes_cur = enabled_dexes.clone();
+        let static_watch_keys: Vec<String> = boot_static_keys.iter().cloned().collect();
+        let mut s_rx = shutdown_rx.clone();
+
+        bg_tasks.push(tokio::spawn(async move {
+            let filter_cfg = CuratorFilterConfig {
+                min_tvl_usd: 400.0,
+                max_tvl_usd: 500_000_000.0,
+                min_quote_reserve_usd: 200.0,
+                min_concentrated_active_band_2pct_usd: 150.0,
+                min_volume_24h_usd: 0.0,
+                min_volume_1h_usd: 0.0,
+                min_swaps_30m: 0,
+                min_distinct_signers_1h: 1,
+                min_max_single_swap_usd_1h: 0.0,
+                max_base_fee_ppm: 25_000,
+                max_dlmm_avg_total_fee_ppm_1h: 50_000,
+                max_curated_pools: max_pools.clamp(2, 2_500),
+                max_pools_per_mint: 8,
+                prewarm_array_radius: array_radius,
+                counterparty_pool_mode: true,
+                enabled_dexes: dexes_cur.clone(),
+                ..Default::default()
+            };
+            let mut curator = GraphCurator::new(filter_cfg, wsol_mint, usdc_mint);
+
+            let Ok(pinax_src) = PinaxTokenApiSource::new(pinax_url, pinax_jwt) else {
+                error!("[CURATOR] Failed to initialize PinaxTokenApiSource");
+                return;
+            };
+            let pinax_arc = Arc::new(
+                pinax_src
+                    .with_rpc_url(rpc_for_cur.clone())
+                    .with_fallback_rpc_url(fb_rpc_for_cur.clone())
+                    .with_enabled_dexes(dexes_cur),
+            );
+            let sources: Vec<Arc<dyn PoolDiscoverySource>> =
+                vec![Arc::clone(&pinax_arc) as Arc<dyn PoolDiscoverySource>];
+
+            let mut ticker = tokio::time::interval(Duration::from_secs(refresh_secs));
+            loop {
+                tokio::select! {
+                    _ = s_rx.changed() => {
+                        if *s_rx.borrow() { break; }
+                    }
+                    _ = ticker.tick() => {
+                        let mut cur_slot = store_cur.read().max_slot();
+                        if cur_slot == 0 {
+                            cur_slot = rpc_hydr
+                                .get_slot_with_commitment(CommitmentConfig::confirmed())
+                                .await
+                                .unwrap_or(0);
+                            if cur_slot == 0 {
+                                if let Some(ref fb) = fb_rpc_hydr {
+                                    cur_slot = fb
+                                        .get_slot_with_commitment(CommitmentConfig::confirmed())
+                                        .await
+                                        .unwrap_or(0);
+                                }
+                            }
+                        }
+                        let staged_uni = new_shared_pool_universe();
+                        match curator.curate_from_sources(&sources, cur_slot, None, &staged_uni).await {
+                            Ok(rep) => {
+                                let staged_snap = staged_uni.load();
+                                let mut sub_keys = staged_snap.all_subscribed_account_pubkeys();
+                                for gk in &static_watch_keys {
+                                    if let Ok(pk) = Pubkey::from_str(gk) {
+                                        if !sub_keys.contains(&pk) {
+                                            sub_keys.push(pk);
+                                        }
+                                    }
+                                }
+                                let active_bytes: HashSet<[u8; 32]> =
+                                    sub_keys.iter().map(|pk| pk.to_bytes()).collect();
+                                let prefetched = pinax_arc.drain_prefetched_accounts();
+                                let mut prefetched_reused = 0usize;
+                                *bin_watch_cur.write() = active_bytes.iter().copied().collect();
+                                {
+                                    let mut st = store_cur.write();
+                                    st.retain_tracked(&active_bytes);
+                                    for pk in &sub_keys {
+                                        st.track(pk.to_bytes());
+                                    }
+                                    for (pk_str, _owner, raw, rpc_slot) in prefetched {
+                                        if let Ok(pk) = Pubkey::from_str(&pk_str) {
+                                            let kb = pk.to_bytes();
+                                            if active_bytes.contains(&kb) {
+                                                st.upsert_from_rpc(kb, rpc_slot, &raw);
+                                                prefetched_reused += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                let replace_list: Vec<String> =
+                                    sub_keys.iter().map(ToString::to_string).collect();
+                                let _ = rep_watch_tx.send(replace_list).await;
+                                // Allow Geyser subscribe filter to apply and edge RPC slot to catch up past tracked_since
+                                tokio::time::sleep(Duration::from_millis(1_500)).await;
+                                let (hydrated, absent) = hydrate_missing_accounts_into_store(
+                                    &http_hydr,
+                                    &rpc_for_cur,
+                                    fb_rpc_for_cur.as_deref(),
+                                    &store_cur,
+                                    &sub_keys,
+                                )
+                                .await;
+                                let promotable_cnt = {
+                                    let st = store_cur.read();
+                                    sub_keys
+                                        .iter()
+                                        .filter(|pk| st.is_hydrated_and_promotable(&pk.to_bytes()))
+                                        .count()
+                                };
+                                cur_prom_cnt.store(promotable_cnt as u64, Ordering::Relaxed);
+                                cur_tot_cnt.store(sub_keys.len() as u64, Ordering::Relaxed);
+                                uni_cur.store(Arc::clone(&staged_snap));
+                                let _ = GraphCurator::export_universe_snapshot_json(
+                                    &staged_snap,
+                                    Path::new("logs/b2b_universe_snapshot.json"),
+                                );
+                                let alt_snap = alt_cur.load();
+                                let warm_tables = alt_snap
+                                    .tables
+                                    .iter()
+                                    .filter(|t| t.warm_prefix_len(cur_slot) > 0)
+                                    .count() as u32;
+                                let warming_tables =
+                                    (alt_snap.tables.len() as u32).saturating_sub(warm_tables);
+                                tel_cur.try_record(TelemetryEvent::UniverseCurated {
+                                    epoch_id: rep.epoch_id,
+                                    slot: cur_slot,
+                                    watched_pools: rep.curated_pools as u32,
+                                    warm_alts: warm_tables,
+                                    warming_alts: warming_tables,
+                                });
+                                let (
+                                    mut v4_cnt,
+                                    mut cpmm_cnt,
+                                    mut clmm_cnt,
+                                    mut orca_cnt,
+                                    mut dlmm_cnt,
+                                    mut ps_cnt,
+                                ) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+                                for p in &staged_snap.pools {
+                                    match p.dex {
+                                        ExecutableDex::RaydiumV4 => v4_cnt += 1,
+                                        ExecutableDex::RaydiumCpmm => cpmm_cnt += 1,
+                                        ExecutableDex::RaydiumClmm => clmm_cnt += 1,
+                                        ExecutableDex::OrcaWhirlpool => orca_cnt += 1,
+                                        ExecutableDex::MeteoraDlmm => dlmm_cnt += 1,
+                                        ExecutableDex::PumpSwap => ps_cnt += 1,
+                                        _ => {}
+                                    }
+                                }
+                                info!(
+                                    "[CURATOR] Epoch {} | Raw={} | Pools={} (v4={}, cpmm={}, clmm={}, orca={}, dlmm={}, ps={}) | Mints={} | PrewarmedArrays={} | PrefetchReused={} | RpcHydrated={} | Absent={} | Promotable={}/{} | Rej(tvl={}, quote={}, band={}, vel={}, org={}, fee={}, toxic={}, single={})",
+                                    rep.epoch_id,
+                                    rep.total_raw_pools,
+                                    rep.curated_pools,
+                                    v4_cnt,
+                                    cpmm_cnt,
+                                    clmm_cnt,
+                                    orca_cnt,
+                                    dlmm_cnt,
+                                    ps_cnt,
+                                    rep.curated_mints,
+                                    rep.prewarmed_alt_arrays,
+                                    prefetched_reused,
+                                    hydrated,
+                                    absent,
+                                    promotable_cnt,
+                                    sub_keys.len(),
+                                    rep.rejected_tvl,
+                                    rep.rejected_quote_reserve,
+                                    rep.rejected_active_band_depth,
+                                    rep.rejected_velocity,
+                                    rep.rejected_organic_quality,
+                                    rep.rejected_fee_ceiling,
+                                    rep.rejected_toxic_or_honeypot,
+                                    rep.rejected_single_pool_topology,
+                                );
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "[CURATOR] Curation cycle skipped: {}",
+                                    arb_config::redact_url(&e.to_string())
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    // 5. Outbound OFA Dual-Mode Transport + Geyser `AccountStore` Differential Consumer
+    let ofa_pair = build_ofa_transport(&config.b2b.ofa, payer_pk, dry_run)?;
+    let solver_cfg = build_solver_config_int(&config);
+    let effective_rate_limit_ms = config.execution.bundle_rate_limit_ms.max(250);
+    let simulate_before_send = config.execution.simulate_before_send;
+
+    let (exact_meta_tx, mut exact_meta_rx) = mpsc::channel::<ExactAccountUpdate>(32_768);
+    let exact_drops = Arc::new(AtomicU64::new(0));
+    let io_handle = tokio::runtime::Handle::current();
+    let brain_rt_enabled = config.rt.enabled;
+    let brain_cpu = config.rt.brain_cpu;
+    let brain_prio = config.rt.brain_priority;
+    let brain_prefault = config.rt.prefault_stack_bytes;
+    let brain_thread = {
+        let store_ing = Arc::clone(&exact_store);
+        let drops_ing = Arc::clone(&exact_drops);
+        let uni_ing = Arc::clone(&shared_universe);
+        let dirty_ing = Arc::clone(&dirty_set);
+        let alts_ing = Arc::clone(&warm_alt_cache);
+        let kamino_ing = Arc::clone(&kamino_reserves);
+        let payer_ing = Arc::clone(&payer);
+        let alt_miss_ing = alt_miss_tx.clone();
+        let tel_ing = telemetry.clone();
+        let rec_ing = reconcile_tx.clone();
+        let ofa_ing = ofa_pair.clone();
+        let risk_ing = Arc::clone(&risk_mgr);
+        let inflight_ing = Arc::clone(&inflight_txs);
+        let atas_ing = Arc::clone(&known_open_atas);
+        let last_disp_ing = Arc::clone(&last_dispatch_ms);
+        let wal_lamports_ing = Arc::clone(&wallet_lamports);
+        let sim_http_ing = sim_http_client.clone();
+        let rpc_url_ing = rpc_url.clone();
+        let geyser_upd_ing = Arc::clone(&geyser_updates_total);
+        let mint_eval_ing = Arc::clone(&mint_evals_total);
+        let shadow_sim_ing = Arc::clone(&shadow_sims_total);
+        let onchain_sim_pass_ing = Arc::clone(&onchain_sim_pass_total);
+        let onchain_sim_fail_ing = Arc::clone(&onchain_sim_fail_total);
+        let live_cands_ing = Arc::clone(&live_cands_total);
+        let simgate_pass_ing = Arc::clone(&simgate_pass_total);
+        let simgate_abort_ing = Arc::clone(&simgate_abort_total);
+        let simgate_stale_ing = Arc::clone(&simgate_stale_abort_total);
+        let shred_cands_ing = Arc::clone(&shred_preblock_cands_total);
+        let ofa_sent_ing = Arc::clone(&ofa_sent_total);
+        let ofa_err_ing = Arc::clone(&ofa_err_total);
+        let dry_sim_inflight_ing = Arc::clone(&dry_sim_inflight);
+        let mut s_rx = shutdown_rx.clone();
+        let mut preblock_rx_closed = shred_endpoint.is_empty();
+        let mut brain_builder = std::thread::Builder::new().name("fra-brain-rt".to_string());
+        if brain_rt_enabled && brain_prefault > 0 {
+            let clamped = brain_prefault.min(arb_rt::MAX_PREFAULT_STACK_BYTES);
+            brain_builder =
+                brain_builder.stack_size(clamped.saturating_add(arb_rt::STACK_HEADROOM_BYTES));
+        }
+        brain_builder
+            .spawn(move || {
+                if brain_rt_enabled {
+                    let _ = arb_rt::pin_thread_to_cpu(brain_cpu);
+                    if brain_prefault > 0 {
+                        arb_rt::prefault_stack(brain_prefault);
+                    }
+                    let _ = arb_rt::set_sched_fifo(brain_prio);
+                    info!(
+                        "[RT] Dedicated OS thread fra-brain-rt active on CPU {} (SCHED_FIFO {})",
+                        brain_cpu,
+                        brain_prio.clamp(1, 99)
+                    );
+                }
+                let Ok(brain_rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    error!("[RT] Failed to build fra-brain-rt local event loop");
+                    return;
+                };
+                brain_rt.block_on(async move {
+                    enum BrainWake {
+                        Geyser(ExactAccountUpdate),
+                        Shred(PreBlockShredSwap),
+                    }
+                    let mut touched_mints: Vec<Pubkey> = Vec::with_capacity(32);
+                    let mut last_eval_slot_by_mint: HashMap<Pubkey, u64> = HashMap::new();
+                    loop {
+                        let wake = tokio::select! {
+                            biased;
+                            _ = s_rx.changed() => {
+                                if *s_rx.borrow() { break; }
+                                continue;
+                            }
+                            maybe_first = exact_meta_rx.recv() => {
+                                let Some(item) = maybe_first else { break; };
+                                BrainWake::Geyser(item)
+                            }
+                            maybe_shred = preblock_rx.recv(), if !preblock_rx_closed => {
+                                match maybe_shred {
+                                    Some(item) => BrainWake::Shred(item),
+                                    None => {
+                                        preblock_rx_closed = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                        };
+
+                        let first = match wake {
+                            BrainWake::Geyser(item) => item,
+                            BrainWake::Shred(PreBlockShredSwap {
+                                slot: shred_slot,
+                                raw_tx,
+                                writable_watched,
+                            }) => {
+                                if let Some((ref ofa_client, ofa_mode)) = ofa_ing {
+                                    let gate_ok = if dry_run {
+                                        true
+                                    } else {
+                                        let risk_ok = risk_ing
+                                            .lock()
+                                            .map(|rm| rm.can_trade().0)
+                                            .unwrap_or(false);
+                                        let prev_ms = last_disp_ing.load(Ordering::Relaxed);
+                                        risk_ok
+                                            && inflight_ing.load(Ordering::Relaxed) < 2
+                                            && now_unix_ms().saturating_sub(prev_ms)
+                                                >= effective_rate_limit_ms
+                                    };
+                                    if gate_ok {
+                                        let snap = uni_ing.load();
+                                        let cur_slot = {
+                                            let st = store_ing.read();
+                                            st.watermark_slot().max(st.max_slot())
+                                        };
+                                        if let Some(bh_bytes) =
+                                            global_blockhash_cache().load_fresh(cur_slot, 120)
+                                        {
+                                            let t0 = Instant::now();
+                                            let bh = Hash::new_from_array(bh_bytes);
+                                            let trigger = EvalTrigger::PreBlockClientSwap {
+                                                client_tx_bytes: &raw_tx,
+                                                policy: B2bBidPolicy::SelfOriginatingOfa(ofa_mode),
+                                            };
+                                            let signed_opt = {
+                                                let st_ro = store_ing.read();
+                                                let alt_guard = alts_ing.load();
+                                                solve_and_build_v0(
+                                                    &trigger,
+                                                    &snap,
+                                                    &st_ro,
+                                                    &dirty_ing,
+                                                    &alt_guard,
+                                                    bh,
+                                                    &kamino_ing,
+                                                    &payer_ing,
+                                                    &wsol_mint,
+                                                    &usdc_mint,
+                                                    &solver_cfg,
+                                                    max_slot_lag,
+                                                    array_radius,
+                                                    Some(&alt_miss_ing),
+                                                )
+                                            };
+                                            if let Some(signed) = signed_opt {
+                                                if signed.raw_tx_bytes.len() <= MAX_TX_SIZE {
+                                                    shred_cands_ing.fetch_add(1, Ordering::Relaxed);
+                                                    let solve_us =
+                                                        u64::try_from(t0.elapsed().as_micros())
+                                                            .unwrap_or(u64::MAX);
+                                                    let out_atas = collect_non_wsol_output_atas(
+                                                        &snap, &signed, &payer_pk, &wsol_mint,
+                                                    );
+                                                    let route = signed
+                                                        .opportunity
+                                                        .legs
+                                                        .iter()
+                                                        .map(|leg| {
+                                                            if let Some(meta) = snap
+                                                                .pools
+                                                                .get(usize::from(leg.pool_id))
+                                                            {
+                                                                let short_pk = &meta.pool_b58
+                                                                    [..meta.pool_b58.len().min(6)];
+                                                                format!("{:?}({})", meta.dex, short_pk)
+                                                            } else {
+                                                                format!("Pool({})", leg.pool_id)
+                                                            }
+                                                        })
+                                                        .collect::<Vec<_>>()
+                                                        .join(" -> ");
+                                                    if !dry_run && shredstream_live_send {
+                                                        let uncached_atas = if let Ok(open) =
+                                                            atas_ing.read()
+                                                        {
+                                                            out_atas
+                                                                .iter()
+                                                                .filter(|pk| !open.contains(pk))
+                                                                .count()
+                                                                as u64
+                                                        } else {
+                                                            out_atas.len() as u64
+                                                        };
+                                                        let rent_needed = uncached_atas
+                                                            .saturating_mul(ATA_RENT_LAMPORTS);
+                                                        if wal_lamports_ing.load(Ordering::Relaxed)
+                                                            >= min_sol_lamports
+                                                                .saturating_add(rent_needed)
+                                                        {
+                                                            let cl = Arc::clone(ofa_client);
+                                                            let tel_cl = tel_ing.clone();
+                                                            let rec_cl = rec_ing.clone();
+                                                            let infl_cl = Arc::clone(&inflight_ing);
+                                                            let ofa_s_cl = Arc::clone(&ofa_sent_ing);
+                                                            let ofa_e_cl = Arc::clone(&ofa_err_ing);
+                                                            let chan_name = cl.channel_name();
+                                                            last_disp_ing.store(
+                                                                now_unix_ms(),
+                                                                Ordering::Relaxed,
+                                                            );
+                                                            io_handle.spawn(async move {
+                                                                match cl.submit_signed_v0(&signed).await
+                                                                {
+                                                                    Ok(receipt)
+                                                                        if receipt.accepted =>
+                                                                    {
+                                                                        ofa_s_cl.fetch_add(
+                                                                            1,
+                                                                            Ordering::Relaxed,
+                                                                        );
+                                                                        infl_cl.fetch_add(
+                                                                            1,
+                                                                            Ordering::Relaxed,
+                                                                        );
+                                                                        record_dispatch_and_maybe_queue_reconcile(
+                                                                            &tel_cl,
+                                                                            Some(&rec_cl),
+                                                                            chan_name,
+                                                                            &signed,
+                                                                            solve_us,
+                                                                            wsol_mint,
+                                                                            out_atas,
+                                                                        );
+                                                                        info!(
+                                                                            shred_slot,
+                                                                            %route,
+                                                                            solve_us,
+                                                                            sig = %signed.signature_b58,
+                                                                            "[SHRED OFA SENT] Pre-block V0 accepted by Kolibrio OFA"
+                                                                        );
+                                                                    }
+                                                                    Ok(_) | Err(_) => {
+                                                                        ofa_e_cl.fetch_add(
+                                                                            1,
+                                                                            Ordering::Relaxed,
+                                                                        );
+                                                                    }
+                                                                }
+                                                            });
+                                                        }
+                                                    } else {
+                                                        info!(
+                                                            shred_slot,
+                                                            %route,
+                                                            borrow_raw = signed.opportunity.flash_borrow_raw,
+                                                            expected_net_raw = signed.opportunity.net_profit_raw,
+                                                            wire_bytes = signed.raw_tx_bytes.len(),
+                                                            solve_us,
+                                                            sig = %signed.signature_b58,
+                                                            "[SHRED PRE-BLOCK SHADOW] Solved 0-ULP pre-block backrun (0 HTTP sent)"
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Mark ShredDirtySet strictly AFTER PreBlockClientSwap evaluation!
+                                for k in writable_watched {
+                                    dirty_ing.mark_write_locked(&k, shred_slot);
+                                }
+                                continue;
+                            }
+                        };
+
+                        touched_mints.clear();
+                        let snap = uni_ing.load();
+                        let batch_slot = {
+                            let mut st = store_ing.write();
+                            let dropped = drops_ing.swap(0, Ordering::AcqRel);
+                            if dropped > 0 {
+                                st.reset_watermark();
+                            }
+                            let mut max_slot = first.slot;
+                            let mut batch_upd_cnt = 1u64;
+                            st.upsert_pool_or_tracked_with_meta(
+                                &first.pubkey,
+                                first.slot,
+                                first.write_version,
+                                first.txn_sig,
+                                &first.data,
+                                65_536,
+                            );
+                            push_touched_mints(&snap, &first.pubkey, &mut touched_mints);
+                            for _ in 0..255 {
+                                let Ok(upd) = exact_meta_rx.try_recv() else {
+                                    break;
+                                };
+                                batch_upd_cnt += 1;
+                                max_slot = max_slot.max(upd.slot);
+                                st.upsert_pool_or_tracked_with_meta(
+                                    &upd.pubkey,
+                                    upd.slot,
+                                    upd.write_version,
+                                    upd.txn_sig,
+                                    &upd.data,
+                                    65_536,
+                                );
+                                push_touched_mints(&snap, &upd.pubkey, &mut touched_mints);
+                            }
+                            geyser_upd_ing.fetch_add(batch_upd_cnt, Ordering::Relaxed);
+                            arb_metrics::METRICS.record_grpc_msgs(batch_upd_cnt);
+                            if dropped == 0 {
+                                st.advance_watermark(max_slot);
+                            }
+                            st.watermark_slot().max(st.max_slot())
+                        };
+
+                        // Differential Outbound OFA Dual-Mode Evaluation
+                        if let Some((ref ofa_client, ofa_mode)) = ofa_ing {
+                            touched_mints.sort_unstable();
+                            touched_mints.dedup();
+                            if last_eval_slot_by_mint.len() > 4_096 {
+                                last_eval_slot_by_mint.clear();
+                            }
+                            for mint in touched_mints.iter().copied() {
+                                if last_eval_slot_by_mint.get(&mint).copied() == Some(batch_slot) {
+                                    continue;
+                                }
+                                last_eval_slot_by_mint.insert(mint, batch_slot);
+
+                                if !dry_run {
+                                    if let Ok(rm) = risk_ing.lock() {
+                                        let (allowed, reason) = rm.can_trade();
+                                        if !allowed {
+                                            debug!(reason, "[RISK] Blocking OFA dispatch");
+                                            continue;
+                                        }
+                                    }
+                                    if inflight_ing.load(Ordering::Relaxed) >= 2 {
+                                        continue;
+                                    }
+                                    let prev_ms = last_disp_ing.load(Ordering::Relaxed);
+                                    if now_unix_ms().saturating_sub(prev_ms) < effective_rate_limit_ms {
+                                        continue;
+                                    }
+                                }
+
+                                let t0 = Instant::now();
+                                let Some(bh_bytes) =
+                                    global_blockhash_cache().load_fresh(batch_slot, 120)
+                                else {
+                                    continue;
+                                };
+                                let bh = Hash::new_from_array(bh_bytes);
+                                let trigger = EvalTrigger::MintUpdated {
+                                    mint,
+                                    policy: B2bBidPolicy::SelfOriginatingOfa(ofa_mode),
+                                };
+                                mint_eval_ing.fetch_add(1, Ordering::Relaxed);
+                                let signed_opt = {
+                                    let st_ro = store_ing.read();
+                                    let alt_guard = alts_ing.load();
+                                    solve_and_build_v0(
+                                        &trigger,
+                                        &snap,
+                                        &st_ro,
+                                        &dirty_ing,
+                                        &alt_guard,
+                                        bh,
+                                        &kamino_ing,
+                                        &payer_ing,
+                                        &wsol_mint,
+                                        &usdc_mint,
+                                        &solver_cfg,
+                                        max_slot_lag,
+                                        array_radius,
+                                        Some(&alt_miss_ing),
+                                    )
+                                };
+                                if let Some(signed) = signed_opt {
+                                    if signed.raw_tx_bytes.len() > MAX_TX_SIZE {
+                                        warn!(
+                                            "[OFA] Dropping oversized V0 payload ({} B > {} B)",
+                                            signed.raw_tx_bytes.len(),
+                                            MAX_TX_SIZE
+                                        );
+                                        continue;
+                                    }
+                                    let solve_us =
+                                        u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                                    let out_atas = collect_non_wsol_output_atas(
+                                        &snap,
+                                        &signed,
+                                        &payer_pk,
+                                        &wsol_mint,
+                                    );
+                                    let route = signed
+                                        .opportunity
+                                        .legs
+                                        .iter()
+                                        .map(|leg| {
+                                            if let Some(meta) =
+                                                snap.pools.get(usize::from(leg.pool_id))
+                                            {
+                                                let short_pk =
+                                                    &meta.pool_b58[..meta.pool_b58.len().min(6)];
+                                                format!("{:?}({})", meta.dex, short_pk)
+                                            } else {
+                                                format!("Pool({})", leg.pool_id)
+                                            }
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(" -> ");
+                                    if dry_run {
+                                        record_dispatch_and_maybe_queue_reconcile(
+                                            &tel_ing,
+                                            None,
+                                            ofa_client.channel_name(),
+                                            &signed,
+                                            solve_us,
+                                            wsol_mint,
+                                            out_atas,
+                                        );
+                                        if let Err(e) =
+                                            ofa_client.prepare_wire_request(&signed, &ofa_mode)
+                                        {
+                                            warn!(
+                                                "[OFA DRY-RUN] Wire validation error: {}",
+                                                arb_config::redact_url(&e.to_string())
+                                            );
+                                        } else {
+                                            shadow_sim_ing.fetch_add(1, Ordering::Relaxed);
+                                            info!(
+                                                slot = signed.opportunity.detect_slot,
+                                                %route,
+                                                borrow_raw = signed.opportunity.flash_borrow_raw,
+                                                gross_raw = signed.opportunity.gross_profit_raw,
+                                                net_raw = signed.opportunity.net_profit_raw,
+                                                cu_limit = signed.opportunity.calibrated_cu_limit,
+                                                wire_bytes = signed.raw_tx_bytes.len(),
+                                                solve_us,
+                                                sig = %signed.signature_b58,
+                                                "[SHADOW SIM] Solved 0-ULP V0 + Kolibrio wire payload (DRY-RUN, 0 SOL spent, 0 HTTP sent)"
+                                            );
+                                            if simulate_in_dry_run
+                                                && dry_sim_inflight_ing.load(Ordering::Relaxed) < 4
+                                            {
+                                                let sim_b64_opt = if wal_lamports_ing
+                                                    .load(Ordering::Relaxed)
+                                                    >= min_sol_lamports
+                                                    && wal_lamports_ing.load(Ordering::Relaxed) > 0
+                                                {
+                                                    Some(signed.base64_tx.clone())
+                                                } else if let Some(sim_pk) = sim_payer_override {
+                                                    rewrite_signed_v0_for_sim_payer(
+                                                        &signed, payer_pk, sim_pk,
+                                                    )
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some(sim_b64) = sim_b64_opt {
+                                                    struct SimInflightGuard(Arc<AtomicU64>);
+                                                    impl Drop for SimInflightGuard {
+                                                        fn drop(&mut self) {
+                                                            self.0.fetch_sub(1, Ordering::Relaxed);
+                                                        }
+                                                    }
+                                                    dry_sim_inflight_ing
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    let infl_guard = SimInflightGuard(Arc::clone(
+                                                        &dry_sim_inflight_ing,
+                                                    ));
+                                                    let sim_cl = sim_http_ing.clone();
+                                                    let rpc_cl = rpc_url_ing.clone();
+                                                    let pass_cl = Arc::clone(&onchain_sim_pass_ing);
+                                                    let fail_cl = Arc::clone(&onchain_sim_fail_ing);
+                                                    let detect_slot = signed.opportunity.detect_slot;
+                                                    let cu_limit =
+                                                        signed.opportunity.calibrated_cu_limit;
+                                                    let net_raw = signed.opportunity.net_profit_raw;
+                                                    let route_lbl = route.clone();
+                                                    // Dispatch async HTTP simulation onto off-brain Tokio I/O workers.
+                                                    io_handle.spawn(async move {
+                                                        let _guard = infl_guard;
+                                                        let sim_res = tokio::time::timeout(
+                                                            Duration::from_secs(3),
+                                                            simulate_v0_rpc_opts(
+                                                                &sim_cl,
+                                                                &rpc_cl,
+                                                                &sim_b64,
+                                                                cu_limit,
+                                                                true,
+                                                                Some(detect_slot),
+                                                                3,
+                                                                18,
+                                                            ),
+                                                        )
+                                                        .await;
+                                                        match sim_res {
+                                                            Ok(Ok(units)) => {
+                                                                pass_cl
+                                                                    .fetch_add(1, Ordering::Relaxed);
+                                                                info!(
+                                                                    slot = detect_slot,
+                                                                    route = %route_lbl,
+                                                                    units_consumed = units,
+                                                                    cu_limit,
+                                                                    net_raw,
+                                                                    "[SHADOW ON-CHAIN SIM PASS] Mainnet SVM simulateTransaction succeeded (0 SOL spent)"
+                                                                );
+                                                            }
+                                                            Ok(Err(e)) => {
+                                                                fail_cl
+                                                                    .fetch_add(1, Ordering::Relaxed);
+                                                                info!(
+                                                                    slot = detect_slot,
+                                                                    route = %route_lbl,
+                                                                    net_raw,
+                                                                    "[SHADOW ON-CHAIN SIM REJECT] Mainnet SVM simulateTransaction result: {}",
+                                                                    arb_config::redact_url(&e.to_string())
+                                                                );
+                                                            }
+                                                            Err(_) => {
+                                                                fail_cl
+                                                                    .fetch_add(1, Ordering::Relaxed);
+                                                                info!(
+                                                                    slot = detect_slot,
+                                                                    route = %route_lbl,
+                                                                    net_raw,
+                                                                    "[SHADOW ON-CHAIN SIM REJECT] Mainnet SVM simulateTransaction result: RPC timeout (>3s)"
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+                                                } else {
+                                                    warn!(
+                                                        "[SHADOW ON-CHAIN SIM] sim_b64 compilation returned None (slot={}, wire_bytes={})",
+                                                        signed.opportunity.detect_slot,
+                                                        signed.raw_tx_bytes.len()
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        let uncached_atas = if let Ok(open) = atas_ing.read() {
+                                            out_atas.iter().filter(|pk| !open.contains(pk)).count()
+                                                as u64
+                                        } else {
+                                            out_atas.len() as u64
+                                        };
+                                        let rent_needed =
+                                            uncached_atas.saturating_mul(ATA_RENT_LAMPORTS);
+                                        let cur_wal = wal_lamports_ing.load(Ordering::Relaxed);
+                                        if cur_wal < min_sol_lamports.saturating_add(rent_needed) {
+                                            warn!(
+                                                "[WALLET] Skipping live OFA TX: {} lamports < min_hub {} + rent {}",
+                                                cur_wal, min_sol_lamports, rent_needed
+                                            );
+                                            continue;
+                                        }
+                                        let client_cl = Arc::clone(ofa_client);
+                                        let tel_cl = tel_ing.clone();
+                                        let rec_cl = rec_ing.clone();
+                                        let infl_cl = Arc::clone(&inflight_ing);
+                                        let last_d_cl = Arc::clone(&last_disp_ing);
+                                        let sim_cl = sim_http_ing.clone();
+                                        let rpc_cl = rpc_url_ing.clone();
+                                        let chan_name = ofa_client.channel_name();
+                                        let sg_pass_cl = Arc::clone(&simgate_pass_ing);
+                                        let sg_abort_cl = Arc::clone(&simgate_abort_ing);
+                                        let sg_stale_cl = Arc::clone(&simgate_stale_ing);
+                                        let ofa_sent_cl = Arc::clone(&ofa_sent_ing);
+                                        let ofa_err_cl = Arc::clone(&ofa_err_ing);
+                                        let route_lbl = route.clone();
+                                        let detect_slot = signed.opportunity.detect_slot;
+                                        let borrow_raw = signed.opportunity.flash_borrow_raw;
+                                        let exp_net_raw = signed.opportunity.net_profit_raw;
+                                        let cu_limit = signed.opportunity.calibrated_cu_limit;
+                                        let wire_bytes = signed.raw_tx_bytes.len();
+                                        live_cands_ing.fetch_add(1, Ordering::Relaxed);
+                                        arb_metrics::record_cycle(
+                                            signed.opportunity.legs.len() as u8,
+                                        );
+                                        arb_metrics::record_latency(solve_us as f64 / 1_000.0);
+                                        last_d_cl.store(now_unix_ms(), Ordering::Relaxed);
+                                        io_handle.spawn(async move {
+                                            if simulate_before_send {
+                                                match simulate_v0_rpc(
+                                                    &sim_cl,
+                                                    &rpc_cl,
+                                                    &signed.base64_tx,
+                                                    cu_limit,
+                                                    Some(detect_slot),
+                                                    simgate_retry_ms,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(_) => {}
+                                                    Err(SimGateFailure::StaleRpcMinContextSlot {
+                                                        detect_slot,
+                                                        rpc_context_slot,
+                                                    }) => {
+                                                        sg_stale_cl.fetch_add(1, Ordering::Relaxed);
+                                                        sg_abort_cl.fetch_add(1, Ordering::Relaxed);
+                                                        tel_cl.record_solve_us(solve_us);
+                                                        warn!(
+                                                            slot = detect_slot,
+                                                            rpc_context_slot = ?rpc_context_slot,
+                                                            retry_ms = simgate_retry_ms,
+                                                            route = %route_lbl,
+                                                            borrow_raw,
+                                                            expected_net_raw = exp_net_raw,
+                                                            wire_bytes,
+                                                            solve_us,
+                                                            sig = %signed.signature_b58,
+                                                            "[OFA SIM-GATE STALE-RPC ABORT] RPC behind detect_slot after minContextSlot retry (fail-closed 0-revert)"
+                                                        );
+                                                        return;
+                                                    }
+                                                    Err(SimGateFailure::Other(e)) => {
+                                                        sg_abort_cl.fetch_add(1, Ordering::Relaxed);
+                                                        tel_cl.record_solve_us(solve_us);
+                                                        warn!(
+                                                            slot = detect_slot,
+                                                            route = %route_lbl,
+                                                            borrow_raw,
+                                                            expected_net_raw = exp_net_raw,
+                                                            wire_bytes,
+                                                            solve_us,
+                                                            sig = %signed.signature_b58,
+                                                            "[OFA SIM-GATE ABORT] Pre-send simulation failed: {}",
+                                                            arb_config::redact_url(&e.to_string())
+                                                        );
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                            sg_pass_cl.fetch_add(1, Ordering::Relaxed);
+                                            match client_cl.submit_signed_v0(&signed).await {
+                                                Ok(receipt) if receipt.accepted => {
+                                                    ofa_sent_cl.fetch_add(1, Ordering::Relaxed);
+                                                    arb_metrics::METRICS.record_tx_submitted(
+                                                        arb_metrics::RelayType::Jito,
+                                                    );
+                                                    infl_cl.fetch_add(1, Ordering::Relaxed);
+                                                    record_dispatch_and_maybe_queue_reconcile(
+                                                        &tel_cl,
+                                                        Some(&rec_cl),
+                                                        chan_name,
+                                                        &signed,
+                                                        solve_us,
+                                                        wsol_mint,
+                                                        out_atas,
+                                                    );
+                                                    info!(
+                                                        slot = detect_slot,
+                                                        route = %route_lbl,
+                                                        borrow_raw,
+                                                        expected_net_raw = exp_net_raw,
+                                                        cu_limit,
+                                                        wire_bytes,
+                                                        solve_us,
+                                                        ofa_rtt_us = receipt.elapsed_us,
+                                                        provider_id = ?receipt.provider_id,
+                                                        sig = %signed.signature_b58,
+                                                        "[OFA SENT] Signed V0 accepted by Kolibrio OFA"
+                                                    );
+                                                }
+                                                Ok(_) => {
+                                                    ofa_err_cl.fetch_add(1, Ordering::Relaxed);
+                                                    tel_cl.record_solve_us(solve_us);
+                                                    warn!(
+                                                        slot = detect_slot,
+                                                        route = %route_lbl,
+                                                        solve_us,
+                                                        sig = %signed.signature_b58,
+                                                        "[OFA REJECTED] Endpoint did not accept submission (accepted=false)"
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    ofa_err_cl.fetch_add(1, Ordering::Relaxed);
+                                                    tel_cl.record_solve_us(solve_us);
+                                                    warn!(
+                                                        slot = detect_slot,
+                                                        route = %route_lbl,
+                                                        solve_us,
+                                                        sig = %signed.signature_b58,
+                                                        "[OFA ERROR] Submit error: {}",
+                                                        arb_config::redact_url(&e.to_string())
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            })
+            .context("failed to spawn dedicated fra-brain-rt hot-path OS thread")?
+    };
+
+    // Spawn Yellowstone / ERPC Geyser stream feeding `exact_meta_tx` (strictly configured DEXs)
+    {
+        let exact_tracked = Some(exact_store.read().shared_tracked_set());
+        let (vault_data_tx, mut vault_data_rx) = mpsc::channel::<(String, Vec<u8>)>(1_024);
+        let (ys_tx, mut ys_rx) = mpsc::channel::<PoolUpdate>(1_024);
+        let mut s_drain = shutdown_rx.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = s_drain.changed() => {
+                        if *s_drain.borrow() { break; }
+                    }
+                    maybe_v = vault_data_rx.recv() => {
+                        if maybe_v.is_none() { break; }
+                    }
+                    maybe_u = ys_rx.recv() => {
+                        if maybe_u.is_none() { break; }
+                    }
+                }
+            }
+        }));
+
+        let mut exact_owners: Vec<String> = enabled_dexes
+            .iter()
+            .filter_map(|d| match d {
+                ExecutableDex::RaydiumV4 => Some(arb_quote_exact::pda::RAYDIUM_V4.to_string()),
+                ExecutableDex::RaydiumCpmm => Some(arb_quote_exact::pda::RAYDIUM_CPMM.to_string()),
+                ExecutableDex::RaydiumClmm => Some(arb_quote_exact::pda::RAYDIUM_CLMM.to_string()),
+                ExecutableDex::OrcaWhirlpool => Some(arb_quote_exact::pda::WHIRLPOOL.to_string()),
+                ExecutableDex::MeteoraDlmm => Some(arb_quote_exact::pda::METEORA_DLMM.to_string()),
+                ExecutableDex::PumpSwap => Some(PUMPSWAP_PROGRAM_STR.to_string()),
+                _ => None,
+            })
+            .collect();
+        if exact_owners.is_empty() {
+            exact_owners = vec![
+                arb_quote_exact::pda::RAYDIUM_V4.to_string(),
+                arb_quote_exact::pda::RAYDIUM_CPMM.to_string(),
+                arb_quote_exact::pda::RAYDIUM_CLMM.to_string(),
+                arb_quote_exact::pda::WHIRLPOOL.to_string(),
+                arb_quote_exact::pda::METEORA_DLMM.to_string(),
+            ];
+        }
+        let vault_feed = Arc::new(TokioMutex::new(VaultFeed {
+            watch: Arc::clone(&watch_arc),
+            data_tx: vault_data_tx,
+            new_vaults_rx,
+            exact_tx: None,
+            exact_owners,
+            exact_tracked,
+            exact_drops,
+        }));
+        let exact_control = Arc::new(TokioMutex::new(ExactFeedControl {
+            exact_meta_tx: Some(exact_meta_tx),
+            replace_watch_rx: Some(replace_watch_rx),
+        }));
+
+        let mut ys_cfg = config.yellowstone.clone();
+        if config.erpc.enabled && !config.erpc.grpc_endpoint.is_empty() {
+            ys_cfg.endpoint = config.erpc.grpc_endpoint.clone();
+            ys_cfg.x_token = config.erpc.resolve_api_key();
+        }
+        ys_cfg.allowed_dexes = config.scanner.dexes.clone();
+        if ys_cfg.pool_accounts.is_empty() {
+            let mut init_pa = vec![SYSVAR_CLOCK_B58.to_string()];
+            if pumpswap_enabled {
+                init_pa.push(PUMPSWAP_GLOBAL_CONFIG_STR.to_string());
+                init_pa.push(PUMPSWAP_FEE_CONFIG_STR.to_string());
+            }
+            ys_cfg.pool_accounts = init_pa;
+        }
+        validate_endpoint_url("geyser_endpoint", &ys_cfg.endpoint, &["http", "https"])?;
+        let store_geys = Arc::clone(&exact_store);
+        let mut s_rx = shutdown_rx.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            while !*s_rx.borrow() {
+                tokio::select! {
+                    _ = s_rx.changed() => {
+                        if *s_rx.borrow() { break; }
+                    }
+                    res = run_yellowstone_stream_with_control(
+                        &ys_cfg,
+                        ys_tx.clone(),
+                        Some(Arc::clone(&vault_feed)),
+                        Some(Arc::clone(&exact_control)),
+                    ) => {
+                        if let Err(e) = res {
+                            warn!("[GEYSER] Stream disconnected: {} — resetting watermark & reconnecting in 1s", arb_config::redact_url(&e.to_string()));
+                        } else {
+                            warn!("[GEYSER] Stream exited — resetting watermark & reconnecting in 1s");
+                        }
+                        {
+                            let mut st = store_geys.write();
+                            st.reset_watermark();
+                        }
+                        tokio::select! {
+                            _ = s_rx.changed() => {
+                                if *s_rx.borrow() { break; }
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    // 6. Background `alt_miss_rx` ALT Extension Worker (`S+1` warmup enforced by `WarmAltSnapshot`;
+    //    strictly skips all on-chain ALT creation/extension transactions when `dry_run = true`!)
+    {
+        let tel_alt = telemetry.clone();
+        let store_alt = Arc::clone(&exact_store);
+        let alt_mgr_cl = Arc::clone(&alt_mgr);
+        let warm_alt_cl = Arc::clone(&warm_alt_cache);
+        let rpc_alt = Arc::clone(&rpc_client);
+        let payer_alt = Arc::clone(&payer);
+        let alt_miss_cnt = Arc::clone(&alt_misses_total);
+        let wal_alt = Arc::clone(&wallet_lamports);
+        let effective_reserve_sol = config
+            .execution
+            .min_alt_extend_balance_sol
+            .max(0.0)
+            .max(config.risk.min_hub_balance_sol.max(0.0));
+        let mut s_rx = shutdown_rx.clone();
+
+        bg_tasks.push(tokio::spawn(async move {
+            const MAX_SHADOW_ALTS: usize = 16;
+            let mut backoff_secs: u64 = 15;
+            let mut shadow_alt_tables: Vec<Vec<Pubkey>> = vec![Vec::new()];
+            let mut shadow_last_log_keys: usize = 0;
+            let shadow_alt_pk = |idx: usize| -> Pubkey {
+                let mut bytes = [0x5Au8; 32];
+                bytes[31] = 0x5Au8.wrapping_add(idx as u8);
+                Pubkey::new_from_array(bytes)
+            };
+            loop {
+                tokio::select! {
+                    _ = s_rx.changed() => {
+                        if *s_rx.borrow() { break; }
+                    }
+                    maybe_missing = alt_miss_rx.recv() => {
+                        let Some(missing) = maybe_missing else { break; };
+                        alt_miss_cnt.fetch_add(1, Ordering::Relaxed);
+                        let cur_slot = store_alt.read().max_slot();
+                        tel_alt.try_record(TelemetryEvent::AltExtensionQueued {
+                            slot: cur_slot,
+                            missing_keys_count: missing.len() as u32,
+                        });
+
+                        // Stage-1 Dry-Run Guard: NEVER submit on-chain CreateLookupTable / ExtendLookupTable TXs!
+                        if dry_run {
+                            let mut changed_tables: Vec<usize> = Vec::new();
+                            for pk in missing {
+                                if pk == payer_alt.pubkey()
+                                    || shadow_alt_tables.iter().any(|t| t.contains(&pk))
+                                {
+                                    continue;
+                                }
+                                if shadow_alt_tables
+                                    .last()
+                                    .is_some_and(|t| t.len() >= ALT_MAX_ADDRESSES)
+                                {
+                                    if shadow_alt_tables.len() >= MAX_SHADOW_ALTS {
+                                        continue;
+                                    }
+                                    shadow_alt_tables.push(Vec::new());
+                                }
+                                let t_idx = shadow_alt_tables.len().saturating_sub(1);
+                                shadow_alt_tables[t_idx].push(pk);
+                                if !changed_tables.contains(&t_idx) {
+                                    changed_tables.push(t_idx);
+                                }
+                            }
+                            if !changed_tables.is_empty() {
+                                let total_keys: usize =
+                                    shadow_alt_tables.iter().map(Vec::len).sum();
+                                if simulate_in_dry_run {
+                                    if total_keys >= shadow_last_log_keys + 32
+                                        || shadow_last_log_keys == 0
+                                    {
+                                        shadow_last_log_keys = total_keys;
+                                        info!(
+                                            "[ALT SHADOW] Tracked {} >1232B keys (skipping virtual 0x5A ALT injection because simulate_in_dry_run=true)",
+                                            total_keys
+                                        );
+                                    }
+                                } else {
+                                    let act_slot = cur_slot.saturating_add(1);
+                                    let mut next_snap = (**warm_alt_cl.load()).clone();
+                                    for t_idx in changed_tables {
+                                        next_snap = next_snap.merge_extended_table(
+                                            solana_sdk::address_lookup_table::AddressLookupTableAccount {
+                                                key: shadow_alt_pk(t_idx),
+                                                addresses: shadow_alt_tables[t_idx].clone(),
+                                            },
+                                            act_slot,
+                                        );
+                                    }
+                                    warm_alt_cl.publish(next_snap);
+                                    if total_keys >= shadow_last_log_keys + 32
+                                        || shadow_last_log_keys == 0
+                                    {
+                                        shadow_last_log_keys = total_keys;
+                                        info!(
+                                            "[ALT SHADOW] Virtual dry-run ALTs warmed: tables={} total_keys={} (usable from slot {}; 0 on-chain TX)",
+                                            shadow_alt_tables.len(),
+                                            total_keys,
+                                            act_slot
+                                        );
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
+                        let auth_str = payer_alt.pubkey().to_string();
+                        let (active_rec_opt, new_keys, needs_new_table, owned_count) = {
+                            let guard = alt_mgr_cl.lock().await;
+                            let cached = guard.all_cached_addresses();
+                            let mut deduped = Vec::new();
+                            let mut seen = HashSet::new();
+                            for pk in missing {
+                                if pk == payer_alt.pubkey() {
+                                    continue;
+                                }
+                                let pk_s = pk.to_string();
+                                if !cached.contains(&pk_s) && seen.insert(pk) {
+                                    deduped.push(pk);
+                                }
+                            }
+                            let owned = guard
+                                .all_records()
+                                .iter()
+                                .filter(|r| r.authority == auth_str)
+                                .count();
+                            let active = guard.get(&auth_str).cloned();
+                            let needs_new = active.is_none() || !guard.has_room(&auth_str, 1);
+                            (active, deduped, needs_new, owned)
+                        };
+
+                        if new_keys.is_empty() {
+                            continue;
+                        }
+                        if needs_new_table && owned_count >= MAX_MANAGED_ALTS {
+                            warn!(
+                                "[ALT] Reached MAX_MANAGED_ALTS ({}) owned tables — skipping new ALT creation",
+                                MAX_MANAGED_ALTS
+                            );
+                            continue;
+                        }
+
+                        let target_keys: Vec<Pubkey> = if needs_new_table {
+                            new_keys.into_iter().take(ALT_MAX_ADDRESSES).collect()
+                        } else if let Some(ref rec) = active_rec_opt {
+                            let room = ALT_MAX_ADDRESSES.saturating_sub(rec.len);
+                            if room == 0 {
+                                continue;
+                            }
+                            new_keys.into_iter().take(room).collect()
+                        } else {
+                            continue;
+                        };
+                        if target_keys.is_empty() {
+                            continue;
+                        }
+
+                        let est_cost_sol =
+                            estimate_alt_provisioning_cost_sol(needs_new_table, target_keys.len());
+                        let required_lamports =
+                            ((effective_reserve_sol + est_cost_sol) * 1_000_000_000.0) as u64;
+                        match rpc_alt.get_balance(&payer_alt.pubkey()).await {
+                            Ok(bal) if bal >= required_lamports => {}
+                            Ok(bal) => {
+                                warn!(
+                                    "[ALT] Skipping on-chain ALT extension ({} keys): balance {} lamports < required {} lamports",
+                                    target_keys.len(),
+                                    bal,
+                                    required_lamports
+                                );
+                                continue;
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "[ALT] Balance check failed before ALT extension: {}",
+                                    arb_config::redact_url(&e.to_string())
+                                );
+                                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                                backoff_secs = (backoff_secs * 2).min(60);
+                                continue;
+                            }
+                        }
+
+                        let base_record = if needs_new_table {
+                            match arb_executor::alt_manager::real::create_new_alt(&rpc_alt, &payer_alt).await {
+                                Ok(fresh) => {
+                                    let owned_pks: Vec<String> = {
+                                        let mut guard = alt_mgr_cl.lock().await;
+                                        guard.insert(fresh.clone());
+                                        warm_alt_cl.publish(WarmAltSnapshot::from_alt_manager(&guard));
+                                        guard
+                                            .all_records()
+                                            .iter()
+                                            .filter(|r| r.authority == auth_str)
+                                            .map(|r| r.table_pubkey.clone())
+                                            .collect()
+                                    };
+                                    if let Err(e) = AltManager::save_table_pubkeys(
+                                        Path::new(DEFAULT_ALT_PERSIST_PATH),
+                                        &owned_pks,
+                                    ) {
+                                        warn!("[ALT] Failed persisting {}: {}", DEFAULT_ALT_PERSIST_PATH, e);
+                                    }
+                                    if let Ok(fresh_bal) = rpc_alt.get_balance(&payer_alt.pubkey()).await {
+                                        wal_alt.store(fresh_bal, Ordering::Relaxed);
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(500)).await;
+                                    fresh
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "[ALT] create_new_alt failed (backoff {}s): {}",
+                                        backoff_secs,
+                                        arb_config::redact_url(&e.to_string())
+                                    );
+                                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                                    backoff_secs = (backoff_secs * 2).min(60);
+                                    continue;
+                                }
+                            }
+                        } else {
+                            match active_rec_opt {
+                                Some(rec) => rec,
+                                None => continue,
+                            }
+                        };
+
+                        let target_table_pk = base_record.table_pubkey.clone();
+                        match arb_executor::alt_manager::real::extend_alt_on_chain(
+                            &rpc_alt,
+                            &payer_alt,
+                            &base_record,
+                            &target_keys,
+                        )
+                        .await
+                        {
+                            Ok(extended) => {
+                                let verified = arb_executor::alt_manager::real::hydrate_alt_from_chain(
+                                    &rpc_alt,
+                                    &target_table_pk,
+                                    &payer_alt.pubkey(),
+                                )
+                                .await;
+                                match verified {
+                                    Ok(v_rec) => {
+                                        let act_slot = v_rec.created_at_slot.saturating_add(1);
+                                        let mut guard = alt_mgr_cl.lock().await;
+                                        guard.insert(v_rec.clone());
+                                        if let Some(acct) = build_alt_account_from_record(&v_rec) {
+                                            let next_snap =
+                                                warm_alt_cl.load().merge_extended_table(acct, act_slot);
+                                            warm_alt_cl.publish(next_snap);
+                                        } else {
+                                            warm_alt_cl.publish(WarmAltSnapshot::from_alt_manager(&guard));
+                                        }
+                                    }
+                                    Err(_) => {
+                                        let fallback_slot = cur_slot.saturating_add(2);
+                                        let mut guard = alt_mgr_cl.lock().await;
+                                        guard.insert(extended.clone());
+                                        if let Some(acct) = build_alt_account_from_record(&extended) {
+                                            let next_snap = warm_alt_cl
+                                                .load()
+                                                .merge_extended_table(acct, fallback_slot);
+                                            warm_alt_cl.publish(next_snap);
+                                        } else {
+                                            warm_alt_cl.publish(WarmAltSnapshot::from_alt_manager(&guard));
+                                        }
+                                    }
+                                }
+                                if let Ok(fresh_bal) = rpc_alt.get_balance(&payer_alt.pubkey()).await {
+                                    wal_alt.store(fresh_bal, Ordering::Relaxed);
+                                }
+                                backoff_secs = 15;
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "[ALT] extend_alt_on_chain error on {} (re-hydrating partial state, backoff {}s): {}",
+                                    target_table_pk,
+                                    backoff_secs,
+                                    arb_config::redact_url(&e.to_string())
+                                );
+                                if let Ok(v_rec) = arb_executor::alt_manager::real::hydrate_alt_from_chain(
+                                    &rpc_alt,
+                                    &target_table_pk,
+                                    &payer_alt.pubkey(),
+                                )
+                                .await
+                                {
+                                    let act_slot = v_rec.created_at_slot.saturating_add(1);
+                                    let mut guard = alt_mgr_cl.lock().await;
+                                    guard.insert(v_rec.clone());
+                                    if let Some(acct) = build_alt_account_from_record(&v_rec) {
+                                        let next_snap =
+                                            warm_alt_cl.load().merge_extended_table(acct, act_slot);
+                                        warm_alt_cl.publish(next_snap);
+                                    }
+                                }
+                                if let Ok(fresh_bal) = rpc_alt.get_balance(&payer_alt.pubkey()).await {
+                                    wal_alt.store(fresh_bal, Ordering::Relaxed);
+                                }
+                                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                                backoff_secs = (backoff_secs * 2).min(60);
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    // 7. Inbound B2B WebSocket Supervisors (`Kolibrio`, `FLOWRA 200ms OOA`, `Frankfurt 80/20 Senders`)
+    let fallback_revshare = if config.b2b.revshare_default_recipient.trim().is_empty() {
+        payer_pk
+    } else {
+        Pubkey::from_str(config.b2b.revshare_default_recipient.trim())?
+    };
+    let ws_sessions = build_ws_session_configs(
+        &config.b2b.ws_partners,
+        fallback_revshare,
+        DEFAULT_CALIBRATED_REBATE_BPS,
+    )?;
+    for ws_cfg in ws_sessions {
+        let uni_ws = Arc::clone(&shared_universe);
+        let store_ws = Arc::clone(&exact_store);
+        let dirty_ws = Arc::clone(&dirty_set);
+        let alts_ws = Arc::clone(&warm_alt_cache);
+        let kamino_ws = Arc::clone(&kamino_reserves);
+        let payer_ws = Arc::clone(&payer);
+        let alt_miss_ws = alt_miss_tx.clone();
+        let tel_ws = telemetry.clone();
+        let rec_ws = reconcile_tx.clone();
+        let risk_ws = Arc::clone(&risk_mgr);
+        let infl_ws = Arc::clone(&inflight_txs);
+        let atas_ws = Arc::clone(&known_open_atas);
+        let last_d_ws = Arc::clone(&last_dispatch_ms);
+        let wal_l_ws = Arc::clone(&wallet_lamports);
+        let s_rx = shutdown_rx.clone();
+        let chan_label = ws_cfg.partner.label();
+
+        bg_tasks.push(tokio::spawn(async move {
+            run_b2b_websocket_supervisor_with_dry_run(ws_cfg, dry_run, s_rx, move |order| {
+                if !dry_run {
+                    if let Ok(rm) = risk_ws.lock() {
+                        let (allowed, reason) = rm.can_trade();
+                        if !allowed {
+                            debug!(reason, partner = chan_label, "[RISK] Blocking B2B WS reply");
+                            return None;
+                        }
+                    }
+                    if infl_ws.load(Ordering::Relaxed) >= 2 {
+                        return None;
+                    }
+                    let prev_ms = last_d_ws.load(Ordering::Relaxed);
+                    if now_unix_ms().saturating_sub(prev_ms) < effective_rate_limit_ms {
+                        return None;
+                    }
+                }
+                let t0 = Instant::now();
+                let snap = uni_ws.load();
+                let st_ro = store_ws.read();
+                let cur_slot = st_ro.watermark_slot().max(st_ro.max_slot());
+                let bh_bytes = global_blockhash_cache().load_fresh(cur_slot, 120)?;
+                let bh = Hash::new_from_array(bh_bytes);
+                let alt_guard = alts_ws.load();
+                let trigger = EvalTrigger::PreBlockClientSwap {
+                    client_tx_bytes: &order.client_tx_bytes,
+                    policy: order.policy,
+                };
+                let signed = solve_and_build_v0(
+                    &trigger,
+                    &snap,
+                    &st_ro,
+                    &dirty_ws,
+                    &alt_guard,
+                    bh,
+                    &kamino_ws,
+                    &payer_ws,
+                    &wsol_mint,
+                    &usdc_mint,
+                    &solver_cfg,
+                    max_slot_lag,
+                    array_radius,
+                    Some(&alt_miss_ws),
+                )?;
+                if signed.raw_tx_bytes.len() > MAX_TX_SIZE {
+                    warn!(
+                        "[B2B-WS] Dropping oversized V0 reply ({} B > {} B)",
+                        signed.raw_tx_bytes.len(),
+                        MAX_TX_SIZE
+                    );
+                    return None;
+                }
+                let out_atas = collect_non_wsol_output_atas(&snap, &signed, &payer_pk, &wsol_mint);
+                let solve_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                if dry_run {
+                    record_dispatch_and_maybe_queue_reconcile(
+                        &tel_ws,
+                        None,
+                        chan_label,
+                        &signed,
+                        solve_us,
+                        wsol_mint,
+                        out_atas,
+                    );
+                    // Stage-1 Shadow Guard: validate outbound JSON-RPC reply structure in-memory
+                    // and return `None` so ZERO live transaction reply frames cross the WebSocket!
+                    if let Err(e) = prepare_outbound_b2b_reply(order, &signed, true) {
+                        warn!(
+                            "[B2B-WS DRY-RUN] Reply wire validation failed on {}: {}",
+                            chan_label,
+                            arb_config::redact_url(&e.to_string())
+                        );
+                    }
+                    None
+                } else {
+                    let uncached_atas = if let Ok(open) = atas_ws.read() {
+                        out_atas.iter().filter(|pk| !open.contains(pk)).count() as u64
+                    } else {
+                        out_atas.len() as u64
+                    };
+                    let rent_needed = uncached_atas.saturating_mul(ATA_RENT_LAMPORTS);
+                    let cur_wal = wal_l_ws.load(Ordering::Relaxed);
+                    if cur_wal < min_sol_lamports.saturating_add(rent_needed) {
+                        return None;
+                    }
+                    infl_ws.fetch_add(1, Ordering::Relaxed);
+                    last_d_ws.store(now_unix_ms(), Ordering::Relaxed);
+                    record_dispatch_and_maybe_queue_reconcile(
+                        &tel_ws,
+                        Some(&rec_ws),
+                        chan_label,
+                        &signed,
+                        solve_us,
+                        wsol_mint,
+                        out_atas,
+                    );
+                    Some(signed)
+                }
+            })
+            .await;
+        }));
+    }
+
+    // 8. Off-Core Honest On-Chain Signature Reconciler + RiskManager Persistence
+    {
+        let rpc_rec = Arc::clone(&rpc_client);
+        let http_rec = reconcile_http_client.clone();
+        let rpc_url_rec = rpc_url.clone();
+        let tel_rec = telemetry.clone();
+        let store_rec = Arc::clone(&exact_store);
+        let risk_rec = Arc::clone(&risk_mgr);
+        let risk_path_rec = risk_state_path.clone();
+        let infl_rec = Arc::clone(&inflight_txs);
+        let wal_l_rec = Arc::clone(&wallet_lamports);
+        let atas_rec = Arc::clone(&known_open_atas);
+        let payer_rec = payer_pk;
+        let mut s_rx = shutdown_rx.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            let mut inflight: HashMap<Signature, DispatchedPending> = HashMap::new();
+            let mut ticker = tokio::time::interval(Duration::from_secs(3));
+            loop {
+                tokio::select! {
+                    _ = s_rx.changed() => {
+                        if *s_rx.borrow() { break; }
+                    }
+                    Some(item) = reconcile_rx.recv() => {
+                        if !dry_run {
+                            inflight.insert(item.sig, item);
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if dry_run || inflight.is_empty() {
+                            continue;
+                        }
+                        let sigs: Vec<Signature> = inflight.keys().take(128).copied().collect();
+                        if let Ok(resp) = rpc_rec.get_signature_statuses(&sigs).await {
+                            for (sig, status_opt) in sigs.into_iter().zip(resp.value.into_iter()) {
+                                let Some(st) = status_opt else {
+                                    continue;
+                                };
+                                // Settle ONLY on Confirmed / Finalized (skip still-unsettled Processed)
+                                let is_confirmed_or_finalized = st
+                                    .confirmation_status
+                                    .as_ref()
+                                    .is_some_and(|cs| {
+                                        let s = format!("{:?}", cs);
+                                        s == "Confirmed" || s == "Finalized"
+                                    });
+                                if !is_confirmed_or_finalized {
+                                    continue;
+                                }
+                                let Some(item) = inflight.remove(&sig) else {
+                                    continue;
+                                };
+                                infl_rec.fetch_sub(1, Ordering::Relaxed);
+                                if st.err.is_some() {
+                                    let loss_lamports = item.fee_lamports.max(5_000) as i64;
+                                    let estimated_wal = wal_l_rec
+                                        .load(Ordering::Relaxed)
+                                        .saturating_sub(loss_lamports as u64);
+                                    let new_wal = rpc_rec
+                                        .get_balance(&payer_rec)
+                                        .await
+                                        .unwrap_or(estimated_wal);
+                                    wal_l_rec.store(new_wal, Ordering::Relaxed);
+                                    if let Ok(mut rm) = risk_rec.lock() {
+                                        rm.record_cycle(
+                                            -(loss_lamports as f64) / 1_000_000_000.0,
+                                            new_wal as f64 / 1_000_000_000.0,
+                                        );
+                                        rm.record_revert_outcome(true);
+                                        let _ = rm.save_state(&risk_path_rec);
+                                    }
+                                    arb_metrics::METRICS.record_tx_confirmed(true);
+                                    arb_metrics::record_profit(-loss_lamports);
+                                    warn!(
+                                        slot = st.slot,
+                                        sig = %item.sig_b58,
+                                        fee_loss_lamports = loss_lamports,
+                                        wallet_lamports = new_wal,
+                                        err = ?st.err,
+                                        "[OFA REVERTED ON-CHAIN] Confirmed TX reverted"
+                                    );
+                                    tel_rec.try_record(TelemetryEvent::ExecutionReconciled {
+                                        signature_b58: item.sig_b58,
+                                        landed: false,
+                                        reverted: true,
+                                        landed_slot: Some(st.slot),
+                                        realized_net_wsol_lamports: -loss_lamports,
+                                        realized_net_usdc_micro: 0,
+                                        realized_rebate_lamports: 0,
+                                    });
+                                } else {
+                                    let prev_wal = wal_l_rec.load(Ordering::Relaxed);
+                                    let delta_opt = fetch_confirmed_balance_delta_lamports(
+                                        &http_rec,
+                                        &rpc_url_rec,
+                                        &item.sig_b58,
+                                    )
+                                    .await;
+                                    let (realized_wsol, new_wal) = if let Some(delta) = delta_opt {
+                                        let nw = if delta >= 0 {
+                                            prev_wal.saturating_add(delta as u64)
+                                        } else {
+                                            prev_wal.saturating_sub(delta.unsigned_abs())
+                                        };
+                                        (delta, nw)
+                                    } else if let Ok(bal) = rpc_rec.get_balance(&payer_rec).await {
+                                        let delta = (bal as i64).saturating_sub(prev_wal as i64);
+                                        (delta, bal)
+                                    } else {
+                                        let est = if item.is_wsol {
+                                            item.expected_net_raw as i64
+                                        } else {
+                                            0
+                                        };
+                                        let nw = if est >= 0 {
+                                            prev_wal.saturating_add(est as u64)
+                                        } else {
+                                            prev_wal.saturating_sub(est.unsigned_abs())
+                                        };
+                                        (est, nw)
+                                    };
+                                    wal_l_rec.store(new_wal, Ordering::Relaxed);
+                                    if !item.out_atas.is_empty() {
+                                        if let Ok(mut open) = atas_rec.write() {
+                                            for pk in &item.out_atas {
+                                                open.insert(*pk);
+                                            }
+                                        }
+                                    }
+                                    if let Ok(mut rm) = risk_rec.lock() {
+                                        rm.record_cycle(
+                                            realized_wsol as f64 / 1_000_000_000.0,
+                                            new_wal as f64 / 1_000_000_000.0,
+                                        );
+                                        rm.record_revert_outcome(false);
+                                        let _ = rm.save_state(&risk_path_rec);
+                                    }
+                                    arb_metrics::METRICS.record_tx_confirmed(false);
+                                    arb_metrics::record_profit(realized_wsol);
+                                    info!(
+                                        slot = st.slot,
+                                        sig = %item.sig_b58,
+                                        realized_net_lamports = realized_wsol,
+                                        expected_net_raw = item.expected_net_raw,
+                                        wallet_lamports = new_wal,
+                                        "[OFA LANDED ON-CHAIN] Confirmed TX settled PnL"
+                                    );
+                                    tel_rec.try_record(TelemetryEvent::ExecutionReconciled {
+                                        signature_b58: item.sig_b58,
+                                        landed: true,
+                                        reverted: false,
+                                        landed_slot: Some(st.slot),
+                                        realized_net_wsol_lamports: realized_wsol,
+                                        realized_net_usdc_micro: if item.is_wsol {
+                                            0
+                                        } else {
+                                            item.expected_net_raw as i64
+                                        },
+                                        realized_rebate_lamports: item.rebate_lamports,
+                                    });
+                                }
+                            }
+                        }
+                        let cur_slot = store_rec.read().max_slot();
+                        if cur_slot > 200 {
+                            let expired_sigs: Vec<Signature> = inflight
+                                .iter()
+                                .filter_map(|(&s, it)| (it.slot + 200 < cur_slot).then_some(s))
+                                .collect();
+                            for s in expired_sigs {
+                                if let Some(it) = inflight.remove(&s) {
+                                    infl_rec.fetch_sub(1, Ordering::Relaxed);
+                                    info!(
+                                        detect_slot = it.slot,
+                                        cur_slot,
+                                        sig = %it.sig_b58,
+                                        "[OFA EXPIRED] Unlanded TX exceeded 200-slot TTL"
+                                    );
+                                    tel_rec.try_record(TelemetryEvent::ExecutionReconciled {
+                                        signature_b58: it.sig_b58,
+                                        landed: false,
+                                        reverted: false,
+                                        landed_slot: None,
+                                        realized_net_wsol_lamports: 0,
+                                        realized_net_usdc_micro: 0,
+                                        realized_rebate_lamports: 0,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    let mut signals = ShutdownSignals::install();
+    let kill_switch_path = config.execution.kill_switch_path.clone();
+    let mut kill_switch_ticker = tokio::time::interval(Duration::from_secs(1));
+    let tui_secs = config.b2b.monitor.tui_refresh_secs.max(5);
+    let mut tui_ticker = tokio::time::interval(Duration::from_secs(tui_secs));
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("[SHUTDOWN] SIGINT (Ctrl-C) received — stopping Frankfurt B2B Engine cleanly");
+                let _ = shutdown_tx.send(true);
+                break;
+            }
+            _ = signals.recv_sigterm() => {
+                info!("[SHUTDOWN] SIGTERM (systemctl stop) received — stopping Frankfurt B2B Engine cleanly");
+                let _ = shutdown_tx.send(true);
+                break;
+            }
+            _ = kill_switch_ticker.tick() => {
+                if !kill_switch_path.is_empty() && Path::new(&kill_switch_path).exists() {
+                    warn!(
+                        "[KILL_SWITCH] {} detected at runtime — stopping Frankfurt B2B Engine cleanly",
+                        kill_switch_path
+                    );
+                    let _ = shutdown_tx.send(true);
+                    break;
+                }
+            }
+            _ = tui_ticker.tick() => {
+                let mut snap = telemetry.snapshot();
+                let live_slot = {
+                    let g = exact_store.read();
+                    g.watermark_slot().max(g.max_slot())
+                };
+                snap.slot = snap.slot.max(live_slot);
+                snap.warm_alts = snap.warm_alts.max(warm_alt_cache.load().tables.len() as u64);
+                let frame = render_hft_tui_frame(&snap);
+                info!("\n{}", frame);
+                let eff_lag = AccountStore::effective_max_lag(max_slot_lag);
+                let uni_snap = shared_universe.load();
+                let routes_total: usize = uni_snap.routes_by_mint.values().map(|v| v.len()).sum();
+                let bh_ok = global_blockhash_cache()
+                    .load_fresh(live_slot, 120)
+                    .is_some();
+                let (clock_ok, ready_pools, total_pools) = {
+                    let st = exact_store.read();
+                    let clock_ts =
+                        arb_b2b_engine::blackbox_v0::read_passive_sysvar_clock_ts_at_slot(
+                            &st,
+                            live_slot,
+                            eff_lag,
+                        );
+                    let ready = uni_snap
+                        .pools
+                        .iter()
+                        .filter(|m| {
+                            st.get_at_slot(&m.pool_pk.to_bytes(), live_slot, eff_lag)
+                                .is_some()
+                        })
+                        .count();
+                    (clock_ts.is_some(), ready, uni_snap.pools.len())
+                };
+                let mode_lbl = if dry_run { "STAGE-1-SHADOW" } else { "STAGE-2-LIVE" };
+                info!(
+                    "[STREAM PULSE] mode={} geyser_updates={} mint_evals={} cands={} simgate_pass={} simgate_abort={} simgate_stale_abort={} ofa_sent={} ofa_err={} landed={} reverted={} expired={} net_pnl_lamports={} wallet_lamports={} shadow_sims={} onchain_sim_pass={} onchain_sim_fail={} alt_misses={} warm_alts={} shred_txs={} shred_cands={} promotable={}/{} ready_pools={}/{} routes={} clock_ok={} bh_ok={}",
+                    mode_lbl,
+                    geyser_updates_total.load(Ordering::Relaxed),
+                    mint_evals_total.load(Ordering::Relaxed),
+                    live_cands_total.load(Ordering::Relaxed),
+                    simgate_pass_total.load(Ordering::Relaxed),
+                    simgate_abort_total.load(Ordering::Relaxed),
+                    simgate_stale_abort_total.load(Ordering::Relaxed),
+                    ofa_sent_total.load(Ordering::Relaxed),
+                    ofa_err_total.load(Ordering::Relaxed),
+                    snap.reconciled_landed,
+                    snap.reconciled_reverted,
+                    snap.reconciled_expired,
+                    snap.cumulative_net_wsol_lamports,
+                    wallet_lamports.load(Ordering::Relaxed),
+                    shadow_sims_total.load(Ordering::Relaxed),
+                    onchain_sim_pass_total.load(Ordering::Relaxed),
+                    onchain_sim_fail_total.load(Ordering::Relaxed),
+                    alt_misses_total.load(Ordering::Relaxed),
+                    snap.warm_alts,
+                    shred_watched_txs_total.load(Ordering::Relaxed),
+                    shred_preblock_cands_total.load(Ordering::Relaxed),
+                    curated_promotable.load(Ordering::Relaxed),
+                    curated_total.load(Ordering::Relaxed),
+                    ready_pools,
+                    total_pools,
+                    routes_total,
+                    clock_ok,
+                    bh_ok
+                );
+            }
+        }
+    }
+
+    // Drain background tasks (releasing all cloned `TelemetryHandle` senders) within a bounded 3s grace window
+    let abort_handles: Vec<tokio::task::AbortHandle> =
+        bg_tasks.iter().map(JoinHandle::abort_handle).collect();
+    let join_all = async move {
+        for handle in bg_tasks {
+            let _ = handle.await;
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(3), join_all)
+        .await
+        .is_err()
+    {
+        for ah in abort_handles {
+            ah.abort();
+        }
+        // Yield briefly so aborted tasks drop their local `TelemetryHandle` clones
+        tokio::task::yield_now().await;
+    }
+
+    let final_frame = render_hft_tui_frame(&telemetry.snapshot());
+    info!("[SHUTDOWN] Final Telemetry Snapshot:\n{}", final_frame);
+
+    drop(telemetry);
+    match tokio::task::spawn_blocking(move || brain_thread.join()).await {
+        Ok(Ok(())) => {
+            info!("[SHUTDOWN] Dedicated fra-brain-rt hot-path thread joined cleanly");
+        }
+        Ok(Err(_)) => {
+            warn!("[SHUTDOWN] Dedicated fra-brain-rt hot-path thread panicked during shutdown");
+        }
+        Err(e) => {
+            warn!("[SHUTDOWN] Failed awaiting fra-brain-rt join: {}", e);
+        }
+    }
+    match tokio::task::spawn_blocking(move || telemetry_thread.join()).await {
+        Ok(Ok(())) => {
+            info!("[SHUTDOWN] Dedicated arb-monitor WAL/SQLite OS thread flushed and joined cleanly");
+        }
+        Ok(Err(_)) => {
+            warn!("[SHUTDOWN] Dedicated arb-monitor WAL/SQLite OS thread panicked during shutdown");
+        }
+        Err(e) => {
+            warn!("[SHUTDOWN] Failed awaiting arb-monitor OS thread join: {}", e);
+        }
+    }
+    Ok(())
+}
+
+fn record_dispatch_and_maybe_queue_reconcile(
+    telemetry: &TelemetryHandle,
+    reconcile_tx: Option<&mpsc::Sender<DispatchedPending>>,
+    channel: &str,
+    signed: &SignedV0Payload,
+    solve_us: u64,
+    wsol_mint: Pubkey,
+    out_atas: Vec<Pubkey>,
+) {
+    let now_ms = now_unix_ms();
+    let is_wsol = signed.opportunity.borrow_mint == wsol_mint;
+    telemetry.try_record(TelemetryEvent::V0Dispatched {
+        timestamp_unix_ms: now_ms,
+        slot: signed.opportunity.detect_slot,
+        channel: channel.to_string(),
+        signature_b58: signed.signature_b58.clone(),
+        borrow_mint_b58: signed.opportunity.borrow_mint.to_string(),
+        is_wsol_borrow: is_wsol,
+        flash_borrow_raw: signed.opportunity.flash_borrow_raw,
+        kamino_fee_raw: signed.opportunity.kamino_fee_raw,
+        partner_rebate_lamports: signed.opportunity.partner_rebate_lamports,
+        expected_net_profit_raw: signed.opportunity.net_profit_raw,
+        solve_and_build_us: solve_us,
+        wire_bytes: signed.raw_tx_bytes.len() as u16,
+        complexity: signed.opportunity.complexity,
+    });
+    if let Some(tx) = reconcile_tx {
+        if let Ok(sig) = Signature::from_str(&signed.signature_b58) {
+            let _ = tx.try_send(DispatchedPending {
+                sig,
+                sig_b58: signed.signature_b58.clone(),
+                slot: signed.opportunity.detect_slot,
+                is_wsol,
+                expected_net_raw: signed.opportunity.net_profit_raw,
+                rebate_lamports: signed.opportunity.partner_rebate_lamports,
+                fee_lamports: signed.opportunity.base_tx_fee_lamports,
+                out_atas,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parser_supports_default_run_help_and_check_only_modes() {
+        assert_eq!(
+            parse_cli_args(vec!["frankfurt_b2b_engine".into()]).unwrap(),
+            CliMode::Run {
+                config_path: "config.toml".into()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(vec![
+                "frankfurt_b2b_engine".into(),
+                "config.kolibrio.frankfurt.example.toml".into()
+            ])
+            .unwrap(),
+            CliMode::Run {
+                config_path: "config.kolibrio.frankfurt.example.toml".into()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(vec!["frankfurt_b2b_engine".into(), "--check-only".into()]).unwrap(),
+            CliMode::CheckOnly {
+                config_path: "config.toml".into()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(vec![
+                "frankfurt_b2b_engine".into(),
+                "--check-only".into(),
+                "config.kolibrio.frankfurt.example.toml".into()
+            ])
+            .unwrap(),
+            CliMode::CheckOnly {
+                config_path: "config.kolibrio.frankfurt.example.toml".into()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(vec![
+                "frankfurt_b2b_engine".into(),
+                "config.kolibrio.frankfurt.example.toml".into(),
+                "--check-only".into()
+            ])
+            .unwrap(),
+            CliMode::CheckOnly {
+                config_path: "config.kolibrio.frankfurt.example.toml".into()
+            }
+        );
+        assert_eq!(
+            parse_cli_args(vec!["frankfurt_b2b_engine".into(), "--help".into()]).unwrap(),
+            CliMode::Help
+        );
+        assert!(parse_cli_args(vec!["frankfurt_b2b_engine".into(), "--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn url_validator_accepts_env_placeholders_and_rejects_bad_schemes() {
+        assert!(validate_endpoint_url(
+            "erpc.rpc_endpoint",
+            "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}",
+            &["http", "https"]
+        )
+        .is_ok());
+        assert!(validate_endpoint_url(
+            "b2b.ofa.endpoint_url",
+            "https://fra-sol-rpc.kolibr.io/",
+            &["http", "https"]
+        )
+        .is_ok());
+        assert!(validate_endpoint_url(
+            "b2b.ws_partners[0].ws_url",
+            "wss://fra-sol-rpc.kolibr.io/ws",
+            &["ws", "wss"]
+        )
+        .is_ok());
+        assert!(validate_endpoint_url(
+            "b2b.ws_partners[0].ws_url",
+            "https://fra-sol-rpc.kolibr.io/ws",
+            &["ws", "wss"]
+        )
+        .is_err());
+        assert!(validate_endpoint_url("bad", "not-a-url", &["http", "https"]).is_err());
+    }
+
+    #[test]
+    fn config_to_ws_and_ofa_wiring_validates_all_dialects_dry_run_and_helius_guard() {
+        let fallback = Pubkey::new_unique();
+        let partners = vec![
+            B2bWsPartnerConfig {
+                kind: "kolibrio".into(),
+                ws_url: "wss://fra-sol-rpc.kolibr.io/ws".into(),
+                ..B2bWsPartnerConfig::default()
+            },
+            B2bWsPartnerConfig {
+                kind: "flowra".into(),
+                ws_url: "wss://ooa.flowra.io/ws".into(),
+                auth_bearer: "tok".into(),
+                flowra_max_rebate_bps: 9_200,
+                ..B2bWsPartnerConfig::default()
+            },
+        ];
+        let built =
+            build_ws_session_configs(&partners, fallback, DEFAULT_CALIBRATED_REBATE_BPS).unwrap();
+        assert_eq!(built.len(), 2);
+        assert_eq!(built[0].partner, B2bPartnerKind::KolibrioSealedWs);
+        assert_eq!(built[1].partner, B2bPartnerKind::FlowraVisibleOoaWs);
+
+        let bad_helius = B2bOfaConfig {
+            enabled: true,
+            provider: "helius".into(),
+            endpoint_url: "https://fra-sender.helius-rpc.com/fast".into(),
+            backrun_only: true,
+            priority_micro_lamports: 1_000,
+            timeout_ms: 200,
+            ..B2bOfaConfig::default()
+        };
+        assert!(build_ofa_transport(&bad_helius, fallback, true).is_err());
+
+        let good_kolibrio = B2bOfaConfig {
+            provider: "kolibrio".into(),
+            endpoint_url: "https://fra-sol-rpc.kolibr.io/".into(),
+            ..bad_helius
+        };
+        let (transport, _mode) = build_ofa_transport(&good_kolibrio, fallback, true)
+            .unwrap()
+            .expect("enabled kolibrio OFA transport");
+        assert!(transport.is_dry_run());
+        assert_eq!(transport.endpoint_url(), "https://fra-sol-rpc.kolibr.io/");
+
+        let (live_transport, _) = build_ofa_transport(&good_kolibrio, fallback, false)
+            .unwrap()
+            .expect("enabled live kolibrio OFA transport");
+        assert!(!live_transport.is_dry_run());
+    }
+
+    #[test]
+    fn shipped_kolibrio_frankfurt_example_toml_passes_check_only() {
+        let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("config.kolibrio.frankfurt.example.toml");
+        let cfg = AppConfig::load(&cfg_path)
+            .expect("config.kolibrio.frankfurt.example.toml must parse via AppConfig::load");
+        assert!(
+            cfg.execution.dry_run,
+            "shipped Frankfurt Kolibrio template must default to Stage-1 dry_run = true"
+        );
+        assert!(cfg.b2b.enabled);
+        assert!(cfg.b2b.ofa.enabled);
+        assert!(cfg.b2b.ofa.is_kolibrio());
+        run_check_only(cfg_path.to_str().expect("valid UTF-8 path"))
+            .expect("--check-only must succeed with zero network calls");
+    }
+
+    #[test]
+    fn effective_dry_run_and_solver_cfg_enforce_dual_gate_and_fee_config() {
+        let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("config.kolibrio.frankfurt.example.toml");
+        let mut cfg = AppConfig::load(&cfg_path).unwrap();
+        assert!(effective_dry_run(&cfg));
+        cfg.execution.dry_run = false;
+        cfg.execution.live_enabled = false;
+        assert!(effective_dry_run(&cfg));
+        cfg.execution.live_enabled = true;
+        assert!(!effective_dry_run(&cfg));
+
+        let s_cfg = build_solver_config_int(&cfg);
+        assert_eq!(s_cfg.min_net_profit_wsol_raw, 25_000);
+        assert_eq!(s_cfg.kamino_fee_ppm, 10);
+        assert!(!s_cfg.allow_usdc_borrow);
+        assert_eq!(s_cfg.max_cu_limit, 600_000);
+        assert_eq!(s_cfg.max_priority_fee_lamports, 50_000);
+        assert_eq!(s_cfg.max_borrow_wsol_raw, 10_000_000_000);
+        assert_eq!(
+            transport_kolibrio_delay_zero_check(&cfg.b2b.ofa, cfg.execution.dry_run),
+            Some(0)
+        );
+    }
+
+    fn transport_kolibrio_delay_zero_check(ofa: &B2bOfaConfig, dry_run: bool) -> Option<u64> {
+        let (tr, _) = build_ofa_transport(ofa, Pubkey::new_unique(), dry_run).ok()??;
+        tr.kolibrio_options().delay_ms
+    }
+
+    #[test]
+    fn push_touched_mints_resolves_vault_and_array_keys_in_universe() {
+        let wsol = Pubkey::from_str(SOL_MINT).unwrap();
+        let usdc = Pubkey::from_str(USDC_MINT).unwrap();
+        let meme = Pubkey::new_unique();
+        let tok_prog = Pubkey::new_unique();
+        let pool_pk = Pubkey::new_unique();
+        let vault_a = Pubkey::new_unique();
+        let arr_0 = Pubkey::new_unique();
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            100,
+            vec![arb_b2b_engine::CuratedPoolMeta {
+                pool_pk,
+                pool_b58: pool_pk.to_string(),
+                dex: arb_b2b_engine::ExecutableDex::PumpSwap,
+                program_id: arb_b2b_engine::ExecutableDex::PumpSwap
+                    .program_id_str()
+                    .parse()
+                    .unwrap(),
+                token_a_mint: meme,
+                token_b_mint: wsol,
+                token_a_program: tok_prog,
+                token_b_program: tok_prog,
+                decimals_a: 6,
+                decimals_b: 9,
+                vault_a: Some(vault_a),
+                vault_b: None,
+                amm_config: None,
+                prewarmed_arrays: vec![arr_0],
+                base_fee_ppm: 3_000,
+                empirical_leg_cu_p99: 48_000,
+                mev_score_scaled: 1,
+            }],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let mut out = Vec::new();
+        push_touched_mints(&uni, &vault_a.to_string(), &mut out);
+        push_touched_mints(&uni, &arr_0.to_string(), &mut out);
+        assert_eq!(out, vec![meme, meme]);
+    }
+
+    #[test]
+    fn rewrite_signed_v0_for_sim_payer_preserves_wire_size_and_remaps_all_atas() {
+        use solana_sdk::instruction::{AccountMeta, Instruction};
+        use solana_sdk::message::{v0, VersionedMessage};
+        use solana_sdk::transaction::VersionedTransaction;
+
+        let ata_prog = Pubkey::from_str_const(ATA_PROGRAM_STR);
+        let spl_prog = Pubkey::from_str_const(SPL_TOKEN_PROGRAM_STR);
+        let t22_prog = Pubkey::from_str_const(TOKEN_2022_PROGRAM_STR);
+        let derive_ata = |owner: &Pubkey, tok_prog: &Pubkey, mint: &Pubkey| -> Pubkey {
+            Pubkey::find_program_address(
+                &[owner.as_ref(), tok_prog.as_ref(), mint.as_ref()],
+                &ata_prog,
+            )
+            .0
+        };
+
+        let real_kp = solana_sdk::signature::Keypair::new();
+        let real_payer = real_kp.pubkey();
+        let sim_payer = Pubkey::new_unique();
+        let wsol = Pubkey::from_str_const(SOL_MINT);
+        let usdc = Pubkey::from_str_const(USDC_MINT);
+        let meme_t22 = Pubkey::new_unique();
+        let prog_dummy = Pubkey::new_unique();
+
+        let real_wsol_ata = derive_ata(&real_payer, &spl_prog, &wsol);
+        let real_usdc_ata = derive_ata(&real_payer, &spl_prog, &usdc);
+        let real_meme_t22_ata = derive_ata(&real_payer, &t22_prog, &meme_t22);
+
+        let sim_wsol_ata = derive_ata(&sim_payer, &spl_prog, &wsol);
+        let sim_usdc_ata = derive_ata(&sim_payer, &spl_prog, &usdc);
+        let sim_meme_t22_ata = derive_ata(&sim_payer, &t22_prog, &meme_t22);
+
+        let ix = Instruction {
+            program_id: prog_dummy,
+            accounts: vec![
+                AccountMeta::new(real_payer, true),
+                AccountMeta::new(real_wsol_ata, false),
+                AccountMeta::new(real_usdc_ata, false),
+                AccountMeta::new(real_meme_t22_ata, false),
+                AccountMeta::new_readonly(wsol, false),
+            ],
+            data: vec![1, 2, 3],
+        };
+        let msg = v0::Message::try_compile(&real_payer, &[ix], &[], Hash::new_unique()).unwrap();
+        let vtx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&real_kp]).unwrap();
+        let raw_tx_bytes = bincode::serialize(&vtx).unwrap();
+        let opp = arb_b2b_engine::ArbOpportunity {
+            opportunity_id: 1,
+            detect_slot: 479_000_000,
+            borrow_mint: wsol,
+            flash_borrow_raw: 1_000_000_000,
+            kamino_fee_raw: 10_000,
+            expected_out_raw: 1_001_000_000,
+            gross_profit_raw: 990_000,
+            base_tx_fee_lamports: 5_000,
+            partner_rebate_lamports: 0,
+            net_profit_raw: 984_000,
+            calibrated_cu_limit: 200_000,
+            priority_micro_lamports: 1_000,
+            complexity: arb_b2b_engine::RouteComplexityClass::ThreeHopMixedDlmm,
+            legs: [
+                arb_b2b_engine::ResolvedLegInt {
+                    pool_id: 0,
+                    a_to_b: true,
+                    input_mint: wsol,
+                    output_mint: usdc,
+                    amount_in_raw: 1_000_000_000,
+                    expected_out_raw: 150_000_000,
+                    min_out_raw: 149_000_000,
+                },
+                arb_b2b_engine::ResolvedLegInt {
+                    pool_id: 1,
+                    a_to_b: true,
+                    input_mint: usdc,
+                    output_mint: meme_t22,
+                    amount_in_raw: 150_000_000,
+                    expected_out_raw: 500_000_000,
+                    min_out_raw: 499_000_000,
+                },
+                arb_b2b_engine::ResolvedLegInt {
+                    pool_id: 2,
+                    a_to_b: false,
+                    input_mint: meme_t22,
+                    output_mint: wsol,
+                    amount_in_raw: 500_000_000,
+                    expected_out_raw: 1_001_000_000,
+                    min_out_raw: 1_000_989_000,
+                },
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let payload = SignedV0Payload {
+            raw_tx_bytes: raw_tx_bytes.clone(),
+            base64_tx: B64.encode(&raw_tx_bytes),
+            signature_b58: vtx.signatures[0].to_string(),
+            opportunity: opp,
+        };
+
+        let rewritten_b64 = rewrite_signed_v0_for_sim_payer(&payload, real_payer, sim_payer)
+            .expect("rewrite_signed_v0_for_sim_payer must succeed");
+        let rewritten_raw = B64.decode(rewritten_b64).unwrap();
+        assert_eq!(rewritten_raw.len(), raw_tx_bytes.len());
+
+        let rewritten_vtx: VersionedTransaction = bincode::deserialize(&rewritten_raw).unwrap();
+        assert_eq!(rewritten_vtx.signatures, vec![Signature::default()]);
+        let VersionedMessage::V0(rewritten_msg) = rewritten_vtx.message else {
+            panic!("expected V0 message");
+        };
+        assert_eq!(rewritten_msg.account_keys[0], sim_payer);
+        assert!(rewritten_msg.account_keys.contains(&sim_wsol_ata));
+        assert!(rewritten_msg.account_keys.contains(&sim_usdc_ata));
+        assert!(rewritten_msg.account_keys.contains(&sim_meme_t22_ata));
+        assert!(!rewritten_msg.account_keys.contains(&real_payer));
+        assert!(!rewritten_msg.account_keys.contains(&real_wsol_ata));
+        assert!(!rewritten_msg.account_keys.contains(&real_usdc_ata));
+        assert!(!rewritten_msg.account_keys.contains(&real_meme_t22_ata));
+    }
+
+    #[test]
+    fn min_context_slot_detector_and_solver_cascade_wiring() {
+        let agave_err = serde_json::json!({
+            "code": -32016,
+            "message": "Minimum context slot has not been reached",
+            "data": { "contextSlot": 479288570u64 }
+        });
+        assert_eq!(
+            parse_min_context_slot_not_reached(&agave_err),
+            Some(Some(479_288_570))
+        );
+
+        let erpc_wrapped = serde_json::json!({
+            "code": -32000,
+            "message": "upstream rpc error",
+            "data": { "erpcCode": "ERPC_UPSTREAM_ERROR", "contextSlot": 479288569u64 }
+        });
+        assert_eq!(
+            parse_min_context_slot_not_reached(&erpc_wrapped),
+            Some(Some(479_288_569))
+        );
+
+        let other_err = serde_json::json!({
+            "code": -32002,
+            "message": "Transaction simulation failed"
+        });
+        assert_eq!(parse_min_context_slot_not_reached(&other_err), None);
+
+        let mut cfg: AppConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
+        cfg.execution.inter_leg_safety_bps = 1.25;
+        cfg.execution.inter_leg_atomic_guard = 3;
+        let solver_cfg = build_solver_config_int(&cfg);
+        assert_eq!(solver_cfg.inter_leg_safety_ppm, 125);
+        assert_eq!(solver_cfg.inter_leg_atomic_guard, 3);
+    }
+}

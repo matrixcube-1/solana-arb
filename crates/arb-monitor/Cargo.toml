@@ -1,0 +1,16 @@
+[package]
+name = "arb-monitor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arb-b2b-engine = { path = "../arb-b2b-engine" }
+arb-metrics = { path = "../arb-metrics" }
+arb-rt = { path = "../arb-rt" }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+solana-sdk = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }

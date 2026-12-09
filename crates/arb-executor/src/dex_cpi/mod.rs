@@ -9,6 +9,7 @@ pub mod raydium_v4;
 pub mod orca_whirlpool;
 pub mod raydium_clmm;
 pub mod meteora_dlmm;
+pub mod pumpswap;
 
 /// Venue DEX com CPI direta implementada e provada em fork.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,5 +238,113 @@ pub mod real {
                 }
             }
         }
+    }
+
+    /// Extended Direct-CPI dispatcher supporting the 5 core venues plus PumpSwap (`pAMMBay6...`)
+    /// and automatic `Token-2022` V2 instruction selection (`swap_v2` on Orca Whirlpool & Raydium CLMM,
+    /// plus `base_token_program`/`quote_token_program` on PumpSwap).
+    pub fn swap_ix_extended(
+        leg: &SwapLeg,
+        accts: &DexRouterSwapAccounts,
+        payer: &Pubkey,
+    ) -> Result<Instruction, DexCpiError> {
+        const TOKEN_2022_STR: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+        const SPL_TOKEN_STR: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+
+        let in_prog_opt = accts.input_token_program.as_deref().map(pk).transpose()?;
+        let out_prog_opt = accts.output_token_program.as_deref().map(pk).transpose()?;
+        let uses_t22 = accts.input_token_program.as_deref() == Some(TOKEN_2022_STR)
+            || accts.output_token_program.as_deref() == Some(TOKEN_2022_STR);
+
+        if accts.pool_program == pumpswap::PUMPSWAP_PROGRAM {
+            if accts.pool_data.is_empty() {
+                return Err(DexCpiError::InvalidPoolData(format!(
+                    "pool_data ausente para pool {}",
+                    accts.pool_account
+                )));
+            }
+            let pool = pk(&accts.pool_account)?;
+            let input_mint = pk(&leg.input_mint)?;
+            let output_mint = pk(&leg.output_mint)?;
+            let input_ata = pk(&accts.user_source_token_account)?;
+            let output_ata = pk(&accts.user_destination_token_account)?;
+            let base_mint = Pubkey::from(read_pubkey_bytes(
+                &accts.pool_data,
+                pumpswap::off::BASE_MINT,
+                "pumpswap",
+            )?);
+            let (base_prog, quote_prog) = if input_mint == base_mint {
+                (in_prog_opt, out_prog_opt)
+            } else {
+                (out_prog_opt, in_prog_opt)
+            };
+            return pumpswap::real::swap_exact_in_ix(
+                &pool,
+                &accts.pool_data,
+                payer,
+                &input_mint,
+                &output_mint,
+                &input_ata,
+                &output_ata,
+                leg.amount_in,
+                leg.min_return,
+                base_prog.as_ref(),
+                quote_prog.as_ref(),
+                None,
+            );
+        }
+
+        if uses_t22 && accts.pool_program == orca_whirlpool::WHIRLPOOL_PROGRAM {
+            let pool = pk(&accts.pool_account)?;
+            let input_mint = pk(&leg.input_mint)?;
+            let output_mint = pk(&leg.output_mint)?;
+            let input_ata = pk(&accts.user_source_token_account)?;
+            let output_ata = pk(&accts.user_destination_token_account)?;
+            let mint_a = Pubkey::from(read_pubkey_bytes(&accts.pool_data, 101, "whirlpool")?);
+            let default_spl = pk(SPL_TOKEN_STR)?;
+            let in_p = in_prog_opt.unwrap_or(default_spl);
+            let out_p = out_prog_opt.unwrap_or(default_spl);
+            let (ata_a, ata_b, prog_a, prog_b) = if input_mint == mint_a {
+                (input_ata, output_ata, in_p, out_p)
+            } else {
+                (output_ata, input_ata, out_p, in_p)
+            };
+            return orca_whirlpool::real::swap_v2_ix(
+                &pool,
+                &accts.pool_data,
+                payer,
+                &input_mint,
+                &output_mint,
+                &ata_a,
+                &ata_b,
+                leg.amount_in,
+                leg.min_return,
+                &prog_a,
+                &prog_b,
+            );
+        }
+
+        if uses_t22 && accts.pool_program == raydium_clmm::CLMM_PROGRAM {
+            let pool = pk(&accts.pool_account)?;
+            let input_mint = pk(&leg.input_mint)?;
+            let output_mint = pk(&leg.output_mint)?;
+            let input_ata = pk(&accts.user_source_token_account)?;
+            let output_ata = pk(&accts.user_destination_token_account)?;
+            let ext = accts.clmm_bitmap_ext.as_deref().map(pk).transpose()?;
+            return raydium_clmm::real::swap_v2_ix_bounded(
+                &pool,
+                &accts.pool_data,
+                payer,
+                &input_mint,
+                &output_mint,
+                &input_ata,
+                &output_ata,
+                leg.amount_in,
+                leg.min_return,
+                ext,
+            );
+        }
+
+        swap_ix(leg, accts, payer)
     }
 }

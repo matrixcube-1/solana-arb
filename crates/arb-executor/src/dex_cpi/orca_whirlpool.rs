@@ -241,7 +241,7 @@ pub mod real {
                 AccountMeta::new(tick_array_pda(pool, starts[0]), false),
                 AccountMeta::new(tick_array_pda(pool, starts[1]), false),
                 AccountMeta::new(tick_array_pda(pool, starts[2]), false),
-                AccountMeta::new_readonly(oracle_pda(pool), false),
+                AccountMeta::new(oracle_pda(pool), false),
             ],
             data: swap_data(amount_in, minimum_amount_out, sqrt_price_limit, true, a_to_b),
         })
@@ -336,7 +336,7 @@ pub mod real {
                 AccountMeta::new(tick_array_pda(pool, starts[0]), false),
                 AccountMeta::new(tick_array_pda(pool, starts[1]), false),
                 AccountMeta::new(tick_array_pda(pool, starts[2]), false),
-                AccountMeta::new_readonly(oracle_pda(pool), false),
+                AccountMeta::new(oracle_pda(pool), false),
             ],
             data: swap_v2_data(amount_in, minimum_amount_out, sqrt_price_limit, true, a_to_b),
         })
@@ -395,5 +395,6 @@ mod tests {
         assert_eq!(ix2.data[..8], SWAP_V2_DISC);
         assert_eq!(ix2.accounts.len(), 15);
         assert_eq!(ix2.accounts[2].pubkey.to_string(), MEMO_PROGRAM);
+        assert!(ix2.accounts[14].is_writable, "swap_v2 oracle PDA must be writable");
     }
 }

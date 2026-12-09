@@ -1,0 +1,28 @@
+[Unit]
+Description=Solana-Arb Frankfurt 0-ULP Kamino B2B + Kolibrio OFA Engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/solana-arb
+EnvironmentFile=/etc/solana-arb/env
+Environment=RUST_LOG=info
+ExecStartPre=/opt/solana-arb/target/release/frankfurt_b2b_engine --check-only /etc/solana-arb/kolibrio.toml
+ExecStart=/opt/solana-arb/target/release/frankfurt_b2b_engine /etc/solana-arb/kolibrio.toml
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=3
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+AmbientCapabilities=CAP_SYS_NICE CAP_IPC_LOCK
+CapabilityBoundingSet=CAP_SYS_NICE CAP_IPC_LOCK
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

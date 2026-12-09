@@ -1,0 +1,35 @@
+name: ClusterFuzzLite Nightly Batch Fuzzing
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  security-events: write
+jobs:
+  Batch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build Fuzzers
+        id: build
+        uses: google/clusterfuzzlite/actions/build_fuzzers@v1
+        with:
+          language: rust
+          sanitizer: address
+      - name: Run Fuzzers
+        uses: google/clusterfuzzlite/actions/run_fuzzers@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fuzz-seconds: 600
+          mode: batch
+          sanitizer: address
+      - name: Upload Corpus
+        uses: google/clusterfuzzlite/actions/upload_corpus@v1
+        with:
+          fuzz-corpus-dir: ${{ steps.build.outputs.corpus-dir }}
+      - name: Upload Crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cflite-batch-crashes
+          path: ${{ steps.build.outputs.crashes-dir }}

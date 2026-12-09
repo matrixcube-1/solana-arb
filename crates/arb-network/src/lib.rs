@@ -15,11 +15,17 @@ pub mod jito_submitter;
 pub mod mint_decimals;
 pub mod pallas;
 pub mod pool_update;
+pub mod shred_dirty;
+pub mod shred_entries;
+pub mod shredstream_grpc;
 pub mod tip_oracle;
 pub mod vault_tracker;
 
 pub use blockrazor::{BlockrazorClient, BlockrazorError};
-pub use grpc_stream::{run_yellowstone_stream, VaultFeed};
+pub use grpc_stream::{
+    run_yellowstone_stream, run_yellowstone_stream_with_control, ExactAccountUpdate,
+    ExactFeedControl, VaultFeed,
+};
 pub use http_client::{build_router_client, fetch_router_quote};
 pub use jito_submitter::{send_transaction, submit_bundle, JitoSubmitError};
 pub use mint_decimals::{
@@ -34,6 +40,15 @@ pub use pallas::{
     MAX_IN_AMOUNT_STR,
 };
 pub use pool_update::PoolUpdate;
+pub use shred_dirty::{
+    extract_tx_writable_static_keys, global_blockhash_cache, read_compact_u16, BlockhashStamp,
+    LockFreeBlockhashCache, ShredDirtySet, SHRED_DIRTY_BUCKETS,
+};
+pub use shred_entries::{
+    decode_probe_offset, decode_tx_account_keys, dex_program_filter, for_each_shred_tx,
+    ShredTxSlice,
+};
+pub use shredstream_grpc::{run_shredstream_with_shutdown, ShredBatch};
 pub use tip_oracle::{
     calculate_dynamic_tip, fetch_tip_floor, select_random_tip_account,
     select_random_tip_account_owned, TipFloor,

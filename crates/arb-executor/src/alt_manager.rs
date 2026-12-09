@@ -48,6 +48,28 @@ use std::collections::HashMap;
 /// Maximum transaction size in bytes — Solana hard cap.
 pub const MAX_TX_SIZE: usize = 1232;
 
+/// Canonical Solana `SysvarSlotHashes` address (`SysvarS1otHashes111111111111111111111111111`).
+pub const SYSVAR_SLOT_HASHES_ID: &str = "SysvarS1otHashes111111111111111111111111111";
+
+/// Decode a guaranteed non-skipped, recently recorded parent slot from raw `SysvarSlotHashes`
+/// bytes (`[count: u64_le, entries: (slot: u64_le, hash: [u8; 32]) * count]`).
+/// Picks index `min(4, avail - 1)` (~5 slots behind the tip) so the slot is strictly present
+/// in `SlotHashes` across `finalized`, `confirmed`, and `processed` validator banks.
+pub fn parse_recent_slot_from_slot_hashes_data(data: &[u8]) -> Option<u64> {
+    if data.len() < 8 {
+        return None;
+    }
+    let count = u64::from_le_bytes(data[0..8].try_into().ok()?) as usize;
+    let avail = count.min((data.len() - 8) / 40);
+    if avail == 0 {
+        return None;
+    }
+    let pick_idx = 4usize.min(avail - 1);
+    let off = 8 + pick_idx * 40;
+    let slot = u64::from_le_bytes(data[off..off + 8].try_into().ok()?);
+    (slot > 0).then_some(slot)
+}
+
 /// Conservative per-account overhead in a v0 message *without* ALT.
 /// Each account meta = 32 B pubkey + 1 B read/write flag ≈ 33 B.
 /// We round up to 34 to leave a safety margin for encoding jitter.
@@ -132,7 +154,8 @@ pub fn exact_v0_wire_size_formula(
                 1 + short_u16_len(accts) + accts + short_u16_len(dlen) + dlen
             })
             .sum::<usize>();
-    let lut_bytes: usize = short_u16_len(alt_table_counts.len())
+    let active_alts = alt_table_counts.iter().filter(|&&(w, r)| w + r > 0).count();
+    let lut_bytes: usize = short_u16_len(active_alts)
         + alt_table_counts
             .iter()
             .filter(|&&(w, r)| w + r > 0)
@@ -659,6 +682,7 @@ pub mod real {
     use solana_client::nonblocking::rpc_client::RpcClient as NonblockingRpcClient;
     use solana_sdk::{
         address_lookup_table::instruction as alt_ix,
+        compute_budget::ComputeBudgetInstruction,
         instruction::Instruction,
         pubkey::Pubkey,
         signature::Keypair,
@@ -839,18 +863,41 @@ pub mod real {
     }
 
     /// Submit a `CreateLookupTable` transaction. Returns a `len=0` record.
-    async fn create_new_alt(
+    pub async fn create_new_alt(
         rpc: &NonblockingRpcClient,
         authority: &Keypair,
     ) -> Result<AltRecord, AltError> {
         arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
-        let recent_slot = rpc
-            .get_slot()
-            .await
-            .map_err(|e| AltError::Rpc(format!("get_slot: {}", e)))?;
+        let slot_hashes_pk = Pubkey::from_str(SYSVAR_SLOT_HASHES_ID)
+            .map_err(|_| AltError::InvalidPubkey(SYSVAR_SLOT_HASHES_ID.into()))?;
+        let recent_slot = match rpc.get_account(&slot_hashes_pk).await {
+            Ok(acct) => match parse_recent_slot_from_slot_hashes_data(&acct.data) {
+                Some(s) => s,
+                None => rpc
+                    .get_slot_with_commitment(
+                        solana_sdk::commitment_config::CommitmentConfig::finalized(),
+                    )
+                    .await
+                    .map_err(|e| AltError::Rpc(format!("get_slot(finalized): {}", e)))?,
+            },
+            Err(_) => match rpc
+                .get_slot_with_commitment(
+                    solana_sdk::commitment_config::CommitmentConfig::finalized(),
+                )
+                .await
+            {
+                Ok(s) => s,
+                Err(_) => rpc
+                    .get_slot()
+                    .await
+                    .map(|s| s.saturating_sub(5))
+                    .map_err(|e| AltError::Rpc(format!("get_slot: {}", e)))?,
+            },
+        };
 
         let (create_ix, table_pk) =
             create_lookup_table_ix(&authority.pubkey(), &authority.pubkey(), recent_slot);
+        let prio_ix = ComputeBudgetInstruction::set_compute_unit_price(25_000);
 
         arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
         let blockhash = rpc
@@ -859,7 +906,7 @@ pub mod real {
             .map_err(|e| AltError::Rpc(format!("get_latest_blockhash (create): {}", e)))?;
 
         let tx = Transaction::new_signed_with_payer(
-            &[create_ix],
+            &[prio_ix, create_ix],
             Some(&authority.pubkey()),
             &[authority],
             blockhash,
@@ -891,7 +938,7 @@ pub mod real {
     /// **and** the cumulative `addresses` list updated so the caller can
     /// rebuild a valid `AddressLookupTableAccount` for V0 message
     /// compilation (JX/M3).
-    async fn extend_alt_on_chain(
+    pub async fn extend_alt_on_chain(
         rpc: &NonblockingRpcClient,
         authority: &Keypair,
         record: &AltRecord,
@@ -941,8 +988,9 @@ pub mod real {
                     .map_err(|e| AltError::Rpc(format!("get_latest_blockhash (refresh): {}", e)))?;
             }
 
+            let prio_ix = ComputeBudgetInstruction::set_compute_unit_price(25_000);
             let tx = Transaction::new_signed_with_payer(
-                &[ix],
+                &[prio_ix, ix],
                 Some(&authority.pubkey()),
                 &[authority],
                 blockhash,
@@ -1481,5 +1529,257 @@ mod tests {
         let union = mgr.all_cached_addresses();
         assert_eq!(union.len(), 3);
         assert!(union.contains("ADDR_1") && union.contains("ADDR_2") && union.contains("ADDR_3"));
+    }
+
+    #[test]
+    fn test_warm_alt_snapshot_enforces_strict_one_slot_warmup() {
+        let cache = LockFreeWarmAltCache::new();
+        // Address 1 extended at slot 100 -> usable_from_slot = 101.
+        // Address 2 extended at slot 105 -> usable_from_slot = 106.
+        let mut tbl = WarmAltTable::new("2ByuMi1Hh8bKZB2ZJh7U7KYHbVcoMskmwfdjZkSnnqE8".into());
+        tbl.append_extended_batch(
+            &["So11111111111111111111111111111111111111112".into()],
+            100,
+        );
+        tbl.append_extended_batch(
+            &["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".into()],
+            105,
+        );
+        cache.publish(WarmAltSnapshot { tables: vec![tbl] });
+
+        let snap = cache.load();
+        // At slot 100: NEITHER address is warm yet (extended in current slot 100 -> unusable!).
+        assert_eq!(snap.warm_address_count_at_slot(100), 0);
+        // At slot 101: first batch is warm (`101 >= 100 + 1`), second batch is still cold.
+        assert_eq!(snap.warm_address_count_at_slot(101), 1);
+        assert_eq!(snap.warm_address_count_at_slot(105), 1);
+        // At slot 106: both batches are warm (`106 >= 105 + 1`).
+        assert_eq!(snap.warm_address_count_at_slot(106), 2);
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Invariant #5 & #6: Lock-free `ArcSwap` Warm ALT Snapshot (`1 slot warmup`)
+// ════════════════════════════════════════════════════════════════════════════
+
+/// One ALT table tracking per-entry `usable_from_slot = extended_landed_slot + 1`.
+///
+/// Because Solana's V0 address lookup resolver indexes by contiguous prefix position `0..N`,
+/// if batch `k` was extended at slot `S`, only the contiguous prefix of addresses whose
+/// `usable_from_slot <= current_slot` can be exposed in `AddressLookupTableAccount` at
+/// `current_slot`, guaranteeing zero `InvalidAddressLookupTableIndex` errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmAltTable {
+    pub table_pubkey: String,
+    /// `(address_b58, usable_from_slot)` in exact on-chain index order `0..len`.
+    pub entries: Vec<(String, u64)>,
+}
+
+impl WarmAltTable {
+    pub fn new(table_pubkey: String) -> Self {
+        Self {
+            table_pubkey,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Build from an existing on-chain `AltRecord` (`created_at_slot` holds `last_extended_slot`
+    /// when parsed via [`parse_onchain_alt_account`], so `usable_from_slot = last_extended_slot + 1`).
+    pub fn from_alt_record(rec: &AltRecord) -> Self {
+        let usable_from = if rec.created_at_slot == 0 {
+            0
+        } else {
+            rec.created_at_slot.saturating_add(1)
+        };
+        let entries = rec
+            .addresses
+            .iter()
+            .map(|a| (a.clone(), usable_from))
+            .collect();
+        Self {
+            table_pubkey: rec.table_pubkey.clone(),
+            entries,
+        }
+    }
+
+    /// Append a batch confirmed on-chain at `landed_slot`. Enforces `usable_from_slot = landed_slot + 1`.
+    pub fn append_extended_batch(&mut self, addrs: &[String], landed_slot: u64) {
+        let usable_from = landed_slot.saturating_add(1);
+        for a in addrs {
+            if self.entries.len() >= ALT_MAX_ADDRESSES {
+                break;
+            }
+            self.entries.push((a.clone(), usable_from));
+        }
+    }
+
+    /// Contiguous prefix count of addresses strictly warm at `current_slot`.
+    pub fn warm_prefix_len(&self, current_slot: u64) -> usize {
+        self.entries
+            .iter()
+            .take_while(|(_, usable_from)| *usable_from <= current_slot)
+            .count()
+    }
+}
+
+/// Immutable multi-ALT snapshot read in `~5 ns` via [`LockFreeWarmAltCache`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WarmAltSnapshot {
+    pub tables: Vec<WarmAltTable>,
+}
+
+impl WarmAltSnapshot {
+    pub fn from_alt_manager(mgr: &AltManager) -> Self {
+        Self {
+            tables: mgr
+                .all_records()
+                .iter()
+                .map(WarmAltTable::from_alt_record)
+                .collect(),
+        }
+    }
+
+    pub fn warm_address_count_at_slot(&self, current_slot: u64) -> usize {
+        self.tables
+            .iter()
+            .map(|t| t.warm_prefix_len(current_slot))
+            .sum()
+    }
+
+    /// Merge or insert an extended `AddressLookupTableAccount` atomically while preserving
+    /// earlier `usable_from_slot` timestamps on already-warm prefix entries and enforcing
+    /// `activation_slot` on newly appended entries.
+    #[cfg(feature = "solana")]
+    pub fn merge_extended_table(
+        &self,
+        table: solana_sdk::address_lookup_table::AddressLookupTableAccount,
+        activation_slot: u64,
+    ) -> Self {
+        let pk_str = table.key.to_string();
+        let mut next = self.clone();
+        if let Some(existing) = next.tables.iter_mut().find(|t| t.table_pubkey == pk_str) {
+            let mut merged_entries = Vec::with_capacity(table.addresses.len().min(ALT_MAX_ADDRESSES));
+            for (idx, addr) in table.addresses.into_iter().take(ALT_MAX_ADDRESSES).enumerate() {
+                let addr_str = addr.to_string();
+                let usable_from = match existing.entries.get(idx) {
+                    Some((prev_addr, prev_slot)) if *prev_addr == addr_str => *prev_slot,
+                    _ => activation_slot,
+                };
+                merged_entries.push((addr_str, usable_from));
+            }
+            existing.entries = merged_entries;
+        } else {
+            let entries = table
+                .addresses
+                .into_iter()
+                .take(ALT_MAX_ADDRESSES)
+                .map(|addr| (addr.to_string(), activation_slot))
+                .collect();
+            next.tables.push(WarmAltTable {
+                table_pubkey: pk_str,
+                entries,
+            });
+        }
+        next
+    }
+
+    /// Build `AddressLookupTableAccount` list containing **only** addresses whose
+    /// 1-slot warmup has completed (`current_slot >= usable_from_slot`).
+    #[cfg(feature = "solana")]
+    pub fn active_lookup_accounts_at_slot(
+        &self,
+        current_slot: u64,
+    ) -> Vec<solana_sdk::address_lookup_table::AddressLookupTableAccount> {
+        use solana_sdk::{address_lookup_table::AddressLookupTableAccount, pubkey::Pubkey};
+        use std::str::FromStr;
+
+        let mut out = Vec::with_capacity(self.tables.len());
+        for tbl in &self.tables {
+            let prefix = tbl.warm_prefix_len(current_slot);
+            if prefix == 0 {
+                continue;
+            }
+            let Ok(key) = Pubkey::from_str(&tbl.table_pubkey) else {
+                continue;
+            };
+            let mut addresses = Vec::with_capacity(prefix);
+            let mut valid = true;
+            for (addr_str, _) in tbl.entries.iter().take(prefix) {
+                match Pubkey::from_str(addr_str) {
+                    Ok(pk) => addresses.push(pk),
+                    Err(_) => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid && !addresses.is_empty() {
+                out.push(AddressLookupTableAccount { key, addresses });
+            }
+        }
+        out
+    }
+}
+
+/// Lock-free `ArcSwap` wrapper publishing [`WarmAltSnapshot`] from background ALT workers
+/// to the `< 2 ms` RT hot loop with `0 ns` lock contention.
+#[derive(Debug, Default)]
+pub struct LockFreeWarmAltCache {
+    inner: arc_swap::ArcSwap<WarmAltSnapshot>,
+}
+
+impl LockFreeWarmAltCache {
+    pub fn new() -> Self {
+        Self {
+            inner: arc_swap::ArcSwap::from_pointee(WarmAltSnapshot::default()),
+        }
+    }
+
+    pub fn publish(&self, snapshot: WarmAltSnapshot) {
+        self.inner.store(std::sync::Arc::new(snapshot));
+    }
+
+    #[inline]
+    pub fn load(&self) -> arc_swap::Guard<std::sync::Arc<WarmAltSnapshot>> {
+        self.inner.load()
+    }
+}
+
+#[cfg(test)]
+mod wire_formula_tests {
+    use super::exact_v0_wire_size_formula;
+
+    #[test]
+    fn exact_v0_wire_size_formula_ignores_empty_alt_entries() {
+        let with_zero = exact_v0_wire_size_formula(1, 5, &[3, 4], &[8, 16], &[(0, 0), (2, 3)]);
+        let compact = exact_v0_wire_size_formula(1, 5, &[3, 4], &[8, 16], &[(2, 3)]);
+        assert_eq!(with_zero, compact);
+    }
+
+    #[test]
+    fn parse_recent_slot_from_slot_hashes_picks_safe_recent_entry() {
+        use super::parse_recent_slot_from_slot_hashes_data;
+
+        assert_eq!(parse_recent_slot_from_slot_hashes_data(&[]), None);
+        assert_eq!(parse_recent_slot_from_slot_hashes_data(&0u64.to_le_bytes()), None);
+
+        // 1 entry -> picks index 0
+        let mut one = Vec::with_capacity(8 + 40);
+        one.extend_from_slice(&1u64.to_le_bytes());
+        one.extend_from_slice(&479_279_295u64.to_le_bytes());
+        one.extend_from_slice(&[0xAAu8; 32]);
+        assert_eq!(parse_recent_slot_from_slot_hashes_data(&one), Some(479_279_295));
+
+        // 8 entries -> picks index 4 (5th slot behind tip)
+        let mut eight = Vec::with_capacity(8 + 8 * 40);
+        eight.extend_from_slice(&8u64.to_le_bytes());
+        for i in 0..8u64 {
+            eight.extend_from_slice(&(479_279_295u64 - i).to_le_bytes());
+            eight.extend_from_slice(&[i as u8; 32]);
+        }
+        assert_eq!(
+            parse_recent_slot_from_slot_hashes_data(&eight),
+            Some(479_279_291)
+        );
     }
 }

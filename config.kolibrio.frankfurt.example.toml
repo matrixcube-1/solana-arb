@@ -1,0 +1,250 @@
+# ==============================================================================
+# config.kolibrio.frankfurt.example.toml — Turnkey Bare-Metal Frankfurt Profile
+# ==============================================================================
+# Architecture:
+#   - Market Data   : Frankfurt eRPC Yellowstone Geyser (`grpc-fra1-1.erpc.global`)
+#   - Pool Curation : Pinax Substreams `/v1/svm/swaps?network=solana` (`< head - 1050`
+#                     1,000-block Tier-2 alignment for -75% Substreams pricing)
+#   - Capital Engine: Dual-Hub Kamino Main Market Flash Loans (`WSOL` + `USDC`, 0.1 bp)
+#   - Solver & V0   : Pure-Integer (`0-ULP`) `< 2 ms` RAM Solver (`<= 1,232 B`, `<= 64` locks)
+#   - Primary OFA   : Kolibrio Orderflow Service Frankfurt (`https://fra-sol-rpc.kolibr.io/`)
+#   - Linux RT      : `arb-rt` (`mlockall`, `SCHED_FIFO` brain core, `SCHED_OTHER` workers)
+#
+# Required Environment Variables (NEVER commit raw API keys or private keys):
+#   export ERPC_API_KEY="<your-erpc-geyser-x-token>"
+#   export ERPC_EDGE_KEY="<your-erpc-json-rpc-edge-key>"
+#   export THEGRAPH_TOKEN_API_JWT="<your-pinax-thegraph-jwt>"
+#   export SOLANA_KEYPAIR="/etc/solana-arb/frankfurt_solver_keypair.json"
+#   # Optional (required only for Kolibrio `subsidy`/`tips_rebate` modes or B2B Searcher WS):
+#   # export KOLIBRIO_AUTH_HEADER="<your-app.kolibrio.xyz-guid>"
+#   # export KOLIBRIO_WS_TOKEN="<your-kolibrio-searcher-ws-guid>"
+#
+# TWO-STAGE SAFE ROLLOUT PROTOCOL:
+#   [STAGE-1: 24h ZERO-RISK SHADOW SOAK — SHIPPED DEFAULT]
+#     - `execution.dry_run = true`
+#     - Runs live Frankfurt Geyser + Pinax curation + `< 2 ms` `0-ULP` solver + V0 compilation
+#       + `arb-monitor` WAL/SQLite telemetry, while strictly blocking ALL live HTTP OFA packets,
+#       ALL live B2B WebSocket replies, and ALL on-chain ALT creation/extension transactions.
+#     - Pre-flight check:
+#         ./target/release/frankfurt_b2b_engine --check-only config.kolibrio.frankfurt.example.toml
+#     - Launch Stage-1:
+#         ./target/release/frankfurt_b2b_engine config.kolibrio.frankfurt.example.toml
+#
+#   [STAGE-2: SUPERVISED LIVE KOLIBRIO OFA LAUNCH]
+#     - Copy to `config.kolibrio.frankfurt.live.toml` after 24h clean Stage-1 soak (`p99 < 2000 us`).
+#     - Fund solver wallet with >= 0.15 SOL (ATA/ALT rent + base fee reserve; flash principal is Kamino).
+#     - Flip `dry_run = false` and `live_enabled = true` under `[execution]`.
+#     - Re-run `--check-only` (verifies all `{VAR}` secrets expanded & keypair valid), then start via systemd.
+#     - Clean stop: `systemctl stop solana-arb-frankfurt` (`SIGTERM` flushes WAL/SQLite cleanly)
+#       or emergency file switch: `touch /opt/solana-arb/stop.txt`.
+# ==============================================================================
+
+[network]
+# Public Mainnet fallback; `[erpc].rpc_endpoint` takes precedence when `erpc.enabled = true`.
+rpc_url = "https://api.mainnet-beta.solana.com"
+rpc_ws_url = ""
+jito_block_engine_url = "https://frankfurt.mainnet.block-engine.jito.wtf"
+jito_tip_accounts = [
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+    "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+    "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+]
+okx_router_url = ""
+
+[wallet]
+# Overridden automatically when `SOLANA_KEYPAIR` is set in the environment.
+keypair_path = "/etc/solana-arb/frankfurt_solver_keypair.json"
+
+[hub]
+sol_mint = "So11111111111111111111111111111111111111112"
+usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+[scanner]
+min_pool_liquidity_usd = 1000.0
+sol_usd_price = 150.0
+max_tokens = 200
+poll_interval_ms = 200
+dexes = ["raydium_v4", "raydium_cpmm", "raydium_clmm", "orca_whirlpool", "meteora_dlmm", "pumpswap"]
+mode = "dexscreener"
+
+[brain]
+l_min = 2
+l_max = 4
+min_profit_threshold_pct = 0.03
+max_candidates = 64
+top_k_for_solver = 32
+budget_sol = 10.0
+max_simultaneous_cycles = 2
+reference_trade_sol = 0.25
+mlofi_k = 0.003719520463677073
+synth_penalty_bps = 2.5
+
+[fees]
+base_tx_fee_sol = 0.000005
+priority_fee_micro_lamports = 2500
+jito_tip_sol = 0.00004
+default_pool_fee_rate = 0.003
+kamino_flash_fee_bps = 0.1
+tip_profit_share_pct = 50.0
+max_tip_lamports = 250000
+priority_fee_profit_share_pct = 5.0
+max_priority_fee_lamports = 50000
+min_profit_margin_lamports = 25000
+
+[execution]
+# ── STAGE-1 vs STAGE-2 MASTER GATE ──
+# Stage-1 (Default Shadow Soak): `dry_run = true`, `live_enabled = false`
+# Stage-2 (Supervised Live OFA): flip to `dry_run = false` and `live_enabled = true`
+dry_run = true
+live_enabled = false
+
+exact_quotes = true
+exact_array_radius = 4
+exact_max_slot_lag = 2
+skip_cold_start_cycles = true
+max_slippage_bps = 50
+timeout_ms = 250
+compute_unit_limit = 600000
+simulate_before_send = true
+simulate_in_dry_run = false
+simgate_min_slot_retry_ms = 12
+shredstream_preblock_live_send = false
+inline_close_wsol_ata = true
+kill_switch_path = "/opt/solana-arb/stop.txt"
+decimals_store_path = "/var/lib/solana-arb/decimals_store.tsv"
+min_alt_extend_balance_sol = 0.060
+
+# Optional pre-warmed Mainnet Address Lookup Tables (`S+1` warmup enforced in RAM).
+alt_table_pubkey = ""
+alt_table_pubkeys = []
+
+[risk]
+min_hub_balance_sol = 0.08
+max_consecutive_failures = 5
+failure_cooldown_ms = 15000
+max_revert_rate_pct = 20.0
+max_daily_loss_sol = 0.05
+circuit_breaker_on_max_failures = true
+state_path = "/var/lib/solana-arb/risk_state_kolibrio_fra.json"
+
+[solver]
+mip_time_limit = 0.05
+mip_rel_gap = 0.01
+min_profit_threshold_solver = 0.0001
+latency_budget_ms = 2.0
+
+[yellowstone]
+# Fallback Geyser endpoint; `[erpc].grpc_endpoint` overrides this when `erpc.enabled = true`.
+endpoint = "https://grpc-fra1-1.erpc.global"
+x_token = ""
+commitment = "processed"
+reconnect_delay_ms = 1000
+buffer_capacity = 32768
+grpc_timeout_ms = 5000
+http_timeout_ms = 200
+
+[oracle]
+pyth_sol_usd_feed = ""
+pyth_max_confidence_bps = 50.0
+pyth_max_age_ms = 2000
+
+[rt]
+# Bare-Metal Linux RT tuning (`x86_64-unknown-linux-gnu`).
+# Degrades gracefully with a `warn!` if `CAP_SYS_NICE`, `CAP_IPC_LOCK`, or `RLIMIT_MEMLOCK`
+# is missing, or if `brain_cpu` exceeds online vCPUs on a smaller staging VM.
+enabled = true
+brain_cpu = 2
+network_cpu = 3
+execution_cpu = 4
+brain_priority = 90
+mlockall = true
+prefault_stack_bytes = 8388608
+
+[kamino]
+# Verified Kamino KLend Main Market Dual-Hub (`WSOL` + `USDC`) Flash-Loan Reserves (0.1 bp fee).
+program = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+main_market = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF"
+wsol_reserve = "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q"
+wsol_supply_vault = "GafNuUXj9rxGLn4y79dPu6MHSuPWeJR6UtTWuexpGh3U"
+wsol_fee_vault = "3JNof8s453bwG5UqiXBLJc77NRQXezYYEBbk3fqnoKph"
+usdc_reserve = "D6q6wuQSrifJKZYpR1M8R4YawnLDtDsMmWM1NbBmgJ59"
+usdc_supply_vault = "Bgq7trRgVMeq33yt235zM2onQ4bRDBsY5EWiTetF4qw6"
+usdc_fee_vault = "BbDUrk1bVtSixgQsPLBJFZEF7mwGstnD5joA1WzYvYFX"
+
+[metrics]
+enabled = true
+bind = "127.0.0.1:9091"
+
+[erpc]
+# Frankfurt eRPC Yellowstone Geyser + ShredStream + Edge JSON-RPC.
+enabled = true
+grpc_endpoint = "https://grpc-fra1-1.erpc.global"
+shredstream_endpoint = "https://shreds-fra6-1.erpc.global"
+api_key_env = "ERPC_API_KEY"
+rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
+vault_rpc_poller = false
+max_rpc_credits = 400000
+poll_slot_leaders = false
+
+[blockrazor]
+# Disabled by default: Kolibrio OFA (`[b2b.ofa]`) is the primary Frankfurt execution channel.
+enabled = false
+endpoint = "https://frankfurt.solana.blockrazor.io"
+api_key_env = "BLOCKRAZOR_API_KEY"
+mode = "fast"
+safe_window = 3
+revert_protection = true
+
+[b2b]
+enabled = true
+# Pinax (The Graph Substreams Token API) `/v1/svm/swaps?network=solana` (`-75%` 1,000-block Tier-2 alignment).
+pinax_endpoint = "https://api.pinax.network"
+pinax_jwt = ""
+pinax_jwt_env = "THEGRAPH_TOKEN_API_JWT"
+curator_refresh_secs = 480
+max_curated_pools = 1500
+# Empty defaults to the solver wallet pubkey (`payer.pubkey()`).
+revshare_default_recipient = ""
+allow_usdc_borrow = false
+
+[b2b.ofa]
+# Primary Day-1 Frankfurt Outbound OFA Target: Official Kolibrio Solana Orderflow Service (`docs.kolibrio.xyz`).
+# Regional Frankfurt endpoint: `https://fra-sol-rpc.kolibr.io/` (Global/Amsterdam: `https://sol-rpc.kolibr.io/`).
+enabled = true
+provider = "kolibrio"
+endpoint_url = "https://fra-sol-rpc.kolibr.io/"
+# Optional: auto-resolved from `KOLIBRIO_AUTH_HEADER` or `KOLIBRIO_API_KEY` env vars when left empty.
+auth_header = ""
+# Empty defaults to solver wallet pubkey; set a cold treasury Solana address to isolate OFA rebates.
+rev_recv_address = ""
+# `false` = FullAtomicCapture (`?rev_recv=<PK>&tx_broadcast_mode=public&frontrun_protection=true`)
+# `true`  = BackrunOnlySignal (`?rev_recv=<PK>&tx_broadcast_mode=backrun_only` — held until backrun bundle lands)
+backrun_only = false
+priority_micro_lamports = 2500
+timeout_ms = 500
+
+[b2b.monitor]
+wal_jsonl_path = "logs/trades_b2b_wal.jsonl"
+sqlite_sql_log_path = "logs/trades_b2b_sqlite.sql"
+tui_refresh_secs = 15
+
+# Optional Inbound B2B Pre-Block Searcher WebSocket Streams (`TCP_NODELAY`, `< 2 ms` V0 reply).
+# Uncomment once your B2B partner stream URL & `KOLIBRIO_WS_TOKEN` / partner bearer token are provisioned:
+#
+# [[b2b.ws_partners]]
+# kind = "kolibrio"
+# ws_url = "wss://fra-sol-rpc.kolibr.io/ws"
+# auth_bearer = "" # auto-reads KOLIBRIO_WS_TOKEN / KOLIBRIO_AUTH_HEADER env var
+# revshare_recipient = ""
+#
+# [[b2b.ws_partners]]
+# kind = "flowra"
+# ws_url = "wss://ooa.flowra.io/ws"
+# auth_bearer = "{FLOWRA_BEARER_TOKEN}"
+# revshare_recipient = ""
+# flowra_max_rebate_bps = 9000

@@ -1,0 +1,24 @@
+[package]
+name = "arb-graph-curator"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arb-b2b-engine = { path = "../arb-b2b-engine" }
+arb-quote-exact = { path = "../arb-quote-exact" }
+arb-config = { path = "../arb-config" }
+arb-rt = { path = "../arb-rt" }
+arc-swap = { workspace = true }
+async-trait = { workspace = true }
+rustc-hash = { workspace = true }
+smallvec = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+solana-sdk = { workspace = true }
+bs58 = { workspace = true }
+base64 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }

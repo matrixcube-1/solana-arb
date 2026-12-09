@@ -111,3 +111,13 @@ real_mints.json
 rpc_probe.json
 subsrtreams/tape_kit/chunks/
 subsrtreams/tape_kit/run_*/
+
+# Prod keys, runtime logs, ALT persistence, fuzz build/corpus caches & stray redirects
+*keypair*.json
+logs/
+alt_tables.txt
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/
+_ul
+

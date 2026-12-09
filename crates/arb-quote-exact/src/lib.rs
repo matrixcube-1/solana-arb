@@ -30,6 +30,7 @@ pub mod bytes;
 pub mod cp;
 pub mod dlmm;
 pub mod pda;
+pub mod pumpswap;
 pub mod raydium_clmm;
 pub mod store;
 pub mod whirlpool;
@@ -110,6 +111,21 @@ impl ExactPool {
             ExactPool::RaydiumClmm(p) => ExactPool::RaydiumClmm(p.with_max_arrays(max_arrays)),
             ExactPool::Whirlpool(p) => ExactPool::Whirlpool(p.with_max_arrays(max_arrays)),
             ExactPool::MeteoraDlmm(p) => ExactPool::MeteoraDlmm(p.with_max_arrays(max_arrays)),
+        }
+    }
+
+    /// Enable or disable `0-bps` certified `Token-2022` quoting on `RaydiumCpmm` and `MeteoraDlmm`.
+    pub fn with_verified_zero_fee_2022(self, verified: bool) -> Self {
+        match self {
+            ExactPool::RaydiumV4(p) => ExactPool::RaydiumV4(p),
+            ExactPool::RaydiumCpmm(p) => {
+                ExactPool::RaydiumCpmm(p.with_verified_zero_fee_2022(verified))
+            }
+            ExactPool::RaydiumClmm(p) => ExactPool::RaydiumClmm(p),
+            ExactPool::Whirlpool(p) => ExactPool::Whirlpool(p),
+            ExactPool::MeteoraDlmm(p) => {
+                ExactPool::MeteoraDlmm(p.with_verified_zero_fee_2022(verified))
+            }
         }
     }
 

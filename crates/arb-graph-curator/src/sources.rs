@@ -1,0 +1,1926 @@
+//! Modular Pool Discovery Sources (`trait PoolDiscoverySource`):
+//! 1. `PinaxTokenApiSource` — Verified 2-Stage Hybrid Discovery:
+//!    - **Stage 1**: Queries The Graph / Pinax `Token API SVM` (`GET /v1/svm/swaps?network=solana&...`)
+//!      matching `pinax-network/token-api` strict Zod validators (`z.strictObject`), computing 1h volume,
+//!      30m swap velocity, distinct signers, buy/sell anti-honeypot counts, OHLC dispersion, and
+//!      **isolated single-leg `empirical_leg_cu_p99`** (`tx_swap_count == 1 && stack_height == 1`).
+//!    - **Stage 2**: Batch-hydrates candidate pools, vaults, and Mint accounts via Solana JSON-RPC
+//!      `getMultipleAccounts` (100 accounts/call, strictly off-hot-path!) to extract canonical on-chain
+//!      `(token_a_mint, token_b_mint)`, `(vault_a, vault_b)`, `amm_config`, real USD TVL, `active_tick_or_bin`,
+//!      `tick_or_bin_spacing`, and raw Mint bytes for `token2022_shield`.
+//! 2. `StaticDiscoverySource` — Deterministic in-memory / JSON snapshot source.
+
+use anyhow::{Context, Result};
+use arb_b2b_engine::ExecutableDex;
+use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
+use solana_sdk::pubkey::Pubkey;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::RwLock;
+
+const WSOL_MINT_STR: &str = "So11111111111111111111111111111111111111112";
+const USDC_MINT_STR: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+/// Canonical Mainnet `WSOL/USDC` deep bridge pools always included in Stage-2 RPC hydration
+/// so 3-hop `WSOL -> Mint -> USDC -> WSOL` cycles never starve for bridge liquidity.
+pub const CANONICAL_WSOL_USDC_BRIDGE_POOLS: &[(&str, ExecutableDex)] = &[
+    (
+        "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2",
+        ExecutableDex::RaydiumV4,
+    ),
+    (
+        "8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj",
+        ExecutableDex::RaydiumClmm,
+    ),
+    (
+        "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE",
+        ExecutableDex::OrcaWhirlpool,
+    ),
+    (
+        "5rCf1DM8LjKTw4YqhnoLcngyZYeNnQqztScTogYHAS6",
+        ExecutableDex::MeteoraDlmm,
+    ),
+];
+
+/// Raw candidate pool metrics assembled off-hot-path for `GraphCurator`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RawDiscoveredPool {
+    pub pool_pk: Pubkey,
+    pub dex: ExecutableDex,
+    pub token_a_mint: Pubkey,
+    pub token_b_mint: Pubkey,
+    pub token_a_program: Pubkey,
+    pub token_b_program: Pubkey,
+    pub decimals_a: u8,
+    pub decimals_b: u8,
+    pub vault_a: Option<Pubkey>,
+    pub vault_b: Option<Pubkey>,
+    pub amm_config: Option<Pubkey>,
+    pub tvl_usd: f64,
+    pub quote_reserve_usd: f64,
+    pub active_band_2pct_liquidity_usd: f64,
+    pub volume_24h_usd: f64,
+    pub volume_1h_usd: f64,
+    pub swaps_30m: u32,
+    pub distinct_signers_1h: u32,
+    pub max_single_swap_usd_1h: f64,
+    pub buy_count_1h: u32,
+    pub sell_count_1h: u32,
+    pub base_fee_ppm: u32,
+    pub avg_total_fee_ppm_1h: u32,
+    pub intra_slot_volatility_ohlc: f64,
+    pub implied_token_price_usd: f64,
+    pub active_tick_or_bin: Option<i32>,
+    pub tick_or_bin_spacing: Option<u16>,
+    pub empirical_leg_cu_p99: u32,
+    pub non_hub_mint_raw_account: Option<(String, Vec<u8>)>,
+}
+
+#[async_trait]
+pub trait PoolDiscoverySource: Send + Sync {
+    fn source_name(&self) -> &'static str;
+    async fn fetch_candidate_pools(&self) -> Result<Vec<RawDiscoveredPool>>;
+}
+
+pub const STREAMINGFAST_AUTH_ISSUE_URL: &str = "https://auth.streamingfast.io/v1/auth/issue";
+
+fn rewrite_legacy_thegraph_host(raw: &str) -> String {
+    const LEGACY_HOST: &str = "token-api.thegraph.com";
+    const NEW_HOST: &str = "api.pinax.network";
+    let lower = raw.to_ascii_lowercase();
+    if let Some(pos) = lower.find(LEGACY_HOST) {
+        let mut out = String::with_capacity(raw.len());
+        out.push_str(&raw[..pos]);
+        out.push_str(NEW_HOST);
+        out.push_str(&raw[pos + LEGACY_HOST.len()..]);
+        out
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Normalize any Pinax / The Graph base URL (`https://api.pinax.network` or legacy
+/// `https://token-api.thegraph.com`) to `{origin}/v1/svm`.
+pub fn normalize_pinax_v1_svm_base(raw: &str) -> String {
+    let rewritten = rewrite_legacy_thegraph_host(raw.trim());
+    let trimmed = rewritten.trim_end_matches('/');
+    if trimmed.ends_with("/v1/svm") {
+        trimmed.to_string()
+    } else if let Some(stripped) = trimmed.strip_suffix("/v1") {
+        format!("{stripped}/v1/svm")
+    } else {
+        format!("{trimmed}/v1/svm")
+    }
+}
+
+fn de_null_string<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn de_null_u64<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or(0))
+}
+
+fn de_null_u32<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<u32>::deserialize(deserializer)?.unwrap_or(0))
+}
+
+fn de_null_f64<'de, D>(deserializer: D) -> std::result::Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(0.0))
+}
+
+fn de_null_stack_height<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<u32>::deserialize(deserializer)?.unwrap_or(1))
+}
+
+/// Exact row schema returned by `GET /v1/svm/swaps?network=solana` (`pinax-network/token-api`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct PinaxSvmSwapRow {
+    pub block_num: u64,
+    #[serde(default, deserialize_with = "de_null_string")]
+    pub datetime: String,
+    #[serde(default, deserialize_with = "de_null_u64")]
+    pub timestamp: u64,
+    pub signature: String,
+    #[serde(default, deserialize_with = "de_null_u32")]
+    pub transaction_index: u32,
+    #[serde(default, deserialize_with = "de_null_u32")]
+    pub instruction_index: u32,
+    #[serde(default = "default_stack_height", deserialize_with = "de_null_stack_height")]
+    pub stack_height: u32,
+    #[serde(default, deserialize_with = "de_null_string")]
+    pub fee_payer: String,
+    #[serde(default, deserialize_with = "de_null_string")]
+    pub signer: String,
+    #[serde(default, deserialize_with = "de_null_u64")]
+    pub compute_units_consumed: u64,
+    pub program_id: String,
+    #[serde(default, deserialize_with = "de_null_string")]
+    pub amm: String,
+    pub amm_pool: String,
+    #[serde(default, deserialize_with = "de_null_string")]
+    pub user: String,
+    pub input_mint: String,
+    /// Raw `u64` base units serialized as decimal string by Pinax ClickHouse `toString(s.input_amount)`.
+    pub input_amount: String,
+    #[serde(default, deserialize_with = "de_null_f64")]
+    pub input_value: f64,
+    pub output_mint: String,
+    /// Raw `u64` base units serialized as decimal string by Pinax ClickHouse `toString(s.output_amount)`.
+    pub output_amount: String,
+    #[serde(default, deserialize_with = "de_null_f64")]
+    pub output_value: f64,
+    #[serde(default, deserialize_with = "de_null_string")]
+    pub protocol: String,
+}
+
+fn default_stack_height() -> u32 {
+    1
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamingFastAuthIssueResponse {
+    token: String,
+    #[serde(default)]
+    expires_at: u64,
+}
+
+/// Exchange a StreamingFast / Pinax `server_...` Market API key for a rolling 24h Bearer JWT
+/// via `POST https://auth.streamingfast.io/v1/auth/issue`. Never logs key or token bytes.
+pub async fn exchange_streamingfast_api_key_for_jwt(
+    client: &reqwest::Client,
+    api_key: &str,
+) -> Result<(String, u64)> {
+    let trimmed_key = api_key.trim();
+    anyhow::ensure!(
+        !trimmed_key.is_empty(),
+        "StreamingFast/Pinax API key cannot be empty"
+    );
+    let resp = client
+        .post(STREAMINGFAST_AUTH_ISSUE_URL)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .json(&json!({ "api_key": trimmed_key }))
+        .send()
+        .await
+        .context("StreamingFast /v1/auth/issue token exchange request failed")?
+        .error_for_status()
+        .context("StreamingFast /v1/auth/issue rejected API key")?;
+
+    let body: StreamingFastAuthIssueResponse = resp
+        .json()
+        .await
+        .context("invalid JSON returned by StreamingFast /v1/auth/issue")?;
+    let token = body.token.trim().to_string();
+    anyhow::ensure!(
+        !token.is_empty(),
+        "StreamingFast /v1/auth/issue returned an empty token"
+    );
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let expires_at = if body.expires_at == 0 {
+        now_unix.saturating_add(82_800)
+    } else {
+        body.expires_at
+    };
+    Ok((token, expires_at))
+}
+
+#[derive(Debug, Deserialize)]
+struct PinaxSwapsEnvelope {
+    #[serde(default)]
+    data: Vec<PinaxSvmSwapRow>,
+}
+
+/// Official The Graph / Pinax Token API SVM + RPC Hybrid Discovery Source.
+pub struct PinaxTokenApiSource {
+    pub v1_svm_base: String,
+    pub bearer_jwt: String,
+    pub rpc_url: Option<String>,
+    pub fallback_rpc_url: Option<String>,
+    pub enabled_dexes: Vec<ExecutableDex>,
+    pub client: reqwest::Client,
+    pub max_pages: usize,
+    pub limit_per_page: usize,
+    pub fallback_sol_usd: f64,
+    cached_jwt: RwLock<Option<(String, u64)>>,
+    prefetched_accounts: std::sync::Mutex<Vec<(String, String, Vec<u8>, u64)>>,
+}
+
+impl PinaxTokenApiSource {
+    pub fn new(base_url: impl Into<String>, bearer_jwt: impl Into<String>) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .user_agent("solana-arb/0.1.0")
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        let base_str = base_url.into();
+        Ok(Self {
+            v1_svm_base: normalize_pinax_v1_svm_base(&base_str),
+            bearer_jwt: bearer_jwt.into(),
+            rpc_url: None,
+            fallback_rpc_url: None,
+            enabled_dexes: Vec::new(),
+            client,
+            max_pages: 10,
+            limit_per_page: 10,
+            fallback_sol_usd: 155.0,
+            cached_jwt: RwLock::new(None),
+            prefetched_accounts: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn with_fallback_rpc_url(mut self, fallback: Option<String>) -> Self {
+        let cleaned = fallback
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && self.rpc_url.as_deref() != Some(s.as_str()));
+        self.fallback_rpc_url = cleaned;
+        self
+    }
+
+    /// Drain raw `(pubkey_b58, owner_b58, bytes, slot)` accounts fetched during Stage-2
+    /// discovery so the caller can hydrate `AccountStore` without a duplicate RPC pass.
+    pub fn drain_prefetched_accounts(&self) -> Vec<(String, String, Vec<u8>, u64)> {
+        self.prefetched_accounts
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+
+    pub fn with_enabled_dexes(mut self, dexes: Vec<ExecutableDex>) -> Self {
+        self.enabled_dexes = dexes;
+        self
+    }
+
+    /// Resolve a Bearer JWT: passes through direct `eyJ...` JWTs, or exchanges and caches
+    /// StreamingFast/Pinax `server_...` API keys with proactive 300s pre-expiry refresh.
+    pub async fn resolve_bearer_token(&self, now_unix: u64) -> Result<String> {
+        let raw = self.bearer_jwt.trim();
+        if raw.is_empty() {
+            return Ok(String::new());
+        }
+        if !raw.starts_with("server_") {
+            return Ok(raw.to_string());
+        }
+        {
+            let guard = self.cached_jwt.read().await;
+            if let Some((ref tok, exp)) = *guard {
+                if now_unix.saturating_add(300) < exp {
+                    return Ok(tok.clone());
+                }
+            }
+        }
+        let mut guard = self.cached_jwt.write().await;
+        if let Some((ref tok, exp)) = *guard {
+            if now_unix.saturating_add(300) < exp {
+                return Ok(tok.clone());
+            }
+        }
+        let (tok, exp) = exchange_streamingfast_api_key_for_jwt(&self.client, raw).await?;
+        tracing::info!(
+            "[CURATOR] Exchanged StreamingFast/Pinax API key for rolling JWT (expires_at={})",
+            exp
+        );
+        *guard = Some((tok.clone(), exp));
+        Ok(tok)
+    }
+
+    pub fn with_rpc_url(mut self, rpc_url: impl Into<String>) -> Self {
+        let u = rpc_url.into();
+        if !u.trim().is_empty() {
+            self.rpc_url = Some(u);
+        }
+        self
+    }
+
+    async fn fetch_recent_swaps_window(&self, now_unix: u64) -> Result<Vec<PinaxSvmSwapRow>> {
+        let start_1h = now_unix.saturating_sub(3_600);
+        // Pinax Token API caps `limit <= 10` on public/starter keys; clamp strictly to 1..=10
+        // and fan out across all 6 executable DEX program IDs concurrently.
+        let limit = self.limit_per_page.clamp(1, 10);
+        let bearer = match self.resolve_bearer_token(now_unix).await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(
+                    "[CURATOR] StreamingFast/Pinax JWT exchange failed (falling back to native DEX feeds): {}",
+                    e
+                );
+                return Ok(Vec::new());
+            }
+        };
+        if bearer.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        const PINAX_EXEC_PROGRAMS: [&str; 6] = [
+            arb_quote_exact::pumpswap::PUMPSWAP_PROGRAM_STR,
+            arb_quote_exact::pda::METEORA_DLMM,
+            arb_quote_exact::pda::RAYDIUM_CLMM,
+            arb_quote_exact::pda::WHIRLPOOL,
+            arb_quote_exact::pda::RAYDIUM_CPMM,
+            arb_quote_exact::pda::RAYDIUM_V4,
+        ];
+
+        let pages = self.max_pages.clamp(1, 10);
+        let mut all = Vec::with_capacity(PINAX_EXEC_PROGRAMS.len() * limit * pages);
+        for wave_start in (1..=pages).step_by(2) {
+            let wave_end = (wave_start + 1).min(pages);
+            let mut join_set = tokio::task::JoinSet::new();
+            for prog_id in PINAX_EXEC_PROGRAMS {
+                for page in wave_start..=wave_end {
+                    let url = format!(
+                        "{}/swaps?network=solana&program_id={}&start_time={}&limit={}&page={}",
+                        self.v1_svm_base, prog_id, start_1h, limit, page
+                    );
+                    let client = self.client.clone();
+                    let tok = bearer.clone();
+                    join_set.spawn(async move {
+                        let resp = client
+                            .get(&url)
+                            .header(reqwest::header::ACCEPT, "application/json")
+                            .bearer_auth(&tok)
+                            .send()
+                            .await?;
+                        if !resp.status().is_success() {
+                            anyhow::bail!("HTTP {}", resp.status());
+                        }
+                        let env: PinaxSwapsEnvelope = resp.json().await?;
+                        Ok::<Vec<PinaxSvmSwapRow>, anyhow::Error>(env.data)
+                    });
+                }
+            }
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok(Ok(rows)) => all.extend(rows),
+                    Ok(Err(e)) => {
+                        tracing::warn!("[CURATOR] Pinax /v1/svm/swaps slice skipped: {}", e);
+                    }
+                    Err(e) => {
+                        tracing::warn!("[CURATOR] Pinax fetch task panicked: {}", e);
+                    }
+                }
+            }
+        }
+        Ok(all)
+    }
+
+    async fn rpc_chunk_get_multiple_accounts(
+        &self,
+        endpoint: &str,
+        body: &Value,
+    ) -> Result<Value> {
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(1_500 * u64::from(attempt))).await;
+            }
+            match self.client.post(endpoint).json(body).send().await {
+                Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                    last_err = Some(anyhow::anyhow!("HTTP 429 Too Many Requests"));
+                    continue;
+                }
+                Ok(r) => match r.error_for_status() {
+                    Ok(ok_r) => match ok_r.json::<Value>().await {
+                        Ok(v) => return Ok(v),
+                        Err(e) => last_err = Some(e.into()),
+                    },
+                    Err(e) => {
+                        last_err = Some(e.into());
+                        break;
+                    }
+                },
+                Err(e) => {
+                    last_err = Some(e.into());
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("RPC batch failed")))
+    }
+
+    /// Off-hot-path batched `getMultipleAccounts` helper returning `Pubkey -> (owner_b58, raw_bytes)`.
+    /// Caches raw `(pubkey, owner, bytes, slot)` into `prefetched_accounts` and automatically fails over
+    /// to `fallback_rpc_url` on `HTTP 402/403/429` or primary transport errors.
+    async fn rpc_get_multiple_accounts(
+        &self,
+        rpc_url: &str,
+        keys: &[Pubkey],
+    ) -> Result<FxHashMap<Pubkey, (String, Vec<u8>)>> {
+        let mut map = FxHashMap::default();
+        let mut active_endpoint = rpc_url;
+        let mut fallback_logged = false;
+        for (idx, chunk) in keys.chunks(100).enumerate() {
+            if idx > 0 {
+                let pace_ms = if active_endpoint == rpc_url { 120 } else { 250 };
+                tokio::time::sleep(Duration::from_millis(pace_ms)).await;
+            }
+            let str_keys: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getMultipleAccounts",
+                "params": [
+                    str_keys,
+                    { "encoding": "base64", "commitment": "confirmed" }
+                ]
+            });
+
+            let resp = match self.rpc_chunk_get_multiple_accounts(active_endpoint, &body).await {
+                Ok(v) => v,
+                Err(primary_err) => {
+                    if let Some(ref fb) = self.fallback_rpc_url {
+                        if active_endpoint != fb.as_str() {
+                            if !fallback_logged {
+                                tracing::warn!(
+                                    "[CURATOR] Stage-2 primary RPC failed ({}) — falling back to secondary RPC",
+                                    arb_config::redact_url(&primary_err.to_string())
+                                );
+                                fallback_logged = true;
+                            }
+                            active_endpoint = fb.as_str();
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            self.rpc_chunk_get_multiple_accounts(active_endpoint, &body).await?
+                        } else {
+                            return Err(primary_err);
+                        }
+                    } else {
+                        return Err(primary_err);
+                    }
+                }
+            };
+
+            let rpc_slot = resp
+                .get("result")
+                .and_then(|r| r.get("context"))
+                .and_then(|c| c.get("slot"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let Some(arr) = resp
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            let mut prefetched_batch: Vec<(String, String, Vec<u8>, u64)> =
+                Vec::with_capacity(chunk.len());
+            for (pk, entry) in chunk.iter().zip(arr.iter()) {
+                if entry.is_null() {
+                    continue;
+                }
+                let owner = entry
+                    .get("owner")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let b64_str = entry
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Ok(raw) = B64.decode(b64_str) {
+                    prefetched_batch.push((pk.to_string(), owner.clone(), raw.clone(), rpc_slot));
+                    map.insert(*pk, (owner, raw));
+                }
+            }
+            if !prefetched_batch.is_empty() {
+                if let Ok(mut cache) = self.prefetched_accounts.lock() {
+                    const MAX_PREFETCH_CACHE: usize = 16_384;
+                    let room = MAX_PREFETCH_CACHE.saturating_sub(cache.len());
+                    if room > 0 {
+                        cache.extend(prefetched_batch.into_iter().take(room));
+                    }
+                }
+            }
+        }
+        Ok(map)
+    }
+}
+
+#[derive(Default)]
+struct RollingPoolStats {
+    dex: Option<ExecutableDex>,
+    non_hub_mint: Option<String>,
+    vol_1h_usd: f64,
+    vol_24h_usd: f64,
+    swaps_30m: u32,
+    signers: FxHashSet<String>,
+    estimated_signers_1h: u32,
+    max_swap_usd: f64,
+    buys: u32,
+    sells: u32,
+    low_px: f64,
+    high_px: f64,
+    last_px: f64,
+    avg_fee_ppm_override: u32,
+    single_leg_cus: Vec<u32>,
+    native_tvl_usd: f64,
+    from_native_feed: bool,
+    has_dexscreener_txns: bool,
+}
+
+#[derive(Clone)]
+struct NativePoolHint {
+    pool_pk: Pubkey,
+    dex_hint: Option<ExecutableDex>,
+    mint_a: String,
+    mint_b: String,
+    tvl_usd: f64,
+    price: f64,
+    vol_1h_usd: f64,
+    vol_24h_usd: f64,
+    swaps_30m: u32,
+    avg_fee_ppm: u32,
+    low_px: f64,
+    high_px: f64,
+}
+
+fn json_as_f64(v: &Value) -> f64 {
+    match v {
+        Value::Number(n) => n.as_f64().unwrap_or(0.0),
+        Value::String(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn json_as_u32(v: &Value) -> u32 {
+    match v {
+        Value::Number(n) => n.as_u64().and_then(|x| u32::try_from(x).ok()).unwrap_or(0),
+        Value::String(s) => s.trim().parse::<u32>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+async fn get_json_resilient(client: &reqwest::Client, url: &str) -> Option<Value> {
+    for attempt in 0..2u8 {
+        let resp = client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .ok()?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            continue;
+        }
+        if !resp.status().is_success() {
+            return None;
+        }
+        return resp.json::<Value>().await.ok();
+    }
+    None
+}
+
+fn merge_native_hint(map: &mut FxHashMap<Pubkey, NativePoolHint>, hint: NativePoolHint) {
+    match map.get_mut(&hint.pool_pk) {
+        Some(prev) => {
+            if hint.tvl_usd > prev.tvl_usd {
+                prev.tvl_usd = hint.tvl_usd;
+            }
+            if hint.vol_24h_usd > prev.vol_24h_usd {
+                prev.vol_24h_usd = hint.vol_24h_usd;
+                prev.vol_1h_usd = prev.vol_1h_usd.max(hint.vol_1h_usd);
+            }
+            if prev.price <= 0.0 && hint.price > 0.0 {
+                prev.price = hint.price;
+            }
+            if prev.low_px <= 0.0 && hint.low_px > 0.0 {
+                prev.low_px = hint.low_px;
+            }
+            if hint.high_px > prev.high_px {
+                prev.high_px = hint.high_px;
+            }
+            prev.avg_fee_ppm = prev.avg_fee_ppm.max(hint.avg_fee_ppm);
+        }
+        None => {
+            map.insert(hint.pool_pk, hint);
+        }
+    }
+}
+
+async fn fetch_raydium_v3_hints(client: &reqwest::Client) -> Vec<NativePoolHint> {
+    let mut join_set = tokio::task::JoinSet::new();
+    for (sort_field, max_pages) in [("volume24h", 6usize), ("liquidity", 8usize)] {
+        for page in 1..=max_pages {
+            let url = format!(
+                "https://api-v3.raydium.io/pools/info/list?poolType=all&poolSortField={sort_field}&sortType=desc&pageSize=1000&page={page}"
+            );
+            let cl = client.clone();
+            join_set.spawn(async move { get_json_resilient(&cl, &url).await });
+        }
+    }
+    let mut by_pk: FxHashMap<Pubkey, NativePoolHint> = FxHashMap::default();
+    while let Some(res) = join_set.join_next().await {
+        let Ok(Some(v)) = res else {
+            continue;
+        };
+        let Some(arr) = v
+            .get("data")
+            .and_then(|d| d.get("data"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for item in arr {
+            let Ok(pool_pk) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .parse::<Pubkey>()
+            else {
+                continue;
+            };
+            let dex_hint = item
+                .get("programId")
+                .and_then(Value::as_str)
+                .and_then(ExecutableDex::from_program_id_str);
+            let mint_a = item
+                .get("mintA")
+                .and_then(|m| m.get("address"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let mint_b = item
+                .get("mintB")
+                .and_then(|m| m.get("address"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let tvl_usd = item.get("tvl").map(json_as_f64).unwrap_or(0.0);
+            let price = item.get("price").map(json_as_f64).unwrap_or(0.0);
+            let day = item.get("day");
+            let vol_24h_usd = day
+                .and_then(|d| d.get("volume"))
+                .map(json_as_f64)
+                .unwrap_or(0.0);
+            let low_px = day
+                .and_then(|d| d.get("priceMin"))
+                .map(json_as_f64)
+                .unwrap_or(0.0);
+            let high_px = day
+                .and_then(|d| d.get("priceMax"))
+                .map(json_as_f64)
+                .unwrap_or(0.0);
+            merge_native_hint(
+                &mut by_pk,
+                NativePoolHint {
+                    pool_pk,
+                    dex_hint,
+                    mint_a,
+                    mint_b,
+                    tvl_usd,
+                    price,
+                    vol_1h_usd: vol_24h_usd / 24.0,
+                    vol_24h_usd,
+                    swaps_30m: 0,
+                    avg_fee_ppm: 0,
+                    low_px,
+                    high_px,
+                },
+            );
+        }
+    }
+    by_pk.into_values().collect()
+}
+
+fn parse_orca_v2_items(arr: &[Value], out: &mut Vec<NativePoolHint>) {
+    for item in arr {
+        let Ok(pool_pk) = item
+            .get("address")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .parse::<Pubkey>()
+        else {
+            continue;
+        };
+        let mint_a = item
+            .get("tokenMintA")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let mint_b = item
+            .get("tokenMintB")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let tvl_usd = item.get("tvlUsdc").map(json_as_f64).unwrap_or(0.0);
+        let price = item.get("price").map(json_as_f64).unwrap_or(0.0);
+        let vol_24h_usd = item
+            .get("stats")
+            .and_then(|s| s.get("24h"))
+            .and_then(|d| d.get("volume"))
+            .map(json_as_f64)
+            .unwrap_or(0.0);
+        out.push(NativePoolHint {
+            pool_pk,
+            dex_hint: Some(ExecutableDex::OrcaWhirlpool),
+            mint_a,
+            mint_b,
+            tvl_usd,
+            price,
+            vol_1h_usd: vol_24h_usd / 24.0,
+            vol_24h_usd,
+            swaps_30m: 0,
+            avg_fee_ppm: 0,
+            low_px: 0.0,
+            high_px: 0.0,
+        });
+    }
+}
+
+async fn fetch_orca_v2_hints(client: &reqwest::Client) -> Vec<NativePoolHint> {
+    let mut raw = Vec::new();
+    for (sort_by, max_pages) in [("volume", 5usize), ("tvl", 7usize)] {
+        let mut cursor: Option<String> = None;
+        for _ in 0..max_pages {
+            let url = match &cursor {
+                Some(c) => format!(
+                    "https://api.orca.so/v2/solana/pools?sortBy={sort_by}&sortDirection=desc&size=500&after={c}"
+                ),
+                None => format!(
+                    "https://api.orca.so/v2/solana/pools?sortBy={sort_by}&sortDirection=desc&size=500"
+                ),
+            };
+            let Some(v) = get_json_resilient(client, &url).await else {
+                break;
+            };
+            if let Some(arr) = v.get("data").and_then(Value::as_array) {
+                parse_orca_v2_items(arr, &mut raw);
+            }
+            cursor = v
+                .get("meta")
+                .and_then(|m| m.get("cursor"))
+                .and_then(|c| c.get("next"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+    }
+    let mut by_pk: FxHashMap<Pubkey, NativePoolHint> = FxHashMap::default();
+    for h in raw {
+        merge_native_hint(&mut by_pk, h);
+    }
+    by_pk.into_values().collect()
+}
+
+async fn fetch_meteora_dlmm_hints(client: &reqwest::Client) -> Vec<NativePoolHint> {
+    let mut by_pk: FxHashMap<Pubkey, NativePoolHint> = FxHashMap::default();
+    for sort_by in ["volume_24h:desc", "tvl:desc"] {
+        for batch_start in [1usize, 6usize, 11usize, 16usize, 21usize, 26usize] {
+            let mut join_set = tokio::task::JoinSet::new();
+            for page in batch_start..(batch_start + 5) {
+                let url = format!(
+                    "https://dlmm.datapi.meteora.ag/pools?page={page}&page_size=100&sort_by={sort_by}"
+                );
+                let cl = client.clone();
+                join_set.spawn(async move { get_json_resilient(&cl, &url).await });
+            }
+            while let Some(res) = join_set.join_next().await {
+                let Ok(Some(v)) = res else {
+                    continue;
+                };
+                let Some(arr) = v.get("data").and_then(Value::as_array) else {
+                    continue;
+                };
+                for item in arr {
+                    let Ok(pool_pk) = item
+                        .get("address")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .parse::<Pubkey>()
+                    else {
+                        continue;
+                    };
+                    let mint_a = item
+                        .get("token_x")
+                        .and_then(|m| m.get("address"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let mint_b = item
+                        .get("token_y")
+                        .and_then(|m| m.get("address"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let tvl_usd = item.get("tvl").map(json_as_f64).unwrap_or(0.0);
+                    let price = item.get("current_price").map(json_as_f64).unwrap_or(0.0);
+                    let vol = item.get("volume");
+                    let vol_1h_usd = vol
+                        .and_then(|d| d.get("1h"))
+                        .map(json_as_f64)
+                        .unwrap_or(0.0);
+                    let vol_24h_usd = vol
+                        .and_then(|d| d.get("24h"))
+                        .map(json_as_f64)
+                        .unwrap_or(0.0);
+                    let dyn_fee_pct = item.get("dynamic_fee_pct").map(json_as_f64).unwrap_or(0.0);
+                    let avg_fee_ppm = if dyn_fee_pct.is_finite() && dyn_fee_pct > 0.0 {
+                        (dyn_fee_pct * 10_000.0).round() as u32
+                    } else {
+                        0
+                    };
+                    merge_native_hint(
+                        &mut by_pk,
+                        NativePoolHint {
+                            pool_pk,
+                            dex_hint: Some(ExecutableDex::MeteoraDlmm),
+                            mint_a,
+                            mint_b,
+                            tvl_usd,
+                            price,
+                            vol_1h_usd,
+                            vol_24h_usd,
+                            swaps_30m: 0,
+                            avg_fee_ppm,
+                            low_px: 0.0,
+                            high_px: 0.0,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    by_pk.into_values().collect()
+}
+
+async fn fetch_dexscreener_trending_solana_mints(client: &reqwest::Client) -> Vec<String> {
+    let (boosts, profiles) = tokio::join!(
+        get_json_resilient(client, "https://api.dexscreener.com/token-boosts/top/v1"),
+        get_json_resilient(client, "https://api.dexscreener.com/token-profiles/latest/v1"),
+    );
+    let mut seen: FxHashSet<String> = FxHashSet::default();
+    let mut out: Vec<String> = Vec::new();
+    for payload in [boosts, profiles].into_iter().flatten() {
+        let items = match payload {
+            Value::Array(arr) => arr,
+            Value::Object(mut obj) => obj
+                .remove("data")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        for item in items {
+            if item.get("chainId").and_then(Value::as_str) != Some("solana") {
+                continue;
+            }
+            let Some(mint) = item.get("tokenAddress").and_then(Value::as_str) else {
+                continue;
+            };
+            if mint.is_empty() || mint == WSOL_MINT_STR || mint == USDC_MINT_STR {
+                continue;
+            }
+            if mint.parse::<Pubkey>().is_err() {
+                continue;
+            }
+            if seen.insert(mint.to_string()) {
+                out.push(mint.to_string());
+                if out.len() >= 80 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn fetch_pumpswap_dexscreener_hints(
+    client: &reqwest::Client,
+) -> Vec<(NativePoolHint, u32, u32, u32)> {
+    const QUERIES: [&str; 4] = [
+        "https://api.dexscreener.com/latest/dex/search?q=pumpswap",
+        "https://api.dexscreener.com/latest/dex/search?q=SOL%20pumpswap",
+        "https://api.dexscreener.com/latest/dex/search?q=USDC%20pumpswap",
+        "https://api.dexscreener.com/latest/dex/search?q=pump%20pumpswap",
+    ];
+    let mut join_set = tokio::task::JoinSet::new();
+    for url in QUERIES {
+        let cl = client.clone();
+        join_set.spawn(async move { get_json_resilient(&cl, url).await });
+    }
+    let mut by_pk: FxHashMap<Pubkey, (NativePoolHint, u32, u32, u32)> = FxHashMap::default();
+    while let Some(res) = join_set.join_next().await {
+        let Ok(Some(v)) = res else {
+            continue;
+        };
+        let Some(pairs) = v.get("pairs").and_then(Value::as_array) else {
+            continue;
+        };
+        for p in pairs {
+            if p.get("chainId").and_then(Value::as_str) != Some("solana")
+                || p.get("dexId").and_then(Value::as_str) != Some("pumpswap")
+            {
+                continue;
+            }
+            let base = p
+                .get("baseToken")
+                .and_then(|t| t.get("address"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let quote = p
+                .get("quoteToken")
+                .and_then(|t| t.get("address"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let base_hub = base == WSOL_MINT_STR || base == USDC_MINT_STR;
+            let quote_hub = quote == WSOL_MINT_STR || quote == USDC_MINT_STR;
+            if base_hub == quote_hub {
+                continue;
+            }
+            let Ok(pool_pk) = p
+                .get("pairAddress")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .parse::<Pubkey>()
+            else {
+                continue;
+            };
+            let tvl_usd = p
+                .get("liquidity")
+                .and_then(|l| l.get("usd"))
+                .map(json_as_f64)
+                .unwrap_or(0.0);
+            let price = p.get("priceUsd").map(json_as_f64).unwrap_or(0.0);
+            let vol = p.get("volume");
+            let vol_1h_usd = vol.and_then(|d| d.get("h1")).map(json_as_f64).unwrap_or(0.0);
+            let vol_24h_usd = vol.and_then(|d| d.get("h24")).map(json_as_f64).unwrap_or(0.0);
+            let tx_h1 = p.get("txns").and_then(|t| t.get("h1"));
+            let buys_h1 = tx_h1.and_then(|h| h.get("buys")).map(json_as_u32).unwrap_or(0);
+            let sells_h1 = tx_h1.and_then(|h| h.get("sells")).map(json_as_u32).unwrap_or(0);
+            let tx_m5 = p.get("txns").and_then(|t| t.get("m5"));
+            let swaps_m5 = tx_m5
+                .and_then(|h| h.get("buys"))
+                .map(json_as_u32)
+                .unwrap_or(0)
+                .saturating_add(
+                    tx_m5
+                        .and_then(|h| h.get("sells"))
+                        .map(json_as_u32)
+                        .unwrap_or(0),
+                );
+            let hint = NativePoolHint {
+                pool_pk,
+                dex_hint: Some(ExecutableDex::PumpSwap),
+                mint_a: base.to_string(),
+                mint_b: quote.to_string(),
+                tvl_usd,
+                price,
+                vol_1h_usd,
+                vol_24h_usd,
+                swaps_30m: ((buys_h1.saturating_add(sells_h1)) / 2).max(swaps_m5),
+                avg_fee_ppm: 3_000,
+                low_px: 0.0,
+                high_px: 0.0,
+            };
+            by_pk
+                .entry(pool_pk)
+                .and_modify(|e| {
+                    if vol_24h_usd > e.0.vol_24h_usd {
+                        *e = (hint.clone(), buys_h1, sells_h1, swaps_m5);
+                    }
+                })
+                .or_insert((hint, buys_h1, sells_h1, swaps_m5));
+        }
+    }
+    by_pk.into_values().collect()
+}
+
+async fn expand_dexscreener_token_pairs(
+    client: &reqwest::Client,
+    mints: &[String],
+    stats_by_pool: &mut FxHashMap<Pubkey, RollingPoolStats>,
+) {
+    for (idx, chunk) in mints.chunks(4).enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(Duration::from_millis(850)).await;
+        }
+        let mut join_set = tokio::task::JoinSet::new();
+        for m in chunk {
+            let url = format!("https://api.dexscreener.com/token-pairs/v1/solana/{m}");
+            let cl = client.clone();
+            join_set.spawn(async move { get_json_resilient(&cl, &url).await });
+        }
+        while let Some(res) = join_set.join_next().await {
+            let Ok(Some(Value::Array(pairs))) = res else {
+                continue;
+            };
+            for p in pairs {
+                let dex_id = p.get("dexId").and_then(Value::as_str).unwrap_or_default();
+                let dex_fallback = match dex_id {
+                    "pumpswap" => Some(ExecutableDex::PumpSwap),
+                    "orca" => Some(ExecutableDex::OrcaWhirlpool),
+                    "meteora" | "raydium" => None, // Resolved authoritatively from Stage-2 on-chain owner
+                    _ => continue,
+                };
+                let base = p
+                    .get("baseToken")
+                    .and_then(|t| t.get("address"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let quote = p
+                    .get("quoteToken")
+                    .and_then(|t| t.get("address"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if base != WSOL_MINT_STR
+                    && base != USDC_MINT_STR
+                    && quote != WSOL_MINT_STR
+                    && quote != USDC_MINT_STR
+                {
+                    continue;
+                }
+                let Ok(pool_pk) = p
+                    .get("pairAddress")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .parse::<Pubkey>()
+                else {
+                    continue;
+                };
+
+                let h1_vol = p
+                    .get("volume")
+                    .and_then(|v| v.get("h1"))
+                    .map(json_as_f64)
+                    .unwrap_or(0.0);
+                let h24_vol = p
+                    .get("volume")
+                    .and_then(|v| v.get("h24"))
+                    .map(json_as_f64)
+                    .unwrap_or(0.0);
+                let tx_h1 = p.get("txns").and_then(|t| t.get("h1"));
+                let buys_h1 = tx_h1.and_then(|h| h.get("buys")).map(json_as_u32).unwrap_or(0);
+                let sells_h1 = tx_h1.and_then(|h| h.get("sells")).map(json_as_u32).unwrap_or(0);
+                let tx_m5 = p.get("txns").and_then(|t| t.get("m5"));
+                let buys_m5 = tx_m5.and_then(|h| h.get("buys")).map(json_as_u32).unwrap_or(0);
+                let sells_m5 = tx_m5.and_then(|h| h.get("sells")).map(json_as_u32).unwrap_or(0);
+                let px_usd = p.get("priceUsd").map(json_as_f64).unwrap_or(0.0);
+                let pct_h1 = p
+                    .get("priceChange")
+                    .and_then(|c| c.get("h1"))
+                    .map(json_as_f64)
+                    .unwrap_or(0.0)
+                    .abs()
+                    / 100.0;
+
+                let st = stats_by_pool.entry(pool_pk).or_default();
+                st.has_dexscreener_txns = true;
+                if st.dex.is_none() {
+                    st.dex = dex_fallback;
+                }
+                if st.non_hub_mint.is_none() {
+                    let base_is_hub = base == WSOL_MINT_STR || base == USDC_MINT_STR;
+                    let quote_is_hub = quote == WSOL_MINT_STR || quote == USDC_MINT_STR;
+                    if base_is_hub && !quote_is_hub && !quote.is_empty() {
+                        st.non_hub_mint = Some(quote.to_string());
+                    } else if quote_is_hub && !base_is_hub && !base.is_empty() {
+                        st.non_hub_mint = Some(base.to_string());
+                    }
+                }
+                st.vol_1h_usd = st.vol_1h_usd.max(h1_vol);
+                st.vol_24h_usd = st.vol_24h_usd.max(h24_vol);
+                st.buys = st.buys.max(buys_h1);
+                st.sells = st.sells.max(sells_h1);
+                let swaps_est = ((buys_h1.saturating_add(sells_h1)) / 2)
+                    .max(buys_m5.saturating_add(sells_m5));
+                st.swaps_30m = st.swaps_30m.max(swaps_est);
+                if buys_h1 >= 1 && sells_h1 >= 1 {
+                    let signers_est = buys_h1
+                        .min(sells_h1)
+                        .max(buys_h1.saturating_add(sells_h1) / 3);
+                    st.estimated_signers_1h = st.estimated_signers_1h.max(signers_est);
+                }
+                let total_tx_h1 = buys_h1.saturating_add(sells_h1);
+                if total_tx_h1 > 0 && h1_vol > 0.0 {
+                    let est_max = (h1_vol / f64::from(total_tx_h1)) * 2.5;
+                    if est_max.is_finite() {
+                        st.max_swap_usd = st.max_swap_usd.max(est_max);
+                    }
+                }
+                if px_usd.is_finite() && px_usd > 0.0 {
+                    st.last_px = px_usd;
+                    if st.low_px == 0.0 && pct_h1.is_finite() && pct_h1 > 0.0 {
+                        let swing = (pct_h1 * 0.35).clamp(0.0005, 1.5);
+                        st.low_px = px_usd;
+                        st.high_px = px_usd * (1.0 + swing);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extract canonical on-chain `(mint_a, mint_b, vault_a, vault_b, amm_config, active_tick_or_bin, spacing, base_fee_ppm)`
+/// directly from raw pool account bytes so `CuratedPoolMeta` orientation matches `arb-quote-exact` 1:1!
+pub fn decode_onchain_pool_topology(
+    dex: ExecutableDex,
+    d: &[u8],
+) -> Option<(
+    Pubkey,
+    Pubkey,
+    Pubkey,
+    Pubkey,
+    Option<Pubkey>,
+    Option<i32>,
+    Option<u16>,
+    u32,
+)> {
+    let pk_at = |off: usize| -> Option<Pubkey> {
+        let s = d.get(off..off + 32)?;
+        let mut b = [0u8; 32];
+        b.copy_from_slice(s);
+        Some(Pubkey::from(b))
+    };
+    match dex {
+        ExecutableDex::RaydiumV4 => {
+            if d.len() < 752 {
+                return None;
+            }
+            let num = u64::from_le_bytes(d[176..184].try_into().ok()?);
+            let den = u64::from_le_bytes(d[184..192].try_into().ok()?).max(1);
+            let fee_ppm = ((num as u128 * 1_000_000) / den as u128) as u32;
+            Some((
+                pk_at(400)?,
+                pk_at(432)?,
+                pk_at(336)?,
+                pk_at(368)?,
+                None,
+                None,
+                None,
+                fee_ppm,
+            ))
+        }
+        ExecutableDex::RaydiumCpmm => {
+            if d.len() < 637 {
+                return None;
+            }
+            Some((
+                pk_at(168)?,
+                pk_at(200)?,
+                pk_at(72)?,
+                pk_at(104)?,
+                Some(pk_at(8)?),
+                None,
+                None,
+                2_500,
+            ))
+        }
+        ExecutableDex::RaydiumClmm => {
+            if d.len() < 1544 {
+                return None;
+            }
+            let spacing = u16::from_le_bytes(d[235..237].try_into().ok()?);
+            let tick = i32::from_le_bytes(d[269..273].try_into().ok()?);
+            Some((
+                pk_at(73)?,
+                pk_at(105)?,
+                pk_at(137)?,
+                pk_at(169)?,
+                Some(pk_at(9)?),
+                Some(tick),
+                Some(spacing),
+                2_500,
+            ))
+        }
+        ExecutableDex::OrcaWhirlpool => {
+            if d.len() < 653 {
+                return None;
+            }
+            let spacing = u16::from_le_bytes(d[41..43].try_into().ok()?);
+            let fee_ppm = u32::from(u16::from_le_bytes(d[45..47].try_into().ok()?));
+            let tick = i32::from_le_bytes(d[81..85].try_into().ok()?);
+            Some((
+                pk_at(101)?,
+                pk_at(181)?,
+                pk_at(133)?,
+                pk_at(213)?,
+                None,
+                Some(tick),
+                Some(spacing),
+                fee_ppm,
+            ))
+        }
+        ExecutableDex::MeteoraDlmm => {
+            if d.len() < 904 {
+                return None;
+            }
+            let base_factor = u32::from(u16::from_le_bytes(d[8..10].try_into().ok()?));
+            let active_id = i32::from_le_bytes(d[76..80].try_into().ok()?);
+            let bin_step = u16::from_le_bytes(d[80..82].try_into().ok()?);
+            // Meteora DLMM base fee in ppm: `base_factor * bin_step / 100`
+            let fee_ppm = (base_factor.saturating_mul(u32::from(bin_step))) / 100;
+            Some((
+                pk_at(88)?,
+                pk_at(120)?,
+                pk_at(152)?,
+                pk_at(184)?,
+                None,
+                Some(active_id),
+                Some(bin_step),
+                fee_ppm.max(100),
+            ))
+        }
+        ExecutableDex::PumpSwap => {
+            if d.len() < 211 || d[..8] != [0xf1, 0x9a, 0x6d, 0x04, 0x11, 0xb1, 0x6d, 0xbc] {
+                return None;
+            }
+            Some((
+                pk_at(43)?,
+                pk_at(75)?,
+                pk_at(139)?,
+                pk_at(171)?,
+                None,
+                None,
+                None,
+                3_000,
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[async_trait]
+impl PoolDiscoverySource for PinaxTokenApiSource {
+    fn source_name(&self) -> &'static str {
+        "thegraph_pinax_token_api_svm_hybrid"
+    }
+
+    async fn fetch_candidate_pools(&self) -> Result<Vec<RawDiscoveredPool>> {
+        if let Ok(mut cache) = self.prefetched_accounts.lock() {
+            cache.clear();
+        }
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let cutoff_30m = now_unix.saturating_sub(1_800);
+
+        let (swaps, ray_hints, orca_hints, met_hints, ps_hints, trending_mints) = tokio::join!(
+            self.fetch_recent_swaps_window(now_unix),
+            fetch_raydium_v3_hints(&self.client),
+            fetch_orca_v2_hints(&self.client),
+            fetch_meteora_dlmm_hints(&self.client),
+            fetch_pumpswap_dexscreener_hints(&self.client),
+            fetch_dexscreener_trending_solana_mints(&self.client),
+        );
+        let swaps = swaps.unwrap_or_default();
+
+        // Count swaps per signature so `empirical_leg_cu_p99` uses ONLY isolated single-swap txs
+        // (`tx_swap_count == 1 && stack_height == 1`), preventing 8x multi-hop aggregator inflation!
+        let mut tx_swap_counts: FxHashMap<&str, u16> = FxHashMap::default();
+        for s in &swaps {
+            *tx_swap_counts.entry(s.signature.as_str()).or_insert(0) += 1;
+        }
+
+        // Estimate live SOL/USD from canonical WSOL/USDC pools first, then Pinax WSOL<->USDC swaps.
+        let mut sol_usd = self.fallback_sol_usd;
+        for h in ray_hints
+            .iter()
+            .chain(orca_hints.iter())
+            .chain(met_hints.iter())
+        {
+            if h.mint_a == WSOL_MINT_STR
+                && h.mint_b == USDC_MINT_STR
+                && h.tvl_usd >= 100_000.0
+                && (20.0..=2_000.0).contains(&h.price)
+            {
+                sol_usd = h.price;
+                break;
+            }
+        }
+        for s in &swaps {
+            if s.input_mint == WSOL_MINT_STR
+                && s.output_mint == USDC_MINT_STR
+                && s.input_value > 0.01
+                && s.output_value > 0.5
+            {
+                let px = s.output_value / s.input_value;
+                if (20.0..=2_000.0).contains(&px) {
+                    sol_usd = px;
+                    break;
+                }
+            }
+        }
+
+        let mut stats_by_pool: FxHashMap<Pubkey, RollingPoolStats> = FxHashMap::default();
+        let mut candidate_mint_stats: FxHashMap<String, (u32, f64)> = FxHashMap::default();
+        let mut pumpswap_priority_mints: FxHashSet<String> = FxHashSet::default();
+        let mut record_mint_hint = |mint: &str, vol_24h: f64| {
+            if mint.is_empty() || mint == WSOL_MINT_STR || mint == USDC_MINT_STR {
+                return;
+            }
+            let e = candidate_mint_stats.entry(mint.to_string()).or_insert((0, 0.0));
+            e.0 = e.0.saturating_add(1);
+            if vol_24h.is_finite() && vol_24h > e.1 {
+                e.1 = vol_24h;
+            }
+        };
+
+        for s in &swaps {
+            let Some(dex) = ExecutableDex::from_program_id_str(&s.program_id) else {
+                continue;
+            };
+            if !dex.is_quoter_and_cpi_ready() {
+                continue;
+            }
+            let Ok(pool_pk) = s.amm_pool.parse::<Pubkey>() else {
+                continue;
+            };
+
+            let in_is_wsol = s.input_mint == WSOL_MINT_STR;
+            let in_is_usdc = s.input_mint == USDC_MINT_STR;
+            let out_is_wsol = s.output_mint == WSOL_MINT_STR;
+            let out_is_usdc = s.output_mint == USDC_MINT_STR;
+
+            let (notional_usd, is_buy, tok_px_usd, non_hub) = if in_is_wsol || in_is_usdc {
+                let in_raw = s.input_amount.parse::<u64>().unwrap_or(0);
+                let usd = if in_is_wsol {
+                    (in_raw as f64 / 1e9) * sol_usd
+                } else {
+                    in_raw as f64 / 1e6
+                };
+                let px = if s.output_value > 0.0 {
+                    usd / s.output_value
+                } else {
+                    0.0
+                };
+                (usd, true, px, s.output_mint.as_str())
+            } else if out_is_wsol || out_is_usdc {
+                let out_raw = s.output_amount.parse::<u64>().unwrap_or(0);
+                let usd = if out_is_wsol {
+                    (out_raw as f64 / 1e9) * sol_usd
+                } else {
+                    out_raw as f64 / 1e6
+                };
+                let px = if s.input_value > 0.0 {
+                    usd / s.input_value
+                } else {
+                    0.0
+                };
+                (usd, false, px, s.input_mint.as_str())
+            } else {
+                continue;
+            };
+
+            if !notional_usd.is_finite() || notional_usd <= 0.0 {
+                continue;
+            }
+            record_mint_hint(non_hub, notional_usd * 24.0);
+            if dex == ExecutableDex::PumpSwap
+                && !non_hub.is_empty()
+                && non_hub != WSOL_MINT_STR
+                && non_hub != USDC_MINT_STR
+            {
+                pumpswap_priority_mints.insert(non_hub.to_string());
+            }
+
+            let st = stats_by_pool.entry(pool_pk).or_default();
+            st.dex = Some(dex);
+            if st.non_hub_mint.is_none()
+                && !non_hub.is_empty()
+                && non_hub != WSOL_MINT_STR
+                && non_hub != USDC_MINT_STR
+            {
+                st.non_hub_mint = Some(non_hub.to_string());
+            }
+            st.vol_1h_usd += notional_usd;
+            st.vol_24h_usd = st.vol_24h_usd.max(st.vol_1h_usd * 24.0);
+            if s.timestamp >= cutoff_30m {
+                st.swaps_30m = st.swaps_30m.saturating_add(1);
+            }
+            let actor = if !s.signer.is_empty() {
+                &s.signer
+            } else {
+                &s.fee_payer
+            };
+            if !actor.is_empty() {
+                st.signers.insert(actor.clone());
+            }
+            if notional_usd > st.max_swap_usd {
+                st.max_swap_usd = notional_usd;
+            }
+            if is_buy {
+                st.buys = st.buys.saturating_add(1);
+            } else {
+                st.sells = st.sells.saturating_add(1);
+            }
+            if tok_px_usd.is_finite() && tok_px_usd > 0.0 {
+                if st.low_px == 0.0 || tok_px_usd < st.low_px {
+                    st.low_px = tok_px_usd;
+                }
+                if tok_px_usd > st.high_px {
+                    st.high_px = tok_px_usd;
+                }
+                st.last_px = tok_px_usd;
+            }
+            if tx_swap_counts.get(s.signature.as_str()).copied() == Some(1)
+                && s.stack_height == 1
+                && s.compute_units_consumed > 5_000
+                && s.compute_units_consumed <= 350_000
+            {
+                st.single_leg_cus.push(s.compute_units_consumed as u32);
+            }
+        }
+
+        // Merge Stage-1B native DEX pools (`Raydium v3`, `Orca v2`, `Meteora DLMM`).
+        for h in ray_hints
+            .into_iter()
+            .chain(orca_hints.into_iter())
+            .chain(met_hints.into_iter())
+        {
+            let a_hub = h.mint_a == WSOL_MINT_STR || h.mint_a == USDC_MINT_STR;
+            let b_hub = h.mint_b == WSOL_MINT_STR || h.mint_b == USDC_MINT_STR;
+            if a_hub && !b_hub {
+                if (400.0..=500_000_000.0).contains(&h.tvl_usd) || h.vol_24h_usd >= 300.0 {
+                    record_mint_hint(&h.mint_b, h.vol_24h_usd);
+                }
+            } else if b_hub && !a_hub {
+                if (400.0..=500_000_000.0).contains(&h.tvl_usd) || h.vol_24h_usd >= 300.0 {
+                    record_mint_hint(&h.mint_a, h.vol_24h_usd);
+                }
+            }
+            let st = stats_by_pool.entry(h.pool_pk).or_default();
+            st.from_native_feed = true;
+            if h.tvl_usd.is_finite() {
+                st.native_tvl_usd = st.native_tvl_usd.max(h.tvl_usd);
+            }
+            if st.dex.is_none() {
+                st.dex = h.dex_hint;
+            }
+            if st.non_hub_mint.is_none() {
+                if a_hub && !b_hub && !h.mint_b.is_empty() {
+                    st.non_hub_mint = Some(h.mint_b.clone());
+                } else if b_hub && !a_hub && !h.mint_a.is_empty() {
+                    st.non_hub_mint = Some(h.mint_a.clone());
+                }
+            }
+            st.vol_1h_usd = st.vol_1h_usd.max(h.vol_1h_usd);
+            st.vol_24h_usd = st.vol_24h_usd.max(h.vol_24h_usd);
+            st.swaps_30m = st.swaps_30m.max(h.swaps_30m);
+            st.avg_fee_ppm_override = st.avg_fee_ppm_override.max(h.avg_fee_ppm);
+            if h.low_px > 0.0 && st.low_px == 0.0 {
+                st.low_px = h.low_px;
+            }
+            if h.high_px > st.high_px {
+                st.high_px = h.high_px;
+            }
+            if h.price > 0.0 && st.last_px == 0.0 {
+                st.last_px = h.price;
+            }
+        }
+
+        // Merge Stage-1B2 dedicated PumpSwap AMM hints (`dexId == "pumpswap"`).
+        for (h, buys_h1, sells_h1, swaps_m5) in ps_hints {
+            let a_hub = h.mint_a == WSOL_MINT_STR || h.mint_a == USDC_MINT_STR;
+            let b_hub = h.mint_b == WSOL_MINT_STR || h.mint_b == USDC_MINT_STR;
+            let non_hub = if a_hub && !b_hub && !h.mint_b.is_empty() {
+                Some(h.mint_b.as_str())
+            } else if b_hub && !a_hub && !h.mint_a.is_empty() {
+                Some(h.mint_a.as_str())
+            } else {
+                None
+            };
+            if let Some(nh) = non_hub {
+                if (400.0..=500_000_000.0).contains(&h.tvl_usd) || h.vol_24h_usd >= 300.0 {
+                    record_mint_hint(nh, h.vol_24h_usd);
+                    pumpswap_priority_mints.insert(nh.to_string());
+                }
+            }
+            let st = stats_by_pool.entry(h.pool_pk).or_default();
+            st.from_native_feed = true;
+            st.has_dexscreener_txns = true;
+            st.dex = Some(ExecutableDex::PumpSwap);
+            if st.non_hub_mint.is_none() {
+                st.non_hub_mint = non_hub.map(ToString::to_string);
+            }
+            if h.tvl_usd.is_finite() {
+                st.native_tvl_usd = st.native_tvl_usd.max(h.tvl_usd);
+            }
+            st.vol_1h_usd = st.vol_1h_usd.max(h.vol_1h_usd);
+            st.vol_24h_usd = st.vol_24h_usd.max(h.vol_24h_usd);
+            st.buys = st.buys.max(buys_h1);
+            st.sells = st.sells.max(sells_h1);
+            st.swaps_30m = st.swaps_30m.max(h.swaps_30m).max(swaps_m5);
+            if buys_h1 >= 1 && sells_h1 >= 1 {
+                let signers_est = buys_h1
+                    .min(sells_h1)
+                    .max(buys_h1.saturating_add(sells_h1) / 3);
+                st.estimated_signers_1h = st.estimated_signers_1h.max(signers_est);
+            }
+            let total_tx_h1 = buys_h1.saturating_add(sells_h1);
+            if total_tx_h1 > 0 && h.vol_1h_usd > 0.0 {
+                let est_max = (h.vol_1h_usd / f64::from(total_tx_h1)) * 2.5;
+                if est_max.is_finite() {
+                    st.max_swap_usd = st.max_swap_usd.max(est_max);
+                }
+            }
+            if h.price > 0.0 && st.last_px == 0.0 {
+                st.last_px = h.price;
+            }
+        }
+
+        for m in trending_mints {
+            record_mint_hint(&m, 5_000.0);
+        }
+
+        // Stage 1C: Expand top candidate Long-Tail mints via DexScreener `/token-pairs/v1/solana/{mint}`
+        // so single/dual-pool mints across PumpSwap, Meteora DLMM, Raydium & Orca get counterparties & 1h txns.
+        let mut ranked_mints: Vec<(String, u32, f64)> = candidate_mint_stats
+            .into_iter()
+            .map(|(m, (cnt, vol))| (m, cnt, vol))
+            .collect();
+        ranked_mints.sort_by(|a, b| {
+            let a_ps = pumpswap_priority_mints.contains(&a.0);
+            let b_ps = pumpswap_priority_mints.contains(&b.0);
+            let a_need = (1..=3).contains(&a.1) && a.2 >= 1_000.0;
+            let b_need = (1..=3).contains(&b.1) && b.2 >= 1_000.0;
+            b_ps.cmp(&a_ps)
+                .then_with(|| b_need.cmp(&a_need))
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| b.1.cmp(&a.1))
+        });
+        let expand_mints: Vec<String> = ranked_mints.into_iter().take(96).map(|x| x.0).collect();
+        expand_dexscreener_token_pairs(&self.client, &expand_mints, &mut stats_by_pool).await;
+
+        // Always include canonical Mainnet WSOL/USDC bridge pools so 3-hop cycles resolve!
+        for &(pk_str, dex) in CANONICAL_WSOL_USDC_BRIDGE_POOLS {
+            if let Ok(pk) = pk_str.parse::<Pubkey>() {
+                let st = stats_by_pool.entry(pk).or_default();
+                st.dex.get_or_insert(dex);
+            }
+        }
+
+        let Some(ref rpc_url) = self.rpc_url else {
+            return Ok(Vec::new());
+        };
+
+        // Stage 2: Mint-level activity + counterparty Stage-2 eligibility.
+        // A mint is eligible if >= 2 solvent pools exist (at least one showing active volume /
+        // two-way trades) and zero-sell / zero-buy confirmed one-way honeypots are excluded.
+        let bridge_set: FxHashSet<Pubkey> = CANONICAL_WSOL_USDC_BRIDGE_POOLS
+            .iter()
+            .filter_map(|&(s, _)| s.parse::<Pubkey>().ok())
+            .collect();
+        let is_solvency_eligible = |st: &RollingPoolStats| -> bool {
+            let dex_ok = self.enabled_dexes.is_empty()
+                || st.dex.is_none_or(|d| self.enabled_dexes.contains(&d));
+            if !dex_ok {
+                return false;
+            }
+            let confirmed_one_way = st.has_dexscreener_txns
+                && ((st.buys >= 5 && st.sells == 0) || (st.sells >= 5 && st.buys == 0));
+            if confirmed_one_way {
+                return false;
+            }
+            (st.buys > 0 && st.sells > 0) || (st.from_native_feed && st.native_tvl_usd >= 400.0)
+        };
+        #[derive(Default)]
+        struct MintActivitySummary {
+            pool_count: usize,
+            max_vol_24h: f64,
+            has_two_way: bool,
+        }
+        let mut mint_summaries: FxHashMap<&str, MintActivitySummary> = FxHashMap::default();
+        for st in stats_by_pool.values() {
+            if !is_solvency_eligible(st) {
+                continue;
+            }
+            let Some(ref nh) = st.non_hub_mint else {
+                continue;
+            };
+            let entry = mint_summaries.entry(nh.as_str()).or_default();
+            entry.pool_count += 1;
+            if st.vol_24h_usd.is_finite() && st.vol_24h_usd > entry.max_vol_24h {
+                entry.max_vol_24h = st.vol_24h_usd;
+            }
+            if st.buys > 0 && st.sells > 0 {
+                entry.has_two_way = true;
+            }
+        }
+        let mut per_mint_pools: FxHashMap<String, Vec<(f64, Pubkey)>> = FxHashMap::default();
+        let mut bridge_or_unkeyed: Vec<(bool, f64, Pubkey)> = Vec::new();
+        for (&pk, st) in &stats_by_pool {
+            let dex_ok = self.enabled_dexes.is_empty()
+                || st.dex.is_none_or(|d| self.enabled_dexes.contains(&d));
+            if !dex_ok {
+                continue;
+            }
+            if bridge_set.contains(&pk) {
+                bridge_or_unkeyed.push((true, f64::MAX, pk));
+                continue;
+            }
+            if !is_solvency_eligible(st) {
+                continue;
+            }
+            let score = (if st.vol_24h_usd.is_finite() {
+                st.vol_24h_usd
+            } else {
+                0.0
+            }) + (if st.native_tvl_usd.is_finite() {
+                st.native_tvl_usd
+            } else {
+                0.0
+            });
+            match st.non_hub_mint.as_deref() {
+                Some(m) => {
+                    let ok = mint_summaries.get(m).is_some_and(|s| s.pool_count >= 2);
+                    if ok {
+                        per_mint_pools.entry(m.to_string()).or_default().push((score, pk));
+                    }
+                }
+                None => {
+                    if st.buys > 0 && st.sells > 0 {
+                        bridge_or_unkeyed.push((false, score, pk));
+                    }
+                }
+            }
+        }
+        let mut ranked_groups: Vec<(f64, Vec<Pubkey>)> = Vec::with_capacity(per_mint_pools.len());
+        for (mint_str, mut plist) in per_mint_pools {
+            plist.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let m_vol = mint_summaries
+                .get(mint_str.as_str())
+                .map_or(0.0, |s| s.max_vol_24h);
+            let pks: Vec<Pubkey> = plist.into_iter().take(16).map(|(_, pk)| pk).collect();
+            ranked_groups.push((m_vol, pks));
+        }
+        ranked_groups.sort_by(|a, b| b.0.total_cmp(&a.0));
+        bridge_or_unkeyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+
+        let mut pool_pks: Vec<Pubkey> = Vec::with_capacity(5_500);
+        for (_, _, pk) in bridge_or_unkeyed {
+            if pool_pks.len() >= 5_500 {
+                break;
+            }
+            pool_pks.push(pk);
+        }
+        for (_, pks) in ranked_groups {
+            if pool_pks.len() >= 5_500 {
+                break;
+            }
+            for pk in pks {
+                if pool_pks.len() >= 5_500 {
+                    break;
+                }
+                pool_pks.push(pk);
+            }
+        }
+        let pool_accts = self.rpc_get_multiple_accounts(rpc_url, &pool_pks).await?;
+
+        let wsol_pk: Pubkey = WSOL_MINT_STR.parse()?;
+        let usdc_pk: Pubkey = USDC_MINT_STR.parse()?;
+
+        let mut aux_keys: Vec<Pubkey> = Vec::with_capacity(pool_accts.len() * 3);
+        let mut decoded_topos = FxHashMap::default();
+        for (&pool_pk, (owner, raw)) in &pool_accts {
+            let Some(dex) = ExecutableDex::from_program_id_str(owner)
+                .filter(|d| d.is_quoter_and_cpi_ready())
+                .or_else(|| stats_by_pool.get(&pool_pk).and_then(|s| s.dex))
+            else {
+                continue;
+            };
+            if let Some(topo) = decode_onchain_pool_topology(dex, raw) {
+                aux_keys.push(topo.2); // vault_a
+                aux_keys.push(topo.3); // vault_b
+                if topo.0 != wsol_pk && topo.0 != usdc_pk {
+                    aux_keys.push(topo.0);
+                }
+                if topo.1 != wsol_pk && topo.1 != usdc_pk {
+                    aux_keys.push(topo.1);
+                }
+                decoded_topos.insert(pool_pk, (dex, topo));
+            }
+        }
+        aux_keys.sort_unstable();
+        aux_keys.dedup();
+        let aux_accts = self.rpc_get_multiple_accounts(rpc_url, &aux_keys).await?;
+
+        let spl_prog: Pubkey = crate::token2022_shield::SPL_TOKEN_PROGRAM_STR.parse()?;
+        let mut out = Vec::with_capacity(decoded_topos.len());
+
+        for (pool_pk, (dex, (ma, mb, va, vb, amm_cfg, active_tb, spacing, fee_ppm))) in
+            decoded_topos
+        {
+            let Some(st) = stats_by_pool.get(&pool_pk) else {
+                continue;
+            };
+            let va_amt = aux_accts
+                .get(&va)
+                .and_then(|(_, b)| b.get(64..72))
+                .and_then(|s| s.try_into().ok())
+                .map(u64::from_le_bytes)
+                .unwrap_or(0);
+            let vb_amt = aux_accts
+                .get(&vb)
+                .and_then(|(_, b)| b.get(64..72))
+                .and_then(|s| s.try_into().ok())
+                .map(u64::from_le_bytes)
+                .unwrap_or(0);
+
+            let mint_meta = |m: Pubkey| -> Option<(Pubkey, u8, Option<(String, Vec<u8>)>)> {
+                if m == wsol_pk {
+                    return Some((spl_prog, 9, None));
+                }
+                if m == usdc_pk {
+                    return Some((spl_prog, 6, None));
+                }
+                let (owner_str, raw) = aux_accts.get(&m)?;
+                if raw.len() < 82 {
+                    return None;
+                }
+                let prog_pk = owner_str.parse::<Pubkey>().ok()?;
+                Some((prog_pk, raw[44], Some((owner_str.clone(), raw.clone()))))
+            };
+
+            let (Some((pa, dec_a, raw_a)), Some((pb, dec_b, raw_b))) =
+                (mint_meta(ma), mint_meta(mb))
+            else {
+                continue;
+            };
+
+            let quote_usd = if ma == wsol_pk {
+                (va_amt as f64 / 1e9) * sol_usd
+            } else if ma == usdc_pk {
+                va_amt as f64 / 1e6
+            } else if mb == wsol_pk {
+                (vb_amt as f64 / 1e9) * sol_usd
+            } else if mb == usdc_pk {
+                vb_amt as f64 / 1e6
+            } else {
+                continue;
+            };
+
+            let tvl_usd = if quote_usd >= 200.0 {
+                (quote_usd * 2.0).max(st.native_tvl_usd)
+            } else {
+                quote_usd * 2.0
+            };
+            let active_band = if dex.is_constant_product() {
+                tvl_usd
+            } else {
+                (quote_usd * 0.65).max(st.native_tvl_usd * 0.25)
+            };
+            let vol_ohlc = if st.low_px > 0.0 && st.high_px >= st.low_px {
+                ((st.high_px - st.low_px) / st.low_px).clamp(0.0005, 2.0)
+            } else {
+                0.005
+            };
+
+            let mut cus = st.single_leg_cus.clone();
+            cus.sort_unstable();
+            let cu_p99 = if cus.is_empty() {
+                dex.default_leg_cu_p99()
+            } else {
+                cus[((cus.len() - 1) * 99) / 100]
+            };
+
+            let use_native_lower_bound = !st.has_dexscreener_txns
+                && st.buys == 0
+                && st.sells == 0
+                && st.from_native_feed
+                && (st.native_tvl_usd >= 400.0 || st.vol_24h_usd >= 50.0);
+            let vol_1h = st.vol_1h_usd;
+            let est_swaps_1h = if use_native_lower_bound {
+                ((vol_1h / 150.0).round() as u32).clamp(6, 200)
+            } else {
+                0
+            };
+            let swaps_30m = if use_native_lower_bound {
+                st.swaps_30m.max(est_swaps_1h / 2)
+            } else {
+                st.swaps_30m
+            };
+            let distinct_signers_1h = if use_native_lower_bound {
+                (est_swaps_1h / 2).max(10)
+            } else {
+                (st.signers.len() as u32).max(st.estimated_signers_1h)
+            };
+            let max_single_swap_usd_1h = if use_native_lower_bound {
+                st.max_swap_usd.max((vol_1h * 0.15).max(120.0))
+            } else {
+                st.max_swap_usd
+            };
+            let buy_count_1h = if use_native_lower_bound {
+                est_swaps_1h / 2
+            } else {
+                st.buys
+            };
+            let sell_count_1h = if use_native_lower_bound {
+                est_swaps_1h / 2
+            } else {
+                st.sells
+            };
+
+            out.push(RawDiscoveredPool {
+                pool_pk,
+                dex,
+                token_a_mint: ma,
+                token_b_mint: mb,
+                token_a_program: pa,
+                token_b_program: pb,
+                decimals_a: dec_a,
+                decimals_b: dec_b,
+                vault_a: Some(va),
+                vault_b: Some(vb),
+                amm_config: amm_cfg,
+                tvl_usd,
+                quote_reserve_usd: quote_usd,
+                active_band_2pct_liquidity_usd: active_band,
+                volume_24h_usd: st.vol_24h_usd.max(st.vol_1h_usd * 24.0),
+                volume_1h_usd: st.vol_1h_usd,
+                swaps_30m,
+                distinct_signers_1h,
+                max_single_swap_usd_1h,
+                buy_count_1h,
+                sell_count_1h,
+                base_fee_ppm: fee_ppm,
+                avg_total_fee_ppm_1h: fee_ppm.max(st.avg_fee_ppm_override),
+                intra_slot_volatility_ohlc: vol_ohlc,
+                implied_token_price_usd: st.last_px,
+                active_tick_or_bin: active_tb,
+                tick_or_bin_spacing: spacing,
+                empirical_leg_cu_p99: cu_p99,
+                non_hub_mint_raw_account: raw_a.or(raw_b),
+            });
+        }
+
+        Ok(out)
+    }
+}
+
+/// Deterministic in-memory discovery source for unit tests & cold-start snapshot loading.
+pub struct StaticDiscoverySource {
+    pub pools: Vec<RawDiscoveredPool>,
+}
+
+#[async_trait]
+impl PoolDiscoverySource for StaticDiscoverySource {
+    fn source_name(&self) -> &'static str {
+        "static_memory_source"
+    }
+
+    async fn fetch_candidate_pools(&self) -> Result<Vec<RawDiscoveredPool>> {
+        Ok(self.pools.clone())
+    }
+}

@@ -126,6 +126,8 @@ pub struct CpmmPool {
     pub enable_creator_fee: bool,
     pub token_0_is_2022: bool,
     pub token_1_is_2022: bool,
+    /// Explicitly certified `0-bps` transfer-fee Token-2022 mint (via `token2022_shield`).
+    pub verified_zero_fee_2022: bool,
     // AmmConfig
     pub trade_fee_rate: u64,
     pub protocol_fee_rate: u64,
@@ -171,6 +173,7 @@ impl CpmmPool {
             creator_fees_token_1: u64_at(pool, 405).ok_or(e)?,
             token_0_is_2022: key_at(pool, 232).ok_or(e)? == TOKEN_2022,
             token_1_is_2022: key_at(pool, 264).ok_or(e)? == TOKEN_2022,
+            verified_zero_fee_2022: false,
             trade_fee_rate: u64_at(config, 12).ok_or(e)?,
             protocol_fee_rate: u64_at(config, 20).ok_or(e)?,
             fund_fee_rate: u64_at(config, 28).ok_or(e)?,
@@ -179,6 +182,11 @@ impl CpmmPool {
             vault_1,
             now: None,
         })
+    }
+
+    pub const fn with_verified_zero_fee_2022(mut self, verified: bool) -> Self {
+        self.verified_zero_fee_2022 = verified;
+        self
     }
 
     /// `vault_amount_without_fee`
@@ -222,7 +230,7 @@ impl ExactQuote for CpmmPool {
         if amount_in == 0 {
             return Err(QuoteError::ZeroAmount);
         }
-        if self.token_0_is_2022 || self.token_1_is_2022 {
+        if (self.token_0_is_2022 || self.token_1_is_2022) && !self.verified_zero_fee_2022 {
             return Err(QuoteError::Unsupported("raydium_cpmm token-2022 transfer fee"));
         }
         let (r0, r1) = self.swap_reserves()?;
@@ -337,6 +345,7 @@ mod tests {
             enable_creator_fee: false,
             token_0_is_2022: false,
             token_1_is_2022: false,
+            verified_zero_fee_2022: false,
             trade_fee_rate: 2500,
             protocol_fee_rate: 120_000,
             fund_fee_rate: 40_000,
@@ -395,5 +404,8 @@ mod tests {
             p.quote_exact_in(100, true),
             Err(QuoteError::Unsupported("raydium_cpmm token-2022 transfer fee"))
         );
+        let spl_q = cpmm(1_000_000, 1_000_000).quote_exact_in(10_000, true).unwrap();
+        let verified_q = p.with_verified_zero_fee_2022(true).quote_exact_in(10_000, true).unwrap();
+        assert_eq!(verified_q, spl_q);
     }
 }

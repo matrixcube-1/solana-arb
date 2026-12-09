@@ -178,11 +178,49 @@ pub fn resolve_array_starts_from_bitmap(
     [resolved[0], resolved[1], resolved[2]]
 }
 
-/// Resolve estritamente os `1..=3` `start_index` inicializados no `tick_array_bitmap`
+/// Byte offset of `positive_tick_array_bitmap` inside `TickArrayBitmapExtension` (1832 B).
+pub const EXT_POSITIVE_BITMAP_OFF: usize = 40;
+/// Byte offset of `negative_tick_array_bitmap` inside `TickArrayBitmapExtension` (1832 B).
+pub const EXT_NEGATIVE_BITMAP_OFF: usize = 936;
+/// Minimum valid account length of `TickArrayBitmapExtension`.
+pub const EXT_BITMAP_ACCOUNT_LEN: usize = 1832;
+/// Maximum array slot covered per extension side (`14 * 512` slots beyond `±512`).
+const EXT_SEGMENTS: i32 = 14;
+const MAX_EXT_SLOT_INCL: i32 = 512 + EXT_SEGMENTS * TICK_ARRAY_BITMAP_SIZE - 1; // 7679
+const MIN_EXT_SLOT_INCL: i32 = -(512 + EXT_SEGMENTS * TICK_ARRAY_BITMAP_SIZE); // -7680
+
+#[inline]
+fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
+    let slice = bytes.get(off..off + 8)?;
+    Some(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+/// Resolve estritamente os `1..=3` `start_index` inicializados a partir do `tick_array_bitmap`
 /// interno do `PoolState`, **sem** preencher slots restantes com `TickArray`s não
 /// inicializados (evita `AccountNotInitialized` `0xbc4` em pools com 1 ou 2 ranges).
 pub fn resolve_initialized_array_starts_from_bitmap(
     pool_data: &[u8],
+    tick_current: i32,
+    tick_spacing: i32,
+    zero_for_one: bool,
+) -> Vec<i32> {
+    resolve_initialized_array_starts_with_ext(
+        pool_data,
+        None,
+        tick_current,
+        tick_spacing,
+        zero_for_one,
+    )
+}
+
+/// Resolve até 3 `start_index` inicializados varrendo o `tick_array_bitmap` interno
+/// (`[-512..512) * stride`) e, quando fornecido, a conta `TickArrayBitmapExtension`
+/// (`@40..936` positive `512..7680`, `@936..1832` negative `-7680..-512`).
+pub fn resolve_initialized_array_starts_with_ext(
+    pool_data: &[u8],
+    bitmap_ext_data: Option<&[u8]>,
     tick_current: i32,
     tick_spacing: i32,
     zero_for_one: bool,
@@ -197,46 +235,73 @@ pub fn resolve_initialized_array_starts_from_bitmap(
 
     let mut bitmap = [0u64; 16];
     for (i, word) in bitmap.iter_mut().enumerate() {
-        let o = i * 8;
-        *word = u64::from_le_bytes([
-            bm_bytes[o],
-            bm_bytes[o + 1],
-            bm_bytes[o + 2],
-            bm_bytes[o + 3],
-            bm_bytes[o + 4],
-            bm_bytes[o + 5],
-            bm_bytes[o + 6],
-            bm_bytes[o + 7],
-        ]);
+        *word = read_u64_le(bm_bytes, i * 8).unwrap_or(0);
     }
 
-    let is_set = |compressed: i32| -> bool {
-        if !(0..1024).contains(&compressed) {
-            return false;
+    let ext = bitmap_ext_data.filter(|d| d.len() >= EXT_BITMAP_ACCOUNT_LEN);
+
+    let is_slot_set = |slot: i32| -> bool {
+        if (-TICK_ARRAY_BITMAP_SIZE..TICK_ARRAY_BITMAP_SIZE).contains(&slot) {
+            let bit_pos = (slot + TICK_ARRAY_BITMAP_SIZE) as usize;
+            return ((bitmap[bit_pos / 64] >> (bit_pos % 64)) & 1) != 0;
         }
-        let bit_pos = compressed as usize;
-        ((bitmap[bit_pos / 64] >> (bit_pos % 64)) & 1) != 0
+        let Some(ext_bytes) = ext else {
+            return false;
+        };
+        if slot >= TICK_ARRAY_BITMAP_SIZE {
+            let rel = slot - TICK_ARRAY_BITMAP_SIZE;
+            let seg = rel / TICK_ARRAY_BITMAP_SIZE;
+            if !(0..EXT_SEGMENTS).contains(&seg) {
+                return false;
+            }
+            let bit = (rel % TICK_ARRAY_BITMAP_SIZE) as usize;
+            let byte_off = EXT_POSITIVE_BITMAP_OFF + (seg as usize) * 64 + (bit / 64) * 8;
+            read_u64_le(ext_bytes, byte_off)
+                .map(|w| ((w >> (bit % 64)) & 1) != 0)
+                .unwrap_or(false)
+        } else {
+            let seg = (-slot - 1) / TICK_ARRAY_BITMAP_SIZE - 1;
+            if !(0..EXT_SEGMENTS).contains(&seg) {
+                return false;
+            }
+            let bit_i = slot + (seg + 2) * TICK_ARRAY_BITMAP_SIZE;
+            if !(0..TICK_ARRAY_BITMAP_SIZE).contains(&bit_i) {
+                return false;
+            }
+            let bit = bit_i as usize;
+            let byte_off = EXT_NEGATIVE_BITMAP_OFF + (seg as usize) * 64 + (bit / 64) * 8;
+            read_u64_le(ext_bytes, byte_off)
+                .map(|w| ((w >> (bit % 64)) & 1) != 0)
+                .unwrap_or(false)
+        }
     };
 
-    let start_compressed = tick_current.div_euclid(stride) + TICK_ARRAY_BITMAP_SIZE;
+    let (min_slot, max_slot) = if ext.is_some() {
+        (MIN_EXT_SLOT_INCL, MAX_EXT_SLOT_INCL)
+    } else {
+        (-TICK_ARRAY_BITMAP_SIZE, TICK_ARRAY_BITMAP_SIZE - 1)
+    };
+    let max_tick_slot = (443_636i32.div_euclid(stride) + 1).max(0);
+    let min_search = min_slot.max(-max_tick_slot);
+    let max_search = max_slot.min(max_tick_slot);
+
+    let start_slot = tick_current.div_euclid(stride);
     let mut resolved = Vec::with_capacity(3);
-    if (0..1024).contains(&start_compressed) {
-        if zero_for_one {
-            let mut c = start_compressed;
-            while c >= 0 && resolved.len() < 3 {
-                if is_set(c) {
-                    resolved.push((c - TICK_ARRAY_BITMAP_SIZE) * stride);
-                }
-                c -= 1;
+    if zero_for_one {
+        let mut s = start_slot.min(max_search);
+        while s >= min_search && resolved.len() < 3 {
+            if is_slot_set(s) {
+                resolved.push(s * stride);
             }
-        } else {
-            let mut c = start_compressed;
-            while c < 1024 && resolved.len() < 3 {
-                if is_set(c) {
-                    resolved.push((c - TICK_ARRAY_BITMAP_SIZE) * stride);
-                }
-                c += 1;
+            s -= 1;
+        }
+    } else {
+        let mut s = start_slot.max(min_search);
+        while s <= max_search && resolved.len() < 3 {
+            if is_slot_set(s) {
+                resolved.push(s * stride);
             }
+            s += 1;
         }
     }
     resolved
@@ -420,6 +485,37 @@ pub mod real {
         minimum_amount_out: u64,
         bitmap_ext: Option<Pubkey>,
     ) -> Result<Instruction, DexCpiError> {
+        swap_ix_with_ext_data(
+            pool,
+            pool_data,
+            payer,
+            input_mint,
+            output_mint,
+            input_ata,
+            output_ata,
+            amount_in,
+            minimum_amount_out,
+            bitmap_ext,
+            None,
+        )
+    }
+
+    /// Monta `swap` CLMM com `TickArrayBitmapExtension` carregada para resolução exata
+    /// de arrays inicializados fora do bitmap padrão `[-512..512)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn swap_ix_with_ext_data(
+        pool: &Pubkey,
+        pool_data: &[u8],
+        payer: &Pubkey,
+        input_mint: &Pubkey,
+        output_mint: &Pubkey,
+        input_ata: &Pubkey,
+        output_ata: &Pubkey,
+        amount_in: u64,
+        minimum_amount_out: u64,
+        bitmap_ext: Option<Pubkey>,
+        bitmap_ext_data: Option<&[u8]>,
+    ) -> Result<Instruction, DexCpiError> {
         if amount_in == 0 {
             return Err(DexCpiError::InvalidPoolData(format!(
                 "clmm swap amount_in=0 on pool {pool}"
@@ -466,21 +562,22 @@ pub mod real {
         let tick_spacing = i32::from(tick_spacing_u16);
         let tick_current = i32_at(pool_data, off::TICK_CURRENT)?;
         let stride = TICKS_PER_ARRAY * tick_spacing;
-
         let (in_vault, out_vault) = if zero_for_one {
             (pk_at(pool_data, off::VAULT_0)?, pk_at(pool_data, off::VAULT_1)?)
         } else {
             (pk_at(pool_data, off::VAULT_1)?, pk_at(pool_data, off::VAULT_0)?)
         };
 
-        let mut starts = resolve_initialized_array_starts_from_bitmap(
+        let mut starts = resolve_initialized_array_starts_with_ext(
             pool_data,
+            bitmap_ext_data,
             tick_current,
             tick_spacing,
             zero_for_one,
         );
         if starts.is_empty()
             && bitmap_ext.is_some()
+            && bitmap_ext_data.is_none()
             && !(0..1024).contains(&(tick_current.div_euclid(stride) + TICK_ARRAY_BITMAP_SIZE))
         {
             starts.push(array_start_index(tick_current, tick_spacing));
@@ -542,6 +639,37 @@ pub mod real {
         minimum_amount_out: u64,
         bitmap_ext: Option<Pubkey>,
     ) -> Result<Instruction, DexCpiError> {
+        swap_v2_ix_with_ext_data(
+            pool,
+            pool_data,
+            payer,
+            input_mint,
+            output_mint,
+            input_ata,
+            output_ata,
+            amount_in,
+            minimum_amount_out,
+            bitmap_ext,
+            None,
+        )
+    }
+
+    /// Monta `swap_v2` CLMM com bytes de `TickArrayBitmapExtension` opcionais para pools
+    /// cujo range ativo reside na tabela de extensão (`@40..1832`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn swap_v2_ix_with_ext_data(
+        pool: &Pubkey,
+        pool_data: &[u8],
+        payer: &Pubkey,
+        input_mint: &Pubkey,
+        output_mint: &Pubkey,
+        input_ata: &Pubkey,
+        output_ata: &Pubkey,
+        amount_in: u64,
+        minimum_amount_out: u64,
+        bitmap_ext: Option<Pubkey>,
+        bitmap_ext_data: Option<&[u8]>,
+    ) -> Result<Instruction, DexCpiError> {
         if amount_in == 0 {
             return Err(DexCpiError::InvalidPoolData(format!(
                 "clmm swap_v2 amount_in=0 on pool {pool}"
@@ -587,18 +715,27 @@ pub mod real {
         }
         let tick_spacing = i32::from(tick_spacing_u16);
         let tick_current = i32_at(pool_data, off::TICK_CURRENT)?;
+        let stride = TICKS_PER_ARRAY * tick_spacing;
         let (in_vault, out_vault) = if zero_for_one {
             (pk_at(pool_data, off::VAULT_0)?, pk_at(pool_data, off::VAULT_1)?)
         } else {
             (pk_at(pool_data, off::VAULT_1)?, pk_at(pool_data, off::VAULT_0)?)
         };
 
-        let starts = resolve_initialized_array_starts_from_bitmap(
+        let mut starts = resolve_initialized_array_starts_with_ext(
             pool_data,
+            bitmap_ext_data,
             tick_current,
             tick_spacing,
             zero_for_one,
         );
+        if starts.is_empty()
+            && bitmap_ext.is_some()
+            && bitmap_ext_data.is_none()
+            && !(0..1024).contains(&(tick_current.div_euclid(stride) + TICK_ARRAY_BITMAP_SIZE))
+        {
+            starts.push(array_start_index(tick_current, tick_spacing));
+        }
         if starts.is_empty() {
             return Err(DexCpiError::InvalidPoolData(format!(
                 "clmm pool {pool} has zero initialized tick arrays in direction zero_for_one={zero_for_one}"
@@ -729,5 +866,56 @@ mod tests {
         assert_eq!(ix2.accounts[9].pubkey.to_string(), TOKEN_2022_PROGRAM);
         assert_eq!(ix2.accounts[10].pubkey.to_string(), MEMO_PROGRAM);
         assert_eq!(ix2.accounts[13].pubkey, ext);
+    }
+
+    #[test]
+    fn clmm_extension_bitmap_resolves_positive_and_negative_bounds() {
+        let pool_data = vec![0u8; off::POOL_LEN];
+        let mut ext_data = vec![0u8; EXT_BITMAP_ACCOUNT_LEN];
+        let spacing = 1i32;
+        let stride = TICKS_PER_ARRAY * spacing; // 60 (1025 * 60 = 61,500 << 443,636)
+
+        let set_ext_bit = |buf: &mut [u8], slot: i32| {
+            if slot >= TICK_ARRAY_BITMAP_SIZE {
+                let rel = slot - TICK_ARRAY_BITMAP_SIZE;
+                let seg = (rel / TICK_ARRAY_BITMAP_SIZE) as usize;
+                let bit = (rel % TICK_ARRAY_BITMAP_SIZE) as usize;
+                let byte_off = EXT_POSITIVE_BITMAP_OFF + seg * 64 + (bit / 64) * 8;
+                let mut w = u64::from_le_bytes(buf[byte_off..byte_off + 8].try_into().unwrap());
+                w |= 1u64 << (bit % 64);
+                buf[byte_off..byte_off + 8].copy_from_slice(&w.to_le_bytes());
+            } else {
+                let seg = (-slot - 1) / TICK_ARRAY_BITMAP_SIZE - 1;
+                let bit = (slot + (seg + 2) * TICK_ARRAY_BITMAP_SIZE) as usize;
+                let byte_off = EXT_NEGATIVE_BITMAP_OFF + (seg as usize) * 64 + (bit / 64) * 8;
+                let mut w = u64::from_le_bytes(buf[byte_off..byte_off + 8].try_into().unwrap());
+                w |= 1u64 << (bit % 64);
+                buf[byte_off..byte_off + 8].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+
+        set_ext_bit(&mut ext_data, 512);
+        set_ext_bit(&mut ext_data, 1024);
+        set_ext_bit(&mut ext_data, -513);
+        set_ext_bit(&mut ext_data, -1024);
+        set_ext_bit(&mut ext_data, -1025);
+
+        let pos = resolve_initialized_array_starts_with_ext(
+            &pool_data,
+            Some(&ext_data),
+            511 * stride,
+            spacing,
+            false,
+        );
+        assert_eq!(pos, vec![512 * stride, 1024 * stride]);
+
+        let neg = resolve_initialized_array_starts_with_ext(
+            &pool_data,
+            Some(&ext_data),
+            -512 * stride,
+            spacing,
+            true,
+        );
+        assert_eq!(neg, vec![-513 * stride, -1024 * stride, -1025 * stride]);
     }
 }

@@ -1,0 +1,30 @@
+name: ClusterFuzzLite PR Fuzzing
+on:
+  pull_request:
+    branches: [main, master]
+permissions:
+  contents: read
+  security-events: write
+jobs:
+  PR:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build Fuzzers
+        id: build
+        uses: google/clusterfuzzlite/actions/build_fuzzers@v1
+        with:
+          language: rust
+          sanitizer: address
+      - name: Run Fuzzers
+        uses: google/clusterfuzzlite/actions/run_fuzzers@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fuzz-seconds: 300
+          mode: code-change
+          sanitizer: address
+      - name: Upload Crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cflite-pr-crashes
+          path: ${{ steps.build.outputs.crashes-dir }}

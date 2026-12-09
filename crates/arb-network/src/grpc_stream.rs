@@ -118,8 +118,32 @@ pub struct VaultFeed {
     pub exact_drops: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// Raw account update carrying Yellowstone per-account ordering metadata
+/// (`write_version` and truncated `txn_signature`) for exact intra-slot
+/// sibling coherence verification in `AccountStore`.
+#[derive(Debug, Clone)]
+pub struct ExactAccountUpdate {
+    pub pubkey: String,
+    pub slot: u64,
+    pub write_version: u64,
+    pub txn_sig: Option<[u8; 8]>,
+    pub data: Vec<u8>,
+}
+
+/// Optional B2B control handle layered alongside `VaultFeed` without changing
+/// the legacy `VaultFeed` struct literal used by `src/main.rs`.
+pub struct ExactFeedControl {
+    /// Metadata-enriched exact account channel replacing plain `exact_tx` when set.
+    pub exact_meta_tx: Option<mpsc::Sender<ExactAccountUpdate>>,
+    /// Full watch-set replacement channel emitted by the curator on epoch prune.
+    pub replace_watch_rx: Option<mpsc::Receiver<Vec<String>>>,
+}
+
 /// Hard cap on dynamically watched SPL vault accounts subscribed mid-stream (`SYN-H05`).
 pub const MAX_VAULT_WATCH_ACCOUNTS: usize = 8_192;
+
+/// Expanded watch capacity for curated Long-Tail + pre-warmed array sets (`2,500` pools + arrays).
+pub const MAX_CURATOR_WATCH_ACCOUNTS: usize = 65_536;
 
 /// Hard cap on cached Orca Whirlpool `pool -> tick_spacing` entries (`SYN-H05`).
 pub const MAX_ORCA_TICK_SPACING_CACHE: usize = 16_384;
@@ -161,6 +185,7 @@ fn insert_vault_batch_bounded(
 /// them to `data_tx` would feed binary pool state into
 /// `apply_vault_account`. `ExactOnly` forwards to `exact_tx` and skips
 /// the vault path entirely.
+#[cfg(any(feature = "grpc", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchRoute {
     /// In `watch` but owned by a DEX program → exact_tx only.
@@ -245,7 +270,15 @@ fn build_accounts_filter(
                 expanded.push(pool.clone());
             }
         }
+        const NON_DEX_POOL_KEYS: [&str; 3] = [
+            "SysvarC1ock11111111111111111111111111111111",
+            "ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCVXvJKqw",
+            "5PHirr8joyTMp9JMm6nW7hNDVyEYdkzDqazxPD7RaTjx",
+        ];
         for pool in pool_accounts {
+            if NON_DEX_POOL_KEYS.contains(&pool.as_str()) {
+                continue;
+            }
             for aux in derive_auxiliary_pool_pdas(pool) {
                 if seen.insert(aux.clone()) {
                     expanded.push(aux);
@@ -268,15 +301,24 @@ fn build_accounts_filter(
     // emit `vault_accounts` when at least one vault is known; it joins
     // via mid-stream resubscribe once the snapshot discovers vaults.
     if !vaults.is_empty() {
-        m.insert(
-            "vault_accounts".to_string(),
-            SubscribeRequestFilterAccounts {
-                account: vaults.iter().cloned().collect(),
-                owner: vec![],
-                filters: vec![],
-                nonempty_txn_signature: None,
-            },
-        );
+        let mut sorted_vaults: Vec<String> = vaults.iter().cloned().collect();
+        sorted_vaults.sort_unstable();
+        for (idx, chunk) in sorted_vaults.chunks(8_000).enumerate() {
+            let filter_name = if idx == 0 {
+                "vault_accounts".to_string()
+            } else {
+                format!("vault_accounts_{idx}")
+            };
+            m.insert(
+                filter_name,
+                SubscribeRequestFilterAccounts {
+                    account: chunk.to_vec(),
+                    owner: vec![],
+                    filters: vec![],
+                    nonempty_txn_signature: None,
+                },
+            );
+        }
     }
     m
 }
@@ -287,6 +329,17 @@ pub async fn run_yellowstone_stream(
     config: &YellowstoneConfig,
     sender: mpsc::Sender<PoolUpdate>,
     vault_feed: Option<std::sync::Arc<tokio::sync::Mutex<VaultFeed>>>,
+) -> Result<(), GrpcStreamError> {
+    run_yellowstone_stream_with_control(config, sender, vault_feed, None).await
+}
+
+/// Run the Yellowstone gRPC stream with optional `ExactFeedControl` for
+/// metadata-carrying exact updates and watch-set replacement on epoch pruning.
+pub async fn run_yellowstone_stream_with_control(
+    config: &YellowstoneConfig,
+    sender: mpsc::Sender<PoolUpdate>,
+    vault_feed: Option<std::sync::Arc<tokio::sync::Mutex<VaultFeed>>>,
+    exact_control: Option<std::sync::Arc<tokio::sync::Mutex<ExactFeedControl>>>,
 ) -> Result<(), GrpcStreamError> {
     let mut delay = Duration::from_millis(1000);
     let max_delay = Duration::from_millis(config.reconnect_delay_ms.max(1000));
@@ -303,7 +356,18 @@ pub async fn run_yellowstone_stream(
             Some(f) => Some(f.lock().await),
             None => None,
         };
-        match connect_and_stream(config, &sender, guard.as_deref_mut()).await {
+        let mut exact_guard = match &exact_control {
+            Some(c) => Some(c.lock().await),
+            None => None,
+        };
+        match connect_and_stream(
+            config,
+            &sender,
+            guard.as_deref_mut(),
+            exact_guard.as_deref_mut(),
+        )
+        .await
+        {
             Ok(()) => {
                 warn!("[GRPC] Stream ended normally. Reconnecting immediately...");
                 delay = Duration::from_millis(100);
@@ -350,6 +414,7 @@ async fn connect_and_stream(
     config: &YellowstoneConfig,
     sender: &mpsc::Sender<PoolUpdate>,
     mut vault_feed: Option<&mut VaultFeed>,
+    mut exact_control: Option<&mut ExactFeedControl>,
 ) -> Result<(), GrpcStreamError> {
     // AH11 — Yellowstone 6.0.0 API (`GeyserGrpcClient::build_from_uri`)
     use tokio_stream::StreamExt;
@@ -424,8 +489,15 @@ async fn connect_and_stream(
         _ => CommitmentLevel::Processed, // fastest
     };
 
+    let mut blocks_meta = std::collections::HashMap::new();
+    blocks_meta.insert(
+        "passive_blockhash".to_string(),
+        yellowstone_grpc_proto::prelude::SubscribeRequestFilterBlocksMeta {},
+    );
+
     let request = SubscribeRequest {
         accounts: accounts_filter,
+        blocks_meta,
         commitment: Some(commitment as i32),
         ..Default::default()
     };
@@ -472,16 +544,52 @@ async fn connect_and_stream(
             if let Some(feed) = vault_feed.as_mut() {
                 let mut changed = false;
                 let mut newly_inserted: Vec<String> = Vec::new();
+                let mut prev_watch_snapshot: Option<std::collections::HashSet<String>> = None;
+                let has_exact_meta = exact_control
+                    .as_ref()
+                    .and_then(|c| c.exact_meta_tx.as_ref())
+                    .is_some();
+                let watch_cap = if feed.exact_tx.is_some() || has_exact_meta {
+                    MAX_CURATOR_WATCH_ACCOUNTS
+                } else {
+                    MAX_VAULT_WATCH_ACCOUNTS
+                };
+                if let Some(ctrl) = exact_control.as_mut() {
+                    if let Some(replace_rx) = ctrl.replace_watch_rx.as_mut() {
+                        let mut latest_replace: Option<Vec<String>> = None;
+                        while let Ok(next_set) = replace_rx.try_recv() {
+                            latest_replace = Some(next_set);
+                        }
+                        if let Some(next_set) = latest_replace {
+                            if let Ok(mut w) = feed.watch.write() {
+                                if prev_watch_snapshot.is_none() {
+                                    prev_watch_snapshot = Some(w.clone());
+                                }
+                                w.clear();
+                                let (_, hit_cap, _) =
+                                    insert_vault_batch_bounded(&mut w, next_set, watch_cap);
+                                changed = true;
+                                if hit_cap && !vault_watch_cap_warned {
+                                    warn!(
+                                        "[GRPC] watch replace set reached cap ({}) — excess subscriptions trimmed",
+                                        watch_cap
+                                    );
+                                    vault_watch_cap_warned = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 while let Ok(batch) = feed.new_vaults_rx.try_recv() {
                     if let Ok(mut w) = feed.watch.write() {
                         let (batch_changed, hit_cap, inserted) =
-                            insert_vault_batch_bounded(&mut w, batch, MAX_VAULT_WATCH_ACCOUNTS);
+                            insert_vault_batch_bounded(&mut w, batch, watch_cap);
                         changed |= batch_changed;
                         newly_inserted.extend(inserted);
                         if hit_cap && !vault_watch_cap_warned {
                             warn!(
                                 "[GRPC] vault watch set reached cap ({}) — ignoring excess vault subscriptions",
-                                MAX_VAULT_WATCH_ACCOUNTS
+                                watch_cap
                             );
                             vault_watch_cap_warned = true;
                         }
@@ -490,19 +598,28 @@ async fn connect_and_stream(
                 if changed {
                     let vaults: std::collections::HashSet<String> =
                         feed.watch.read().map(|g| g.clone()).unwrap_or_default();
+                    let mut bm_map = std::collections::HashMap::new();
+                    bm_map.insert(
+                        "passive_blockhash".to_string(),
+                        yellowstone_grpc_proto::prelude::SubscribeRequestFilterBlocksMeta {},
+                    );
                     let req = SubscribeRequest {
                         accounts: build_accounts_filter(&program_ids, &vaults, &config.pool_accounts),
+                        blocks_meta: bm_map,
                         commitment: Some(commitment as i32),
                         ..Default::default()
                     };
                     if let Err(e) = request_tx.send(req).await {
                         // [AUDIT-4 P0.2] The server never received these
-                        // keys — remove them from `watch` so the exact
-                        // store's dynamic scope never claims coverage the
-                        // subscription doesn't have.
+                        // keys — restore previous `watch` state so the exact
+                        // store's dynamic scope never claims unsubscribed coverage.
                         if let Ok(mut w) = feed.watch.write() {
-                            for k in &newly_inserted {
-                                w.remove(k);
+                            if let Some(prev) = prev_watch_snapshot {
+                                *w = prev;
+                            } else {
+                                for k in &newly_inserted {
+                                    w.remove(k);
+                                }
                             }
                         }
                         warn!(
@@ -528,6 +645,15 @@ async fn connect_and_stream(
         })?;
 
         if let Some(update) = msg.update_oneof {
+            if let UpdateOneof::BlockMeta(ref bm) = update {
+                let height = bm.block_height.as_ref().map(|h| h.block_height).unwrap_or(0);
+                crate::shred_dirty::global_blockhash_cache().store_b58(
+                    bm.slot,
+                    &bm.blockhash,
+                    height,
+                );
+                continue;
+            }
             if let UpdateOneof::Account(account_update) = update {
                 msg_count += 1;
                 // Batched meter: one atomic op per 2048 msgs (~40k msg/s
@@ -560,58 +686,68 @@ async fn connect_and_stream(
                         // `SnapshotService` still receives tick arrays
                         // and `AmmConfig` fee updates.
                         let route = route_watched_account(is_watched, is_exact_owned);
-                        match route {
-                            WatchRoute::ExactOnly | WatchRoute::Vault => {
-                                if let Some(tx) = feed.exact_tx.as_ref() {
-                                    if tx
-                                        .try_send((
-                                            pubkey.clone(),
-                                            slot,
-                                            account_info.data.clone(),
-                                        ))
-                                        .is_err()
-                                    {
-                                        feed.exact_drops
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    }
+                        let forward_exact = match route {
+                            WatchRoute::ExactOnly | WatchRoute::Vault => true,
+                            WatchRoute::PoolParser => {
+                                if is_exact_owned {
+                                    let dlen = account_info.data.len();
+                                    let is_compact_pool_or_cfg = matches!(
+                                        dlen,
+                                        117 | 211 | 236 | 243 | 300 | 311 | 637 | 643 | 653
+                                            | 752 | 904 | 1544 | 1576 | 1832
+                                    );
+                                    let is_tracked_pk = <[u8; 32]>::try_from(
+                                        account_info.pubkey.as_slice(),
+                                    )
+                                    .ok()
+                                    .and_then(|pk_b| {
+                                        feed.exact_tracked
+                                            .as_ref()?
+                                            .read()
+                                            .ok()
+                                            .map(|g| g.contains(&pk_b))
+                                    })
+                                    .unwrap_or(false);
+                                    is_tracked_pk || is_compact_pool_or_cfg
+                                } else {
+                                    false
                                 }
                             }
-                            WatchRoute::PoolParser => {
-                                if let Some(tx) = feed.exact_tx.as_ref() {
-                                    if is_exact_owned {
-                                        let dlen = account_info.data.len();
-                                        let is_compact_pool_or_cfg = matches!(
-                                            dlen,
-                                            117 | 236 | 637 | 653 | 752 | 904 | 1544 | 1576 | 1832
-                                        );
-                                        let is_tracked_pk = <[u8; 32]>::try_from(
-                                            account_info.pubkey.as_slice(),
-                                        )
-                                        .ok()
-                                        .and_then(|pk_b| {
-                                            feed.exact_tracked
-                                                .as_ref()?
-                                                .read()
-                                                .ok()
-                                                .map(|g| g.contains(&pk_b))
-                                        })
-                                        .unwrap_or(false);
-                                        if is_tracked_pk || is_compact_pool_or_cfg {
-                                            if tx
-                                                .try_send((
-                                                    pubkey.clone(),
-                                                    slot,
-                                                    account_info.data.clone(),
-                                                ))
-                                                .is_err()
-                                            {
-                                                feed.exact_drops.fetch_add(
-                                                    1,
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                );
-                                            }
-                                        }
-                                    }
+                        };
+                        if forward_exact {
+                            let meta_tx = exact_control
+                                .as_ref()
+                                .and_then(|c| c.exact_meta_tx.as_ref());
+                            if let Some(mtx) = meta_tx {
+                                let txn_sig = account_info
+                                    .txn_signature
+                                    .as_deref()
+                                    .and_then(|b| b.get(..8))
+                                    .and_then(|s| <[u8; 8]>::try_from(s).ok());
+                                if mtx
+                                    .try_send(ExactAccountUpdate {
+                                        pubkey: pubkey.clone(),
+                                        slot,
+                                        write_version: account_info.write_version,
+                                        txn_sig,
+                                        data: account_info.data.clone(),
+                                    })
+                                    .is_err()
+                                {
+                                    feed.exact_drops
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            } else if let Some(tx) = feed.exact_tx.as_ref() {
+                                if tx
+                                    .try_send((
+                                        pubkey.clone(),
+                                        slot,
+                                        account_info.data.clone(),
+                                    ))
+                                    .is_err()
+                                {
+                                    feed.exact_drops
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 }
                             }
                         }
@@ -905,6 +1041,7 @@ async fn connect_and_stream(
     _config: &YellowstoneConfig,
     _sender: &mpsc::Sender<PoolUpdate>,
     _vault_feed: Option<&mut VaultFeed>,
+    _exact_control: Option<&mut ExactFeedControl>,
 ) -> Result<(), GrpcStreamError> {
     info!("[GRPC] Stub mode — compile with '--features grpc' for Yellowstone 4.1.x real-time streaming");
 

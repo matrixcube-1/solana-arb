@@ -1,0 +1,860 @@
+//! Zero-copy Pre-Block Client Swap Decoder & Stack-Local Virtual Post-Swap State Simulator.
+//!
+//! Parses Legacy & V0 pre-block client transactions (including V0 `address_table_lookups`),
+//! enforces strict fail-closed direction proofs (zero guessing!), skips `WSOL/USDC` bridge
+//! hops on multi-leg client routes, and computes stack-local post-swap state with zero floats.
+
+use crate::types::{CuratedPoolMeta, ExecutableDex, PoolStateEnum, PoolUniverse};
+use arb_executor::dex_cpi::{
+    meteora_dlmm, orca_whirlpool, pumpswap as ps_cpi, raydium_clmm, raydium_cpmm,
+};
+use arb_network::read_compact_u16;
+use arb_quote_exact::cp::CPMM_FEE_DENOMINATOR;
+use arb_quote_exact::{ExactPool, ExactQuote};
+use smallvec::SmallVec;
+use solana_sdk::message::AddressLookupTableAccount;
+use solana_sdk::pubkey::Pubkey;
+use std::sync::Arc;
+
+const ATA_PROGRAM_BYTES: [u8; 32] = [
+    140, 151, 37, 143, 78, 36, 137, 241, 187, 61, 16, 41, 20, 142, 13, 131, 11, 90, 19, 153, 218,
+    255, 16, 132, 4, 142, 123, 216, 219, 233, 248, 89,
+];
+const ORCA_SWAP_V2_DISC: [u8; 8] = [0x2b, 0x04, 0xed, 0x0b, 0x1a, 0xc9, 0x1e, 0x62];
+const ANCHOR_SWAP_V1_DISC: [u8; 8] = [0xf8, 0xc6, 0x9e, 0x91, 0xe1, 0x75, 0x87, 0xc8];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedClientSwap {
+    pub pool_id: u16,
+    pub non_hub_mint: Pubkey,
+    pub amount_in_raw: u64,
+    pub client_a_to_b: bool,
+}
+
+/// Decode a pre-block client transaction (full signed `VersionedTransaction` OR unsigned
+/// `VersionedMessage` bytes) against `universe` without extra lookup tables.
+pub fn decode_client_swap_bytes(
+    raw_bytes: &[u8],
+    universe: &PoolUniverse,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+) -> Option<DecodedClientSwap> {
+    decode_client_swap_bytes_with_alts(raw_bytes, universe, wsol_mint, usdc_mint, &[])
+}
+
+/// Decode a pre-block client transaction resolving both static keys and V0 `address_table_lookups`
+/// against `known_alts`.
+pub fn decode_client_swap_bytes_with_alts(
+    raw_bytes: &[u8],
+    universe: &PoolUniverse,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    known_alts: &[AddressLookupTableAccount],
+) -> Option<DecodedClientSwap> {
+    if raw_bytes.first() == Some(&0x81) {
+        return decode_tx_v1_simd0385(raw_bytes, universe, wsol_mint, usdc_mint);
+    }
+    decode_as_message(raw_bytes, universe, wsol_mint, usdc_mint, known_alts).or_else(|| {
+        let mut c = 0usize;
+        let num_sigs = read_compact_u16(raw_bytes, &mut c)?;
+        if num_sigs == 0 || num_sigs > 16 {
+            return None;
+        }
+        let msg_start = c.checked_add(num_sigs.checked_mul(64)?)?;
+        let msg_slice = raw_bytes.get(msg_start..)?;
+        decode_as_message(msg_slice, universe, wsol_mint, usdc_mint, known_alts)
+    })
+}
+
+fn decode_tx_v1_simd0385(
+    raw_bytes: &[u8],
+    universe: &PoolUniverse,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+) -> Option<DecodedClientSwap> {
+    if raw_bytes.first() != Some(&0x81) {
+        return None;
+    }
+    let num_req = usize::from(*raw_bytes.get(1)?);
+    if num_req == 0 || num_req > 20 {
+        return None;
+    }
+    let mask = u32::from_le_bytes(raw_bytes.get(4..8)?.try_into().ok()?);
+    let n_ixs = usize::from(*raw_bytes.get(40)?);
+    let n_addr = usize::from(*raw_bytes.get(41)?);
+    if n_addr == 0 || num_req > n_addr || n_ixs > 64 {
+        return None;
+    }
+    let addrs_start = 42usize;
+    let addrs_end = addrs_start.checked_add(n_addr.checked_mul(32)?)?;
+    let addrs_slice = raw_bytes.get(addrs_start..addrs_end)?;
+    let cfg_end = addrs_end.checked_add((mask.count_ones() as usize).checked_mul(4)?)?;
+    let hdrs_end = cfg_end.checked_add(n_ixs.checked_mul(4)?)?;
+    let hdrs = raw_bytes.get(cfg_end..hdrs_end)?;
+
+    let mut payload_cur = hdrs_end;
+    let mut wire_ixs: SmallVec<[WireIx<'_>; 12]> = SmallVec::with_capacity(n_ixs.min(12));
+    for i in 0..n_ixs {
+        let h = &hdrs[i * 4..i * 4 + 4];
+        let prog_idx = usize::from(h[0]);
+        let acct_len = usize::from(h[1]);
+        let data_len = usize::from(u16::from_le_bytes([h[2], h[3]]));
+        let acct_end = payload_cur.checked_add(acct_len)?;
+        let acct_indices = raw_bytes.get(payload_cur..acct_end)?;
+        let data_end = acct_end.checked_add(data_len)?;
+        let ix_data = raw_bytes.get(acct_end..data_end)?;
+        payload_cur = data_end;
+        if prog_idx >= n_addr || acct_indices.iter().any(|&a| usize::from(a) >= n_addr) {
+            return None;
+        }
+        wire_ixs.push(WireIx {
+            prog_idx,
+            acct_indices,
+            ix_data,
+        });
+    }
+    if payload_cur.checked_add(num_req.checked_mul(64)?)? != raw_bytes.len() {
+        return None;
+    }
+
+    let resolve_key_at = |idx: usize| -> Option<Pubkey> {
+        let off = idx.checked_mul(32)?;
+        let mut b = [0u8; 32];
+        b.copy_from_slice(addrs_slice.get(off..off + 32)?);
+        Some(Pubkey::from(b))
+    };
+
+    for wix in &wire_ixs {
+        let prog_pk = resolve_key_at(wix.prog_idx)?;
+        let mut matched_pool_id: Option<u16> = None;
+        for &a_idx in wix.acct_indices {
+            if let Some(pk) = resolve_key_at(usize::from(a_idx)) {
+                if let Some(&pid) = universe.pool_index_by_pk.get(&pk) {
+                    matched_pool_id = Some(pid);
+                    break;
+                }
+            }
+        }
+        let Some(pool_id) = matched_pool_id else {
+            continue;
+        };
+        let meta = universe.pools.get(usize::from(pool_id))?;
+        let a_is_hub = &meta.token_a_mint == wsol_mint || &meta.token_a_mint == usdc_mint;
+        let b_is_hub = &meta.token_b_mint == wsol_mint || &meta.token_b_mint == usdc_mint;
+        if a_is_hub && b_is_hub {
+            continue;
+        }
+        if let Some((amount_in_raw, client_a_to_b)) = decode_dex_ix_payload(
+            meta.dex,
+            &prog_pk,
+            wix.acct_indices,
+            &resolve_key_at,
+            meta,
+            wix.ix_data,
+        ) {
+            if amount_in_raw == 0 {
+                continue;
+            }
+            let non_hub_mint = if !a_is_hub {
+                meta.token_a_mint
+            } else {
+                meta.token_b_mint
+            };
+            return Some(DecodedClientSwap {
+                pool_id,
+                non_hub_mint,
+                amount_in_raw,
+                client_a_to_b,
+            });
+        }
+    }
+    None
+}
+
+struct WireIx<'a> {
+    prog_idx: usize,
+    acct_indices: &'a [u8],
+    ix_data: &'a [u8],
+}
+
+fn decode_as_message(
+    msg: &[u8],
+    universe: &PoolUniverse,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    known_alts: &[AddressLookupTableAccount],
+) -> Option<DecodedClientSwap> {
+    let mut c = 0usize;
+    let first = *msg.get(c)?;
+    let is_v0 = if (first & 0x80) != 0 {
+        if first != 0x80 {
+            return None;
+        }
+        c += 1;
+        true
+    } else {
+        false
+    };
+    let num_req = usize::from(*msg.get(c)?);
+    let _ro_s = usize::from(*msg.get(c + 1)?);
+    let _ro_u = usize::from(*msg.get(c + 2)?);
+    c += 3;
+
+    let num_static_keys = read_compact_u16(msg, &mut c)?;
+    if num_static_keys == 0 || num_static_keys > 128 || num_req > num_static_keys {
+        return None;
+    }
+    let keys_end = c.checked_add(num_static_keys * 32)?;
+    if keys_end.checked_add(32)? > msg.len() {
+        return None;
+    }
+    let keys_slice = &msg[c..keys_end];
+    c = keys_end + 32; // skip 32-byte recent_blockhash
+
+    let num_ixs = read_compact_u16(msg, &mut c)?;
+    if num_ixs > 64 {
+        return None;
+    }
+
+    let mut wire_ixs: SmallVec<[WireIx<'_>; 12]> = SmallVec::with_capacity(num_ixs.min(12));
+    for _ in 0..num_ixs {
+        let prog_idx = usize::from(*msg.get(c)?);
+        c += 1;
+        let acct_len = read_compact_u16(msg, &mut c)?;
+        let acct_end = c.checked_add(acct_len)?;
+        let acct_indices = msg.get(c..acct_end)?;
+        c = acct_end;
+        let data_len = read_compact_u16(msg, &mut c)?;
+        let data_end = c.checked_add(data_len)?;
+        let ix_data = msg.get(c..data_end)?;
+        c = data_end;
+        wire_ixs.push(WireIx {
+            prog_idx,
+            acct_indices,
+            ix_data,
+        });
+    }
+
+    // Parse trailing V0 `address_table_lookups` (`writable` keys loaded before `readonly` keys per Agave V0 spec).
+    // Fail closed (`None`) on any missing, truncated, or out-of-bounds lookup count/entry so `alt_writable.len()`
+    // can never partially populate and shift `alt_readonly` indices.
+    let mut alt_writable: SmallVec<[Option<Pubkey>; 32]> = SmallVec::new();
+    let mut alt_readonly: SmallVec<[Option<Pubkey>; 32]> = SmallVec::new();
+    if is_v0 {
+        let num_lookups = read_compact_u16(msg, &mut c)?;
+        if num_lookups > 16 {
+            return None;
+        }
+        for _ in 0..num_lookups {
+            let tbl_end = c.checked_add(32)?;
+            let tbl_bytes = msg.get(c..tbl_end)?;
+            c = tbl_end;
+            let mut tbl_arr = [0u8; 32];
+            tbl_arr.copy_from_slice(tbl_bytes);
+            let tbl_pk = Pubkey::from(tbl_arr);
+            let matched_alt = known_alts.iter().find(|a| a.key == tbl_pk);
+
+            let w_len = read_compact_u16(msg, &mut c)?;
+            let w_end = c.checked_add(w_len)?;
+            let w_idxs = msg.get(c..w_end)?;
+            c = w_end;
+            for &wi in w_idxs {
+                let resolved = match matched_alt {
+                    Some(a) => Some(*a.addresses.get(usize::from(wi))?),
+                    None => None,
+                };
+                alt_writable.push(resolved);
+            }
+
+            let r_len = read_compact_u16(msg, &mut c)?;
+            let r_end = c.checked_add(r_len)?;
+            let r_idxs = msg.get(c..r_end)?;
+            c = r_end;
+            for &ri in r_idxs {
+                let resolved = match matched_alt {
+                    Some(a) => Some(*a.addresses.get(usize::from(ri))?),
+                    None => None,
+                };
+                alt_readonly.push(resolved);
+            }
+        }
+    }
+    if c != msg.len() {
+        return None;
+    }
+    let total_accounts = num_static_keys
+        .checked_add(alt_writable.len())?
+        .checked_add(alt_readonly.len())?;
+    if total_accounts > 256 {
+        return None;
+    }
+    for wix in &wire_ixs {
+        if wix.prog_idx >= total_accounts
+            || wix
+                .acct_indices
+                .iter()
+                .any(|&idx| usize::from(idx) >= total_accounts)
+        {
+            return None;
+        }
+    }
+
+    let resolve_key_at = |idx: usize| -> Option<Pubkey> {
+        if idx < num_static_keys {
+            let off = idx * 32;
+            let mut b = [0u8; 32];
+            b.copy_from_slice(&keys_slice[off..off + 32]);
+            return Some(Pubkey::from(b));
+        }
+        let rel = idx - num_static_keys;
+        if rel < alt_writable.len() {
+            return alt_writable[rel];
+        }
+        let ro_rel = rel - alt_writable.len();
+        alt_readonly.get(ro_rel).copied().flatten()
+    };
+
+    for wix in &wire_ixs {
+        let prog_pk = resolve_key_at(wix.prog_idx)?;
+        let mut matched_pool_id: Option<u16> = None;
+        for &a_idx in wix.acct_indices {
+            if let Some(pk) = resolve_key_at(usize::from(a_idx)) {
+                if let Some(&pid) = universe.pool_index_by_pk.get(&pk) {
+                    matched_pool_id = Some(pid);
+                    break;
+                }
+            }
+        }
+        let Some(pool_id) = matched_pool_id else {
+            continue;
+        };
+        let meta = universe.pools.get(usize::from(pool_id))?;
+
+        // Skip hub-to-hub (`WSOL <-> USDC`) bridge hops so 2-hop client swaps (`WSOL -> USDC -> Mint`)
+        // advance to the actual Long-Tail dislocation leg!
+        let a_is_hub = &meta.token_a_mint == wsol_mint || &meta.token_a_mint == usdc_mint;
+        let b_is_hub = &meta.token_b_mint == wsol_mint || &meta.token_b_mint == usdc_mint;
+        if a_is_hub && b_is_hub {
+            continue;
+        }
+
+        if let Some((amount_in_raw, client_a_to_b)) = decode_dex_ix_payload(
+            meta.dex,
+            &prog_pk,
+            wix.acct_indices,
+            &resolve_key_at,
+            meta,
+            wix.ix_data,
+        ) {
+            if amount_in_raw == 0 {
+                continue;
+            }
+            let non_hub_mint = if !a_is_hub {
+                meta.token_a_mint
+            } else {
+                meta.token_b_mint
+            };
+            return Some(DecodedClientSwap {
+                pool_id,
+                non_hub_mint,
+                amount_in_raw,
+                client_a_to_b,
+            });
+        }
+    }
+    None
+}
+
+#[inline]
+fn derive_ata(owner: &Pubkey, tok_prog: &Pubkey, mint: &Pubkey) -> Pubkey {
+    let ata_prog = Pubkey::from(ATA_PROGRAM_BYTES);
+    Pubkey::find_program_address(&[owner.as_ref(), tok_prog.as_ref(), mint.as_ref()], &ata_prog).0
+}
+
+/// Infer direction from user source/destination token accounts vs canonical ATAs for `user_owner`.
+/// Used on `RaydiumV4` and `MeteoraDlmm` where pool vault account positions are fixed in the IDL!
+fn infer_direction_from_user_atas<F>(
+    acct_indices: &[u8],
+    src_pos: usize,
+    dst_pos: usize,
+    owner_pos: usize,
+    key_at: &F,
+    meta: &CuratedPoolMeta,
+) -> Option<bool>
+where
+    F: Fn(usize) -> Option<Pubkey>,
+{
+    let user_owner = key_at(usize::from(*acct_indices.get(owner_pos)?))?;
+    let user_src = acct_indices
+        .get(src_pos)
+        .and_then(|&i| key_at(usize::from(i)));
+    let user_dst = acct_indices
+        .get(dst_pos)
+        .and_then(|&i| key_at(usize::from(i)));
+
+    let ata_a = derive_ata(&user_owner, &meta.token_a_program, &meta.token_a_mint);
+    let ata_b = derive_ata(&user_owner, &meta.token_b_program, &meta.token_b_mint);
+
+    if user_src == Some(ata_a) || user_dst == Some(ata_b) {
+        Some(true)
+    } else if user_src == Some(ata_b) || user_dst == Some(ata_a) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Infer direction strictly when the DEX IDL orders `(input_vault, output_vault)` by swap direction
+/// (`RaydiumCpmm`: `6, 7`; `RaydiumClmm`: `5, 6`). Never guesses on missing accounts!
+fn infer_direction_from_directional_vaults<F>(
+    acct_indices: &[u8],
+    in_vault_pos: usize,
+    out_vault_pos: usize,
+    key_at: &F,
+    meta: &CuratedPoolMeta,
+) -> Option<bool>
+where
+    F: Fn(usize) -> Option<Pubkey>,
+{
+    let va = meta.vault_a?;
+    let vb = meta.vault_b?;
+    let in_v = acct_indices
+        .get(in_vault_pos)
+        .and_then(|&i| key_at(usize::from(i)));
+    let out_v = acct_indices
+        .get(out_vault_pos)
+        .and_then(|&i| key_at(usize::from(i)));
+
+    if in_v == Some(va) || out_v == Some(vb) {
+        Some(true)
+    } else if in_v == Some(vb) || out_v == Some(va) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Prove `base_mint == meta.token_a_mint` (`Some(true)`) vs `base_mint == meta.token_b_mint`
+/// (`Some(false)`) across PumpSwap's fixed IDL slots (`pool @ 0`, `base_mint @ 3`,
+/// `quote_mint @ 4`, `pool_base_token_account @ 7`, `pool_quote_token_account @ 8`).
+/// Fails closed (`None`) if any resolved account is foreign/contradictory or none resolves.
+fn infer_pumpswap_base_is_a<F>(
+    acct_indices: &[u8],
+    key_at: &F,
+    meta: &CuratedPoolMeta,
+) -> Option<bool>
+where
+    F: Fn(usize) -> Option<Pubkey>,
+{
+    if meta.token_a_mint == meta.token_b_mint {
+        return None;
+    }
+    if let Some(pool_pk) = acct_indices.first().and_then(|&i| key_at(usize::from(i))) {
+        if pool_pk != meta.pool_pk {
+            return None;
+        }
+    }
+
+    let mut proven: Option<bool> = None;
+    let mut record_proof = |candidate: bool| -> Option<()> {
+        if let Some(prev) = proven {
+            if prev != candidate {
+                return None;
+            }
+        } else {
+            proven = Some(candidate);
+        }
+        Some(())
+    };
+
+    if let Some(bm) = acct_indices.get(3).and_then(|&i| key_at(usize::from(i))) {
+        let dir = if bm == meta.token_a_mint {
+            true
+        } else if bm == meta.token_b_mint {
+            false
+        } else {
+            return None;
+        };
+        record_proof(dir)?;
+    }
+
+    if let Some(qm) = acct_indices.get(4).and_then(|&i| key_at(usize::from(i))) {
+        let dir = if qm == meta.token_b_mint {
+            true
+        } else if qm == meta.token_a_mint {
+            false
+        } else {
+            return None;
+        };
+        record_proof(dir)?;
+    }
+
+    if let (Some(va), Some(vb)) = (meta.vault_a, meta.vault_b) {
+        if va == vb {
+            return None;
+        }
+        if let Some(bv) = acct_indices.get(7).and_then(|&i| key_at(usize::from(i))) {
+            let dir = if bv == va {
+                true
+            } else if bv == vb {
+                false
+            } else {
+                return None;
+            };
+            record_proof(dir)?;
+        }
+        if let Some(qv) = acct_indices.get(8).and_then(|&i| key_at(usize::from(i))) {
+            let dir = if qv == vb {
+                true
+            } else if qv == va {
+                false
+            } else {
+                return None;
+            };
+            record_proof(dir)?;
+        }
+    }
+
+    proven
+}
+
+fn decode_dex_ix_payload<F>(
+    dex: ExecutableDex,
+    prog_pk: &Pubkey,
+    acct_indices: &[u8],
+    key_at: &F,
+    meta: &CuratedPoolMeta,
+    data: &[u8],
+) -> Option<(u64, bool)>
+where
+    F: Fn(usize) -> Option<Pubkey>,
+{
+    // Strict program ownership verification: never misparse an aggregator wrapper payload!
+    if prog_pk != &meta.program_id {
+        return None;
+    }
+
+    match dex {
+        ExecutableDex::RaydiumV4 => {
+            // `swapBaseIn` (tag 9: 17 or 18 accounts) or `swapBaseInV2` (tag 16: 8 accounts).
+            // Vault positions are FIXED (`coin_vault` before `pc_vault`), so direction MUST be
+            // proven from `(user_source, user_dest, user_owner)`!
+            if data.len() >= 17 && (data[0] == 9 || data[0] == 16) {
+                let amt = u64::from_le_bytes(data[1..9].try_into().ok()?);
+                let a_to_b = match (data[0], acct_indices.len()) {
+                    (16, n) if n >= 8 => {
+                        infer_direction_from_user_atas(acct_indices, 5, 6, 7, key_at, meta)?
+                    }
+                    (9, 17) => {
+                        infer_direction_from_user_atas(acct_indices, 14, 15, 16, key_at, meta)?
+                    }
+                    (9, n) if n >= 18 => {
+                        infer_direction_from_user_atas(acct_indices, 15, 16, 17, key_at, meta)?
+                    }
+                    _ => return None,
+                };
+                return Some((amt, a_to_b));
+            }
+            None
+        }
+        ExecutableDex::RaydiumCpmm => {
+            // `swap_base_input`: `acct[10] = input_token_mint`, `acct[6] = input_vault`, `acct[7] = output_vault`.
+            if data.len() >= 24 && data[..8] == raydium_cpmm::SWAP_BASE_INPUT_DISC {
+                let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
+                let by_mint = acct_indices
+                    .get(10)
+                    .and_then(|&i| key_at(usize::from(i)))
+                    .and_then(|m| {
+                        if m == meta.token_a_mint {
+                            Some(true)
+                        } else if m == meta.token_b_mint {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    });
+                let a_to_b = by_mint.or_else(|| {
+                    infer_direction_from_directional_vaults(acct_indices, 6, 7, key_at, meta)
+                })?;
+                return Some((amt, a_to_b));
+            }
+            None
+        }
+        ExecutableDex::PumpSwap => {
+            // `acct[3] = base_mint`, `acct[4] = quote_mint`, `acct[7] = pool_base_vault`, `acct[8] = pool_quote_vault`.
+            if data.len() >= 24 && data[..8] == ps_cpi::BUY_EXACT_QUOTE_IN_DISC {
+                let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
+                let base_is_a = infer_pumpswap_base_is_a(acct_indices, key_at, meta)?;
+                return Some((amt, !base_is_a)); // quote -> base
+            }
+            if data.len() >= 24 && data[..8] == ps_cpi::SELL_DISC {
+                let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
+                let base_is_a = infer_pumpswap_base_is_a(acct_indices, key_at, meta)?;
+                return Some((amt, base_is_a)); // base -> quote
+            }
+            None
+        }
+        ExecutableDex::OrcaWhirlpool => {
+            // Whirlpool `swap` (42 B) & `swap_v2` (43 B): `amount_specified_is_input @ 40`, `a_to_b @ 41`.
+            let is_v1 = data.len() >= 42 && data[..8] == orca_whirlpool::SWAP_DISC;
+            let is_v2 = data.len() >= 43 && data[..8] == ORCA_SWAP_V2_DISC;
+            if is_v1 || is_v2 {
+                let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
+                let is_exact_in = data[40] != 0;
+                let a_to_b = data[41] != 0;
+                if is_exact_in {
+                    return Some((amt, a_to_b));
+                }
+            }
+            None
+        }
+        ExecutableDex::RaydiumClmm => {
+            // CLMM `swap` / `swap_v2`: `acct[5] = input_vault`, `acct[6] = output_vault`, `is_base_input @ 40`.
+            if data.len() >= 41
+                && (data[..8] == raydium_clmm::SWAP_V2_DISC || data[..8] == ANCHOR_SWAP_V1_DISC)
+            {
+                let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
+                let is_base_in = data[40] != 0;
+                if is_base_in {
+                    let a_to_b =
+                        infer_direction_from_directional_vaults(acct_indices, 5, 6, key_at, meta)?;
+                    return Some((amt, a_to_b));
+                }
+            }
+            None
+        }
+        ExecutableDex::MeteoraDlmm => {
+            // DLMM `swap` & `swap2`: `reserve_x @ 2, reserve_y @ 3` are FIXED!
+            // Direction MUST be proven from `(user_token_in @ 4, user_token_out @ 5, user @ 10)`.
+            if data.len() >= 24
+                && (data[..8] == meteora_dlmm::SWAP2_DISC || data[..8] == ANCHOR_SWAP_V1_DISC)
+            {
+                let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
+                if acct_indices.len() < 11 {
+                    return None;
+                }
+                let a_to_b =
+                    infer_direction_from_user_atas(acct_indices, 4, 5, 10, key_at, meta)?;
+                return Some((amt, a_to_b));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn cpmm_ceil_div(a: u128, num: u128, den: u128) -> Option<u128> {
+    if den == 0 {
+        return None;
+    }
+    a.checked_mul(num)?
+        .checked_add(den)?
+        .checked_sub(1)?
+        .checked_div(den)
+}
+
+#[inline]
+fn cpmm_floor_div(a: u128, num: u128, den: u128) -> Option<u128> {
+    if den == 0 {
+        return None;
+    }
+    a.checked_mul(num)?.checked_div(den)
+}
+
+/// Apply a client swap virtually to a stack-cloned [`PoolStateEnum`] so the backrun solver
+/// prices the exact post-client-swap state (`0-ULP` on Constant-Product & PumpSwap) without
+/// touching `AccountStore`.
+pub fn simulate_virtual_post_client_swap(
+    pre_state: &PoolStateEnum,
+    amount_in: u64,
+    client_a_to_b: bool,
+) -> Option<PoolStateEnum> {
+    match pre_state {
+        PoolStateEnum::PumpSwap(ps) => {
+            let (next, _) = ps
+                .apply_virtual_swap_exact_in(amount_in, client_a_to_b)
+                .ok()?;
+            Some(PoolStateEnum::PumpSwap(next))
+        }
+        PoolStateEnum::Core(ep) => match ep.as_ref() {
+            ExactPool::RaydiumV4(v4) => {
+                let q = v4.quote_exact_in(amount_in, client_a_to_b).ok()?;
+                let mut next = *v4;
+                if client_a_to_b {
+                    next.coin_vault_amount = next.coin_vault_amount.checked_add(amount_in)?;
+                    next.pc_vault_amount = next.pc_vault_amount.checked_sub(q.amount_out)?;
+                } else {
+                    next.pc_vault_amount = next.pc_vault_amount.checked_add(amount_in)?;
+                    next.coin_vault_amount = next.coin_vault_amount.checked_sub(q.amount_out)?;
+                }
+                Some(PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(next))))
+            }
+            ExactPool::RaydiumCpmm(cp) => {
+                let q = cp.quote_exact_in(amount_in, client_a_to_b).ok()?;
+                let (r0, r1) = cp.swap_reserves().ok()?;
+                let (rin, rout) = if client_a_to_b { (r0, r1) } else { (r1, r0) };
+                let creator_on_input = match cp.creator_fee_on {
+                    0 => true,
+                    1 => client_a_to_b,
+                    2 => !client_a_to_b,
+                    _ => return None,
+                };
+                let creator_rate = if cp.enable_creator_fee {
+                    cp.creator_fee_rate
+                } else {
+                    0
+                };
+                let d = u128::from(CPMM_FEE_DENOMINATOR);
+                let input = u128::from(amount_in);
+
+                let (trade_fee, creator_fee_u128) = if creator_on_input {
+                    let total_rate =
+                        u128::from(cp.trade_fee_rate).checked_add(u128::from(creator_rate))?;
+                    let total_fee = cpmm_ceil_div(input, total_rate, d)?;
+                    let c_fee = if creator_rate == 0 || total_rate == 0 {
+                        0
+                    } else {
+                        cpmm_floor_div(total_fee, u128::from(creator_rate), total_rate)?
+                    };
+                    let t_fee = total_fee.checked_sub(c_fee)?;
+                    (t_fee, c_fee)
+                } else {
+                    let t_fee = cpmm_ceil_div(input, u128::from(cp.trade_fee_rate), d)?;
+                    let in_less_fees = input.checked_sub(t_fee)?;
+                    let swapped = in_less_fees
+                        .checked_mul(u128::from(rout))?
+                        .checked_div(u128::from(rin).checked_add(in_less_fees)?)?;
+                    let c_fee = cpmm_ceil_div(swapped, u128::from(creator_rate), d)?;
+                    (t_fee, c_fee)
+                };
+
+                let protocol_fee = u64::try_from(cpmm_floor_div(
+                    trade_fee,
+                    u128::from(cp.protocol_fee_rate),
+                    d,
+                )?)
+                .ok()?;
+                let fund_fee = u64::try_from(cpmm_floor_div(
+                    trade_fee,
+                    u128::from(cp.fund_fee_rate),
+                    d,
+                )?)
+                .ok()?;
+                let creator_fee = u64::try_from(creator_fee_u128).ok()?;
+
+                let mut next = *cp;
+                if client_a_to_b {
+                    next.vault_0 = next.vault_0.checked_add(amount_in)?;
+                    next.vault_1 = next.vault_1.checked_sub(q.amount_out)?;
+                    next.protocol_fees_token_0 =
+                        next.protocol_fees_token_0.checked_add(protocol_fee)?;
+                    next.fund_fees_token_0 = next.fund_fees_token_0.checked_add(fund_fee)?;
+                    if creator_on_input {
+                        next.creator_fees_token_0 =
+                            next.creator_fees_token_0.checked_add(creator_fee)?;
+                    } else {
+                        next.creator_fees_token_1 =
+                            next.creator_fees_token_1.checked_add(creator_fee)?;
+                    }
+                } else {
+                    next.vault_1 = next.vault_1.checked_add(amount_in)?;
+                    next.vault_0 = next.vault_0.checked_sub(q.amount_out)?;
+                    next.protocol_fees_token_1 =
+                        next.protocol_fees_token_1.checked_add(protocol_fee)?;
+                    next.fund_fees_token_1 = next.fund_fees_token_1.checked_add(fund_fee)?;
+                    if creator_on_input {
+                        next.creator_fees_token_1 =
+                            next.creator_fees_token_1.checked_add(creator_fee)?;
+                    } else {
+                        next.creator_fees_token_0 =
+                            next.creator_fees_token_0.checked_add(creator_fee)?;
+                    }
+                }
+                next.swap_reserves().ok()?;
+                Some(PoolStateEnum::Core(Arc::new(ExactPool::RaydiumCpmm(next))))
+            }
+            _ => None,
+        },
+        PoolStateEnum::Unready => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{CuratedPoolMeta, DEFAULT_CALIBRATED_REBATE_BPS};
+    use solana_sdk::pubkey::Pubkey;
+
+    #[test]
+    fn decodes_simd0385_v1_client_cpmm_swap() {
+        let wsol = Pubkey::new_unique();
+        let memecoin = Pubkey::new_unique();
+        let pool_pk = Pubkey::new_unique();
+        let va = Pubkey::new_unique();
+        let vb = Pubkey::new_unique();
+        let cpmm_prog = Pubkey::from_str_const(raydium_cpmm::CPMM_PROGRAM);
+        let spl_prog = Pubkey::new_unique();
+
+        let meta = CuratedPoolMeta {
+            pool_pk,
+            pool_b58: pool_pk.to_string(),
+            dex: ExecutableDex::RaydiumCpmm,
+            program_id: cpmm_prog,
+            token_a_mint: wsol,
+            token_b_mint: memecoin,
+            token_a_program: spl_prog,
+            token_b_program: spl_prog,
+            decimals_a: 9,
+            decimals_b: 6,
+            vault_a: Some(va),
+            vault_b: Some(vb),
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2_500,
+            empirical_leg_cu_p99: 45_000,
+            mev_score_scaled: 1,
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            1,
+            vec![meta],
+            wsol,
+            Pubkey::new_unique(),
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+
+        // Addresses: [0]=payer, [1]=cpmm_prog, [2]=pool_pk, [3]=va, [4]=vb, [5]=wsol (input_mint)
+        let mut ix_data = raydium_cpmm::SWAP_BASE_INPUT_DISC.to_vec();
+        ix_data.extend_from_slice(&500_000_000u64.to_le_bytes());
+        ix_data.extend_from_slice(&1_000u64.to_le_bytes());
+        let accts: [u8; 11] = [0, 0, 0, 2, 0, 0, 3, 4, 0, 0, 5];
+
+        let mut v1 = Vec::new();
+        v1.push(0x81);
+        v1.extend_from_slice(&[1u8, 0u8, 4u8]);
+        v1.extend_from_slice(&0u32.to_le_bytes());
+        v1.extend_from_slice(&[0u8; 32]);
+        v1.push(1u8); // n_ixs = 1
+        v1.push(6u8); // n_addr = 6
+        v1.extend_from_slice(Pubkey::new_unique().as_ref());
+        v1.extend_from_slice(cpmm_prog.as_ref());
+        v1.extend_from_slice(pool_pk.as_ref());
+        v1.extend_from_slice(va.as_ref());
+        v1.extend_from_slice(vb.as_ref());
+        v1.extend_from_slice(wsol.as_ref());
+        v1.push(1u8); // prog_idx = 1 (cpmm_prog)
+        v1.push(accts.len() as u8);
+        v1.extend_from_slice(&(ix_data.len() as u16).to_le_bytes());
+        v1.extend_from_slice(&accts);
+        v1.extend_from_slice(&ix_data);
+        v1.extend_from_slice(&[0u8; 64]); // 1 sig at END
+
+        let dec = decode_client_swap_bytes_with_alts(&v1, &uni, &wsol, &Pubkey::new_unique(), &[])
+            .expect("v1 SIMD-0385 swap must decode");
+        assert_eq!(dec.pool_id, 0);
+        assert_eq!(dec.non_hub_mint, memecoin);
+        assert_eq!(dec.amount_in_raw, 500_000_000);
+        assert!(dec.client_a_to_b);
+    }
+}

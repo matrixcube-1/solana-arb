@@ -38,7 +38,7 @@ pub use solana_tx::{
     estimate_unique_accounts, estimate_ix_data, estimate_swap_leg_accounts, estimate_swap_leg_ix_bytes,
     select_relay, RelayChoice, SandwichProtection, VaultAccounts, WsolWrapPlan, AtaCreatePlan,
 };
-pub use kamino_flash::KaminoFlashAccounts;
+pub use kamino_flash::{KaminoFlashAccounts, KaminoReservePair};
 pub use solend_flash::{SolendFlashAccounts, SolendError, SOLEND_PROGRAM};
 pub use dex_router_cpi::{
     DexType, SwapLeg, DexRouterSwapAccounts, dex_name_to_router_type, canonical_plan_dex_name,
@@ -66,6 +66,7 @@ pub use alt_manager::{
     EXTEND_BATCH_LIMIT, MAX_TX_SIZE, MAX_TX_ACCOUNT_LOCKS,
     parse_onchain_alt_account, parse_onchain_alt_account_readonly,
     estimate_alt_provisioning_cost_sol,
+    WarmAltTable, WarmAltSnapshot, LockFreeWarmAltCache,
 };
 pub use confirmation::{
     realized_delta_sol, realized_delta_sol_with_ata_rent, OwnedTokenDelta, CONFIRM_TIMEOUT,

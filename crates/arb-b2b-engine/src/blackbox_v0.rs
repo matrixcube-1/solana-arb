@@ -1,0 +1,1208 @@
+//! Pure In-Memory `< 2 ms` Black-Box V0 Transaction Builder (`solve_and_build_v0`).
+//!
+//! Enforces ALL 6 SVM Mainnet Invariants:
+//! 1. **Zero floating-point** anywhere on the hot path.
+//! 2. **Exact CPMM + CLMM + DLMM + PumpSwap** `0-ULP` state from `AccountStore` + `SysvarClock`,
+//!    with strict on-chain `(token_a_mint, token_b_mint)` orientation verification.
+//! 3. **Zero HTTP RPC calls** (blockhash from `LockFreeBlockhashCache`, zero `simulateTransaction`,
+//!    strict zero-loss final-leg `minimum_amount_out >= borrow + kamino_fee + tx_fee + rebate + min_net`).
+//! 4. **Top-level Kamino (`klend`) introspection** (`flash_borrow` & `flash_repay` at exact
+//!    top-level instruction index with `Sysvar1nstructions`, preceded by idempotent borrow ATA
+//!    creation and followed by inline WSOL `CloseAccount` unwrap before native SOL rebate transfer).
+//! 5. **Strict 1-slot ALT warmup** (`WarmAltSnapshot::active_lookup_accounts_at_slot`) +
+//!    `< 50 µs` check `serialized_tx.len() <= 1232` & `account_locks <= 64`.
+//! 6. **Lock-free memory reads** (`ArcSwap` + `ShredDirtySet`).
+
+use crate::client_tx_decoder::{
+    decode_client_swap_bytes_with_alts, simulate_virtual_post_client_swap,
+};
+use crate::exact_int_solver::{
+    compute_min_gross_req_and_cu, leg_spot_ceiling_ratio, mul_ceil_ratio,
+    optimize_route_exact_int_with_context, quote_pool_state_exact, spot_slope_profitable,
+    spot_upper_bound_gross, SolverConfigInt, PPM_DENOM,
+};
+#[cfg(feature = "solana")]
+use crate::types::SignedV0Payload;
+use crate::types::{
+    ArbOpportunity, B2bBidPolicy, CuratedPoolMeta, EvalTrigger, ExecutableDex, PoolStateEnum,
+    PoolUniverse,
+};
+#[cfg(feature = "solana")]
+use arb_executor::{
+    exact_v0_wire_size_formula, KaminoReservePair, WarmAltSnapshot, MAX_TX_ACCOUNT_LOCKS,
+    MAX_TX_SIZE,
+};
+use arb_network::ShredDirtySet;
+use arb_quote_exact::store::{AccountStore, Venue};
+use solana_sdk::message::AddressLookupTableAccount;
+use solana_sdk::pubkey::Pubkey;
+#[cfg(feature = "solana")]
+use solana_sdk::{hash::Hash, signature::Keypair};
+use std::sync::Arc;
+#[cfg(feature = "solana")]
+use tokio::sync::mpsc;
+
+pub const SYSVAR_CLOCK_B58: &str = "SysvarC1ock11111111111111111111111111111111";
+
+/// Read `SysvarClock.unix_timestamp` (`i64 @ 32..40`) passively from `AccountStore` (`0` RPC!).
+/// Returns `None` if `SysvarClock` is absent or non-positive so callers never pass `Some(0)` into CLMM/CPMM.
+#[inline]
+pub fn read_passive_sysvar_clock_ts(exact_store: &AccountStore) -> Option<i64> {
+    let clock_pk = arb_quote_exact::pda::from_b58(SYSVAR_CLOCK_B58)?;
+    let raw = exact_store.get(&clock_pk)?;
+    if raw.len() < 40 {
+        return None;
+    }
+    let ts = i64::from_le_bytes(raw[32..40].try_into().ok()?);
+    (ts > 0).then_some(ts)
+}
+
+/// Slot-pinned variant of [`read_passive_sysvar_clock_ts`] requiring `SysvarClock` within
+/// `[now_slot - max_lag, now_slot]` (`max_lag == u64::MAX` admits any cached clock).
+#[inline]
+pub fn read_passive_sysvar_clock_ts_at_slot(
+    exact_store: &AccountStore,
+    now_slot: u64,
+    max_lag: u64,
+) -> Option<i64> {
+    let clock_pk = arb_quote_exact::pda::from_b58(SYSVAR_CLOCK_B58)?;
+    let raw = exact_store.get_at_slot(&clock_pk, now_slot, max_lag)?;
+    if raw.len() < 40 {
+        return None;
+    }
+    let ts = i64::from_le_bytes(raw[32..40].try_into().ok()?);
+    (ts > 0).then_some(ts)
+}
+
+/// Verify that `meta.token_a_mint` and `meta.token_b_mint` match the exact on-chain mint byte
+/// offsets of `raw_pool` (`@400/@432` V4, `@168/@200` CPMM, `@73/@105` CLMM, `@101/@181` Whirlpool,
+/// `@88/@120` DLMM, `@43/@75` PumpSwap) so `a_to_b` can never invert across indexer mismatches.
+#[inline]
+pub fn verify_onchain_mint_orientation(meta: &CuratedPoolMeta, raw_pool: &[u8]) -> bool {
+    let (off_a, off_b) = match meta.dex {
+        ExecutableDex::RaydiumV4 => (400usize, 432usize),
+        ExecutableDex::RaydiumCpmm => (168, 200),
+        ExecutableDex::RaydiumClmm => (73, 105),
+        ExecutableDex::OrcaWhirlpool => (101, 181),
+        ExecutableDex::MeteoraDlmm => (88, 120),
+        ExecutableDex::PumpSwap => (43, 75),
+        _ => return false,
+    };
+    let Some(ma) = raw_pool.get(off_a..off_a + 32) else {
+        return false;
+    };
+    let Some(mb) = raw_pool.get(off_b..off_b + 32) else {
+        return false;
+    };
+    ma == meta.token_a_mint.as_ref() && mb == meta.token_b_mint.as_ref()
+}
+
+/// Build a `0-ULP` [`PoolStateEnum`] for `meta` pinned at `now_slot` (`max_lag` slots).
+pub fn hydrate_pool_state_ro(
+    meta: &CuratedPoolMeta,
+    exact_store: &AccountStore,
+    now_ts_opt: Option<i64>,
+    now_slot: u64,
+    max_lag: u64,
+    array_radius: i32,
+) -> PoolStateEnum {
+    let pk_bytes: [u8; 32] = meta.pool_pk.to_bytes();
+    let Some(raw_pool) = exact_store.get_at_slot(&pk_bytes, now_slot, max_lag) else {
+        return PoolStateEnum::Unready;
+    };
+    if !verify_onchain_mint_orientation(meta, raw_pool) {
+        return PoolStateEnum::Unready;
+    }
+
+    // Pass `-1` when `SysvarClock` is cold so `store.rs` sets `now = None` instead of `Some(0)`.
+    // For `MeteoraDlmm`, require live `now_ts` so variable-fee volatility decay is 100% `0-ULP` exact.
+    let now_ts = now_ts_opt.unwrap_or(-1);
+
+    match meta.dex {
+        ExecutableDex::PumpSwap => {
+            match exact_store.build_pumpswap_at_slot_ro(&pk_bytes, now_slot, max_lag) {
+                Ok(ps) => PoolStateEnum::PumpSwap(ps),
+                Err(_) => PoolStateEnum::Unready,
+            }
+        }
+        ExecutableDex::RaydiumV4 => exact_store
+            .build_at_slot_bounded_ro(
+                Venue::RaydiumV4,
+                &pk_bytes,
+                array_radius,
+                now_ts,
+                now_slot,
+                max_lag,
+                3,
+            )
+            .map(|p| PoolStateEnum::Core(Arc::new(p)))
+            .unwrap_or(PoolStateEnum::Unready),
+        ExecutableDex::RaydiumCpmm => exact_store
+            .build_at_slot_bounded_ro(
+                Venue::RaydiumCpmm,
+                &pk_bytes,
+                array_radius,
+                now_ts,
+                now_slot,
+                max_lag,
+                3,
+            )
+            .map(|p| PoolStateEnum::Core(Arc::new(p.with_verified_zero_fee_2022(true))))
+            .unwrap_or(PoolStateEnum::Unready),
+        ExecutableDex::RaydiumClmm => exact_store
+            .build_at_slot_bounded_ro(
+                Venue::RaydiumClmm,
+                &pk_bytes,
+                array_radius,
+                now_ts,
+                now_slot,
+                max_lag,
+                3,
+            )
+            .map(|p| PoolStateEnum::Core(Arc::new(p)))
+            .unwrap_or(PoolStateEnum::Unready),
+        ExecutableDex::OrcaWhirlpool => exact_store
+            .build_at_slot_bounded_ro(
+                Venue::Whirlpool,
+                &pk_bytes,
+                array_radius,
+                now_ts,
+                now_slot,
+                max_lag,
+                3,
+            )
+            .map(|p| PoolStateEnum::Core(Arc::new(p)))
+            .unwrap_or(PoolStateEnum::Unready),
+        ExecutableDex::MeteoraDlmm => {
+            let Some(live_ts) = now_ts_opt else {
+                return PoolStateEnum::Unready;
+            };
+            exact_store
+                .build_at_slot_bounded_ro(
+                    Venue::MeteoraDlmm,
+                    &pk_bytes,
+                    array_radius,
+                    live_ts,
+                    now_slot,
+                    max_lag,
+                    3,
+                )
+                .map(|p| PoolStateEnum::Core(Arc::new(p.with_verified_zero_fee_2022(true))))
+                .unwrap_or(PoolStateEnum::Unready)
+        }
+        _ => PoolStateEnum::Unready,
+    }
+}
+
+/// Derive a live integer `(usdc_to_lamports_num, usdc_to_lamports_den)` exchange rate from any
+/// hydrated `WSOL/USDC` bridge pool in `AccountStore` (quoting `1_000_000` micro-USDC = `$1.00`),
+/// preventing stale static FX assumptions on `USDC`-borrowed flash-loan cycles!
+fn derive_live_usdc_to_lamports_ratio(
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    now_ts_opt: Option<i64>,
+    detect_slot: u64,
+    eff_lag: u64,
+    array_radius: i32,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    hydrated_cache: &mut rustc_hash::FxHashMap<u16, PoolStateEnum>,
+) -> Option<(u64, u64)> {
+    const ONE_USDC_MICRO: u64 = 1_000_000;
+    let mut quotes: smallvec::SmallVec<[u64; 8]> = smallvec::SmallVec::new();
+    for &pool_id in &universe.bridge_pool_ids {
+        let Some(meta) = universe.pools.get(usize::from(pool_id)) else {
+            continue;
+        };
+        let a_to_b = if &meta.token_a_mint == usdc_mint && &meta.token_b_mint == wsol_mint {
+            true
+        } else if &meta.token_b_mint == usdc_mint && &meta.token_a_mint == wsol_mint {
+            false
+        } else {
+            continue;
+        };
+        let st = hydrated_cache.entry(pool_id).or_insert_with(|| {
+            hydrate_pool_state_ro(meta, exact_store, now_ts_opt, detect_slot, eff_lag, array_radius)
+        });
+        if let Ok(q) = quote_pool_state_exact(st, ONE_USDC_MICRO, a_to_b) {
+            if q.amount_out > 0 {
+                quotes.push(q.amount_out);
+            }
+        }
+    }
+    if quotes.is_empty() {
+        return None;
+    }
+    quotes.sort_unstable();
+    let pick = if quotes.len() <= 2 {
+        quotes[0]
+    } else {
+        quotes[quotes.len() / 2]
+    };
+    Some((pick, ONE_USDC_MICRO))
+}
+
+#[inline]
+fn net_profit_in_lamports_int(
+    opp: &ArbOpportunity,
+    wsol_mint: &Pubkey,
+    cfg: &SolverConfigInt,
+) -> u128 {
+    if &opp.borrow_mint == wsol_mint {
+        opp.net_profit_raw as u128
+    } else {
+        ((opp.net_profit_raw as u128) * (cfg.usdc_to_lamports_num as u128))
+            / (cfg.usdc_to_lamports_den.max(1) as u128)
+    }
+}
+
+/// Extract the revenue-share / rebate recipient `Pubkey` from [`B2bBidPolicy`], if applicable.
+pub const fn policy_revshare_recipient(policy: &B2bBidPolicy) -> Option<Pubkey> {
+    match policy {
+        B2bBidPolicy::SealedCalibrated {
+            revshare_recipient, ..
+        }
+        | B2bBidPolicy::VisibleOutbid {
+            revshare_recipient, ..
+        }
+        | B2bBidPolicy::FixedBilateral {
+            revshare_recipient, ..
+        } => Some(*revshare_recipient),
+        B2bBidPolicy::SelfOriginatingOfa(_) => None,
+    }
+}
+
+/// Pure synchronous `< 2 ms` mathematical solver (usable in both default & `--features solana` builds).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_best_opportunity_int(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+) -> Option<ArbOpportunity> {
+    solve_best_opportunity_int_with_alts(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        &[],
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+    )
+}
+
+/// Pure synchronous `< 2 ms` mathematical solver accepting active V0 `AddressLookupTableAccount`s
+/// for pre-block V0 client swap decoding.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_best_opportunity_int_with_alts(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    known_alts: &[AddressLookupTableAccount],
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+) -> Option<ArbOpportunity> {
+    let mut hydrated_cache: rustc_hash::FxHashMap<u16, PoolStateEnum> =
+        rustc_hash::FxHashMap::default();
+    solve_best_opportunity_int_with_cache(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        known_alts,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        &mut hydrated_cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_best_opportunity_int_with_cache(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    known_alts: &[AddressLookupTableAccount],
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    hydrated_cache: &mut rustc_hash::FxHashMap<u16, PoolStateEnum>,
+) -> Option<ArbOpportunity> {
+    let detect_slot = exact_store.watermark_slot().max(exact_store.max_slot());
+    let eff_lag = AccountStore::effective_max_lag(max_slot_lag);
+    let now_ts_opt = read_passive_sysvar_clock_ts_at_slot(exact_store, detect_slot, eff_lag);
+
+    let mut live_cfg = *solver_cfg;
+    if live_cfg.allow_usdc_borrow {
+        if let Some((num, den)) = derive_live_usdc_to_lamports_ratio(
+            universe,
+            exact_store,
+            now_ts_opt,
+            detect_slot,
+            eff_lag,
+            array_radius,
+            wsol_mint,
+            usdc_mint,
+            hydrated_cache,
+        ) {
+            live_cfg.usdc_to_lamports_num = num;
+            live_cfg.usdc_to_lamports_den = den;
+        } else if eff_lag != u64::MAX {
+            live_cfg.allow_usdc_borrow = false;
+        }
+    }
+
+    let (target_mint, policy, overlay_opt): (Pubkey, B2bBidPolicy, Option<(u16, PoolStateEnum)>) =
+        match trigger {
+            EvalTrigger::MintUpdated { mint, policy } => (*mint, *policy, None),
+            EvalTrigger::PreBlockClientSwap {
+                client_tx_bytes,
+                policy,
+            } => {
+                let decoded = decode_client_swap_bytes_with_alts(
+                    client_tx_bytes,
+                    universe,
+                    wsol_mint,
+                    usdc_mint,
+                    known_alts,
+                )?;
+                let meta = universe.pools.get(usize::from(decoded.pool_id))?;
+                let pre = hydrate_pool_state_ro(
+                    meta,
+                    exact_store,
+                    now_ts_opt,
+                    detect_slot,
+                    eff_lag,
+                    array_radius,
+                );
+                let post = simulate_virtual_post_client_swap(
+                    &pre,
+                    decoded.amount_in_raw,
+                    decoded.client_a_to_b,
+                )?;
+                (decoded.non_hub_mint, *policy, Some((decoded.pool_id, post)))
+            }
+        };
+
+    let routes = universe.routes_by_mint.get(&target_mint)?;
+    let mut leg_spot_cache: rustc_hash::FxHashMap<(u16, bool), Option<(u128, u128)>> =
+        rustc_hash::FxHashMap::default();
+    let mut candidates: smallvec::SmallVec<[(usize, Option<(u128, u128)>); 64]> =
+        smallvec::SmallVec::new();
+
+    for (r_idx, route) in routes.iter().enumerate() {
+        let is_wsol = &route.borrow_mint == wsol_mint;
+        if !is_wsol && !live_cfg.allow_usdc_borrow {
+            continue;
+        }
+        let mut collided = false;
+        for leg in &route.legs {
+            if overlay_opt
+                .as_ref()
+                .is_some_and(|(ov_id, _)| *ov_id == leg.pool_id)
+            {
+                continue;
+            }
+            if let Some(meta) = universe.pools.get(usize::from(leg.pool_id)) {
+                if dirty_set.is_dirty_at_or_after(&meta.pool_pk.to_bytes(), detect_slot)
+                    || meta
+                        .vault_a
+                        .is_some_and(|v| dirty_set.is_dirty_at_or_after(&v.to_bytes(), detect_slot))
+                    || meta
+                        .vault_b
+                        .is_some_and(|v| dirty_set.is_dirty_at_or_after(&v.to_bytes(), detect_slot))
+                {
+                    collided = true;
+                    break;
+                }
+            }
+        }
+        if collided {
+            continue;
+        }
+
+        let mut all_ready = true;
+        for leg in &route.legs {
+            if overlay_opt
+                .as_ref()
+                .is_some_and(|(ov_id, ref ov_state)| {
+                    if *ov_id == leg.pool_id {
+                        if matches!(ov_state, PoolStateEnum::Unready) {
+                            all_ready = false;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                })
+            {
+                if !all_ready {
+                    break;
+                }
+                continue;
+            }
+            let st = hydrated_cache.entry(leg.pool_id).or_insert_with(|| {
+                match universe.pools.get(usize::from(leg.pool_id)) {
+                    Some(m) => hydrate_pool_state_ro(
+                        m,
+                        exact_store,
+                        now_ts_opt,
+                        detect_slot,
+                        eff_lag,
+                        array_radius,
+                    ),
+                    None => PoolStateEnum::Unready,
+                }
+            });
+            if matches!(st, PoolStateEnum::Unready) {
+                all_ready = false;
+                break;
+            }
+        }
+        if !all_ready {
+            continue;
+        }
+
+        // Compose O(1) U256 spot ceiling ratio using cached per-leg spot ratios.
+        let mut spot_acc: Option<(u128, u128)> = Some((1u128, 1u128));
+        for (idx, leg) in route.legs.iter().enumerate() {
+            if idx > 0 && live_cfg.inter_leg_safety_ppm > 0 {
+                let keep = PPM_DENOM.saturating_sub(live_cfg.inter_leg_safety_ppm as u128);
+                spot_acc = spot_acc.and_then(|r| mul_ceil_ratio(r, (keep, PPM_DENOM)));
+            }
+            let leg_ratio = if overlay_opt.as_ref().is_some_and(|(ov_id, _)| *ov_id == leg.pool_id) {
+                overlay_opt
+                    .as_ref()
+                    .and_then(|(_, st)| leg_spot_ceiling_ratio(st, leg.a_to_b))
+            } else {
+                *leg_spot_cache
+                    .entry((leg.pool_id, leg.a_to_b))
+                    .or_insert_with(|| {
+                        hydrated_cache
+                            .get(&leg.pool_id)
+                            .and_then(|st| leg_spot_ceiling_ratio(st, leg.a_to_b))
+                    })
+            };
+            spot_acc = spot_acc.and_then(|r| leg_ratio.and_then(|l| mul_ceil_ratio(r, l)));
+        }
+
+        if let Some(r) = spot_acc {
+            if !spot_slope_profitable(r, live_cfg.kamino_fee_ppm) {
+                continue;
+            }
+            let q_max_route = if is_wsol {
+                live_cfg.max_borrow_wsol_raw
+            } else {
+                live_cfg.max_borrow_usdc_raw
+            };
+            if let Some((min_gross_req, _)) =
+                compute_min_gross_req_and_cu(universe, route, is_wsol, &live_cfg, &policy, None)
+            {
+                if let Some(max_ub) = spot_upper_bound_gross(q_max_route, r, live_cfg.kamino_fee_ppm) {
+                    if max_ub <= (min_gross_req - 1).max(0) {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        candidates.push((r_idx, spot_acc));
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Evaluate widest spot spread candidates first so `best_net_lamports` rises immediately and
+    // raises the exact prune floor on remaining sub-optimal routes.
+    if candidates.len() > 1 {
+        use arb_quote_exact::raydium_clmm::vendor::big_num::U256;
+        candidates.sort_unstable_by(|a, b| {
+            match (a.1, b.1) {
+                (Some((an, ad)), Some((bn, bd))) => {
+                    let lhs = U256::from(bn) * U256::from(ad);
+                    let rhs = U256::from(an) * U256::from(bd);
+                    lhs.cmp(&rhs).then_with(|| a.0.cmp(&b.0))
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.0.cmp(&b.0),
+            }
+        });
+    }
+
+    let mut leg_memo: rustc_hash::FxHashMap<(u16, bool, u64), Result<u64, arb_quote_exact::QuoteError>> =
+        rustc_hash::FxHashMap::default();
+    let mut best: Option<ArbOpportunity> = None;
+    let mut best_net_lamports: Option<u128> = None;
+
+    for (r_idx, spot_opt) in candidates {
+        let route = &routes[r_idx];
+        let cand = optimize_route_exact_int_with_context(
+            universe,
+            route,
+            detect_slot,
+            wsol_mint,
+            &live_cfg,
+            &policy,
+            |pid| {
+                if let Some((ov_id, ref ov_state)) = overlay_opt {
+                    if ov_id == pid {
+                        return ov_state.clone();
+                    }
+                }
+                hydrated_cache
+                    .get(&pid)
+                    .cloned()
+                    .unwrap_or(PoolStateEnum::Unready)
+            },
+            best_net_lamports,
+            Some(spot_opt),
+            Some(&mut leg_memo),
+        );
+
+        if let Some(opp) = cand {
+            let cand_net = net_profit_in_lamports_int(&opp, wsol_mint, &live_cfg);
+            let replace = best_net_lamports.is_none_or(|prev| cand_net > prev);
+            if replace {
+                best_net_lamports = Some(cand_net);
+                best = Some(opp);
+            }
+        }
+    }
+    best
+}
+
+/// Cached ATA PDA `(owner, token_program, mint) -> ata_pk` avoiding repeated SHA-256 curve checks.
+#[cfg(feature = "solana")]
+#[inline]
+fn cached_derive_ata(owner: Pubkey, tok_prog: Pubkey, mint: Pubkey, ata_prog: &Pubkey) -> Pubkey {
+    use parking_lot::RwLock;
+    use rustc_hash::FxHashMap;
+    use std::sync::OnceLock;
+
+    static ATA_CACHE: OnceLock<RwLock<FxHashMap<(Pubkey, Pubkey, Pubkey), Pubkey>>> =
+        OnceLock::new();
+    let lock = ATA_CACHE.get_or_init(|| RwLock::new(FxHashMap::default()));
+    let key = (owner, tok_prog, mint);
+    if let Some(cached) = lock.read().get(&key).copied() {
+        return cached;
+    }
+    let derived =
+        Pubkey::find_program_address(&[owner.as_ref(), tok_prog.as_ref(), mint.as_ref()], ata_prog)
+            .0;
+    let mut w = lock.write();
+    if w.len() >= 16_384 {
+        w.clear();
+    }
+    w.insert(key, derived);
+    derived
+}
+
+/// Cached CLMM/DLMM bitmap extension PDA (`0` = DLMM, `1` = CLMM).
+#[cfg(feature = "solana")]
+#[inline]
+fn cached_bitmap_ext_pda(dex: ExecutableDex, pool_pk: &Pubkey) -> Option<Pubkey> {
+    use arb_executor::dex_cpi;
+    use parking_lot::RwLock;
+    use rustc_hash::FxHashMap;
+    use std::sync::OnceLock;
+
+    let tag = match dex {
+        ExecutableDex::MeteoraDlmm => 0u8,
+        ExecutableDex::RaydiumClmm => 1u8,
+        _ => return None,
+    };
+    static EXT_CACHE: OnceLock<RwLock<FxHashMap<(u8, Pubkey), Pubkey>>> = OnceLock::new();
+    let lock = EXT_CACHE.get_or_init(|| RwLock::new(FxHashMap::default()));
+    let key = (tag, *pool_pk);
+    if let Some(cached) = lock.read().get(&key).copied() {
+        return Some(cached);
+    }
+    let derived = match dex {
+        ExecutableDex::MeteoraDlmm => dex_cpi::meteora_dlmm::real::bitmap_extension_pda(pool_pk),
+        ExecutableDex::RaydiumClmm => dex_cpi::raydium_clmm::real::bitmap_extension_pda(pool_pk),
+        _ => return None,
+    };
+    let mut w = lock.write();
+    if w.len() >= 8_192 {
+        w.clear();
+    }
+    w.insert(key, derived);
+    Some(derived)
+}
+
+/// Compile the signed-ready Kamino V0 message for an already-solved opportunity (`--features solana`).
+///
+/// Separated from `solve_and_build_v0` so Stage-1 shadow telemetry can also build an unsigned V0
+/// `simulateTransaction` payload against a funded canary payer when the bot wallet holds `0` SOL.
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn compile_v0_message_for_opportunity(
+    opp: &ArbOpportunity,
+    policy: B2bBidPolicy,
+    payer_pk: Pubkey,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    active_alts: &[AddressLookupTableAccount],
+    kamino_reserves: &KaminoReservePair,
+    wsol_mint: &Pubkey,
+    recent_blockhash: Hash,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+) -> Option<solana_sdk::message::v0::Message> {
+    compile_v0_message_with_cache(
+        opp,
+        policy,
+        payer_pk,
+        universe,
+        exact_store,
+        active_alts,
+        kamino_reserves,
+        wsol_mint,
+        recent_blockhash,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        None,
+    )
+}
+
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+fn compile_v0_message_with_cache(
+    opp: &ArbOpportunity,
+    policy: B2bBidPolicy,
+    payer_pk: Pubkey,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    active_alts: &[AddressLookupTableAccount],
+    kamino_reserves: &KaminoReservePair,
+    wsol_mint: &Pubkey,
+    recent_blockhash: Hash,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    hydrated_cache: Option<&rustc_hash::FxHashMap<u16, PoolStateEnum>>,
+) -> Option<solana_sdk::message::v0::Message> {
+    use arb_executor::{dex_cpi, exact_ixs_account_locks, exact_v0_message_size, kamino_flash};
+    use arb_quote_exact::ExactPool;
+    use solana_sdk::{
+        compute_budget::ComputeBudgetInstruction,
+        instruction::{AccountMeta, Instruction},
+        message::v0,
+        system_instruction,
+    };
+
+    if recent_blockhash == Hash::default() {
+        return None;
+    }
+
+    let borrow_mint_str = opp.borrow_mint.to_string();
+    let kamino_accts = kamino_reserves.for_mint_str(&borrow_mint_str)?;
+    const ATA_PROG: Pubkey = Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+    const SPL_TOK_PROG: Pubkey =
+        Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+    const T22_TOK_PROG: Pubkey =
+        Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+
+    let mut ixs: Vec<Instruction> = Vec::with_capacity(10 + opp.legs.len());
+    ixs.push(ComputeBudgetInstruction::set_compute_unit_limit(
+        opp.calibrated_cu_limit,
+    ));
+    ixs.push(ComputeBudgetInstruction::set_compute_unit_price(
+        opp.priority_micro_lamports,
+    ));
+
+    // 1. Always emit `CreateIdempotent` for `opp.borrow_mint` (`WSOL` or `USDC`) FIRST so
+    //    Kamino `flash_borrow_reserve_liquidity` never hits `AccountNotInitialized` (including
+    //    after inline `CloseAccount` WSOL unwraps!).
+    let borrow_ata = cached_derive_ata(payer_pk, SPL_TOK_PROG, opp.borrow_mint, &ATA_PROG);
+    let mut created_mints: smallvec::SmallVec<[Pubkey; 4]> = smallvec::SmallVec::new();
+    let mut user_atas: smallvec::SmallVec<[Pubkey; 6]> = smallvec::SmallVec::new();
+    ixs.push(Instruction {
+        program_id: ATA_PROG,
+        accounts: vec![
+            AccountMeta::new(payer_pk, true),
+            AccountMeta::new(borrow_ata, false),
+            AccountMeta::new_readonly(payer_pk, false),
+            AccountMeta::new_readonly(opp.borrow_mint, false),
+            AccountMeta::new_readonly(solana_sdk::system_program::id(), false),
+            AccountMeta::new_readonly(SPL_TOK_PROG, false),
+        ],
+        data: vec![1u8], // CreateIdempotent
+    });
+    created_mints.push(opp.borrow_mint);
+    user_atas.push(borrow_ata);
+
+    // 2. Ensure intermediate non-borrow ATAs exist via `CreateIdempotent` (`data = [1]`).
+    for leg in &opp.legs {
+        if !created_mints.contains(&leg.output_mint) {
+            let meta = universe.pools.get(usize::from(leg.pool_id))?;
+            let out_prog = if leg.output_mint == meta.token_a_mint {
+                meta.token_a_program
+            } else {
+                meta.token_b_program
+            };
+            let out_ata = cached_derive_ata(payer_pk, out_prog, leg.output_mint, &ATA_PROG);
+            ixs.push(Instruction {
+                program_id: ATA_PROG,
+                accounts: vec![
+                    AccountMeta::new(payer_pk, true),
+                    AccountMeta::new(out_ata, false),
+                    AccountMeta::new_readonly(payer_pk, false),
+                    AccountMeta::new_readonly(leg.output_mint, false),
+                    AccountMeta::new_readonly(solana_sdk::system_program::id(), false),
+                    AccountMeta::new_readonly(out_prog, false),
+                ],
+                data: vec![1u8],
+            });
+            created_mints.push(leg.output_mint);
+            user_atas.push(out_ata);
+        }
+    }
+
+    // 3. Exact top-level index of `flash_borrow_reserve_liquidity` (Invariant #4).
+    let borrow_ix_index = u8::try_from(ixs.len()).ok()?;
+    let borrow_ix = kamino_flash::real::flash_borrow_ix(kamino_accts, opp.flash_borrow_raw).ok()?;
+    ixs.push(borrow_ix);
+
+    // 4. Typed Direct-CPI swap legs (all 6 venues + Token-2022 + verified DLMM BinArrays, 0 Base58 String allocs).
+    let eff_lag = AccountStore::effective_max_lag(max_slot_lag);
+    let mut now_ts_cached: Option<Option<i64>> = None;
+
+    for leg in &opp.legs {
+        let meta = universe.pools.get(usize::from(leg.pool_id))?;
+        let pool_raw = exact_store.get_at_slot(&meta.pool_pk.to_bytes(), opp.detect_slot, eff_lag)?;
+        let (in_prog, out_prog) = if leg.a_to_b {
+            (meta.token_a_program, meta.token_b_program)
+        } else {
+            (meta.token_b_program, meta.token_a_program)
+        };
+        let in_ata = cached_derive_ata(payer_pk, in_prog, leg.input_mint, &ATA_PROG);
+        let out_ata = cached_derive_ata(payer_pk, out_prog, leg.output_mint, &ATA_PROG);
+        let uses_t22 = in_prog != SPL_TOK_PROG || out_prog != SPL_TOK_PROG;
+
+        let swap_ix = match meta.dex {
+            ExecutableDex::RaydiumClmm => {
+                let clmm_ext = cached_bitmap_ext_pda(ExecutableDex::RaydiumClmm, &meta.pool_pk)
+                    .filter(|pk| {
+                        exact_store
+                            .get_at_slot(&pk.to_bytes(), opp.detect_slot, eff_lag)
+                            .is_some()
+                    });
+                let clmm_ext_data = clmm_ext
+                    .and_then(|pk| exact_store.get_at_slot(&pk.to_bytes(), opp.detect_slot, eff_lag));
+                if uses_t22 {
+                    dex_cpi::raydium_clmm::real::swap_v2_ix_with_ext_data(
+                        &meta.pool_pk,
+                        pool_raw,
+                        &payer_pk,
+                        &leg.input_mint,
+                        &leg.output_mint,
+                        &in_ata,
+                        &out_ata,
+                        leg.amount_in_raw,
+                        leg.min_out_raw,
+                        clmm_ext,
+                        clmm_ext_data,
+                    )
+                    .ok()?
+                } else {
+                    dex_cpi::raydium_clmm::real::swap_ix_with_ext_data(
+                        &meta.pool_pk,
+                        pool_raw,
+                        &payer_pk,
+                        &leg.input_mint,
+                        &leg.output_mint,
+                        &in_ata,
+                        &out_ata,
+                        leg.amount_in_raw,
+                        leg.min_out_raw,
+                        clmm_ext,
+                        clmm_ext_data,
+                    )
+                    .ok()?
+                }
+            }
+            ExecutableDex::PumpSwap => {
+                let (base_prog, quote_prog) = if leg.a_to_b {
+                    (in_prog, out_prog)
+                } else {
+                    (out_prog, in_prog)
+                };
+                const GCFG_PK: Pubkey =
+                    Pubkey::from_str_const(arb_quote_exact::pumpswap::PUMPSWAP_GLOBAL_CONFIG_STR);
+                let recipient_override = exact_store
+                    .get(&GCFG_PK.to_bytes())
+                    .and_then(|b| arb_quote_exact::pumpswap::parse_protocol_fee_recipients(b).ok())
+                    .and_then(|recips| recips.first().copied())
+                    .map(Pubkey::new_from_array);
+                dex_cpi::pumpswap::real::swap_exact_in_ix(
+                    &meta.pool_pk,
+                    pool_raw,
+                    &payer_pk,
+                    &leg.input_mint,
+                    &leg.output_mint,
+                    &in_ata,
+                    &out_ata,
+                    leg.amount_in_raw,
+                    leg.min_out_raw,
+                    Some(&base_prog),
+                    Some(&quote_prog),
+                    recipient_override.as_ref(),
+                )
+                .ok()?
+            }
+            ExecutableDex::RaydiumCpmm => dex_cpi::raydium_cpmm::real::swap_base_input_ix(
+                &meta.pool_pk,
+                pool_raw,
+                &payer_pk,
+                &leg.input_mint,
+                &leg.output_mint,
+                &in_ata,
+                &out_ata,
+                leg.amount_in_raw,
+                leg.min_out_raw,
+            )
+            .ok()?,
+            ExecutableDex::RaydiumV4 => dex_cpi::raydium_v4::real::swap_base_in_v2_ix(
+                &meta.pool_pk,
+                pool_raw,
+                &payer_pk,
+                &leg.input_mint,
+                &leg.output_mint,
+                &in_ata,
+                &out_ata,
+                leg.amount_in_raw,
+                leg.min_out_raw,
+            )
+            .ok()?,
+            ExecutableDex::OrcaWhirlpool => {
+                let (ata_a, ata_b, prog_a, prog_b) = if leg.a_to_b {
+                    (in_ata, out_ata, in_prog, out_prog)
+                } else {
+                    (out_ata, in_ata, out_prog, in_prog)
+                };
+                if uses_t22 {
+                    dex_cpi::orca_whirlpool::real::swap_v2_ix(
+                        &meta.pool_pk,
+                        pool_raw,
+                        &payer_pk,
+                        &leg.input_mint,
+                        &leg.output_mint,
+                        &ata_a,
+                        &ata_b,
+                        leg.amount_in_raw,
+                        leg.min_out_raw,
+                        &prog_a,
+                        &prog_b,
+                    )
+                    .ok()?
+                } else {
+                    dex_cpi::orca_whirlpool::real::swap_ix(
+                        &meta.pool_pk,
+                        pool_raw,
+                        &payer_pk,
+                        &leg.input_mint,
+                        &leg.output_mint,
+                        &ata_a,
+                        &ata_b,
+                        leg.amount_in_raw,
+                        leg.min_out_raw,
+                    )
+                    .ok()?
+                }
+            }
+            ExecutableDex::MeteoraDlmm => {
+                if pool_raw.len() < dex_cpi::meteora_dlmm::off::POOL_LEN {
+                    return None;
+                }
+                let prog_x = match pool_raw[dex_cpi::meteora_dlmm::off::TOKEN_MINT_X_PROGRAM_FLAG] {
+                    0 => SPL_TOK_PROG,
+                    1 => T22_TOK_PROG,
+                    _ => return None,
+                };
+                let prog_y = match pool_raw[dex_cpi::meteora_dlmm::off::TOKEN_MINT_Y_PROGRAM_FLAG] {
+                    0 => SPL_TOK_PROG,
+                    1 => T22_TOK_PROG,
+                    _ => return None,
+                };
+                let dlmm_bin_arrays = if let Some(PoolStateEnum::Core(ep)) =
+                    hydrated_cache.and_then(|c| c.get(&leg.pool_id))
+                {
+                    let ExactPool::MeteoraDlmm(_) = ep.as_ref() else {
+                        return None;
+                    };
+                    ep.dlmm_resolve_swap_bin_arrays(leg.amount_in_raw, leg.a_to_b, 1)?
+                        .ok()?
+                        .1
+                } else {
+                    let now_ts_opt = *now_ts_cached.get_or_insert_with(|| {
+                        read_passive_sysvar_clock_ts_at_slot(exact_store, opp.detect_slot, eff_lag)
+                    });
+                    let PoolStateEnum::Core(ep) = hydrate_pool_state_ro(
+                        meta,
+                        exact_store,
+                        now_ts_opt,
+                        opp.detect_slot,
+                        eff_lag,
+                        array_radius,
+                    ) else {
+                        return None;
+                    };
+                    let ExactPool::MeteoraDlmm(_) = ep.as_ref() else {
+                        return None;
+                    };
+                    ep.dlmm_resolve_swap_bin_arrays(leg.amount_in_raw, leg.a_to_b, 1)?
+                        .ok()?
+                        .1
+                };
+                let dlmm_ext = cached_bitmap_ext_pda(ExecutableDex::MeteoraDlmm, &meta.pool_pk)
+                    .filter(|pk| {
+                        exact_store
+                            .get_at_slot(&pk.to_bytes(), opp.detect_slot, eff_lag)
+                            .is_some()
+                    });
+                if !dlmm_bin_arrays.is_empty() {
+                    dex_cpi::meteora_dlmm::real::swap2_ix_with_bin_arrays(
+                        &meta.pool_pk,
+                        pool_raw,
+                        &payer_pk,
+                        &leg.input_mint,
+                        &leg.output_mint,
+                        &in_ata,
+                        &out_ata,
+                        leg.amount_in_raw,
+                        leg.min_out_raw,
+                        dlmm_ext,
+                        &prog_x,
+                        &prog_y,
+                        &dlmm_bin_arrays,
+                    )
+                    .ok()?
+                } else {
+                    dex_cpi::meteora_dlmm::real::swap2_ix_bounded(
+                        &meta.pool_pk,
+                        pool_raw,
+                        &payer_pk,
+                        &leg.input_mint,
+                        &leg.output_mint,
+                        &in_ata,
+                        &out_ata,
+                        leg.amount_in_raw,
+                        leg.min_out_raw,
+                        dlmm_ext,
+                        &prog_x,
+                        &prog_y,
+                        true,
+                    )
+                    .ok()?
+                }
+            }
+            _ => return None,
+        };
+        ixs.push(swap_ix);
+    }
+
+    // 5. Kamino `flash_repay_reserve_liquidity` (`principal + exact borrow_ix_index`).
+    let repay_ix =
+        kamino_flash::real::flash_repay_ix(kamino_accts, opp.flash_borrow_raw, borrow_ix_index)
+            .ok()?;
+    ixs.push(repay_ix);
+
+    // 6. Inline SPL Token `CloseAccount` (tag `9`) on `borrow_ata` when `opp.borrow_mint == wsol_mint`:
+    //    unwraps 100% of realized WSOL profit + rent into native SOL on `payer_pk` BEFORE paying
+    //    `partner_rebate_lamports`, preventing native SOL starvation (`0` extra account locks!).
+    if &opp.borrow_mint == wsol_mint {
+        ixs.push(Instruction {
+            program_id: SPL_TOK_PROG,
+            accounts: vec![
+                AccountMeta::new(borrow_ata, false),
+                AccountMeta::new(payer_pk, false),
+                AccountMeta::new_readonly(payer_pk, true),
+            ],
+            data: vec![9u8], // CloseAccount
+        });
+    }
+
+    // 7. Atomic partner rebate transfer (when `partner_rebate_lamports > 0` and recipient != payer).
+    let revshare_opt = policy_revshare_recipient(&policy);
+    if opp.partner_rebate_lamports > 0 {
+        if let Some(recipient) = revshare_opt {
+            if recipient != payer_pk {
+                ixs.push(system_instruction::transfer(
+                    &payer_pk,
+                    &recipient,
+                    opp.partner_rebate_lamports,
+                ));
+            }
+        }
+    }
+
+    // Invariant #5: Agave 64 account-lock hard cap + 1-slot warm ALTs + `<= 1232 B` check in `< 50 µs`.
+    if exact_ixs_account_locks(&payer_pk, &ixs) > MAX_TX_ACCOUNT_LOCKS {
+        return None;
+    }
+    let msg = v0::Message::try_compile(&payer_pk, &ixs, &active_alts, recent_blockhash).ok()?;
+    let wire_len = exact_v0_message_size(&msg);
+
+    if wire_len > MAX_TX_SIZE {
+        // Queue only shared protocol/pool/vault/array pubkeys (never ephemeral partner revshare
+        // recipients or payer-specific ATAs) for background `ExtendLookupTable`.
+        if let Some(tx_miss) = alt_miss_tx {
+            let warm_set: rustc_hash::FxHashSet<Pubkey> = active_alts
+                .iter()
+                .flat_map(|a| a.addresses.iter().copied())
+                .collect();
+            let prog_set: rustc_hash::FxHashSet<Pubkey> =
+                ixs.iter().map(|ix| ix.program_id).collect();
+            let missing: Vec<Pubkey> = msg
+                .account_keys
+                .iter()
+                .skip(usize::from(msg.header.num_required_signatures))
+                .copied()
+                .filter(|pk| {
+                    !warm_set.contains(pk)
+                        && !prog_set.contains(pk)
+                        && !user_atas.contains(pk)
+                        && revshare_opt != Some(*pk)
+                })
+                .collect();
+            if !missing.is_empty() {
+                let _ = tx_miss.try_send(missing);
+            }
+        }
+        let _ = exact_v0_wire_size_formula;
+        return None;
+    }
+
+    Some(msg)
+}
+
+/// Encode an unsigned `v0::Message` for zero-cost `simulateTransaction` (`sigVerify: false`).
+#[cfg(feature = "solana")]
+pub fn encode_unsigned_sim_v0_base64(msg: solana_sdk::message::v0::Message) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    use solana_sdk::{message::VersionedMessage, signature::Signature, transaction::VersionedTransaction};
+
+    let num_sigs = usize::from(msg.header.num_required_signatures).max(1);
+    let vtx = VersionedTransaction {
+        signatures: vec![Signature::default(); num_sigs],
+        message: VersionedMessage::V0(msg),
+    };
+    let raw_tx_bytes = bincode::serialize(&vtx).ok()?;
+    if raw_tx_bytes.len() > MAX_TX_SIZE {
+        return None;
+    }
+    Some(B64.encode(&raw_tx_bytes))
+}
+
+/// Complete `< 2 ms` Black-Box entry point: solves `0-ULP` integer sizing AND compiles + signs
+/// the Kamino V0 transaction verified `<= 1232 B` & `<= 64` account locks (`--features solana`).
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn solve_and_build_v0(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+) -> Option<SignedV0Payload> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    use solana_sdk::{
+        message::VersionedMessage, signature::Signer, transaction::VersionedTransaction,
+    };
+
+    if recent_blockhash == Hash::default() {
+        return None;
+    }
+
+    let policy = match trigger {
+        EvalTrigger::MintUpdated { policy, .. }
+        | EvalTrigger::PreBlockClientSwap { policy, .. } => *policy,
+    };
+
+    let detect_slot_hint = exact_store.watermark_slot().max(exact_store.max_slot());
+    let active_alts = warm_alts.active_lookup_accounts_at_slot(detect_slot_hint);
+    let mut hydrated_cache: rustc_hash::FxHashMap<u16, PoolStateEnum> =
+        rustc_hash::FxHashMap::default();
+
+    let opp = solve_best_opportunity_int_with_cache(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        &active_alts,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        &mut hydrated_cache,
+    )?;
+
+    let active_alts = if opp.detect_slot == detect_slot_hint {
+        active_alts
+    } else {
+        warm_alts.active_lookup_accounts_at_slot(opp.detect_slot)
+    };
+
+    let msg = compile_v0_message_with_cache(
+        &opp,
+        policy,
+        payer.pubkey(),
+        universe,
+        exact_store,
+        &active_alts,
+        kamino_reserves,
+        wsol_mint,
+        recent_blockhash,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        Some(&hydrated_cache),
+    )?;
+
+    let vtx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[payer]).ok()?;
+    let raw_tx_bytes = bincode::serialize(&vtx).ok()?;
+    if raw_tx_bytes.len() > MAX_TX_SIZE {
+        return None;
+    }
+    let sig_b58 = vtx.signatures.first()?.to_string();
+    let base64_tx = B64.encode(&raw_tx_bytes);
+
+    Some(SignedV0Payload {
+        raw_tx_bytes,
+        base64_tx,
+        signature_b58: sig_b58,
+        opportunity: opp,
+    })
+}

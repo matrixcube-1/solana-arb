@@ -441,16 +441,22 @@ pub fn decode_swap_tob_v3(ix_data: &[u8]) -> Result<SwapTobV3Data, PallasTobErro
         let mut hops = Vec::with_capacity(hops_len);
         for _ in 0..hops_len {
             let dexes_len = read_u32(ix_data, &mut pos)? as usize;
-            let dexes_slice = ix_data.get(pos..pos + dexes_len).ok_or_else(|| {
+            let dexes_end = pos.checked_add(dexes_len).ok_or_else(|| {
+                PallasTobError::BorshDecode("Route.dexes length overflow".into())
+            })?;
+            let dexes_slice = ix_data.get(pos..dexes_end).ok_or_else(|| {
                 PallasTobError::BorshDecode("unexpected EOF reading Route.dexes".into())
             })?;
-            pos += dexes_len;
+            pos = dexes_end;
 
             let weights_len = read_u32(ix_data, &mut pos)? as usize;
-            let weights_slice = ix_data.get(pos..pos + weights_len).ok_or_else(|| {
+            let weights_end = pos.checked_add(weights_len).ok_or_else(|| {
+                PallasTobError::BorshDecode("Route.weights length overflow".into())
+            })?;
+            let weights_slice = ix_data.get(pos..weights_end).ok_or_else(|| {
                 PallasTobError::BorshDecode("unexpected EOF reading Route.weights".into())
             })?;
-            pos += weights_len;
+            pos = weights_end;
 
             hops.push(Route {
                 dexes: dexes_slice.to_vec(),

@@ -1,0 +1,27 @@
+[package]
+name = "arb-b2b-engine"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+solana = ["arb-executor/solana"]
+
+[dependencies]
+arb-config = { path = "../arb-config" }
+arb-dex-parsers = { path = "../arb-dex-parsers" }
+arb-quote-exact = { path = "../arb-quote-exact" }
+arb-executor = { path = "../arb-executor" }
+arb-network = { path = "../arb-network" }
+arc-swap = { workspace = true }
+parking_lot = { workspace = true }
+smallvec = { workspace = true }
+rustc-hash = { workspace = true }
+solana-sdk = { workspace = true }
+bincode = { workspace = true }
+bs58 = { workspace = true }
+base64 = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }

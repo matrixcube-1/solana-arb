@@ -204,6 +204,8 @@ pub struct DlmmPool {
     pub bitmap_extension: Option<BinArrayBitmapExtension>,
     pub token_x_is_2022: bool,
     pub token_y_is_2022: bool,
+    /// Explicitly certified `0-bps` transfer-fee Token-2022 mint (via `token2022_shield`).
+    pub verified_zero_fee_2022: bool,
     /// Clock of the slot the swap lands in (fees decay with time).
     pub now_ts: i64,
     pub now_slot: u64,
@@ -407,6 +409,7 @@ impl DlmmPool {
             bitmap_extension: None,
             token_x_is_2022: u8_at(d, off::TOKEN_MINT_X_PROGRAM_FLAG).ok_or(e)? != 0,
             token_y_is_2022: u8_at(d, off::TOKEN_MINT_Y_PROGRAM_FLAG).ok_or(e)? != 0,
+            verified_zero_fee_2022: false,
             now_ts,
             now_slot,
             max_arrays: usize::MAX,
@@ -420,6 +423,11 @@ impl DlmmPool {
 
     pub fn with_bitmap_extension(mut self, ext: Option<BinArrayBitmapExtension>) -> Self {
         self.bitmap_extension = ext;
+        self
+    }
+
+    pub const fn with_verified_zero_fee_2022(mut self, verified: bool) -> Self {
+        self.verified_zero_fee_2022 = verified;
         self
     }
 
@@ -690,7 +698,7 @@ impl DlmmPool {
         if amount_in == 0 {
             return Err(QuoteError::ZeroAmount);
         }
-        if self.token_x_is_2022 || self.token_y_is_2022 {
+        if (self.token_x_is_2022 || self.token_y_is_2022) && !self.verified_zero_fee_2022 {
             return Err(QuoteError::Unsupported("dlmm token-2022 transfer fee"));
         }
         if max_arrays == 0 {
@@ -869,6 +877,7 @@ mod tests {
             bitmap_extension: None,
             token_x_is_2022: false,
             token_y_is_2022: false,
+            verified_zero_fee_2022: false,
             now_ts: 0,
             now_slot: 0,
             max_arrays: usize::MAX,
@@ -927,6 +936,7 @@ mod tests {
             bitmap_extension: None,
             token_x_is_2022: false,
             token_y_is_2022: false,
+            verified_zero_fee_2022: false,
             now_ts: 0,
             now_slot: 0,
             max_arrays: usize::MAX,
@@ -972,6 +982,7 @@ mod tests {
             bitmap_extension: None,
             token_x_is_2022: false,
             token_y_is_2022: false,
+            verified_zero_fee_2022: false,
             now_ts: 0,
             now_slot: 0,
             max_arrays: usize::MAX,
@@ -1028,6 +1039,7 @@ mod tests {
             bitmap_extension: None,
             token_x_is_2022: false,
             token_y_is_2022: false,
+            verified_zero_fee_2022: false,
             now_ts,
             now_slot: 100,
             max_arrays: MAX_TX_ARRAYS,
@@ -1118,6 +1130,7 @@ mod tests {
             bitmap_extension: None,
             token_x_is_2022: false,
             token_y_is_2022: false,
+            verified_zero_fee_2022: false,
             now_ts: 200,
             now_slot: 1,
             max_arrays: 3,
@@ -1138,5 +1151,17 @@ mod tests {
         assert_eq!(asc_trav, vec![-2, -1]);
         let (_, asc_margin_2) = pool_asc.resolve_swap_bin_arrays(1_500, false, 2).unwrap();
         assert_eq!(asc_margin_2, vec![-2, -1, 0, 1]);
+
+        let spl_q = pool_desc.quote_exact_in(1_500, true).unwrap();
+        let mut t22_pool = pool_desc;
+        t22_pool.token_x_is_2022 = true;
+        assert_eq!(
+            t22_pool.quote_exact_in(1_500, true),
+            Err(QuoteError::Unsupported("dlmm token-2022 transfer fee"))
+        );
+        assert_eq!(
+            t22_pool.with_verified_zero_fee_2022(true).quote_exact_in(1_500, true).unwrap(),
+            spl_q
+        );
     }
 }

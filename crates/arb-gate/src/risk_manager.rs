@@ -30,6 +30,9 @@ pub struct RiskManager {
     /// When `> 0.0` and `total_pnl_sol <= -max_daily_loss_sol`, `can_trade()`
     /// trips hard `"MAX_DAILY_LOSS_REACHED"` without auto-resetting on cooldown.
     max_daily_loss_sol: f64,
+    max_revert_rate_pct: f64,
+    reverted_cycles: u64,
+    total_submitted_cycles: u64,
     hard_circuit_breaker: bool,
     circuit_breaker_tripped: bool,
 }
@@ -43,6 +46,10 @@ pub struct RiskState {
     pub cycles_won: u64,
     pub consecutive_failures: u32,
     pub cooldown_remaining_ms: u64,
+    #[serde(default)]
+    pub reverted_cycles: u64,
+    #[serde(default)]
+    pub total_submitted_cycles: u64,
     #[serde(default)]
     pub circuit_breaker_tripped: bool,
 }
@@ -67,6 +74,9 @@ impl RiskManager {
             sim_pnl_sol: 0.0,
             sim_cycles: 0,
             max_daily_loss_sol: 0.0,
+            max_revert_rate_pct: 100.0,
+            reverted_cycles: 0,
+            total_submitted_cycles: 0,
             hard_circuit_breaker: false,
             circuit_breaker_tripped: false,
         }
@@ -74,6 +84,32 @@ impl RiskManager {
 
     pub fn set_hard_circuit_breaker(&mut self, enabled: bool) {
         self.hard_circuit_breaker = enabled;
+    }
+
+    /// Configure an optional hard cumulative revert-rate breaker in `%` (`0.0..100.0`).
+    /// Ignored below `10` submitted settled transactions so initial noise never false-trips.
+    pub fn set_max_revert_rate_pct(&mut self, pct: f64) {
+        self.max_revert_rate_pct = if pct.is_finite() && pct > 0.0 {
+            pct.clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+    }
+
+    /// Track settled on-chain revert rate; trips hard circuit breaker once `total_submitted_cycles >= 10`
+    /// and empirical revert rate strictly exceeds `max_revert_rate_pct`.
+    pub fn record_revert_outcome(&mut self, reverted: bool) {
+        self.total_submitted_cycles = self.total_submitted_cycles.saturating_add(1);
+        if reverted {
+            self.reverted_cycles = self.reverted_cycles.saturating_add(1);
+        }
+        if self.max_revert_rate_pct < 100.0 && self.total_submitted_cycles >= 10 {
+            let revert_pct =
+                (self.reverted_cycles as f64 / self.total_submitted_cycles as f64) * 100.0;
+            if revert_pct > self.max_revert_rate_pct {
+                self.circuit_breaker_tripped = true;
+            }
+        }
     }
 
     pub fn is_circuit_breaker_tripped(&self) -> bool {
@@ -196,6 +232,8 @@ impl RiskManager {
                         .as_millis() as u64
                 })
                 .unwrap_or(0),
+            reverted_cycles: self.reverted_cycles,
+            total_submitted_cycles: self.total_submitted_cycles,
             circuit_breaker_tripped: self.circuit_breaker_tripped,
         }
     }
@@ -225,6 +263,9 @@ impl RiskManager {
             sim_pnl_sol: 0.0,
             sim_cycles: 0,
             max_daily_loss_sol: 0.0,
+            max_revert_rate_pct: 100.0,
+            reverted_cycles: state.reverted_cycles,
+            total_submitted_cycles: state.total_submitted_cycles,
             hard_circuit_breaker: false,
             circuit_breaker_tripped: state.circuit_breaker_tripped,
         }
@@ -455,5 +496,22 @@ mod tests {
         let rm2 = RiskManager::restore(&state, 0.5, 5, 10_000);
         assert_eq!(rm2.sim_cycles(), 0);
         assert_eq!(rm2.sim_pnl(), 0.0);
+    }
+
+    #[test]
+    fn max_revert_rate_pct_trips_breaker_after_ten_settled_cycles() {
+        let mut rm = RiskManager::new(1.0, 0.05, 10, 10_000);
+        rm.set_max_revert_rate_pct(20.0);
+        for _ in 0..8 {
+            rm.record_revert_outcome(false);
+        }
+        for _ in 0..2 {
+            rm.record_revert_outcome(true);
+        }
+        // 2/10 = 20.0% -> not strictly exceeded yet
+        assert!(rm.can_trade().0);
+        rm.record_revert_outcome(true);
+        // 3/11 = 27.27% > 20.0% -> trips permanent circuit breaker
+        assert_eq!(rm.can_trade(), (false, "CIRCUIT_BREAKER_TRIPPED"));
     }
 }

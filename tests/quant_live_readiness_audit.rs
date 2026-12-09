@@ -90,6 +90,7 @@ fn proof_01_clmm_and_dlmm_never_pad_uninitialized_arrays_or_missing_bitmap_ext()
         dlmm_bitmap_ext: None,
         clmm_bitmap_ext: None,
         strict_initialized_arrays: true,
+        ..Default::default()
     };
 
     // With `strict_initialized_arrays = true` and `clmm_bitmap_ext = None`:
@@ -175,6 +176,7 @@ fn proof_01_clmm_and_dlmm_never_pad_uninitialized_arrays_or_missing_bitmap_ext()
         dlmm_bitmap_ext: None,
         clmm_bitmap_ext: None,
         strict_initialized_arrays: true,
+        ..Default::default()
     };
 
     // 16 fixed accounts + 2 initialized BinArrays = 18 accounts (no padded -41 PDA!):

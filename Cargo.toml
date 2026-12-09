@@ -13,8 +13,13 @@ members = [
     "crates/arb-rt",
     "crates/arb-metrics",
     "crates/arb-quote-exact",
+    "crates/arb-b2b-engine",
+    "crates/arb-graph-curator",
+    "crates/arb-ofa-b2b",
+    "crates/arb-monitor",
     ".",
 ]
+exclude = ["fuzz"]
 
 [package]
 name = "solana-arb"
@@ -45,6 +50,15 @@ name = "forensic_replay"
 path = "src/bin/forensic_replay.rs"
 required-features = ["solana"]
 
+[[bin]]
+name = "b2b_shadow_auditor"
+path = "src/bin/b2b_shadow_auditor.rs"
+
+[[bin]]
+name = "frankfurt_b2b_engine"
+path = "src/bin/frankfurt_b2b_engine.rs"
+required-features = ["solana"]
+
 # JX/M2c (2026-04-24): forward the `solana` feature from the root package
 # to arb-executor so `cargo build --features solana` at the workspace root
 # enables the real on-chain path end-to-end. Also makes `#[cfg(feature =
@@ -56,7 +70,7 @@ required-features = ["solana"]
 # `solana-client`, keeping the no-feature build fast.
 [features]
 default = []
-solana = ["arb-executor/solana", "dep:solana-client"]
+solana = ["arb-executor/solana", "arb-b2b-engine/solana", "arb-ofa-b2b/solana", "dep:solana-client"]
 
 [dependencies]
 arb-config = { path = "crates/arb-config" }
@@ -68,6 +82,10 @@ arb-solver = { path = "crates/arb-solver" }
 arb-gate = { path = "crates/arb-gate" }
 arb-quote-exact = { path = "crates/arb-quote-exact" }
 arb-executor = { path = "crates/arb-executor" }
+arb-b2b-engine = { path = "crates/arb-b2b-engine" }
+arb-graph-curator = { path = "crates/arb-graph-curator" }
+arb-ofa-b2b = { path = "crates/arb-ofa-b2b" }
+arb-monitor = { path = "crates/arb-monitor" }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -102,6 +120,8 @@ bs58 = { workspace = true }
 base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+parking_lot = { workspace = true }
+rustc-hash = { workspace = true }
 flate2 = "1"
 
 [workspace.package]
@@ -161,6 +181,12 @@ sha2 = "0.10"
 dashmap = "6.1"
 crossbeam-channel = "0.5"
 parking_lot = "0.12"
+arc-swap = "1.7"
+smallvec = "1.13"
+rustc-hash = "2.1"
+async-trait = "0.1"
+bytemuck = "1.14"
+tokio-tungstenite = { version = "0.20", features = ["rustls-tls-webpki-roots"] }
 
 # System
 libc = "0.2"

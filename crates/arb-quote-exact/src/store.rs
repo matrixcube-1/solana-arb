@@ -19,8 +19,10 @@
 
 use crate::bytes::key_at;
 use crate::pda::{self, Pubkey};
-use crate::{cp, dlmm, raydium_clmm, spl_token_amount, whirlpool, ExactPool, QuoteError};
-use std::collections::{HashMap, HashSet};
+use crate::{cp, dlmm, pumpswap, raydium_clmm, spl_token_amount, whirlpool, ExactPool, QuoteError};
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
+use std::collections::HashSet;
 
 /// Arrays fetched / considered on each side of the current one.
 pub const DEFAULT_ARRAY_RADIUS: i32 = 3;
@@ -52,6 +54,11 @@ impl Venue {
 struct AccountEntry {
     /// Slot at which the account's on-chain bytes last mutated (or RPC snapshot slot).
     last_write_slot: u64,
+    /// Yellowstone Geyser intra-slot write ordering counter (`0` on RPC/legacy writes).
+    write_version: u64,
+    /// First 8 bytes of the Geyser transaction signature (`None` on RPC/legacy writes).
+    /// Enables exact cross-account atomic coherence checks across `(vault_a, vault_b)` and `lb_pair`.
+    last_txn_sig: Option<[u8; 8]>,
     /// Highest slot through which the account's held bytes are verified current.
     /// For `tracked` Geyser-subscribed accounts, [`AccountStore::advance_watermark`]
     /// advances `verified_slot` with the unbroken stream watermark even when the
@@ -88,25 +95,30 @@ impl StreamScope {
 
 #[derive(Debug, Default)]
 pub struct AccountStore {
-    accounts: HashMap<Pubkey, AccountEntry>,
-    absent: HashSet<Pubkey>,
+    accounts: FxHashMap<Pubkey, AccountEntry>,
+    absent: FxHashSet<Pubkey>,
     /// Keys the live feed may write (pools in play + their deps); the
     /// Geyser owner filter streams *every* program account, most of
     /// which we never quote.
-    tracked: HashSet<Pubkey>,
+    tracked: FxHashSet<Pubkey>,
     /// Watermark slot at which each key entered `tracked` (`0` before stream starts).
     /// Prevents `advance_watermark` from promoting a lagging pre-track snapshot
     /// across mutations that occurred before the key was tracked.
-    tracked_since: HashMap<Pubkey, u64>,
+    tracked_since: FxHashMap<Pubkey, u64>,
     /// Shared mirror of `tracked` so Geyser `grpc_stream` can filter 10 KB
     /// `BinArray`/`TickArray` accounts in `O(1)` before cloning or saturating `exact_tx`.
     shared_tracked: std::sync::Arc<std::sync::RwLock<HashSet<Pubkey>>>,
     /// Cached base58 encoding of every key in `tracked` (computed once on first insert
     /// to eliminate `O(|tracked|)` big-int base58 conversions on every tick & slot).
-    tracked_b58: HashMap<Pubkey, String>,
+    tracked_b58: FxHashMap<Pubkey, String>,
     max_slot: u64,
     watermark_slot: u64,
-    pda_cache: HashMap<(Venue, Pubkey, i64), Pubkey>,
+    pda_cache: parking_lot::RwLock<FxHashMap<(Venue, Pubkey, i64), Pubkey>>,
+    ext_pda_cache: parking_lot::RwLock<FxHashMap<(Venue, Pubkey), Option<Pubkey>>>,
+    /// Pre-decoded binary pubkeys for `stream_scope.static_keys` (`O(1)` lookup without Base58).
+    scoped_static_pks: FxHashSet<Pubkey>,
+    /// Optional binary mirror of dynamic allowlist keys (`O(1)` `[u8; 32]` lookup).
+    scoped_dynamic_pks: Option<std::sync::Arc<parking_lot::RwLock<FxHashSet<Pubkey>>>>,
     /// [issue #5 / SYN-M07] Configured maximum slot lag for [`build`].
     ///
     /// Convention reconciliation (`SYN-M07`):
@@ -185,6 +197,32 @@ impl AccountStore {
     pub fn is_tracked(&self, key: &Pubkey) -> bool {
         self.tracked.contains(key)
     }
+
+    /// True if `key` is already known absent OR holds bytes whose `verified_slot >= tracked_since`.
+    /// Prevents permanent lockout when an initial RPC fetch lagged `watermark_slot` by > 2 slots.
+    pub fn is_hydrated_and_promotable(&self, key: &Pubkey) -> bool {
+        if self.absent.contains(key) {
+            return true;
+        }
+        let Some(entry) = self.accounts.get(key) else {
+            return false;
+        };
+        let since = self.tracked_since.get(key).copied().unwrap_or(0);
+        entry.verified_slot >= since
+    }
+
+    /// Prune evicted keys from `tracked`, `tracked_since`, `tracked_b58`, `shared_tracked`,
+    /// `accounts`, and `absent` so cross-epoch memory & Geyser filters stay strictly bounded.
+    pub fn retain_tracked(&mut self, active: &HashSet<Pubkey>) {
+        self.tracked.retain(|k| active.contains(k));
+        self.tracked_since.retain(|k, _| active.contains(k));
+        self.tracked_b58.retain(|k, _| active.contains(k));
+        self.accounts.retain(|k, _| active.contains(k));
+        self.absent.retain(|k| active.contains(k));
+        if let Ok(mut w) = self.shared_tracked.write() {
+            w.retain(|k| active.contains(k));
+        }
+    }
     /// Highest slot seen in any update or watermark advance (≈ current slot for quoting).
     pub fn max_slot(&self) -> u64 {
         self.max_slot
@@ -211,7 +249,23 @@ impl AccountStore {
                 }
             }
         }
+        self.scoped_static_pks = scope
+            .as_ref()
+            .map(|sc| {
+                sc.static_keys
+                    .iter()
+                    .filter_map(|s| pda::from_b58(s))
+                    .collect()
+            })
+            .unwrap_or_default();
         self.stream_scope = scope;
+    }
+
+    pub fn set_binary_dynamic_scope(
+        &mut self,
+        set: Option<std::sync::Arc<parking_lot::RwLock<FxHashSet<Pubkey>>>>,
+    ) {
+        self.scoped_dynamic_pks = set;
     }
 
     pub fn stream_scope(&self) -> Option<&StreamScope> {
@@ -220,15 +274,29 @@ impl AccountStore {
 
     #[inline]
     fn effective_verified_slot(&self, key: &Pubkey, entry: &AccountEntry) -> u64 {
-        if self.stream_scope.is_none()
-            && self.tracked.contains(key)
+        if self.tracked.contains(key)
             && entry.last_write_slot <= self.watermark_slot
             && entry.verified_slot >= self.tracked_since.get(key).copied().unwrap_or(0)
         {
-            entry.verified_slot.max(self.watermark_slot)
-        } else {
-            entry.verified_slot
+            let in_scope = match self.stream_scope.as_ref() {
+                None => true,
+                Some(scope) => {
+                    if self.scoped_static_pks.contains(key) {
+                        true
+                    } else if let Some(ref bin_dyn) = self.scoped_dynamic_pks {
+                        bin_dyn.read().contains(key)
+                    } else {
+                        self.tracked_b58
+                            .get(key)
+                            .is_some_and(|s| scope.contains(s))
+                    }
+                }
+            };
+            if in_scope {
+                return entry.verified_slot.max(self.watermark_slot);
+            }
         }
+        entry.verified_slot
     }
 
     /// Tracked keys (base58) not covered by the stream scope — empty
@@ -252,34 +320,12 @@ impl AccountStore {
 
     /// [`SYN-F04`] Advance the unbroken Geyser stream watermark to `slot`.
     ///
-    /// In owner mode (`stream_scope.is_none()`), watermark promotion is evaluated
-    /// in `O(1)` via [`Self::effective_verified_slot`], avoiding an `O(|tracked|)`
-    /// scan on every Geyser account update.
-    ///
-    /// [AUDIT-4 P0.2] With a `StreamScope` set (allowlist mode) only keys
-    /// the subscription covers are promoted — otherwise unsubscribed
-    /// arrays would have their stale bytes marked verified.
+    /// Both owner mode (`stream_scope.is_none()`) and allowlist mode (`stream_scope.is_some()`)
+    /// evaluate watermark promotion lazily in `O(1)` via [`Self::effective_verified_slot`],
+    /// avoiding an `O(|tracked|)` write-lock scan across `10,000+` accounts per Geyser batch.
     pub fn advance_watermark(&mut self, slot: u64) {
         self.watermark_slot = self.watermark_slot.max(slot);
         self.max_slot = self.max_slot.max(slot);
-        if let Some(scope) = self.stream_scope.as_ref() {
-            let dyn_guard = scope.dynamic.read().ok();
-            for key in &self.tracked {
-                let Some(b58_str) = self.tracked_b58.get(key) else {
-                    continue;
-                };
-                let covered = scope.static_keys.contains(b58_str)
-                    || dyn_guard.as_ref().is_some_and(|g| g.contains(b58_str));
-                if !covered {
-                    continue;
-                }
-                if let Some(entry) = self.accounts.get_mut(key) {
-                    if entry.last_write_slot <= slot && entry.verified_slot < slot {
-                        entry.verified_slot = slot;
-                    }
-                }
-            }
-        }
     }
 
     /// Reset `verified_slot` back to `last_write_slot` for every held account
@@ -287,6 +333,7 @@ impl AccountStore {
     /// have been missed while disconnected).
     pub fn reset_watermark(&mut self) {
         self.watermark_slot = 0;
+        self.absent.clear();
         for entry in self.accounts.values_mut() {
             entry.verified_slot = entry.last_write_slot;
         }
@@ -342,23 +389,46 @@ impl AccountStore {
         false
     }
 
+    /// Selective Geyser stream upsert with exact `write_version` and optional transaction signature
+    /// prefix for cross-account atomic coherence checks.
+    pub fn upsert_pool_or_tracked_with_meta(
+        &mut self,
+        key: &str,
+        slot: u64,
+        write_version: u64,
+        txn_sig_prefix: Option<[u8; 8]>,
+        data: &[u8],
+        max_pool_entries: usize,
+    ) -> bool {
+        let Some(k) = pda::from_b58(key) else {
+            return false;
+        };
+        if self.tracked.contains(&k) || self.accounts.contains_key(&k) {
+            self.upsert_with_meta(k, slot, write_version, txn_sig_prefix, data);
+            return true;
+        }
+        if data.len() <= 2048 && self.accounts.len() < max_pool_entries {
+            self.track(k);
+            self.upsert_with_meta(k, slot, write_version, txn_sig_prefix, data);
+            return true;
+        }
+        false
+    }
+
     /// Ingest a `processed` RPC `getMultipleAccounts` snapshot without pushing
     /// `self.max_slot` ahead of the live Geyser `watermark_slot` (preventing false
     /// `SlotMismatch` rejections on sibling accounts when an HTTP RPC node leads Geyser
-    /// by 1 slot, while immediately enabling unbroken watermark promotion when current).
+    /// by 1 slot, while never clamping stored `last_write_slot` to stale past slots).
     pub fn upsert_from_rpc(&mut self, key: Pubkey, rpc_slot: u64, data: &[u8]) {
         self.absent.remove(&key);
         if self.max_slot == 0 {
             self.max_slot = rpc_slot;
         }
-        let write_slot = if self.watermark_slot > 0 && rpc_slot > self.max_slot {
-            self.max_slot
-        } else {
-            rpc_slot
-        };
         match self.accounts.get_mut(&key) {
-            Some(entry) if entry.last_write_slot <= rpc_slot => {
-                entry.last_write_slot = write_slot;
+            Some(entry) if entry.last_write_slot < rpc_slot => {
+                entry.last_write_slot = rpc_slot;
+                entry.write_version = 0;
+                entry.last_txn_sig = None;
                 entry.verified_slot = entry.verified_slot.max(rpc_slot);
                 entry.data.clear();
                 entry.data.extend_from_slice(data);
@@ -368,7 +438,9 @@ impl AccountStore {
                 self.accounts.insert(
                     key,
                     AccountEntry {
-                        last_write_slot: write_slot,
+                        last_write_slot: rpc_slot,
+                        write_version: 0,
+                        last_txn_sig: None,
                         verified_slot: rpc_slot,
                         data: data.to_vec(),
                     },
@@ -376,9 +448,11 @@ impl AccountStore {
             }
         }
         if let Some(since) = self.tracked_since.get_mut(&key) {
-            // A `processed` RPC snapshot within 1 slot of `watermark_slot` anchors
-            // the key to the live stream head so subsequent watermarks promote it cleanly.
-            if rpc_slot.saturating_add(1) >= *since {
+            // Only anchor a `processed` RPC snapshot when within 2 slots of BOTH `watermark_slot`
+            // and `*since`, preventing stale >2-slot snapshots from bypassing pre-track checks.
+            let near_watermark =
+                self.watermark_slot == 0 || rpc_slot.saturating_add(2) >= self.watermark_slot;
+            if near_watermark && rpc_slot.saturating_add(1) >= *since {
                 *since = (*since).min(rpc_slot);
             }
         }
@@ -395,13 +469,26 @@ impl AccountStore {
         }
     }
 
-    /// Insert / replace `key`'s data unless we already hold a newer write slot.
-    pub fn upsert(&mut self, key: Pubkey, slot: u64, data: &[u8]) {
+    /// Insert / replace `key`'s data respecting `(slot, write_version)` ordering.
+    pub fn upsert_with_meta(
+        &mut self,
+        key: Pubkey,
+        slot: u64,
+        write_version: u64,
+        txn_sig_prefix: Option<[u8; 8]>,
+        data: &[u8],
+    ) {
         self.absent.remove(&key);
         self.max_slot = self.max_slot.max(slot);
         match self.accounts.get_mut(&key) {
-            Some(entry) if entry.last_write_slot <= slot => {
+            Some(entry)
+                if slot > entry.last_write_slot
+                    || (slot == entry.last_write_slot
+                        && write_version >= entry.write_version) =>
+            {
                 entry.last_write_slot = slot;
+                entry.write_version = write_version;
+                entry.last_txn_sig = txn_sig_prefix;
                 entry.verified_slot = entry.verified_slot.max(slot);
                 entry.data.clear();
                 entry.data.extend_from_slice(data);
@@ -412,12 +499,19 @@ impl AccountStore {
                     key,
                     AccountEntry {
                         last_write_slot: slot,
+                        write_version,
+                        last_txn_sig: txn_sig_prefix,
                         verified_slot: slot,
                         data: data.to_vec(),
                     },
                 );
             }
         }
+    }
+
+    /// Insert / replace `key`'s data unless we already hold a newer write slot.
+    pub fn upsert(&mut self, key: Pubkey, slot: u64, data: &[u8]) {
+        self.upsert_with_meta(key, slot, 0, None, data);
     }
 
     pub fn upsert_b58(&mut self, key: &str, slot: u64, data: &[u8]) -> bool {
@@ -507,20 +601,33 @@ impl AccountStore {
         }
     }
 
+    #[inline]
     fn array_key_ro(&self, venue: Venue, pool: &Pubkey, idx: i64) -> Option<Pubkey> {
-        if let Some(k) = self.pda_cache.get(&(venue, *pool, idx)) {
-            return Some(*k);
-        }
-        Self::compute_array_key(venue, pool, idx)
-    }
-
-    fn array_key(&mut self, venue: Venue, pool: &Pubkey, idx: i64) -> Option<Pubkey> {
-        if let Some(k) = self.pda_cache.get(&(venue, *pool, idx)) {
-            return Some(*k);
+        if let Some(k) = self.pda_cache.read().get(&(venue, *pool, idx)).copied() {
+            return Some(k);
         }
         let k = Self::compute_array_key(venue, pool, idx)?;
-        self.pda_cache.insert((venue, *pool, idx), k);
+        self.pda_cache.write().insert((venue, *pool, idx), k);
         Some(k)
+    }
+
+    #[inline]
+    fn array_key(&mut self, venue: Venue, pool: &Pubkey, idx: i64) -> Option<Pubkey> {
+        self.array_key_ro(venue, pool, idx)
+    }
+
+    #[inline]
+    fn bitmap_ext_ro(&self, venue: Venue, pool: &Pubkey) -> Option<Pubkey> {
+        if let Some(cached) = self.ext_pda_cache.read().get(&(venue, *pool)).copied() {
+            return cached;
+        }
+        let computed = match venue {
+            Venue::RaydiumClmm => pda::clmm_bitmap_extension(pool),
+            Venue::MeteoraDlmm => pda::dlmm_bitmap_extension(pool),
+            _ => None,
+        };
+        self.ext_pda_cache.write().insert((venue, *pool), computed);
+        computed
     }
 
     /// [AUDIT-4 P2.2 + F-06] Up to `max_per_side` nearest initialized array
@@ -785,7 +892,7 @@ impl AccountStore {
         max_lag: u64,
         max_arrays: usize,
     ) -> Result<ExactPool, QuoteError> {
-        self.build_at_slot_ro(venue, pool, radius, now_ts, now_slot, max_lag)
+        self.build_at_slot_inner_ro(venue, pool, radius, now_ts, now_slot, max_lag, Some(max_arrays))
             .map(|p| p.with_max_arrays(max_arrays))
     }
 
@@ -802,6 +909,73 @@ impl AccountStore {
         self.build_at_slot_ro(venue, pool, radius, now_ts, now_slot, max_lag)
     }
 
+    fn check_sibling_pair_coherent(
+        &self,
+        k1: &Pubkey,
+        k2: &Pubkey,
+        requested: u64,
+        max_lag: u64,
+    ) -> Result<(), QuoteError> {
+        if max_lag == u64::MAX {
+            return Ok(());
+        }
+        let (Some(e1), Some(e2)) = (self.accounts.get(k1), self.accounts.get(k2)) else {
+            return Ok(());
+        };
+        if e1.last_txn_sig.is_some() || e2.last_txn_sig.is_some() {
+            if e1.last_write_slot != e2.last_write_slot
+                || (e1.last_txn_sig.is_some()
+                    && e2.last_txn_sig.is_some()
+                    && e1.last_txn_sig != e2.last_txn_sig)
+            {
+                return Err(QuoteError::SlotMismatch {
+                    stored: e1.last_write_slot.min(e2.last_write_slot),
+                    requested,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn check_clmm_whirlpool_arrays_not_torn(
+        &self,
+        venue: Venue,
+        pool: &Pubkey,
+        pool_data: &[u8],
+        radius: i32,
+        now_slot: u64,
+        max_lag: u64,
+    ) -> Result<(), QuoteError> {
+        if max_lag == u64::MAX {
+            return Ok(());
+        }
+        let Some(pool_entry) = self.accounts.get(pool) else {
+            return Ok(());
+        };
+        if pool_entry.last_txn_sig.is_none() {
+            return Ok(());
+        }
+        for id in self.array_ids(venue, pool_data, radius).unwrap_or_default() {
+            let Some(k) = self.array_key_ro(venue, pool, id) else {
+                continue;
+            };
+            let Some(ae) = self.accounts.get(&k) else {
+                continue;
+            };
+            let torn_future_slot = ae.last_write_slot > pool_entry.last_write_slot;
+            let torn_same_slot_diff_tx = ae.last_write_slot == pool_entry.last_write_slot
+                && ae.last_txn_sig.is_some()
+                && ae.last_txn_sig != pool_entry.last_txn_sig;
+            if torn_future_slot || torn_same_slot_diff_tx {
+                return Err(QuoteError::SlotMismatch {
+                    stored: ae.last_write_slot,
+                    requested: now_slot,
+                });
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn build_at_slot_ro(
         &self,
@@ -812,26 +986,45 @@ impl AccountStore {
         now_slot: u64,
         max_lag: u64,
     ) -> Result<ExactPool, QuoteError> {
+        self.build_at_slot_inner_ro(venue, pool, radius, now_ts, now_slot, max_lag, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_at_slot_inner_ro(
+        &self,
+        venue: Venue,
+        pool: &Pubkey,
+        radius: i32,
+        now_ts: i64,
+        now_slot: u64,
+        max_lag: u64,
+        max_arrays_hint: Option<usize>,
+    ) -> Result<ExactPool, QuoteError> {
         let d = self
             .get_at_slot(pool, now_slot, max_lag)
             .ok_or_else(|| QuoteError::SlotMismatch {
                 stored: self.diagnostic_slot_of(pool, now_slot),
                 requested: now_slot,
-            })?
-            .to_vec();
-        let now = u64::try_from(now_ts).ok();
+            })?;
+        let now = (now_ts > 0).then(|| now_ts as u64);
         match venue {
             Venue::RaydiumV4 => {
+                let va = key_at(d, cp::V4_OFF_COIN_VAULT).ok_or(QuoteError::BadAccount("v4 coin_vault"))?;
+                let vb = key_at(d, cp::V4_OFF_PC_VAULT).ok_or(QuoteError::BadAccount("v4 pc_vault"))?;
+                self.check_sibling_pair_coherent(&va, &vb, now_slot, max_lag)?;
                 let mut p = cp::V4Pool::from_accounts(
-                    &d,
-                    self.vault_at_slot(&d, cp::V4_OFF_COIN_VAULT, now_slot, max_lag)?,
-                    self.vault_at_slot(&d, cp::V4_OFF_PC_VAULT, now_slot, max_lag)?,
+                    d,
+                    self.vault_at_slot(d, cp::V4_OFF_COIN_VAULT, now_slot, max_lag)?,
+                    self.vault_at_slot(d, cp::V4_OFF_PC_VAULT, now_slot, max_lag)?,
                 )?;
                 p.now = now;
                 Ok(ExactPool::RaydiumV4(p))
             }
             Venue::RaydiumCpmm => {
-                let ck = key_at(&d, cp::CPMM_OFF_AMM_CONFIG).ok_or(QuoteError::BadAccount("cpmm"))?;
+                let va = key_at(d, cp::CPMM_OFF_VAULT_0).ok_or(QuoteError::BadAccount("cpmm v0"))?;
+                let vb = key_at(d, cp::CPMM_OFF_VAULT_1).ok_or(QuoteError::BadAccount("cpmm v1"))?;
+                self.check_sibling_pair_coherent(&va, &vb, now_slot, max_lag)?;
+                let ck = key_at(d, cp::CPMM_OFF_AMM_CONFIG).ok_or(QuoteError::BadAccount("cpmm"))?;
                 let cfg = self
                     .get_at_slot(&ck, now_slot, max_lag)
                     .ok_or_else(|| QuoteError::SlotMismatch {
@@ -839,52 +1032,84 @@ impl AccountStore {
                         requested: now_slot,
                     })?;
                 let mut p = cp::CpmmPool::from_accounts(
-                    &d,
+                    d,
                     cfg,
-                    self.vault_at_slot(&d, cp::CPMM_OFF_VAULT_0, now_slot, max_lag)?,
-                    self.vault_at_slot(&d, cp::CPMM_OFF_VAULT_1, now_slot, max_lag)?,
+                    self.vault_at_slot(d, cp::CPMM_OFF_VAULT_0, now_slot, max_lag)?,
+                    self.vault_at_slot(d, cp::CPMM_OFF_VAULT_1, now_slot, max_lag)?,
                 )?;
                 p.now = now;
                 Ok(ExactPool::RaydiumCpmm(p))
             }
             Venue::RaydiumClmm => {
-                let ck = key_at(&d, raydium_clmm::off::AMM_CONFIG).ok_or(QuoteError::BadAccount("clmm"))?;
+                self.check_clmm_whirlpool_arrays_not_torn(
+                    venue, pool, d, radius, now_slot, max_lag,
+                )?;
+                let ck = key_at(d, raydium_clmm::off::AMM_CONFIG).ok_or(QuoteError::BadAccount("clmm"))?;
                 let cfg = self
                     .get_at_slot(&ck, now_slot, max_lag)
                     .ok_or_else(|| QuoteError::SlotMismatch {
                         stored: self.diagnostic_slot_of(&ck, now_slot),
                         requested: now_slot,
-                    })?
-                    .to_vec();
-                let arrays = self.arrays_at_slot_ro(venue, pool, &d, radius, now_slot, max_lag);
-                if arrays.is_empty() {
+                    })?;
+                let refs = self.arrays_slices_at_slot_ro(venue, pool, d, radius, now_slot, max_lag);
+                if refs.is_empty() {
                     return Err(QuoteError::MissingArrays);
                 }
-                let refs: Vec<&[u8]> = arrays.iter().map(Vec::as_slice).collect();
-                let mut p = raydium_clmm::ClmmPool::from_accounts(&d, &cfg, &refs)?;
+                let mut p = raydium_clmm::ClmmPool::from_accounts(d, cfg, &refs)?;
                 p.now = now;
                 Ok(ExactPool::RaydiumClmm(p))
             }
             Venue::Whirlpool => {
-                let mut empty = vec![];
-                for id in self.array_ids(venue, &d, radius).unwrap_or_default() {
+                self.check_clmm_whirlpool_arrays_not_torn(
+                    venue, pool, d, radius, now_slot, max_lag,
+                )?;
+                let mut empty: SmallVec<[i32; 8]> = SmallVec::new();
+                for id in self.array_ids(venue, d, radius).unwrap_or_default() {
                     if let Some(k) = self.array_key_ro(venue, pool, id) {
                         if self.absent.contains(&k) {
                             empty.push(id as i32);
                         }
                     }
                 }
-                let arrays = self.arrays_at_slot_ro(venue, pool, &d, radius, now_slot, max_lag);
-                if arrays.is_empty() && empty.is_empty() {
+                let refs = self.arrays_slices_at_slot_ro(venue, pool, d, radius, now_slot, max_lag);
+                if refs.is_empty() && empty.is_empty() {
                     return Err(QuoteError::MissingArrays);
                 }
-                let refs: Vec<&[u8]> = arrays.iter().map(Vec::as_slice).collect();
                 Ok(ExactPool::Whirlpool(whirlpool::WhirlpoolPool::from_accounts(
-                    &d, &refs, &empty,
+                    d, &refs, &empty,
                 )?))
             }
             Venue::MeteoraDlmm => {
-                let ext_key = pda::dlmm_bitmap_extension(pool);
+                if max_lag != u64::MAX {
+                    if let (Some(pool_entry), Some(active_id)) = (
+                        self.accounts.get(pool),
+                        crate::bytes::i32_at(d, dlmm::off::ACTIVE_ID),
+                    ) {
+                        if pool_entry.last_txn_sig.is_some() {
+                            let active_arr_idx = i64::from(dlmm::bin_id_to_bin_array_index(active_id));
+                            if let Some(active_arr_pk) =
+                                self.array_key_ro(venue, pool, active_arr_idx)
+                            {
+                                let arr_ok = self.accounts.get(&active_arr_pk).is_some_and(|ae| {
+                                    ae.last_write_slot > pool_entry.last_write_slot
+                                        || (ae.last_write_slot == pool_entry.last_write_slot
+                                            && ae.last_txn_sig == pool_entry.last_txn_sig)
+                                });
+                                if !arr_ok {
+                                    return Err(QuoteError::SlotMismatch {
+                                        stored: self
+                                            .accounts
+                                            .get(&active_arr_pk)
+                                            .map(|ae| ae.last_write_slot)
+                                            .unwrap_or(0),
+                                        requested: now_slot,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                let ext_key = self.bitmap_ext_ro(Venue::MeteoraDlmm, pool);
                 let has_ext = match ext_key {
                     Some(k) => !self.absent.contains(&k),
                     None => true,
@@ -892,17 +1117,100 @@ impl AccountStore {
                 let parsed_ext = ext_key
                     .and_then(|k| self.get_at_slot(&k, now_slot, max_lag))
                     .and_then(|b| dlmm::parse_bitmap_extension(b).ok());
-                let arrays = self.arrays_at_slot_ro(venue, pool, &d, radius.max(6), now_slot, max_lag);
-                if arrays.is_empty() {
+                let (dlmm_radius, dlmm_depth) = match max_arrays_hint {
+                    Some(ma) if ma <= 4 => (radius.max((ma + 1) as i32), ma + 2),
+                    _ => (radius.max(6), crate::MAX_TX_ARRAYS + 5),
+                };
+                let refs = self.arrays_slices_at_slot_ro_with_depth(
+                    venue,
+                    pool,
+                    d,
+                    dlmm_radius,
+                    dlmm_depth,
+                    now_slot,
+                    max_lag,
+                );
+                if refs.is_empty() {
                     return Err(QuoteError::MissingArrays);
                 }
-                let refs: Vec<&[u8]> = arrays.iter().map(Vec::as_slice).collect();
                 Ok(ExactPool::MeteoraDlmm(
-                    dlmm::DlmmPool::from_accounts(&d, &refs, has_ext, now_ts, now_slot)?
+                    dlmm::DlmmPool::from_accounts(d, &refs, has_ext, now_ts, now_slot)?
                         .with_bitmap_extension(parsed_ext),
                 ))
             }
         }
+    }
+
+    /// Track & return missing dependencies (`base_vault`, `quote_vault`, `GlobalConfig`)
+    /// required to build a `0-ULP` [`pumpswap::PumpSwapPool`] from this store.
+    pub fn wanted_pumpswap_keys(&mut self, pool: &Pubkey) -> Vec<Pubkey> {
+        self.track(*pool);
+        if self.absent.contains(pool) {
+            return Vec::new();
+        }
+        let Some(d) = self.get(pool).map(<[u8]>::to_vec) else {
+            return vec![*pool];
+        };
+        let mut keys: Vec<Pubkey> = [
+            key_at(&d, pumpswap::OFF_BASE_VAULT),
+            key_at(&d, pumpswap::OFF_QUOTE_VAULT),
+            pda::from_b58(pumpswap::PUMPSWAP_GLOBAL_CONFIG_STR),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for k in &keys {
+            self.track(*k);
+        }
+        keys.retain(|k| !self.accounts.contains_key(k) && !self.absent.contains(k));
+        keys
+    }
+
+    /// Lock-contention-free (`&self`) slot-pinned `0-ULP` [`pumpswap::PumpSwapPool`] builder.
+    pub fn build_pumpswap_at_slot_ro(
+        &self,
+        pool: &Pubkey,
+        now_slot: u64,
+        max_lag: u64,
+    ) -> Result<pumpswap::PumpSwapPool, QuoteError> {
+        let d = self
+            .get_at_slot(pool, now_slot, max_lag)
+            .ok_or_else(|| QuoteError::SlotMismatch {
+                stored: self.diagnostic_slot_of(pool, now_slot),
+                requested: now_slot,
+            })?;
+        let base_pk =
+            key_at(d, pumpswap::OFF_BASE_VAULT).ok_or(QuoteError::BadAccount("pumpswap bv"))?;
+        let quote_pk =
+            key_at(d, pumpswap::OFF_QUOTE_VAULT).ok_or(QuoteError::BadAccount("pumpswap qv"))?;
+        self.check_sibling_pair_coherent(&base_pk, &quote_pk, now_slot, max_lag)?;
+        let base_v = self.vault_at_slot(d, pumpswap::OFF_BASE_VAULT, now_slot, max_lag)?;
+        let quote_v = self.vault_at_slot(d, pumpswap::OFF_QUOTE_VAULT, now_slot, max_lag)?;
+        let gcfg_pk = pda::from_b58(pumpswap::PUMPSWAP_GLOBAL_CONFIG_STR)
+            .ok_or(QuoteError::BadAccount("pumpswap gcfg key"))?;
+        let gcfg = if max_lag == u64::MAX {
+            self.get(&gcfg_pk)
+        } else {
+            Some(
+                self.get_at_slot(&gcfg_pk, now_slot, max_lag)
+                    .ok_or_else(|| QuoteError::SlotMismatch {
+                        stored: self.diagnostic_slot_of(&gcfg_pk, now_slot),
+                        requested: now_slot,
+                    })?,
+            )
+        };
+        let fcfg = pda::from_b58(pumpswap::PUMPSWAP_FEE_CONFIG_STR).and_then(|pk| self.get(&pk));
+        let base_mint_supply = key_at(d, pumpswap::OFF_BASE_MINT)
+            .and_then(|pk| self.get(&pk))
+            .and_then(|m| crate::bytes::u64_at(m, 36));
+        pumpswap::PumpSwapPool::from_accounts_with_fee_config(
+            d,
+            gcfg,
+            fcfg,
+            base_mint_supply,
+            base_v,
+            quote_v,
+        )
     }
 
     /// Legacy non-slot-pinned arrays reader. Kept for back-compat with
@@ -921,35 +1229,43 @@ impl AccountStore {
         out
     }
 
-    /// [issue #5] Slot-pinned variant of [`arrays`]. Returns the bytes
-    /// of every tick/bin array in the requested radius whose stored
-    /// slot is admissible at `now_slot`. Arrays outside the lag window
-    /// are silently dropped here — the caller's quote will fail with
-    /// `MissingArrays` if a needed array is absent, which is the
-    /// correct fail-closed behaviour (we do NOT fall back to a
-    /// stale array).
-    fn arrays_at_slot_ro(
-        &self,
+    /// Zero-copy slot-pinned array slices borrowed directly from `self.accounts`.
+    #[allow(dead_code)]
+    fn arrays_slices_at_slot_ro<'a>(
+        &'a self,
         venue: Venue,
         pool: &Pubkey,
         d: &[u8],
         radius: i32,
         now_slot: u64,
         max_lag: u64,
-    ) -> Vec<Vec<u8>> {
-        let mut out = vec![];
+    ) -> SmallVec<[&'a [u8]; 16]> {
         let depth = if venue == Venue::MeteoraDlmm {
             crate::MAX_TX_ARRAYS + 5
         } else {
             crate::MAX_TX_ARRAYS
         };
-        for id in self
-            .array_ids_with_depth(venue, d, radius, depth)
-            .unwrap_or_default()
-        {
-            if let Some(k) = self.array_key_ro(venue, pool, id) {
-                if let Some(a) = self.get_at_slot(&k, now_slot, max_lag) {
-                    out.push(a.to_vec());
+        self.arrays_slices_at_slot_ro_with_depth(venue, pool, d, radius, depth, now_slot, max_lag)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn arrays_slices_at_slot_ro_with_depth<'a>(
+        &'a self,
+        venue: Venue,
+        pool: &Pubkey,
+        d: &[u8],
+        radius: i32,
+        bitmap_depth: usize,
+        now_slot: u64,
+        max_lag: u64,
+    ) -> SmallVec<[&'a [u8]; 16]> {
+        let mut out = SmallVec::new();
+        if let Some(ids) = self.array_ids_with_depth(venue, d, radius, bitmap_depth) {
+            for id in ids {
+                if let Some(k) = self.array_key_ro(venue, pool, id) {
+                    if let Some(a) = self.get_at_slot(&k, now_slot, max_lag) {
+                        out.push(a);
+                    }
                 }
             }
         }
@@ -1179,11 +1495,14 @@ mod tests {
         assert_eq!(store.verified_slot_of(&dyn_key), Some(50));
 
         // A key joining the dynamic set (mid-stream resubscribe) is
-        // promoted on the next advance.
+        // promoted immediately, and removing it stops promotion (fail-closed).
         dynamic.write().unwrap().insert(pda::b58(&dyn_key));
         store.advance_watermark(200);
         assert_eq!(store.verified_slot_of(&dyn_key), Some(200));
         assert_eq!(store.verified_slot_of(&out_of_scope), Some(50));
+
+        dynamic.write().unwrap().remove(&pda::b58(&dyn_key));
+        assert_eq!(store.verified_slot_of(&dyn_key), Some(50));
     }
 
     /// [AUDIT-4 P0.2] No scope set → legacy owner-mode behaviour is
@@ -1287,5 +1606,135 @@ mod tests {
         store.upsert_from_rpc(late_arr, 999, &[2u8; 32]);
         store.advance_watermark(1_005);
         assert_eq!(store.get_at_slot(&late_arr, 1_005, 2), Some(&[2u8; 32][..]));
+    }
+
+    #[test]
+    fn intra_slot_sibling_mismatch_rejected_and_matching_sig_accepted() {
+        let mut store = AccountStore::with_max_slot_lag(2);
+        let pool = key(70);
+        let vx = key(71);
+        let vy = key(72);
+        let mut d_dlmm = vec![0u8; dlmm::LB_PAIR_LEN];
+        d_dlmm[..8].copy_from_slice(&[33, 11, 49, 98, 181, 101, 177, 13]);
+        d_dlmm[dlmm::off::TOKEN_MINT_X_PROGRAM_FLAG] = 0;
+        d_dlmm[dlmm::off::TOKEN_MINT_Y_PROGRAM_FLAG] = 0;
+        d_dlmm[dlmm::off::BIN_STEP..dlmm::off::BIN_STEP + 2].copy_from_slice(&10u16.to_le_bytes());
+        d_dlmm[dlmm::off::RESERVE_X..dlmm::off::RESERVE_X + 32].copy_from_slice(&vx);
+        d_dlmm[dlmm::off::RESERVE_Y..dlmm::off::RESERVE_Y + 32].copy_from_slice(&vy);
+        let mut bin_arr = vec![0u8; dlmm::BIN_ARRAY_LEN];
+        bin_arr[..8].copy_from_slice(&[92, 142, 92, 220, 5, 148, 70, 181]);
+        let arr0_pk = pda::dlmm_bin_array(&pool, 0).expect("dlmm bin_array pda");
+
+        let sig_a = Some([1u8; 8]);
+        let sig_b = Some([2u8; 8]);
+        // Pool and vaults updated at slot 200 under sig_a, but active bin_array updated under sig_b at same slot 200 -> torn!
+        store.upsert_with_meta(pool, 200, 10, sig_a, &d_dlmm);
+        store.upsert_with_meta(vx, 200, 11, sig_a, &[1u8; 72]);
+        store.upsert_with_meta(vy, 200, 12, sig_a, &[1u8; 72]);
+        store.upsert_with_meta(arr0_pk, 200, 13, sig_b, &bin_arr);
+        assert!(matches!(
+            store.build_at_slot(Venue::MeteoraDlmm, &pool, 0, 0, 200, 2),
+            Err(QuoteError::SlotMismatch { .. })
+        ));
+
+        // Once active bin_array arrives under matching sig_a (or strictly newer slot 201), build succeeds:
+        store.upsert_with_meta(arr0_pk, 200, 14, sig_a, &bin_arr);
+        assert!(store.build_at_slot(Venue::MeteoraDlmm, &pool, 0, 0, 200, 2).is_ok());
+    }
+
+    #[test]
+    fn upsert_from_rpc_preserves_exact_slot_and_pumpswap_global_cfg_fails_closed() {
+        let mut store = AccountStore::with_max_slot_lag(2);
+        let k = key(75);
+        store.track(k);
+        store.advance_watermark(500);
+        // Far lagging RPC snapshot (slot 400 << watermark 500) preserves rpc_slot=400 and does NOT drop watermark
+        store.upsert_from_rpc(k, 400, &[9u8; 8]);
+        assert_eq!(store.slot_of(&k), Some(400));
+        assert_eq!(store.watermark_slot(), 500);
+
+        // PumpSwap missing/stale GlobalConfig fails closed under finite max_lag
+        let pool = key(76);
+        let va = key(77);
+        let vb = key(78);
+        let mut ps = vec![0u8; 300];
+        ps[..8].copy_from_slice(&crate::pumpswap::POOL_DISC);
+        ps[crate::pumpswap::OFF_LP_SUPPLY..crate::pumpswap::OFF_LP_SUPPLY + 8]
+            .copy_from_slice(&1_000u64.to_le_bytes());
+        ps[crate::pumpswap::OFF_BASE_MINT..crate::pumpswap::OFF_BASE_MINT + 32].copy_from_slice(&[1u8; 32]);
+        ps[crate::pumpswap::OFF_QUOTE_MINT..crate::pumpswap::OFF_QUOTE_MINT + 32].copy_from_slice(&[2u8; 32]);
+        ps[crate::pumpswap::OFF_BASE_VAULT..crate::pumpswap::OFF_BASE_VAULT + 32].copy_from_slice(&va);
+        ps[crate::pumpswap::OFF_QUOTE_VAULT..crate::pumpswap::OFF_QUOTE_VAULT + 32].copy_from_slice(&vb);
+        store.upsert(pool, 500, &ps);
+        store.upsert(va, 500, &[0u8; 72]);
+        store.upsert(vb, 500, &[0u8; 72]);
+        assert!(matches!(
+            store.build_pumpswap_at_slot_ro(&pool, 500, 2),
+            Err(QuoteError::SlotMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn rpc_lag_behind_tracked_since_recovers_on_rehydrate_and_promotes() {
+        let mut store = AccountStore::with_max_slot_lag(2);
+        store.advance_watermark(100);
+        let k = key(88);
+        store.track(k);
+
+        // Initial RPC fetch lags watermark/tracked_since=100 -> must NOT promote at 105
+        store.upsert_from_rpc(k, 98, &[1u8; 8]);
+        assert!(!store.is_hydrated_and_promotable(&k));
+        store.advance_watermark(105);
+        assert!(store.get_at_slot(&k, 105, 2).is_none());
+
+        // Re-hydrating after RPC slot catches up past tracked_since unlocks promotion
+        store.upsert_from_rpc(k, 106, &[1u8; 8]);
+        assert!(store.is_hydrated_and_promotable(&k));
+        store.advance_watermark(110);
+        assert_eq!(store.get_at_slot(&k, 110, 2), Some(&[1u8; 8][..]));
+    }
+
+    #[test]
+    fn reset_watermark_clears_absent_and_whirlpool_rejects_torn_future_tick_array() {
+        let mut store = AccountStore::with_max_slot_lag(2);
+        let missing = key(91);
+        store.mark_absent(missing);
+        assert!(store.contains_or_absent(&missing));
+        store.reset_watermark();
+        assert!(!store.contains_or_absent(&missing));
+
+        let wpool = key(92);
+        let mut d_whirl = vec![0u8; whirlpool::WHIRLPOOL_LEN];
+        d_whirl[..8].copy_from_slice(&[63, 149, 209, 12, 225, 128, 99, 9]);
+        d_whirl[whirlpool::off::TICK_SPACING..whirlpool::off::TICK_SPACING + 2]
+            .copy_from_slice(&64u16.to_le_bytes());
+        d_whirl[whirlpool::off::FEE_TIER_INDEX_SEED..whirlpool::off::FEE_TIER_INDEX_SEED + 2]
+            .copy_from_slice(&64u16.to_le_bytes());
+        let ta0_pk = pda::whirlpool_tick_array(&wpool, 0).expect("whirlpool tick array");
+        let mut ta0 = vec![0u8; 9988];
+        ta0[..8].copy_from_slice(&[69, 97, 189, 190, 110, 7, 66, 187]);
+
+        let sig_a = Some([0xAAu8; 8]);
+        let sig_b = Some([0xBBu8; 8]);
+        // Pool at slot 300, tick_array older at slot 299 -> valid (small swap didn't cross a tick):
+        store.upsert_with_meta(wpool, 300, 5, sig_a, &d_whirl);
+        store.upsert_with_meta(ta0_pk, 299, 4, sig_a, &ta0);
+        store.advance_watermark(300);
+        assert!(store.build_at_slot(Venue::Whirlpool, &wpool, 0, 0, 300, 2).is_ok());
+
+        // Tick array updated in SAME slot 300 under DIFFERENT tx_sig -> torn!
+        store.upsert_with_meta(ta0_pk, 300, 6, sig_b, &ta0);
+        assert!(matches!(
+            store.build_at_slot(Venue::Whirlpool, &wpool, 0, 0, 300, 2),
+            Err(QuoteError::SlotMismatch { .. })
+        ));
+
+        // Tick array mutated at slot 301 ahead of pool still at slot 300 -> torn!
+        store.upsert_with_meta(ta0_pk, 301, 7, sig_b, &ta0);
+        store.advance_watermark(301);
+        assert!(matches!(
+            store.build_at_slot(Venue::Whirlpool, &wpool, 0, 0, 301, 2),
+            Err(QuoteError::SlotMismatch { .. })
+        ));
     }
 }

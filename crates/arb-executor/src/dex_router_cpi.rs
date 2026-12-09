@@ -148,6 +148,10 @@ pub struct DexRouterSwapAccounts {
     /// Explicit ordered `BinArray` indices for Meteora DLMM `swap2`
     /// (`traversed + 1..=2 margin` in swap direction, verified initialized in `AccountStore`).
     pub dlmm_bin_arrays: Vec<i32>,
+    /// Optional SPL / Token-2022 program ID for `input_mint` (enables `swap_v2` & PumpSwap Token-2022).
+    pub input_token_program: Option<String>,
+    /// Optional SPL / Token-2022 program ID for `output_mint` (enables `swap_v2` & PumpSwap Token-2022).
+    pub output_token_program: Option<String>,
 }
 
 // ════════════════════════════════════════════════════════════
