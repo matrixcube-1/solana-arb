@@ -163,6 +163,15 @@ pub struct SolverConfigInt {
     pub max_cu_limit: u32,
     /// Maximum priority fee allowed in lamports (`0` = uncapped).
     pub max_priority_fee_lamports: u64,
+    /// Dynamic relay tip percentage in basis points (`0..=9800`) on `SelfOriginatingOfa`
+    /// (e.g. `5_000` = 50% of net surplus above TX fee).
+    pub relay_tip_share_bps: u16,
+    /// Dynamic Jito / relay tip floor in lamports (e.g. from `tip_floor` p75).
+    pub relay_tip_floor_lamports: u64,
+    /// Upper cap on the dynamic relay tip in lamports (`0` = uncapped).
+    pub relay_tip_max_lamports: u64,
+    /// Protocol minimum tip floor required by the relay when tipping is active (`1_000` for Jito, `0` if off).
+    pub relay_tip_min_protocol_lamports: u64,
 }
 
 impl Default for SolverConfigInt {
@@ -181,13 +190,17 @@ impl Default for SolverConfigInt {
             allow_usdc_borrow: true,
             max_cu_limit: 600_000,
             max_priority_fee_lamports: 200_000,
+            relay_tip_share_bps: 0,
+            relay_tip_floor_lamports: 0,
+            relay_tip_max_lamports: 0,
+            relay_tip_min_protocol_lamports: 0,
         }
     }
 }
 
-/// Calibrate tight `SetComputeUnitLimit` (`220_000 ..= max_cu_limit`) with empirical/default
-/// per-leg CU, Kamino+ComputeBudget overhead (`125_000 CU`), idempotent ATA overhead
-/// (`28_000 CU` per unique non-borrow ATA), and Token-2022 extension overhead (`15_000 CU`).
+/// Calibrate tight `SetComputeUnitLimit` (`135_000 ..= max_cu_limit`) with venue default
+/// per-leg CU, Kamino+ComputeBudget overhead (`72_000 CU`), idempotent ATA overhead
+/// (`24_000 CU` per unique non-borrow ATA), and Token-2022 extension overhead (`6_000 CU`).
 pub fn calibrate_route_cu_limit_with_cap(
     universe: &PoolUniverse,
     route: &PrecomputedRoute,
@@ -195,12 +208,12 @@ pub fn calibrate_route_cu_limit_with_cap(
 ) -> u32 {
     const TOKEN_2022_BYTES: [u8; 32] =
         solana_sdk::pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb").to_bytes();
-    let mut total: u32 = 125_000;
+    let mut total: u32 = 72_000;
     let mut non_borrow_atas: SmallVec<[Pubkey; 4]> = SmallVec::new();
     for leg in &route.legs {
         if leg.output_mint != route.borrow_mint && !non_borrow_atas.contains(&leg.output_mint) {
             non_borrow_atas.push(leg.output_mint);
-            total = total.saturating_add(28_000);
+            total = total.saturating_add(24_000);
         }
         let leg_cu = universe
             .pools
@@ -209,15 +222,15 @@ pub fn calibrate_route_cu_limit_with_cap(
                 if m.token_a_program.to_bytes() == TOKEN_2022_BYTES
                     || m.token_b_program.to_bytes() == TOKEN_2022_BYTES
                 {
-                    total = total.saturating_add(15_000);
+                    total = total.saturating_add(6_000);
                 }
-                m.empirical_leg_cu_p99.max(m.dex.default_leg_cu_p99())
+                m.dex.default_leg_cu_p99()
             })
-            .unwrap_or(95_000);
+            .unwrap_or(68_000);
         total = total.saturating_add(leg_cu);
     }
-    let ceil = max_cu_limit.max(220_000);
-    total.clamp(220_000, ceil)
+    let ceil = max_cu_limit.max(135_000);
+    total.clamp(135_000, ceil)
 }
 
 /// Calibrate tight `SetComputeUnitLimit` (`220_000 ..= 600_000 CU`) using default cap.
@@ -235,7 +248,7 @@ fn apply_cascade_int(out_k: u64, safety_ppm: u64, atomic_guard: u64) -> u64 {
     scaled.saturating_sub(atomic_guard)
 }
 
-/// Compute `(partner_rebate_lamports, rebate_in_borrow_raw, tx_fee_in_borrow_raw, net_profit_raw, base_tx_fee_lamports, priority_micro_lamports)`
+/// Compute `(partner_rebate_lamports, rebate_in_borrow_raw, relay_tip_lamports, relay_tip_in_borrow_raw, tx_fee_in_borrow_raw, net_profit_raw, base_tx_fee_lamports, priority_micro_lamports)`
 /// in pure integers (zero floats).
 fn apply_bid_policy_int(
     gross_profit_raw: u64,
@@ -244,7 +257,7 @@ fn apply_bid_policy_int(
     cu_limit: u32,
     cfg: &SolverConfigInt,
     policy: &B2bBidPolicy,
-) -> Option<(u64, u64, u64, u64, u64, u64)> {
+) -> Option<(u64, u64, u64, u64, u64, u64, u64, u64)> {
     let prio_micro = match policy {
         B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
             priority_micro_lamports,
@@ -319,10 +332,41 @@ fn apply_bid_policy_int(
         num.div_ceil(cfg.usdc_to_lamports_num.max(1) as u128) as u64
     };
 
-    let net_profit_raw = distributable_raw.checked_sub(rebate_in_borrow_raw)?;
+    let relay_tip_lamports: u64 = match policy {
+        B2bBidPolicy::SelfOriginatingOfa(_)
+            if cfg.relay_tip_share_bps > 0
+                || cfg.relay_tip_floor_lamports > 0
+                || cfg.relay_tip_min_protocol_lamports > 0 =>
+        {
+            let bps = cfg.relay_tip_share_bps.min(9_800) as u128;
+            let share_tip = ((distributable_lamports as u128 * bps) / BPS_DENOM) as u64;
+            let mut tip = share_tip.max(cfg.relay_tip_floor_lamports);
+            if cfg.relay_tip_max_lamports > 0 {
+                tip = tip.min(cfg.relay_tip_max_lamports);
+            }
+            if tip < cfg.relay_tip_min_protocol_lamports {
+                return None;
+            }
+            tip
+        }
+        _ => 0,
+    };
+
+    let relay_tip_in_borrow_raw = if is_wsol_borrow || relay_tip_lamports == 0 {
+        relay_tip_lamports
+    } else {
+        let num =
+            (relay_tip_lamports as u128).saturating_mul(cfg.usdc_to_lamports_den.max(1) as u128);
+        num.div_ceil(cfg.usdc_to_lamports_num.max(1) as u128) as u64
+    };
+
+    let after_rebate = distributable_raw.checked_sub(rebate_in_borrow_raw)?;
+    let net_profit_raw = after_rebate.checked_sub(relay_tip_in_borrow_raw)?;
     Some((
         rebate_lamports,
         rebate_in_borrow_raw,
+        relay_tip_lamports,
+        relay_tip_in_borrow_raw,
         tx_fee_in_borrow_raw,
         net_profit_raw,
         base_tx_fee_lamports,
@@ -671,7 +715,37 @@ pub(crate) fn compute_min_gross_req_and_cu(
             } => req_net_raw
                 .saturating_add(*current_best_bid_lamports as u128)
                 .saturating_add(*min_increment_lamports as u128),
-            B2bBidPolicy::SelfOriginatingOfa(_) => req_net_raw,
+            B2bBidPolicy::SelfOriginatingOfa(_) => {
+                if cfg.relay_tip_share_bps > 0
+                    || cfg.relay_tip_floor_lamports > 0
+                    || cfg.relay_tip_min_protocol_lamports > 0
+                {
+                    let floor_eff = cfg
+                        .relay_tip_floor_lamports
+                        .max(cfg.relay_tip_min_protocol_lamports);
+                    if cfg.relay_tip_max_lamports > 0 && floor_eff > cfg.relay_tip_max_lamports {
+                        return None;
+                    }
+                    let bound_floor = req_net_raw.saturating_add(floor_eff as u128);
+                    let bps = cfg.relay_tip_share_bps.min(9_800) as u128;
+                    let bound_share = if bps > 0 {
+                        let keep_bps = BPS_DENOM - bps;
+                        let b = (req_net_raw.saturating_mul(BPS_DENOM))
+                            .saturating_sub(BPS_DENOM - 1)
+                            .div_ceil(keep_bps);
+                        if cfg.relay_tip_max_lamports > 0 {
+                            b.min(req_net_raw.saturating_add(cfg.relay_tip_max_lamports as u128))
+                        } else {
+                            b
+                        }
+                    } else {
+                        bound_floor
+                    };
+                    bound_floor.max(bound_share)
+                } else {
+                    req_net_raw
+                }
+            }
         }
     } else {
         req_net_raw
@@ -1478,6 +1552,8 @@ where
     let (
         partner_rebate_lamports,
         rebate_in_borrow_raw,
+        relay_tip_lamports,
+        relay_tip_in_borrow_raw,
         tx_fee_in_borrow_raw,
         net_profit_raw,
         base_tx_fee_lamports,
@@ -1501,8 +1577,8 @@ where
     }
 
     // Reconstruct exact per-leg `amount_in_raw`, `expected_out_raw`, and STRICT ZERO-LOSS final-leg
-    // `minimum_amount_out = flash_borrow_raw + kamino_fee_raw + tx_fee_in_borrow_raw + rebate_in_borrow_raw + min_net`
-    // (Invariant #3: guarantees 0 lamports lost even if pre-landing slippage occurs when partner_rebate > 0!).
+    // `minimum_amount_out = flash_borrow_raw + kamino_fee_raw + tx_fee_in_borrow_raw + rebate_in_borrow_raw + relay_tip_in_borrow_raw + min_net`
+    // (Invariant #3: guarantees 0 lamports lost even if pre-landing slippage occurs!).
     let mut resolved_legs: SmallVec<[ResolvedLegInt; 4]> =
         SmallVec::with_capacity(route.legs.len());
     let mut cur_in = best_q;
@@ -1517,6 +1593,7 @@ where
                 .checked_add(kamino_fee_raw)?
                 .checked_add(tx_fee_in_borrow_raw)?
                 .checked_add(rebate_in_borrow_raw)?
+                .checked_add(relay_tip_in_borrow_raw)?
                 .checked_add(min_net.max(1))?;
             if floor_out > q_leg.amount_out {
                 return None;
@@ -1556,6 +1633,7 @@ where
         gross_profit_raw,
         base_tx_fee_lamports,
         partner_rebate_lamports,
+        relay_tip_lamports,
         net_profit_raw,
         calibrated_cu_limit,
         priority_micro_lamports,

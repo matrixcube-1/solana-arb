@@ -41,8 +41,8 @@ pub use pallas::{
 };
 pub use pool_update::PoolUpdate;
 pub use shred_dirty::{
-    extract_tx_writable_static_keys, global_blockhash_cache, read_compact_u16, BlockhashStamp,
-    LockFreeBlockhashCache, ShredDirtySet, SHRED_DIRTY_BUCKETS,
+    extract_tx_writable_static_keys, global_blockhash_cache, global_confirmed_blockhash_cache,
+    read_compact_u16, BlockhashStamp, LockFreeBlockhashCache, ShredDirtySet, SHRED_DIRTY_BUCKETS,
 };
 pub use shred_entries::{
     decode_probe_offset, decode_tx_account_keys, dex_program_filter, for_each_shred_tx,

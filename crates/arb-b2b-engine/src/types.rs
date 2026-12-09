@@ -75,14 +75,14 @@ impl ExecutableDex {
 
     pub const fn default_leg_cu_p99(self) -> u32 {
         match self {
-            Self::RaydiumV4 => 50_000,
-            Self::RaydiumCpmm => 60_000,
-            Self::PumpSwap => 80_000,
-            Self::RaydiumClmm => 115_000,
-            Self::OrcaWhirlpool => 105_000,
-            Self::MeteoraDlmm => 130_000,
-            Self::MeteoraDammV2 => 80_000,
-            Self::MeteoraDynamic => 65_000,
+            Self::RaydiumV4 => 36_000,
+            Self::RaydiumCpmm => 44_000,
+            Self::PumpSwap => 60_000,
+            Self::RaydiumClmm => 66_000,
+            Self::OrcaWhirlpool => 60_000,
+            Self::MeteoraDlmm => 68_000,
+            Self::MeteoraDammV2 => 60_000,
+            Self::MeteoraDynamic => 50_000,
         }
     }
 }
@@ -424,6 +424,18 @@ impl PoolUniverse {
                     );
                     out.push(ext);
                 }
+                ExecutableDex::PumpSwap => {
+                    const WSOL_MINT: Pubkey =
+                        Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+                    const USDC_MINT: Pubkey =
+                        Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+                    if p.token_a_mint != WSOL_MINT && p.token_a_mint != USDC_MINT {
+                        out.push(p.token_a_mint);
+                    }
+                    if p.token_b_mint != WSOL_MINT && p.token_b_mint != USDC_MINT {
+                        out.push(p.token_b_mint);
+                    }
+                }
                 _ => {}
             }
             out.extend_from_slice(&p.prewarmed_arrays);
@@ -473,6 +485,7 @@ pub struct ArbOpportunity {
     pub gross_profit_raw: u64,
     pub base_tx_fee_lamports: u64,
     pub partner_rebate_lamports: u64,
+    pub relay_tip_lamports: u64,
     pub net_profit_raw: u64,
     pub calibrated_cu_limit: u32,
     pub priority_micro_lamports: u64,

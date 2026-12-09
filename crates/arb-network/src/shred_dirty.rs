@@ -10,13 +10,23 @@
 use arc_swap::ArcSwap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Immutable blockhash stamp published atomically on every Geyser `BlockMeta` event.
+#[inline]
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Immutable blockhash stamp published atomically on every Geyser `BlockMeta` or RPC poll event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BlockhashStamp {
     pub slot: u64,
     pub blockhash: [u8; 32],
     pub block_height: u64,
+    pub stored_unix_ms: u64,
 }
 
 /// Lock-free `ArcSwap` container for the latest `RecentBlockhash`.
@@ -41,6 +51,16 @@ impl LockFreeBlockhashCache {
     /// Publish a newer `(slot, blockhash, block_height)` atomically via lock-free RCU.
     /// Older slots are strictly ignored with zero TOCTOU race across concurrent streams.
     pub fn store(&self, slot: u64, blockhash: [u8; 32], block_height: u64) -> bool {
+        self.store_with_ms(slot, blockhash, block_height, now_unix_ms())
+    }
+
+    pub(crate) fn store_with_ms(
+        &self,
+        slot: u64,
+        blockhash: [u8; 32],
+        block_height: u64,
+        stored_unix_ms: u64,
+    ) -> bool {
         if blockhash == [0u8; 32] {
             return false;
         }
@@ -55,6 +75,7 @@ impl LockFreeBlockhashCache {
                     slot,
                     blockhash,
                     block_height,
+                    stored_unix_ms,
                 })
             }
         });
@@ -79,14 +100,33 @@ impl LockFreeBlockhashCache {
         **self.inner.load()
     }
 
-    /// Return the blockhash only when non-zero and within `max_slot_age` of `current_slot`.
+    /// Return the blockhash only when non-zero, within `max_slot_age` of `current_slot`,
+    /// and within `45_000 ms` of wall-clock storage time.
     #[inline]
     pub fn load_fresh(&self, current_slot: u64, max_slot_age: u64) -> Option<[u8; 32]> {
+        self.load_fresh_with_ttl(current_slot, max_slot_age, 45_000)
+    }
+
+    /// Return the blockhash only when non-zero, within `max_slot_age` of `current_slot`,
+    /// and within `max_wall_ms` of wall-clock storage time (`0` disables wall-clock check).
+    #[inline]
+    pub fn load_fresh_with_ttl(
+        &self,
+        current_slot: u64,
+        max_slot_age: u64,
+        max_wall_ms: u64,
+    ) -> Option<[u8; 32]> {
         let stamp = **self.inner.load();
         if stamp.blockhash == [0u8; 32] {
             return None;
         }
         if current_slot > 0 && stamp.slot.saturating_add(max_slot_age) < current_slot {
+            return None;
+        }
+        if max_wall_ms > 0
+            && stamp.stored_unix_ms > 0
+            && now_unix_ms().saturating_sub(stamp.stored_unix_ms) > max_wall_ms
+        {
             return None;
         }
         Some(stamp.blockhash)
@@ -97,6 +137,13 @@ impl LockFreeBlockhashCache {
 pub fn global_blockhash_cache() -> &'static Arc<LockFreeBlockhashCache> {
     static GLOBAL: OnceLock<Arc<LockFreeBlockhashCache>> = OnceLock::new();
     GLOBAL.get_or_init(|| Arc::new(LockFreeBlockhashCache::new()))
+}
+
+/// Process-wide canonical `confirmed`-commitment blockhash cache (never overwritten by
+/// `processed` Geyser `BlockMeta` updates).
+pub fn global_confirmed_blockhash_cache() -> &'static Arc<LockFreeBlockhashCache> {
+    static GLOBAL_CONFIRMED: OnceLock<Arc<LockFreeBlockhashCache>> = OnceLock::new();
+    GLOBAL_CONFIRMED.get_or_init(|| Arc::new(LockFreeBlockhashCache::new()))
 }
 
 /// Number of atomic buckets in [`ShredDirtySet`] (power of two: `131_072 * 8 B = 1 MiB`,
@@ -348,6 +395,17 @@ mod tests {
         // Newer slot accepted
         assert!(cache.store(105, bh2, 95));
         assert_eq!(cache.load_latest().blockhash, bh2);
+    }
+
+    #[test]
+    fn lock_free_blockhash_cache_enforces_wall_clock_ttl() {
+        let cache = LockFreeBlockhashCache::new();
+        let bh = [0xCCu8; 32];
+        let old_ms = now_unix_ms().saturating_sub(46_000);
+        assert!(cache.store_with_ms(200, bh, 190, old_ms));
+        assert_eq!(cache.load_fresh(200, 90), None);
+        assert_eq!(cache.load_fresh_with_ttl(200, 90, 45_000), None);
+        assert_eq!(cache.load_fresh_with_ttl(200, 90, 0), Some(bh));
     }
 
     #[test]

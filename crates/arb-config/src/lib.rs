@@ -206,9 +206,6 @@ impl AppConfig {
         if !self.oracle.pyth_sol_usd_feed.is_empty() {
             w.push("[oracle] pyth_sol_usd_feed is set but no Pyth oracle client is wired".into());
         }
-        if self.execution.jitodontfront_enabled {
-            w.push("execution.jitodontfront_enabled=true but nothing reads it".into());
-        }
         if self.execution.timeout_ms != 250 {
             w.push(format!(
                 "execution.timeout_ms={} is set but no runtime path reads it",
@@ -1641,6 +1638,16 @@ pub struct B2bOfaConfig {
     pub priority_micro_lamports: u64,
     #[serde(default = "default_ofa_timeout_ms")]
     pub timeout_ms: u64,
+    /// Kolibrio `tx_broadcast_mode` (`""` = automatic, `"public"`, `"jito"`, `"tips_rebate"`,
+    /// `"subsidy"`, or `"backrun_only"`).
+    #[serde(default)]
+    pub broadcast_mode: String,
+    /// Optional auction hold delay (`delay_ms=<MS>` on Kolibrio OFA query string).
+    #[serde(default)]
+    pub delay_ms: Option<u64>,
+    /// Optional malicious-leader protection override (`frontrun_protection=true|false`).
+    #[serde(default)]
+    pub frontrun_protection: Option<bool>,
 }
 
 impl Default for B2bOfaConfig {
@@ -1654,6 +1661,9 @@ impl Default for B2bOfaConfig {
             backrun_only: false,
             priority_micro_lamports: default_ofa_prio_micro(),
             timeout_ms: default_ofa_timeout_ms(),
+            broadcast_mode: String::new(),
+            delay_ms: None,
+            frontrun_protection: None,
         }
     }
 }
@@ -1739,6 +1749,29 @@ impl B2bOfaConfig {
                 anyhow::bail!("unexpanded environment placeholder in b2b.ofa.auth_header");
             }
         }
+        let mode = self.broadcast_mode.trim().to_ascii_lowercase();
+        if !mode.is_empty()
+            && !matches!(
+                mode.as_str(),
+                "public" | "jito" | "tips_rebate" | "subsidy" | "backrun_only"
+            )
+        {
+            anyhow::bail!(
+                "unknown b2b.ofa.broadcast_mode '{}' (expected 'public', 'jito', 'tips_rebate', 'subsidy', or 'backrun_only')",
+                self.broadcast_mode
+            );
+        }
+        if !dry_run
+            && self.is_kolibrio()
+            && matches!(mode.as_str(), "subsidy" | "tips_rebate")
+            && self.resolve_auth_header().is_none()
+            && !url.contains("api_key=")
+        {
+            anyhow::bail!(
+                "b2b.ofa.broadcast_mode='{}' requires Authorization/api_key auth on Kolibrio",
+                self.broadcast_mode
+            );
+        }
         Ok(())
     }
 }
@@ -1757,6 +1790,9 @@ impl fmt::Debug for B2bOfaConfig {
             .field("backrun_only", &self.backrun_only)
             .field("priority_micro_lamports", &self.priority_micro_lamports)
             .field("timeout_ms", &self.timeout_ms)
+            .field("broadcast_mode", &self.broadcast_mode)
+            .field("delay_ms", &self.delay_ms)
+            .field("frontrun_protection", &self.frontrun_protection)
             .finish()
     }
 }
@@ -2356,7 +2392,6 @@ stale_pool_ttl_ms=0"#,
             "pallas",
             "cycles",
             "pyth_sol_usd_feed",
-            "jitodontfront_enabled",
             "timeout_ms=999",
             "okx_router_url",
             "scanner.mode",
@@ -2364,9 +2399,10 @@ stale_pool_ttl_ms=0"#,
         ] {
             assert!(w.iter().any(|m| m.contains(needle)), "missing warning for {needle}: {w:?}");
         }
-        // `shredstream_endpoint` and `preblock_skip_window_ms` are wired in `frankfurt_b2b_engine`:
+        // `shredstream_endpoint`, `preblock_skip_window_ms`, and `jitodontfront_enabled` are wired:
         assert!(!w.iter().any(|m| m.contains("shredstream_endpoint")));
         assert!(!w.iter().any(|m| m.contains("preblock_skip_window_ms")));
+        assert!(!w.iter().any(|m| m.contains("jitodontfront_enabled")));
         // Defaults → no warnings.
         let mut quiet = app.clone();
         quiet.erpc.shredstream_endpoint = String::new();
@@ -2526,6 +2562,7 @@ stale_pool_ttl_ms=0"#,
             backrun_only: true,
             priority_micro_lamports: 1_000,
             timeout_ms: 250,
+            ..B2bOfaConfig::default()
         };
         assert_eq!(
             legacy.normalized_endpoint_url(),
@@ -2544,6 +2581,30 @@ stale_pool_ttl_ms=0"#,
         };
         assert!(unexpanded_live.validate_ready(true).is_ok());
         assert!(unexpanded_live.validate_ready(false).is_err());
+
+        let jito_mode_ok = B2bOfaConfig {
+            enabled: true,
+            broadcast_mode: "jito".into(),
+            delay_ms: Some(0),
+            frontrun_protection: Some(true),
+            ..B2bOfaConfig::default()
+        };
+        assert!(jito_mode_ok.validate_ready(false).is_ok());
+
+        let bad_mode = B2bOfaConfig {
+            enabled: true,
+            broadcast_mode: "invalid_mode".into(),
+            ..B2bOfaConfig::default()
+        };
+        assert!(bad_mode.validate_ready(true).is_err());
+
+        let tips_rebate_no_auth = B2bOfaConfig {
+            enabled: true,
+            broadcast_mode: "tips_rebate".into(),
+            auth_header: String::new(),
+            ..B2bOfaConfig::default()
+        };
+        assert!(tips_rebate_no_auth.validate_ready(false).is_err());
 
         let ws_cfg = B2bWsPartnerConfig {
             kind: "kolibrio".into(),

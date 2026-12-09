@@ -22,9 +22,9 @@
 
 use anyhow::{bail, Context, Result};
 use arb_b2b_engine::{
-    new_shared_pool_universe, solve_and_build_v0, B2bBidPolicy, EvalTrigger, ExecutableDex,
-    OfaSubmissionConfig, PoolUniverse, SharedPoolUniverse, SignedV0Payload, SolverConfigInt,
-    DEFAULT_CALIBRATED_REBATE_BPS, KAMINO_DEFAULT_FEE_PPM, SYSVAR_CLOCK_B58,
+    new_shared_pool_universe, solve_and_build_v0_with_relay, B2bBidPolicy, EvalTrigger,
+    ExecutableDex, OfaSubmissionConfig, PoolUniverse, SharedPoolUniverse, SignedV0Payload,
+    SolverConfigInt, DEFAULT_CALIBRATED_REBATE_BPS, KAMINO_DEFAULT_FEE_PPM, SYSVAR_CLOCK_B58,
 };
 use arb_config::{AppConfig, B2bOfaConfig, B2bWsPartnerConfig, SOL_MINT, USDC_MINT};
 use arb_executor::{
@@ -41,14 +41,14 @@ use arb_monitor::{
     TelemetryWorkerConfig,
 };
 use arb_network::{
-    for_each_shred_tx, global_blockhash_cache, run_shredstream_with_shutdown,
+    for_each_shred_tx, global_confirmed_blockhash_cache, run_shredstream_with_shutdown,
     run_yellowstone_stream_with_control, ExactAccountUpdate, ExactFeedControl, PoolUpdate,
     ShredBatch, ShredDirtySet, VaultFeed,
 };
 use arb_ofa_b2b::{
     prepare_outbound_b2b_reply, run_b2b_websocket_supervisor_with_dry_run, B2bPartnerKind,
-    B2bWsSessionConfig, KolibrioQueryOptions, OfaAndB2bTransport, OfaDualModeHttpTransport,
-    OfaProviderFlavor,
+    B2bWsSessionConfig, KolibrioBroadcastMode, KolibrioQueryOptions, OfaAndB2bTransport,
+    OfaDualModeHttpTransport, OfaProviderFlavor,
 };
 use arb_quote_exact::pumpswap::{
     PUMPSWAP_FEE_CONFIG_STR, PUMPSWAP_GLOBAL_CONFIG_STR, PUMPSWAP_PROGRAM_STR,
@@ -401,10 +401,20 @@ fn build_ofa_transport(
     )?
     .with_dry_run(dry_run);
     if flavor == OfaProviderFlavor::KolibrioFrankfurt {
+        let trimmed_mode = ofa_cfg.broadcast_mode.trim();
+        let atomic_broadcast_mode = if trimmed_mode.is_empty() {
+            None
+        } else {
+            Some(
+                KolibrioBroadcastMode::from_query_str(trimmed_mode).ok_or_else(|| {
+                    anyhow::anyhow!("unknown b2b.ofa.broadcast_mode '{}'", ofa_cfg.broadcast_mode)
+                })?,
+            )
+        };
         transport = transport.with_kolibrio_options(KolibrioQueryOptions {
-            atomic_broadcast_mode: None,
-            frontrun_protection: Some(true),
-            delay_ms: Some(0),
+            atomic_broadcast_mode,
+            frontrun_protection: ofa_cfg.frontrun_protection.or(Some(true)),
+            delay_ms: ofa_cfg.delay_ms.or(Some(0)),
         });
     }
     Ok(Some((Arc::new(transport), mode)))
@@ -461,6 +471,31 @@ fn build_solver_config_int(config: &AppConfig) -> SolverConfigInt {
         0
     };
     let inter_leg_atomic_guard = config.execution.inter_leg_atomic_guard.min(1_000);
+    let mode_lower = config.b2b.ofa.broadcast_mode.trim().to_ascii_lowercase();
+    let kolibrio_jito = config.b2b.ofa.enabled
+        && config.b2b.ofa.is_kolibrio()
+        && !config.b2b.ofa.backrun_only
+        && matches!(mode_lower.as_str(), "jito" | "tips_rebate");
+    let jito_direct = config.execution.jito_bundle_enabled
+        && !config.network.jito_block_engine_url.trim().is_empty()
+        && !config.network.jito_tip_accounts.is_empty();
+    let (relay_tip_share_bps, relay_tip_max_lamports, relay_tip_min_protocol_lamports) =
+        if kolibrio_jito || jito_direct {
+            let pct = if config.fees.tip_profit_share_pct.is_finite()
+                && config.fees.tip_profit_share_pct > 0.0
+            {
+                config.fees.tip_profit_share_pct.clamp(0.0, 98.0)
+            } else {
+                50.0
+            };
+            (
+                (pct * 100.0).round() as u16,
+                config.fees.max_tip_lamports,
+                1_000,
+            )
+        } else {
+            (0, 0, 0)
+        };
     SolverConfigInt {
         max_borrow_wsol_raw,
         min_net_profit_wsol_raw: min_net_wsol,
@@ -470,6 +505,9 @@ fn build_solver_config_int(config: &AppConfig) -> SolverConfigInt {
         inter_leg_atomic_guard,
         max_cu_limit: config.execution.compute_unit_limit,
         max_priority_fee_lamports: config.fees.max_priority_fee_lamports,
+        relay_tip_share_bps,
+        relay_tip_max_lamports,
+        relay_tip_min_protocol_lamports,
         ..defaults
     }
 }
@@ -968,8 +1006,12 @@ fn rewrite_signed_v0_for_sim_payer(
             push_unique_mint(leg.output_mint);
         }
 
-        let mut remap: Vec<(Pubkey, Pubkey)> = Vec::with_capacity(1 + mints.len() * 2);
+        let mut remap: Vec<(Pubkey, Pubkey)> = Vec::with_capacity(2 + mints.len() * 2);
         remap.push((real_payer, sim_payer));
+        remap.push((
+            arb_executor::dex_cpi::pumpswap::real::user_volume_accumulator_pda(&real_payer),
+            arb_executor::dex_cpi::pumpswap::real::user_volume_accumulator_pda(&sim_payer),
+        ));
         for mint in &mints {
             for tok_prog in [&spl_prog, &t22_prog] {
                 remap.push((
@@ -1032,6 +1074,39 @@ async fn fetch_confirmed_balance_delta_lamports(
     let pre = meta.get("preBalances")?.get(0)?.as_i64()?;
     let post = meta.get("postBalances")?.get(0)?.as_i64()?;
     Some(post.saturating_sub(pre))
+}
+
+async fn fetch_confirmed_blockhash_atomic(
+    http_client: &reqwest::Client,
+    rpc_url: &str,
+) -> Option<(u64, [u8; 32], u64)> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getLatestBlockhash",
+        "params": [{ "commitment": "confirmed" }]
+    });
+    let resp = http_client.post(rpc_url).json(&body).send().await.ok()?;
+    let v: serde_json::Value = resp.error_for_status().ok()?.json().await.ok()?;
+    let res = v.get("result")?;
+    let slot = res.get("context")?.get("slot")?.as_u64()?;
+    let val = res.get("value")?;
+    let bh_str = val.get("blockhash")?.as_str()?;
+    let height = val.get("lastValidBlockHeight")?.as_u64().unwrap_or(0);
+    let mut bh = [0u8; 32];
+    let written = bs58::decode(bh_str).onto(&mut bh).ok()?;
+    (written == 32).then_some((slot, bh, height))
+}
+
+fn try_claim_jito_interval(last_jito_ms: &AtomicU64, min_interval_ms: u64) -> bool {
+    let now = now_unix_ms();
+    let prev = last_jito_ms.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < min_interval_ms {
+        return false;
+    }
+    last_jito_ms
+        .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
 }
 
 async fn seed_known_open_atas(
@@ -1514,14 +1589,19 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         .user_agent("solana-arb-b2b/0.1.0")
         .timeout(Duration::from_secs(10))
         .build()?;
-    let sim_http_client = reqwest::Client::builder()
-        .user_agent("solana-arb-b2b/0.1.0")
-        .timeout(Duration::from_millis(if dry_run { 2_500 } else { 500 }))
-        .build()?;
+    let sim_http_client = arb_network::build_router_client(if dry_run { 2_500 } else { 500 });
     let reconcile_http_client = reqwest::Client::builder()
         .user_agent("solana-arb-b2b/0.1.0")
         .timeout(Duration::from_secs(5))
         .build()?;
+    let jito_url = config.network.jito_block_engine_url.trim().to_string();
+    let jito_http_client = (!jito_url.is_empty()).then(|| arb_network::build_router_client(500));
+    let jito_tip_pubkeys: Vec<Pubkey> = config
+        .network
+        .jito_tip_accounts
+        .iter()
+        .filter_map(|s| Pubkey::from_str(s.trim()).ok())
+        .collect();
 
     let min_sol_lamports = (config.risk.min_hub_balance_sol.max(0.0) * 1_000_000_000.0) as u64;
     let initial_bal_lamports: u64 = match rpc_client.get_balance(&payer_pk).await {
@@ -1640,41 +1720,95 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (alt_miss_tx, mut alt_miss_rx) = mpsc::channel::<Vec<Pubkey>>(256);
     let (reconcile_tx, mut reconcile_rx) = mpsc::channel::<DispatchedPending>(2_048);
-    let mut bg_tasks: Vec<JoinHandle<()>> = Vec::with_capacity(12);
+    let mut bg_tasks: Vec<JoinHandle<()>> = Vec::with_capacity(14);
 
-    // 3. Confirmed Blockhash Safety Refresher (keeps `global_blockhash_cache()` canonical & warm)
+    let initial_tip_floor_lamports =
+        if config.fees.jito_tip_sol.is_finite() && config.fees.jito_tip_sol > 0.0 {
+            ((config.fees.jito_tip_sol * 1_000_000_000.0).round() as u64).max(1_000)
+        } else {
+            36_000
+        };
+    let jito_tip_floor_lamports = Arc::new(AtomicU64::new(initial_tip_floor_lamports));
+    let jito_tip_cursor = Arc::new(AtomicUsize::new(0));
+    let last_jito_sent_ms = Arc::new(AtomicU64::new(0));
+
+    // Seed canonical `confirmed` blockhash synchronously at boot (zero processed contamination).
+    if let Some((slot, bh, height)) =
+        fetch_confirmed_blockhash_atomic(&reconcile_http_client, &rpc_url).await
     {
-        let rpc_bh = Arc::clone(&rpc_client);
-        let fb_bh = fallback_rpc_client.clone();
+        global_confirmed_blockhash_cache().store(slot, bh, height);
+    } else if let Some(ref fb_url) = fallback_rpc_url {
+        if let Some((slot, bh, height)) =
+            fetch_confirmed_blockhash_atomic(&reconcile_http_client, fb_url).await
+        {
+            global_confirmed_blockhash_cache().store(slot, bh, height);
+        }
+    }
+
+    // 3. Confirmed Blockhash Refresher (single atomic JSON-RPC call every 3s -> confirmed cache)
+    {
+        let bh_http = reconcile_http_client.clone();
+        let bh_url = rpc_url.clone();
+        let fb_url = fallback_rpc_url.clone();
         let mut s_rx = shutdown_rx.clone();
         bg_tasks.push(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(15));
+            let mut ticker = tokio::time::interval(Duration::from_secs(3));
             loop {
                 tokio::select! {
                     _ = s_rx.changed() => {
                         if *s_rx.borrow() { break; }
                     }
                     _ = ticker.tick() => {
-                        match rpc_bh
-                            .get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
-                            .await
+                        if let Some((slot, bh, height)) =
+                            fetch_confirmed_blockhash_atomic(&bh_http, &bh_url).await
                         {
-                            Ok((bh, _)) => {
-                                let slot = rpc_bh.get_slot().await.unwrap_or(0);
-                                global_blockhash_cache().store(slot, bh.to_bytes(), 0);
-                            }
-                            Err(_) => {
-                                if let Some(ref fb) = fb_bh {
-                                    if let Ok((bh, _)) = fb
-                                        .get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
-                                        .await
-                                    {
-                                        let slot = fb.get_slot().await.unwrap_or(0);
-                                        global_blockhash_cache().store(slot, bh.to_bytes(), 0);
-                                    }
-                                }
+                            global_confirmed_blockhash_cache().store(slot, bh, height);
+                        } else if let Some(ref fb) = fb_url {
+                            if let Some((slot, bh, height)) =
+                                fetch_confirmed_blockhash_atomic(&bh_http, fb).await
+                            {
+                                global_confirmed_blockhash_cache().store(slot, bh, height);
                             }
                         }
+                    }
+                }
+            }
+        }));
+    }
+
+    // 3b. Dynamic Jito Tip Floor Oracle + HTTP/2 Warm Keep-Alive
+    if let Some(ref j_http) = jito_http_client {
+        let j_cl = j_http.clone();
+        let j_url = jito_url.clone();
+        let floor_arc = Arc::clone(&jito_tip_floor_lamports);
+        let mut s_rx = shutdown_rx.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            let mut floor_ticker = tokio::time::interval(Duration::from_secs(15));
+            let mut warm_ticker = tokio::time::interval(Duration::from_secs(30));
+            let bundles_url = format!("{}/api/v1/bundles", j_url.trim_end_matches('/'));
+            let ping_body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getTipAccounts",
+                "params": []
+            });
+            loop {
+                tokio::select! {
+                    _ = s_rx.changed() => {
+                        if *s_rx.borrow() { break; }
+                    }
+                    _ = floor_ticker.tick() => {
+                        if let Ok(tip_floor) = arb_network::fetch_tip_floor(&j_cl).await {
+                            if tip_floor.p75_sol.is_finite() && tip_floor.p75_sol > 0.0 {
+                                let p75_lamports =
+                                    ((tip_floor.p75_sol * 1_000_000_000.0).round() as u64)
+                                        .max(1_000);
+                                floor_arc.store(p75_lamports, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    _ = warm_ticker.tick() => {
+                        let _ = j_cl.post(&bundles_url).json(&ping_body).send().await;
                     }
                 }
             }
@@ -2052,8 +2186,48 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     // 5. Outbound OFA Dual-Mode Transport + Geyser `AccountStore` Differential Consumer
     let ofa_pair = build_ofa_transport(&config.b2b.ofa, payer_pk, dry_run)?;
     let solver_cfg = build_solver_config_int(&config);
-    let effective_rate_limit_ms = config.execution.bundle_rate_limit_ms.max(250);
-    let simulate_before_send = config.execution.simulate_before_send;
+    let relay_tipping_active = solver_cfg.relay_tip_min_protocol_lamports > 0;
+    let jitodontfront_enabled = config.execution.jitodontfront_enabled;
+    let effective_rate_limit_ms = config.execution.bundle_rate_limit_ms.max(25);
+    let jito_min_interval_ms = config.execution.jito_bundle_min_interval_ms.max(1_000);
+    let jito_direct_enabled = !dry_run
+        && config.execution.jito_bundle_enabled
+        && !jito_url.is_empty()
+        && !jito_tip_pubkeys.is_empty()
+        && jito_http_client.is_some();
+    let has_revert_protected_relay = (config.b2b.ofa.enabled
+        && config.b2b.ofa.is_kolibrio()
+        && (config.b2b.ofa.backrun_only
+            || matches!(
+                config
+                    .b2b
+                    .ofa
+                    .broadcast_mode
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "jito" | "tips_rebate" | "subsidy" | "backrun_only"
+            )))
+        || (config.execution.jito_bundle_enabled
+            && !jito_url.is_empty()
+            && !jito_tip_pubkeys.is_empty());
+    let simulate_before_send =
+        if !dry_run && !config.execution.simulate_before_send && !has_revert_protected_relay {
+            warn!(
+                "[SIM-GATE SAFETY] simulate_before_send=false overridden to TRUE because no revert-protected relay (Jito / Kolibrio jito|tips_rebate|subsidy|backrun_only) is armed"
+            );
+            true
+        } else {
+            config.execution.simulate_before_send
+        };
+    const MAX_CONCURRENT_HTTP_SUBMITS: usize = 8;
+    let http_submits_inflight = Arc::new(AtomicUsize::new(0));
+    struct SubmitInflightGuard(Arc<AtomicUsize>);
+    impl Drop for SubmitInflightGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 
     let (exact_meta_tx, mut exact_meta_rx) = mpsc::channel::<ExactAccountUpdate>(32_768);
     let exact_drops = Arc::new(AtomicU64::new(0));
@@ -2076,6 +2250,13 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let ofa_ing = ofa_pair.clone();
         let risk_ing = Arc::clone(&risk_mgr);
         let inflight_ing = Arc::clone(&inflight_txs);
+        let http_submits_ing = Arc::clone(&http_submits_inflight);
+        let tip_floor_ing = Arc::clone(&jito_tip_floor_lamports);
+        let tip_cursor_ing = Arc::clone(&jito_tip_cursor);
+        let tip_pks_ing = jito_tip_pubkeys.clone();
+        let jito_http_ing = jito_http_client.clone();
+        let jito_url_ing = jito_url.clone();
+        let last_jito_ing = Arc::clone(&last_jito_sent_ms);
         let atas_ing = Arc::clone(&known_open_atas);
         let last_disp_ing = Arc::clone(&last_dispatch_ms);
         let wal_lamports_ing = Arc::clone(&wallet_lamports);
@@ -2129,7 +2310,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                         Shred(PreBlockShredSwap),
                     }
                     let mut touched_mints: Vec<Pubkey> = Vec::with_capacity(32);
-                    let mut last_eval_slot_by_mint: HashMap<Pubkey, u64> = HashMap::new();
+                    let mut last_eval_slot_by_mint: HashMap<Pubkey, (u64, u64)> = HashMap::new();
                     loop {
                         let wake = tokio::select! {
                             biased;
@@ -2169,7 +2350,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             .unwrap_or(false);
                                         let prev_ms = last_disp_ing.load(Ordering::Relaxed);
                                         risk_ok
-                                            && inflight_ing.load(Ordering::Relaxed) < 2
+                                            && http_submits_ing.load(Ordering::Relaxed)
+                                                < MAX_CONCURRENT_HTTP_SUBMITS
                                             && now_unix_ms().saturating_sub(prev_ms)
                                                 >= effective_rate_limit_ms
                                     };
@@ -2179,8 +2361,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             let st = store_ing.read();
                                             st.watermark_slot().max(st.max_slot())
                                         };
-                                        if let Some(bh_bytes) =
-                                            global_blockhash_cache().load_fresh(cur_slot, 120)
+                                        if let Some(bh_bytes) = global_confirmed_blockhash_cache()
+                                            .load_fresh_with_ttl(cur_slot, 90, 45_000)
                                         {
                                             let t0 = Instant::now();
                                             let bh = Hash::new_from_array(bh_bytes);
@@ -2188,10 +2370,25 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 client_tx_bytes: &raw_tx,
                                                 policy: B2bBidPolicy::SelfOriginatingOfa(ofa_mode),
                                             };
+                                            let mut eval_cfg = solver_cfg;
+                                            let tip_pk_opt = if relay_tipping_active {
+                                                eval_cfg.relay_tip_floor_lamports =
+                                                    tip_floor_ing.load(Ordering::Relaxed);
+                                                if tip_pks_ing.is_empty() {
+                                                    None
+                                                } else {
+                                                    let idx = tip_cursor_ing
+                                                        .fetch_add(1, Ordering::Relaxed)
+                                                        % tip_pks_ing.len();
+                                                    Some(tip_pks_ing[idx])
+                                                }
+                                            } else {
+                                                None
+                                            };
                                             let signed_opt = {
                                                 let st_ro = store_ing.read();
                                                 let alt_guard = alts_ing.load();
-                                                solve_and_build_v0(
+                                                solve_and_build_v0_with_relay(
                                                     &trigger,
                                                     &snap,
                                                     &st_ro,
@@ -2202,10 +2399,12 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     &payer_ing,
                                                     &wsol_mint,
                                                     &usdc_mint,
-                                                    &solver_cfg,
+                                                    &eval_cfg,
                                                     max_slot_lag,
                                                     array_radius,
                                                     Some(&alt_miss_ing),
+                                                    tip_pk_opt,
+                                                    jitodontfront_enabled,
                                                 )
                                             };
                                             if let Some(signed) = signed_opt {
@@ -2257,50 +2456,62 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             let tel_cl = tel_ing.clone();
                                                             let rec_cl = rec_ing.clone();
                                                             let infl_cl = Arc::clone(&inflight_ing);
+                                                            let http_guard = {
+                                                                http_submits_ing.fetch_add(1, Ordering::AcqRel);
+                                                                SubmitInflightGuard(Arc::clone(&http_submits_ing))
+                                                            };
                                                             let ofa_s_cl = Arc::clone(&ofa_sent_ing);
                                                             let ofa_e_cl = Arc::clone(&ofa_err_ing);
+                                                            let jito_http_opt = jito_http_ing.clone();
+                                                            let jito_url_cl = jito_url_ing.clone();
+                                                            let last_jito_cl = Arc::clone(&last_jito_ing);
                                                             let chan_name = cl.channel_name();
                                                             last_disp_ing.store(
                                                                 now_unix_ms(),
                                                                 Ordering::Relaxed,
                                                             );
                                                             io_handle.spawn(async move {
-                                                                match cl.submit_signed_v0(&signed).await
-                                                                {
-                                                                    Ok(receipt)
-                                                                        if receipt.accepted =>
-                                                                    {
-                                                                        ofa_s_cl.fetch_add(
-                                                                            1,
-                                                                            Ordering::Relaxed,
-                                                                        );
-                                                                        infl_cl.fetch_add(
-                                                                            1,
-                                                                            Ordering::Relaxed,
-                                                                        );
-                                                                        record_dispatch_and_maybe_queue_reconcile(
-                                                                            &tel_cl,
-                                                                            Some(&rec_cl),
-                                                                            chan_name,
-                                                                            &signed,
-                                                                            solve_us,
-                                                                            wsol_mint,
-                                                                            out_atas,
-                                                                        );
-                                                                        info!(
-                                                                            shred_slot,
-                                                                            %route,
-                                                                            solve_us,
-                                                                            sig = %signed.signature_b58,
-                                                                            "[SHRED OFA SENT] Pre-block V0 accepted by Kolibrio OFA"
-                                                                        );
-                                                                    }
-                                                                    Ok(_) | Err(_) => {
-                                                                        ofa_e_cl.fetch_add(
-                                                                            1,
-                                                                            Ordering::Relaxed,
-                                                                        );
-                                                                    }
+                                                                let _http_guard = http_guard;
+                                                                let send_jito = jito_direct_enabled
+                                                                    && signed.opportunity.relay_tip_lamports >= 1_000
+                                                                    && jito_http_opt.is_some()
+                                                                    && try_claim_jito_interval(&last_jito_cl, jito_min_interval_ms);
+                                                                let (kol_res, jito_res) = if send_jito {
+                                                                    let j_cl = jito_http_opt.as_ref().expect("checked");
+                                                                    tokio::join!(
+                                                                        cl.submit_signed_v0(&signed),
+                                                                        arb_network::send_transaction(j_cl, &jito_url_cl, &signed.base64_tx, true),
+                                                                    )
+                                                                } else {
+                                                                    (cl.submit_signed_v0(&signed).await, Err(arb_network::JitoSubmitError::NoTipAccounts))
+                                                                };
+                                                                let kol_ok = matches!(&kol_res, Ok(r) if r.accepted);
+                                                                let jito_ok = jito_res.is_ok();
+                                                                if kol_ok || jito_ok {
+                                                                    ofa_s_cl.fetch_add(1, Ordering::Relaxed);
+                                                                    infl_cl.fetch_add(1, Ordering::Relaxed);
+                                                                    let used_chan = if kol_ok { chan_name } else { "jito_bundle_only" };
+                                                                    record_dispatch_and_maybe_queue_reconcile(
+                                                                        &tel_cl,
+                                                                        Some(&rec_cl),
+                                                                        used_chan,
+                                                                        &signed,
+                                                                        solve_us,
+                                                                        wsol_mint,
+                                                                        out_atas,
+                                                                    );
+                                                                    info!(
+                                                                        shred_slot,
+                                                                        %route,
+                                                                        solve_us,
+                                                                        kol_ok,
+                                                                        jito_ok,
+                                                                        tip_lamports = signed.opportunity.relay_tip_lamports,
+                                                                        sig = %signed.signature_b58,
+                                                                        "[SHRED OFA SENT] Pre-block V0 accepted by relay(s)"
+                                                                    );
+                                                                } else {
+                                                                    ofa_e_cl.fetch_add(1, Ordering::Relaxed);
                                                                 }
                                                             });
                                                         }
@@ -2331,13 +2542,14 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
 
                         touched_mints.clear();
                         let snap = uni_ing.load();
-                        let batch_slot = {
+                        let (batch_slot, batch_max_wv) = {
                             let mut st = store_ing.write();
                             let dropped = drops_ing.swap(0, Ordering::AcqRel);
                             if dropped > 0 {
                                 st.reset_watermark();
                             }
                             let mut max_slot = first.slot;
+                            let mut max_wv = first.write_version;
                             let mut batch_upd_cnt = 1u64;
                             st.upsert_pool_or_tracked_with_meta(
                                 &first.pubkey,
@@ -2354,6 +2566,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 };
                                 batch_upd_cnt += 1;
                                 max_slot = max_slot.max(upd.slot);
+                                max_wv = max_wv.max(upd.write_version);
                                 st.upsert_pool_or_tracked_with_meta(
                                     &upd.pubkey,
                                     upd.slot,
@@ -2369,7 +2582,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             if dropped == 0 {
                                 st.advance_watermark(max_slot);
                             }
-                            st.watermark_slot().max(st.max_slot())
+                            (st.watermark_slot().max(st.max_slot()), max_wv)
                         };
 
                         // Differential Outbound OFA Dual-Mode Evaluation
@@ -2380,10 +2593,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 last_eval_slot_by_mint.clear();
                             }
                             for mint in touched_mints.iter().copied() {
-                                if last_eval_slot_by_mint.get(&mint).copied() == Some(batch_slot) {
+                                if last_eval_slot_by_mint.get(&mint).copied()
+                                    == Some((batch_slot, batch_max_wv))
+                                {
                                     continue;
                                 }
-                                last_eval_slot_by_mint.insert(mint, batch_slot);
 
                                 if !dry_run {
                                     if let Ok(rm) = risk_ing.lock() {
@@ -2393,7 +2607,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             continue;
                                         }
                                     }
-                                    if inflight_ing.load(Ordering::Relaxed) >= 2 {
+                                    if http_submits_ing.load(Ordering::Relaxed)
+                                        >= MAX_CONCURRENT_HTTP_SUBMITS
+                                    {
                                         continue;
                                     }
                                     let prev_ms = last_disp_ing.load(Ordering::Relaxed);
@@ -2403,21 +2619,36 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 }
 
                                 let t0 = Instant::now();
-                                let Some(bh_bytes) =
-                                    global_blockhash_cache().load_fresh(batch_slot, 120)
+                                let Some(bh_bytes) = global_confirmed_blockhash_cache()
+                                    .load_fresh_with_ttl(batch_slot, 90, 45_000)
                                 else {
                                     continue;
                                 };
+                                last_eval_slot_by_mint.insert(mint, (batch_slot, batch_max_wv));
                                 let bh = Hash::new_from_array(bh_bytes);
                                 let trigger = EvalTrigger::MintUpdated {
                                     mint,
                                     policy: B2bBidPolicy::SelfOriginatingOfa(ofa_mode),
                                 };
                                 mint_eval_ing.fetch_add(1, Ordering::Relaxed);
+                                let mut eval_cfg = solver_cfg;
+                                let tip_pk_opt = if relay_tipping_active {
+                                    eval_cfg.relay_tip_floor_lamports =
+                                        tip_floor_ing.load(Ordering::Relaxed);
+                                    if tip_pks_ing.is_empty() {
+                                        None
+                                    } else {
+                                        let idx = tip_cursor_ing.fetch_add(1, Ordering::Relaxed)
+                                            % tip_pks_ing.len();
+                                        Some(tip_pks_ing[idx])
+                                    }
+                                } else {
+                                    None
+                                };
                                 let signed_opt = {
                                     let st_ro = store_ing.read();
                                     let alt_guard = alts_ing.load();
-                                    solve_and_build_v0(
+                                    solve_and_build_v0_with_relay(
                                         &trigger,
                                         &snap,
                                         &st_ro,
@@ -2428,10 +2659,12 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         &payer_ing,
                                         &wsol_mint,
                                         &usdc_mint,
-                                        &solver_cfg,
+                                        &eval_cfg,
                                         max_slot_lag,
                                         array_radius,
                                         Some(&alt_miss_ing),
+                                        tip_pk_opt,
+                                        jitodontfront_enabled,
                                     )
                                 };
                                 if let Some(signed) = signed_opt {
@@ -2619,9 +2852,16 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         let tel_cl = tel_ing.clone();
                                         let rec_cl = rec_ing.clone();
                                         let infl_cl = Arc::clone(&inflight_ing);
+                                        let http_guard = {
+                                            http_submits_ing.fetch_add(1, Ordering::AcqRel);
+                                            SubmitInflightGuard(Arc::clone(&http_submits_ing))
+                                        };
                                         let last_d_cl = Arc::clone(&last_disp_ing);
                                         let sim_cl = sim_http_ing.clone();
                                         let rpc_cl = rpc_url_ing.clone();
+                                        let jito_http_opt = jito_http_ing.clone();
+                                        let jito_url_cl = jito_url_ing.clone();
+                                        let last_jito_cl = Arc::clone(&last_jito_ing);
                                         let chan_name = ofa_client.channel_name();
                                         let sg_pass_cl = Arc::clone(&simgate_pass_ing);
                                         let sg_abort_cl = Arc::clone(&simgate_abort_ing);
@@ -2632,6 +2872,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         let detect_slot = signed.opportunity.detect_slot;
                                         let borrow_raw = signed.opportunity.flash_borrow_raw;
                                         let exp_net_raw = signed.opportunity.net_profit_raw;
+                                        let tip_lamports = signed.opportunity.relay_tip_lamports;
                                         let cu_limit = signed.opportunity.calibrated_cu_limit;
                                         let wire_bytes = signed.raw_tx_bytes.len();
                                         live_cands_ing.fetch_add(1, Ordering::Relaxed);
@@ -2639,8 +2880,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             signed.opportunity.legs.len() as u8,
                                         );
                                         arb_metrics::record_latency(solve_us as f64 / 1_000.0);
-                                        last_d_cl.store(now_unix_ms(), Ordering::Relaxed);
                                         io_handle.spawn(async move {
+                                            let _http_guard = http_guard;
                                             if simulate_before_send {
                                                 match simulate_v0_rpc(
                                                     &sim_cl,
@@ -2692,60 +2933,102 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     }
                                                 }
                                             }
+                                            last_d_cl.store(now_unix_ms(), Ordering::Relaxed);
                                             sg_pass_cl.fetch_add(1, Ordering::Relaxed);
-                                            match client_cl.submit_signed_v0(&signed).await {
-                                                Ok(receipt) if receipt.accepted => {
-                                                    ofa_sent_cl.fetch_add(1, Ordering::Relaxed);
-                                                    arb_metrics::METRICS.record_tx_submitted(
-                                                        arb_metrics::RelayType::Jito,
-                                                    );
-                                                    infl_cl.fetch_add(1, Ordering::Relaxed);
-                                                    record_dispatch_and_maybe_queue_reconcile(
-                                                        &tel_cl,
-                                                        Some(&rec_cl),
-                                                        chan_name,
-                                                        &signed,
-                                                        solve_us,
-                                                        wsol_mint,
-                                                        out_atas,
-                                                    );
-                                                    info!(
-                                                        slot = detect_slot,
-                                                        route = %route_lbl,
-                                                        borrow_raw,
-                                                        expected_net_raw = exp_net_raw,
-                                                        cu_limit,
-                                                        wire_bytes,
-                                                        solve_us,
-                                                        ofa_rtt_us = receipt.elapsed_us,
-                                                        provider_id = ?receipt.provider_id,
-                                                        sig = %signed.signature_b58,
-                                                        "[OFA SENT] Signed V0 accepted by Kolibrio OFA"
-                                                    );
-                                                }
-                                                Ok(_) => {
-                                                    ofa_err_cl.fetch_add(1, Ordering::Relaxed);
-                                                    tel_cl.record_solve_us(solve_us);
-                                                    warn!(
-                                                        slot = detect_slot,
-                                                        route = %route_lbl,
-                                                        solve_us,
-                                                        sig = %signed.signature_b58,
-                                                        "[OFA REJECTED] Endpoint did not accept submission (accepted=false)"
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    ofa_err_cl.fetch_add(1, Ordering::Relaxed);
-                                                    tel_cl.record_solve_us(solve_us);
-                                                    warn!(
-                                                        slot = detect_slot,
-                                                        route = %route_lbl,
-                                                        solve_us,
-                                                        sig = %signed.signature_b58,
-                                                        "[OFA ERROR] Submit error: {}",
-                                                        arb_config::redact_url(&e.to_string())
-                                                    );
-                                                }
+                                            let send_jito = jito_direct_enabled
+                                                && tip_lamports >= 1_000
+                                                && jito_http_opt.is_some()
+                                                && try_claim_jito_interval(
+                                                    &last_jito_cl,
+                                                    jito_min_interval_ms,
+                                                );
+                                            let (kol_res, jito_res) = if send_jito {
+                                                let j_cl =
+                                                    jito_http_opt.as_ref().expect("checked");
+                                                tokio::join!(
+                                                    client_cl.submit_signed_v0(&signed),
+                                                    arb_network::send_transaction(
+                                                        j_cl,
+                                                        &jito_url_cl,
+                                                        &signed.base64_tx,
+                                                        true,
+                                                    ),
+                                                )
+                                            } else {
+                                                (
+                                                    client_cl.submit_signed_v0(&signed).await,
+                                                    Err(arb_network::JitoSubmitError::NoTipAccounts),
+                                                )
+                                            };
+                                            let kol_ok =
+                                                matches!(&kol_res, Ok(receipt) if receipt.accepted);
+                                            let jito_ok = jito_res.is_ok();
+                                            if kol_ok || jito_ok {
+                                                ofa_sent_cl.fetch_add(1, Ordering::Relaxed);
+                                                arb_metrics::METRICS.record_tx_submitted(
+                                                    arb_metrics::RelayType::Jito,
+                                                );
+                                                infl_cl.fetch_add(1, Ordering::Relaxed);
+                                                let used_chan = if kol_ok {
+                                                    chan_name
+                                                } else {
+                                                    "jito_bundle_only"
+                                                };
+                                                record_dispatch_and_maybe_queue_reconcile(
+                                                    &tel_cl,
+                                                    Some(&rec_cl),
+                                                    used_chan,
+                                                    &signed,
+                                                    solve_us,
+                                                    wsol_mint,
+                                                    out_atas,
+                                                );
+                                                let ofa_rtt_us = kol_res
+                                                    .as_ref()
+                                                    .ok()
+                                                    .map(|r| r.elapsed_us)
+                                                    .unwrap_or(0);
+                                                let provider_id = kol_res
+                                                    .as_ref()
+                                                    .ok()
+                                                    .and_then(|r| r.provider_id.clone());
+                                                info!(
+                                                    slot = detect_slot,
+                                                    route = %route_lbl,
+                                                    borrow_raw,
+                                                    expected_net_raw = exp_net_raw,
+                                                    tip_lamports,
+                                                    cu_limit,
+                                                    wire_bytes,
+                                                    solve_us,
+                                                    ofa_rtt_us,
+                                                    kol_ok,
+                                                    jito_ok,
+                                                    provider_id = ?provider_id,
+                                                    sig = %signed.signature_b58,
+                                                    "[OFA SENT] Signed V0 accepted by relay(s)"
+                                                );
+                                            } else if let Err(e) = kol_res {
+                                                ofa_err_cl.fetch_add(1, Ordering::Relaxed);
+                                                tel_cl.record_solve_us(solve_us);
+                                                warn!(
+                                                    slot = detect_slot,
+                                                    route = %route_lbl,
+                                                    solve_us,
+                                                    sig = %signed.signature_b58,
+                                                    "[OFA ERROR] Submit error: {}",
+                                                    arb_config::redact_url(&e.to_string())
+                                                );
+                                            } else {
+                                                ofa_err_cl.fetch_add(1, Ordering::Relaxed);
+                                                tel_cl.record_solve_us(solve_us);
+                                                warn!(
+                                                    slot = detect_slot,
+                                                    route = %route_lbl,
+                                                    solve_us,
+                                                    sig = %signed.signature_b58,
+                                                    "[OFA REJECTED] Endpoint did not accept submission (accepted=false)"
+                                                );
                                             }
                                         });
                                     }
@@ -3201,6 +3484,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let rec_ws = reconcile_tx.clone();
         let risk_ws = Arc::clone(&risk_mgr);
         let infl_ws = Arc::clone(&inflight_txs);
+        let http_submits_ws = Arc::clone(&http_submits_inflight);
         let atas_ws = Arc::clone(&known_open_atas);
         let last_d_ws = Arc::clone(&last_dispatch_ms);
         let wal_l_ws = Arc::clone(&wallet_lamports);
@@ -3217,7 +3501,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             return None;
                         }
                     }
-                    if infl_ws.load(Ordering::Relaxed) >= 2 {
+                    if http_submits_ws.load(Ordering::Relaxed) >= MAX_CONCURRENT_HTTP_SUBMITS {
                         return None;
                     }
                     let prev_ms = last_d_ws.load(Ordering::Relaxed);
@@ -3229,14 +3513,15 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 let snap = uni_ws.load();
                 let st_ro = store_ws.read();
                 let cur_slot = st_ro.watermark_slot().max(st_ro.max_slot());
-                let bh_bytes = global_blockhash_cache().load_fresh(cur_slot, 120)?;
+                let bh_bytes = global_confirmed_blockhash_cache()
+                    .load_fresh_with_ttl(cur_slot, 90, 45_000)?;
                 let bh = Hash::new_from_array(bh_bytes);
                 let alt_guard = alts_ws.load();
                 let trigger = EvalTrigger::PreBlockClientSwap {
                     client_tx_bytes: &order.client_tx_bytes,
                     policy: order.policy,
                 };
-                let signed = solve_and_build_v0(
+                let signed = solve_and_build_v0_with_relay(
                     &trigger,
                     &snap,
                     &st_ro,
@@ -3251,6 +3536,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     max_slot_lag,
                     array_radius,
                     Some(&alt_miss_ws),
+                    None,
+                    false,
                 )?;
                 if signed.raw_tx_bytes.len() > MAX_TX_SIZE {
                     warn!(
@@ -3327,7 +3614,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let mut s_rx = shutdown_rx.clone();
         bg_tasks.push(tokio::spawn(async move {
             let mut inflight: HashMap<Signature, DispatchedPending> = HashMap::new();
-            let mut ticker = tokio::time::interval(Duration::from_secs(3));
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tokio::select! {
                     _ = s_rx.changed() => {
@@ -3474,10 +3761,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             }
                         }
                         let cur_slot = store_rec.read().max_slot();
-                        if cur_slot > 200 {
+                        if cur_slot > 150 {
                             let expired_sigs: Vec<Signature> = inflight
                                 .iter()
-                                .filter_map(|(&s, it)| (it.slot + 200 < cur_slot).then_some(s))
+                                .filter_map(|(&s, it)| (it.slot + 150 < cur_slot).then_some(s))
                                 .collect();
                             for s in expired_sigs {
                                 if let Some(it) = inflight.remove(&s) {
@@ -3486,7 +3773,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         detect_slot = it.slot,
                                         cur_slot,
                                         sig = %it.sig_b58,
-                                        "[OFA EXPIRED] Unlanded TX exceeded 200-slot TTL"
+                                        "[OFA EXPIRED] Unlanded TX exceeded 150-slot TTL"
                                     );
                                     tel_rec.try_record(TelemetryEvent::ExecutionReconciled {
                                         signature_b58: it.sig_b58,
@@ -3547,8 +3834,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 let eff_lag = AccountStore::effective_max_lag(max_slot_lag);
                 let uni_snap = shared_universe.load();
                 let routes_total: usize = uni_snap.routes_by_mint.values().map(|v| v.len()).sum();
-                let bh_ok = global_blockhash_cache()
-                    .load_fresh(live_slot, 120)
+                let bh_ok = global_confirmed_blockhash_cache()
+                    .load_fresh_with_ttl(live_slot, 90, 45_000)
                     .is_some();
                 let (clock_ok, ready_pools, total_pools) = {
                     let st = exact_store.read();
@@ -3979,6 +4266,7 @@ mod tests {
             gross_profit_raw: 990_000,
             base_tx_fee_lamports: 5_000,
             partner_rebate_lamports: 0,
+            relay_tip_lamports: 0,
             net_profit_raw: 984_000,
             calibrated_cu_limit: 200_000,
             priority_micro_lamports: 1_000,

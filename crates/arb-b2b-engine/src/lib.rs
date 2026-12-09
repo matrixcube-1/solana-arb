@@ -11,7 +11,8 @@ pub use blackbox_v0::{
 };
 #[cfg(feature = "solana")]
 pub use blackbox_v0::{
-    compile_v0_message_for_opportunity, encode_unsigned_sim_v0_base64, solve_and_build_v0,
+    compile_v0_message_for_opportunity, compile_v0_message_for_opportunity_with_relay,
+    encode_unsigned_sim_v0_base64, solve_and_build_v0, solve_and_build_v0_with_relay,
 };
 pub use client_tx_decoder::{
     decode_client_swap_bytes, decode_client_swap_bytes_with_alts,
@@ -823,8 +824,8 @@ mod tests {
         let usdc_routes = p1.ne(&p2).then(|| p2); // keep compiler happy
         let _ = usdc_routes;
         let route = &v4.routes_by_mint[&meme][0];
-        // 125_000 base + 28_000 (meme ATA) + 115_000 + 15_000 (T22) + 130_000 + 15_000 (T22) = 428_000
-        assert_eq!(calibrate_route_cu_limit(&v4, route), 428_000);
+        // 72_000 base + 24_000 (meme ATA) + 66_000 + 6_000 (T22) + 68_000 + 6_000 (T22) = 242_000
+        assert_eq!(calibrate_route_cu_limit(&v4, route), 242_000);
 
         // `allow_usdc_borrow = false` rejects USDC routes cleanly
         let v_a = V4Pool {
@@ -1523,5 +1524,145 @@ mod tests {
             elapsed_us < max_budget_us,
             "56-route mega-mint exceeded budget: elapsed_us={elapsed_us} budget_us={max_budget_us}"
         );
+    }
+
+    #[test]
+    fn dynamic_relay_tip_conserves_0_ulp_and_enforces_min_out_floor() {
+        let wsol: Pubkey = arb_config::SOL_MINT.parse().unwrap();
+        let usdc: Pubkey = arb_config::USDC_MINT.parse().unwrap();
+        let meme = Pubkey::new_unique();
+        let tok: Pubkey = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".parse().unwrap();
+
+        let meta_a = CuratedPoolMeta {
+            pool_pk: Pubkey::new_unique(),
+            pool_b58: String::new(),
+            dex: ExecutableDex::RaydiumV4,
+            program_id: Pubkey::new_unique(),
+            token_a_mint: wsol,
+            token_b_mint: meme,
+            token_a_program: tok,
+            token_b_program: tok,
+            decimals_a: 9,
+            decimals_b: 6,
+            vault_a: None,
+            vault_b: None,
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2_500,
+            empirical_leg_cu_p99: 0,
+            mev_score_scaled: 1,
+        };
+        let meta_b = CuratedPoolMeta {
+            pool_pk: Pubkey::new_unique(),
+            ..meta_a.clone()
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            100,
+            vec![meta_a, meta_b],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let route = &uni.routes_by_mint[&meme][0];
+
+        let p0 = PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+            status: 6,
+            swap_fee_numerator: 25,
+            swap_fee_denominator: 10_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            pool_open_time: 0,
+            coin_vault_amount: 100_000_000_000,
+            pc_vault_amount: 100_000_000_000,
+            now: None,
+        })));
+        let p1 = PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+            status: 6,
+            swap_fee_numerator: 25,
+            swap_fee_denominator: 10_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            pool_open_time: 0,
+            coin_vault_amount: 100_000_000_000,
+            pc_vault_amount: 80_000_000_000,
+            now: None,
+        })));
+
+        let cfg = SolverConfigInt {
+            allow_usdc_borrow: false,
+            max_borrow_wsol_raw: 10_000_000_000,
+            min_net_profit_wsol_raw: 25_000,
+            relay_tip_share_bps: 5_000,
+            relay_tip_floor_lamports: 36_000,
+            relay_tip_max_lamports: 250_000,
+            relay_tip_min_protocol_lamports: 1_000,
+            ..SolverConfigInt::default()
+        };
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
+            rev_recv_address: Pubkey::new_unique(),
+            priority_micro_lamports: 2_500,
+        });
+        let opp = optimize_route_exact_int(&uni, route, 1_000, &wsol, &cfg, &policy, |id| {
+            if id == 0 {
+                p0.clone()
+            } else {
+                p1.clone()
+            }
+        })
+        .expect("finds profitable opp with relay tip");
+
+        assert!(opp.relay_tip_lamports >= 36_000 && opp.relay_tip_lamports <= 250_000);
+        let last = opp.legs.last().unwrap();
+        let req_floor = opp
+            .flash_borrow_raw
+            .checked_add(opp.kamino_fee_raw)
+            .unwrap()
+            .checked_add(opp.base_tx_fee_lamports)
+            .unwrap()
+            .checked_add(opp.relay_tip_lamports)
+            .unwrap()
+            .checked_add(cfg.min_net_profit_wsol_raw)
+            .unwrap();
+        assert!(last.min_out_raw >= req_floor);
+        assert!(opp.net_profit_raw >= cfg.min_net_profit_wsol_raw);
+    }
+
+    #[test]
+    fn pumpswap_all_subscribed_pubkeys_includes_base_mint() {
+        let wsol: Pubkey = arb_config::SOL_MINT.parse().unwrap();
+        let usdc: Pubkey = arb_config::USDC_MINT.parse().unwrap();
+        let meme = Pubkey::new_unique();
+        let tok: Pubkey = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".parse().unwrap();
+
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            100,
+            vec![CuratedPoolMeta {
+                pool_pk: Pubkey::new_unique(),
+                pool_b58: String::new(),
+                dex: ExecutableDex::PumpSwap,
+                program_id: ExecutableDex::PumpSwap.program_id_str().parse().unwrap(),
+                token_a_mint: meme,
+                token_b_mint: wsol,
+                token_a_program: tok,
+                token_b_program: tok,
+                decimals_a: 6,
+                decimals_b: 9,
+                vault_a: Some(Pubkey::new_unique()),
+                vault_b: Some(Pubkey::new_unique()),
+                amm_config: None,
+                prewarmed_arrays: Vec::new(),
+                base_fee_ppm: 2_500,
+                empirical_leg_cu_p99: 0,
+                mev_score_scaled: 1,
+            }],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let keys = uni.all_subscribed_account_pubkeys();
+        assert!(keys.contains(&meme), "base_mint must be subscribed for PumpSwap FeeConfig tiers");
+        assert!(!keys.contains(&wsol));
     }
 }

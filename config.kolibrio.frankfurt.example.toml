@@ -109,9 +109,11 @@ exact_max_slot_lag = 2
 skip_cold_start_cycles = true
 max_slippage_bps = 50
 timeout_ms = 250
+bundle_rate_limit_ms = 50
 compute_unit_limit = 600000
-simulate_before_send = true
+simulate_before_send = false
 simulate_in_dry_run = false
+jitodontfront_enabled = true
 simgate_min_slot_retry_ms = 12
 shredstream_preblock_live_send = false
 inline_close_wsol_ata = true
@@ -222,9 +224,10 @@ endpoint_url = "https://fra-sol-rpc.kolibr.io/"
 auth_header = ""
 # Empty defaults to solver wallet pubkey; set a cold treasury Solana address to isolate OFA rebates.
 rev_recv_address = ""
-# `false` = FullAtomicCapture (`?rev_recv=<PK>&tx_broadcast_mode=public&frontrun_protection=true`)
+# `false` = FullAtomicCapture (`?rev_recv=<PK>&tx_broadcast_mode=jito&frontrun_protection=true`)
 # `true`  = BackrunOnlySignal (`?rev_recv=<PK>&tx_broadcast_mode=backrun_only` — held until backrun bundle lands)
 backrun_only = false
+broadcast_mode = "jito"
 priority_micro_lamports = 2500
 timeout_ms = 500
 

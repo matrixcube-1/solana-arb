@@ -683,6 +683,47 @@ pub fn compile_v0_message_for_opportunity(
         array_radius,
         alt_miss_tx,
         None,
+        None,
+        false,
+    )
+}
+
+/// Compile the signed-ready Kamino V0 message with an optional relay tip transfer and
+/// `jitodontfront` read-only marker (`--features solana`).
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn compile_v0_message_for_opportunity_with_relay(
+    opp: &ArbOpportunity,
+    policy: B2bBidPolicy,
+    payer_pk: Pubkey,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    active_alts: &[AddressLookupTableAccount],
+    kamino_reserves: &KaminoReservePair,
+    wsol_mint: &Pubkey,
+    recent_blockhash: Hash,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    relay_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
+) -> Option<solana_sdk::message::v0::Message> {
+    compile_v0_message_with_cache(
+        opp,
+        policy,
+        payer_pk,
+        universe,
+        exact_store,
+        active_alts,
+        kamino_reserves,
+        wsol_mint,
+        recent_blockhash,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        None,
+        relay_tip_account,
+        jitodontfront,
     )
 }
 
@@ -702,6 +743,8 @@ fn compile_v0_message_with_cache(
     array_radius: i32,
     alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
     hydrated_cache: Option<&rustc_hash::FxHashMap<u16, PoolStateEnum>>,
+    relay_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
 ) -> Option<solana_sdk::message::v0::Message> {
     use arb_executor::{dex_cpi, exact_ixs_account_locks, exact_v0_message_size, kamino_flash};
     use arb_quote_exact::ExactPool;
@@ -902,35 +945,22 @@ fn compile_v0_message_with_cache(
                 } else {
                     (out_ata, in_ata, out_prog, in_prog)
                 };
-                if uses_t22 {
-                    dex_cpi::orca_whirlpool::real::swap_v2_ix(
-                        &meta.pool_pk,
-                        pool_raw,
-                        &payer_pk,
-                        &leg.input_mint,
-                        &leg.output_mint,
-                        &ata_a,
-                        &ata_b,
-                        leg.amount_in_raw,
-                        leg.min_out_raw,
-                        &prog_a,
-                        &prog_b,
-                    )
-                    .ok()?
-                } else {
-                    dex_cpi::orca_whirlpool::real::swap_ix(
-                        &meta.pool_pk,
-                        pool_raw,
-                        &payer_pk,
-                        &leg.input_mint,
-                        &leg.output_mint,
-                        &ata_a,
-                        &ata_b,
-                        leg.amount_in_raw,
-                        leg.min_out_raw,
-                    )
-                    .ok()?
-                }
+                // Route 100% of Orca Whirlpool swaps (SPL & Token-2022) through `swap_v2_ix`
+                // to avoid `3002 AccountDiscriminatorMismatch` / `3012` on adaptive/v2 pools.
+                dex_cpi::orca_whirlpool::real::swap_v2_ix(
+                    &meta.pool_pk,
+                    pool_raw,
+                    &payer_pk,
+                    &leg.input_mint,
+                    &leg.output_mint,
+                    &ata_a,
+                    &ata_b,
+                    leg.amount_in_raw,
+                    leg.min_out_raw,
+                    &prog_a,
+                    &prog_b,
+                )
+                .ok()?
             }
             ExecutableDex::MeteoraDlmm => {
                 if pool_raw.len() < dex_cpi::meteora_dlmm::off::POOL_LEN {
@@ -1058,6 +1088,23 @@ fn compile_v0_message_with_cache(
         }
     }
 
+    // 8. Atomic Jito / relay tip transfer + optional `jitodontfront` read-only marker (`0` CU extra).
+    const JITODONTFRONT_PK: Pubkey =
+        Pubkey::from_str_const("jitodontfront111111111111111111111111111111");
+    if opp.relay_tip_lamports > 0 {
+        let tip_pk = relay_tip_account?;
+        if tip_pk != payer_pk {
+            let mut tip_ix =
+                system_instruction::transfer(&payer_pk, &tip_pk, opp.relay_tip_lamports);
+            if jitodontfront {
+                tip_ix
+                    .accounts
+                    .push(AccountMeta::new_readonly(JITODONTFRONT_PK, false));
+            }
+            ixs.push(tip_ix);
+        }
+    }
+
     // Invariant #5: Agave 64 account-lock hard cap + 1-slot warm ALTs + `<= 1232 B` check in `< 50 µs`.
     if exact_ixs_account_locks(&payer_pk, &ixs) > MAX_TX_ACCOUNT_LOCKS {
         return None;
@@ -1066,8 +1113,8 @@ fn compile_v0_message_with_cache(
     let wire_len = exact_v0_message_size(&msg);
 
     if wire_len > MAX_TX_SIZE {
-        // Queue only shared protocol/pool/vault/array pubkeys (never ephemeral partner revshare
-        // recipients or payer-specific ATAs) for background `ExtendLookupTable`.
+        // Queue only shared protocol/pool/vault/array pubkeys (never ephemeral partner revshare/tip
+        // recipients, jitodontfront marker, or payer-specific ATAs) for background `ExtendLookupTable`.
         if let Some(tx_miss) = alt_miss_tx {
             let warm_set: rustc_hash::FxHashSet<Pubkey> = active_alts
                 .iter()
@@ -1085,6 +1132,8 @@ fn compile_v0_message_with_cache(
                         && !prog_set.contains(pk)
                         && !user_atas.contains(pk)
                         && revshare_opt != Some(*pk)
+                        && relay_tip_account != Some(*pk)
+                        && *pk != JITODONTFRONT_PK
                 })
                 .collect();
             if !missing.is_empty() {
@@ -1135,6 +1184,48 @@ pub fn solve_and_build_v0(
     max_slot_lag: u64,
     array_radius: i32,
     alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+) -> Option<SignedV0Payload> {
+    solve_and_build_v0_with_relay(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        warm_alts,
+        recent_blockhash,
+        kamino_reserves,
+        payer,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        None,
+        false,
+    )
+}
+
+/// Complete `< 2 ms` Black-Box entry point with optional dynamic Jito / relay tip instruction and
+/// `jitodontfront` read-only marker (`--features solana`).
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn solve_and_build_v0_with_relay(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    relay_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
 ) -> Option<SignedV0Payload> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use solana_sdk::{
@@ -1189,6 +1280,8 @@ pub fn solve_and_build_v0(
         array_radius,
         alt_miss_tx,
         Some(&hydrated_cache),
+        relay_tip_account,
+        jitodontfront,
     )?;
 
     let vtx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[payer]).ok()?;

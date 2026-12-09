@@ -1141,8 +1141,8 @@ impl AccountStore {
         }
     }
 
-    /// Track & return missing dependencies (`base_vault`, `quote_vault`, `GlobalConfig`)
-    /// required to build a `0-ULP` [`pumpswap::PumpSwapPool`] from this store.
+    /// Track & return missing dependencies (`base_vault`, `quote_vault`, `base_mint`,
+    /// `GlobalConfig`, `FeeConfig`) required to build a `0-ULP` [`pumpswap::PumpSwapPool`] from this store.
     pub fn wanted_pumpswap_keys(&mut self, pool: &Pubkey) -> Vec<Pubkey> {
         self.track(*pool);
         if self.absent.contains(pool) {
@@ -1154,7 +1154,9 @@ impl AccountStore {
         let mut keys: Vec<Pubkey> = [
             key_at(&d, pumpswap::OFF_BASE_VAULT),
             key_at(&d, pumpswap::OFF_QUOTE_VAULT),
+            key_at(&d, pumpswap::OFF_BASE_MINT),
             pda::from_b58(pumpswap::PUMPSWAP_GLOBAL_CONFIG_STR),
+            pda::from_b58(pumpswap::PUMPSWAP_FEE_CONFIG_STR),
         ]
         .into_iter()
         .flatten()

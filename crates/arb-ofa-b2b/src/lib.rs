@@ -79,6 +79,7 @@ mod tests {
                 gross_profit_raw: 100_000_000,
                 base_tx_fee_lamports: 15_000,
                 partner_rebate_lamports: rebate_lamports,
+                relay_tip_lamports: 0,
                 net_profit_raw,
                 calibrated_cu_limit: 260_000,
                 priority_micro_lamports: 1_000,
