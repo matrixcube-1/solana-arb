@@ -22,9 +22,11 @@
 
 use anyhow::{bail, Context, Result};
 use arb_b2b_engine::{
-    new_shared_pool_universe, solve_and_build_v0_with_relay, B2bBidPolicy, EvalTrigger,
-    ExecutableDex, OfaSubmissionConfig, PoolUniverse, SharedPoolUniverse, SignedV0Payload,
-    SolverConfigInt, DEFAULT_CALIBRATED_REBATE_BPS, KAMINO_DEFAULT_FEE_PPM, SYSVAR_CLOCK_B58,
+    decode_client_swap_bytes_with_alts, extract_v0_alt_table_keys, new_shared_pool_universe,
+    solve_and_build_v0_with_relay, solve_and_build_v0_with_relay_and_client_alts, B2bBidPolicy,
+    EvalTrigger, ExecutableDex, OfaSubmissionConfig, PoolUniverse, SharedPoolUniverse,
+    SignedV0Payload, SolverConfigInt, DEFAULT_CALIBRATED_REBATE_BPS, KAMINO_DEFAULT_FEE_PPM,
+    SYSVAR_CLOCK_B58,
 };
 use arb_config::{AppConfig, B2bOfaConfig, B2bWsPartnerConfig, SOL_MINT, USDC_MINT};
 use arb_executor::{
@@ -67,7 +69,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use parking_lot::RwLock as PlRwLock;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch, Mutex as TokioMutex};
 use tokio::task::JoinHandle;
@@ -1811,9 +1813,12 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 let mut p75_lamports =
                                     ((tip_floor.p75_sol * 1_000_000_000.0).round() as u64)
                                         .max(1_000);
-                                if max_tip_cap > 0 {
-                                    p75_lamports = p75_lamports.min(max_tip_cap);
-                                }
+                                let floor_cap = if max_tip_cap > 0 {
+                                    max_tip_cap
+                                } else {
+                                    2_000_000
+                                };
+                                p75_lamports = p75_lamports.min(floor_cap);
                                 floor_arc.store(p75_lamports, Ordering::Relaxed);
                             }
                         }
@@ -1855,6 +1860,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         slot: u64,
         raw_tx: Vec<u8>,
         writable_watched: Vec<[u8; 32]>,
+        client_decode_alts: Vec<AddressLookupTableAccount>,
     }
     let (preblock_tx, mut preblock_rx) = mpsc::channel::<PreBlockShredSwap>(1_024);
     let geyser_updates_total = Arc::new(AtomicU64::new(0));
@@ -1864,16 +1870,23 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     let onchain_sim_fail_total = Arc::new(AtomicU64::new(0));
     let dry_sim_inflight = Arc::new(AtomicU64::new(0));
     let alt_misses_total = Arc::new(AtomicU64::new(0));
+    let alt_rent_spent_lamports = Arc::new(AtomicU64::new(0));
     let live_cands_total = Arc::new(AtomicU64::new(0));
     let simgate_pass_total = Arc::new(AtomicU64::new(0));
     let simgate_abort_total = Arc::new(AtomicU64::new(0));
     let simgate_stale_abort_total = Arc::new(AtomicU64::new(0));
     let shred_watched_txs_total = Arc::new(AtomicU64::new(0));
+    let shred_touches_pool_total = Arc::new(AtomicU64::new(0));
+    let shred_decode_ok_total = Arc::new(AtomicU64::new(0));
+    let shred_gate_skip_total = Arc::new(AtomicU64::new(0));
     let shred_preblock_cands_total = Arc::new(AtomicU64::new(0));
     let ofa_sent_total = Arc::new(AtomicU64::new(0));
     let ofa_err_total = Arc::new(AtomicU64::new(0));
     let curated_promotable = Arc::new(AtomicU64::new(0));
     let curated_total = Arc::new(AtomicU64::new(0));
+
+    let client_alt_cache: Arc<PlRwLock<FxHashMap<Pubkey, AddressLookupTableAccount>>> =
+        Arc::new(PlRwLock::new(FxHashMap::default()));
 
     if !shred_endpoint.is_empty() {
         let (shred_batch_tx, mut shred_batch_rx) = mpsc::channel::<ShredBatch>(256);
@@ -1884,6 +1897,64 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             run_shredstream_with_shutdown(shred_ep_cl, shred_tok_cl, shred_batch_tx, shred_s_rx)
                 .await;
         }));
+
+        // Passive read-only 3rd-party V0 ALT cache hydrator (max 256 tables, batched via RPC).
+        let (client_alt_req_tx, mut client_alt_req_rx) = mpsc::channel::<Pubkey>(256);
+        {
+            let rpc_calt = Arc::clone(&rpc_client);
+            let cache_calt = Arc::clone(&client_alt_cache);
+            let mut s_rx = shutdown_rx.clone();
+            bg_tasks.push(tokio::spawn(async move {
+                const MAX_CLIENT_ALTS: usize = 256;
+                let mut queued: Vec<Pubkey> = Vec::with_capacity(32);
+                let mut seen_attempted: FxHashSet<Pubkey> = FxHashSet::default();
+                let mut ticker = tokio::time::interval(Duration::from_millis(250));
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = s_rx.changed() => {
+                            if *s_rx.borrow() { break; }
+                        }
+                        maybe_pk = client_alt_req_rx.recv() => {
+                            let Some(pk) = maybe_pk else { break; };
+                            if seen_attempted.len() > 2_048 {
+                                seen_attempted.clear();
+                            }
+                            if seen_attempted.insert(pk) && !queued.contains(&pk) && queued.len() < 32 {
+                                queued.push(pk);
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            if queued.is_empty() {
+                                continue;
+                            }
+                            let batch = std::mem::take(&mut queued);
+                            if let Ok(accts) = rpc_calt.get_multiple_accounts(&batch).await {
+                                let mut parsed: Vec<(Pubkey, AddressLookupTableAccount)> = Vec::new();
+                                for (pk, acct_opt) in batch.iter().zip(accts.into_iter()) {
+                                    if let Some(acct) = acct_opt {
+                                        if let Ok(rec) = parse_onchain_alt_account_readonly(&pk.to_string(), &acct.data) {
+                                            if let Some(alt_acc) = build_alt_account_from_record(&rec) {
+                                                parsed.push((*pk, alt_acc));
+                                            }
+                                        }
+                                    }
+                                }
+                                if !parsed.is_empty() {
+                                    let mut guard = cache_calt.write();
+                                    if guard.len().saturating_add(parsed.len()) > MAX_CLIENT_ALTS {
+                                        guard.clear();
+                                    }
+                                    for (pk, acc) in parsed {
+                                        guard.insert(pk, acc);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+        }
 
         let enabled_dex_progs: FxHashSet<[u8; 32]> = enabled_dexes
             .iter()
@@ -1901,6 +1972,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let uni_shred = Arc::clone(&shared_universe);
         let dirty_shred = Arc::clone(&dirty_set);
         let watched_txs_shred = Arc::clone(&shred_watched_txs_total);
+        let touches_pool_shred = Arc::clone(&shred_touches_pool_total);
+        let calt_shred = Arc::clone(&client_alt_cache);
+        let calt_req_shred = client_alt_req_tx.clone();
         let preblock_tx_cl = preblock_tx.clone();
         let mut dec_s_rx = shutdown_rx.clone();
         bg_tasks.push(tokio::spawn(async move {
@@ -1919,29 +1993,80 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                         }
                         let snap = uni_shred.load();
                         if let Err(_stage) = for_each_shred_tx(&batch.entries, |tx_slice| {
-                            if !tx_slice.touches_any(|k| watch_ro.contains(k)) {
-                                return;
-                            }
-                            watched_txs_shred.fetch_add(1, Ordering::Relaxed);
-                            let mut writable_watched: Vec<[u8; 32]> = Vec::with_capacity(6);
-                            tx_slice.for_each_writable_key(|k| {
-                                if watch_ro.contains(&k) {
-                                    writable_watched.push(k);
+                            let touches_static_watched = tx_slice.touches_any(|k| watch_ro.contains(k));
+                            let v0_alts = extract_v0_alt_table_keys(tx_slice.raw_tx);
+                            let mut matched_client_alts: Vec<AddressLookupTableAccount> = Vec::new();
+                            if !v0_alts.is_empty() {
+                                let calt_ro = calt_shred.read();
+                                for tbl_pk in &v0_alts {
+                                    if let Some(acc) = calt_ro.get(tbl_pk) {
+                                        matched_client_alts.push(acc.clone());
+                                    } else {
+                                        let _ = calt_req_shred.try_send(*tbl_pk);
+                                    }
                                 }
-                            });
-                            if writable_watched.is_empty() {
+                            }
+                            if !touches_static_watched && matched_client_alts.is_empty() {
                                 return;
                             }
-                            let touches_dex = tx_slice.touches_any(|k| enabled_dex_progs.contains(k));
-                            let touches_pool = touches_dex
+                            let mut writable_watched: Vec<[u8; 32]> = Vec::with_capacity(6);
+                            if touches_static_watched {
+                                watched_txs_shred.fetch_add(1, Ordering::Relaxed);
+                                tx_slice.for_each_writable_key(|k| {
+                                    if watch_ro.contains(&k) {
+                                        writable_watched.push(k);
+                                    }
+                                });
+                            }
+                            let touches_static_pool = touches_static_watched
+                                && !writable_watched.is_empty()
+                                && tx_slice.touches_any(|k| enabled_dex_progs.contains(k))
                                 && tx_slice.touches_any(|k| {
                                     snap.pool_index_by_pk.contains_key(&Pubkey::new_from_array(*k))
                                 });
-                            if touches_pool {
+                            let v0_decoded = if !touches_static_pool && !matched_client_alts.is_empty() {
+                                decode_client_swap_bytes_with_alts(
+                                    tx_slice.raw_tx,
+                                    &snap,
+                                    &wsol_mint,
+                                    &usdc_mint,
+                                    &matched_client_alts,
+                                )
+                            } else {
+                                None
+                            };
+                            if let Some(ref dec) = v0_decoded {
+                                if !touches_static_watched {
+                                    watched_txs_shred.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if let Some(meta) = snap.pools.get(usize::from(dec.pool_id)) {
+                                    let p_bytes = meta.pool_pk.to_bytes();
+                                    if !writable_watched.contains(&p_bytes) {
+                                        writable_watched.push(p_bytes);
+                                    }
+                                    if let Some(va) = meta.vault_a {
+                                        let b = va.to_bytes();
+                                        if !writable_watched.contains(&b) {
+                                            writable_watched.push(b);
+                                        }
+                                    }
+                                    if let Some(vb) = meta.vault_b {
+                                        let b = vb.to_bytes();
+                                        if !writable_watched.contains(&b) {
+                                            writable_watched.push(b);
+                                        }
+                                    }
+                                }
+                            } else if writable_watched.is_empty() {
+                                return;
+                            }
+                            if touches_static_pool || v0_decoded.is_some() {
+                                touches_pool_shred.fetch_add(1, Ordering::Relaxed);
                                 if let Err(try_err) = preblock_tx_cl.try_send(PreBlockShredSwap {
                                     slot: batch.slot,
                                     raw_tx: tx_slice.raw_tx.to_vec(),
                                     writable_watched,
+                                    client_decode_alts: matched_client_alts,
                                 }) {
                                     for k in try_err.into_inner().writable_watched {
                                         dirty_shred.mark_write_locked(&k, batch.slot);
@@ -2298,6 +2423,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let simgate_pass_ing = Arc::clone(&simgate_pass_total);
         let simgate_abort_ing = Arc::clone(&simgate_abort_total);
         let simgate_stale_ing = Arc::clone(&simgate_stale_abort_total);
+        let shred_dec_ing = Arc::clone(&shred_decode_ok_total);
+        let shred_gate_ing = Arc::clone(&shred_gate_skip_total);
         let shred_cands_ing = Arc::clone(&shred_preblock_cands_total);
         let ofa_sent_ing = Arc::clone(&ofa_sent_total);
         let ofa_err_ing = Arc::clone(&ofa_err_total);
@@ -2366,6 +2493,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 slot: shred_slot,
                                 raw_tx,
                                 writable_watched,
+                                client_decode_alts,
                             }) => {
                                 if let Some((ref ofa_client, ofa_mode)) = ofa_ing {
                                     let gate_ok = if dry_run {
@@ -2382,7 +2510,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             && now_unix_ms().saturating_sub(prev_ms)
                                                 >= effective_rate_limit_ms
                                     };
-                                    if gate_ok {
+                                    if !gate_ok {
+                                        shred_gate_ing.fetch_add(1, Ordering::Relaxed);
+                                    } else {
                                         let snap = uni_ing.load();
                                         let cur_slot = {
                                             let st = store_ing.read();
@@ -2391,6 +2521,24 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         if let Some(bh_bytes) = global_confirmed_blockhash_cache()
                                             .load_fresh_with_ttl(cur_slot, 90, 45_000)
                                         {
+                                            let decoded_precheck = {
+                                                let alt_guard = alts_ing.load();
+                                                let warm = alt_guard.active_lookup_accounts_at_slot(cur_slot);
+                                                let mut merged_alts = Vec::with_capacity(warm.len() + client_decode_alts.len());
+                                                merged_alts.extend(warm);
+                                                merged_alts.extend(client_decode_alts.iter().cloned());
+                                                decode_client_swap_bytes_with_alts(
+                                                    &raw_tx,
+                                                    &snap,
+                                                    &wsol_mint,
+                                                    &usdc_mint,
+                                                    &merged_alts,
+                                                )
+                                                .is_some()
+                                            };
+                                            if decoded_precheck {
+                                                shred_dec_ing.fetch_add(1, Ordering::Relaxed);
+                                            }
                                             let t0 = Instant::now();
                                             let bh = Hash::new_from_array(bh_bytes);
                                             let trigger = EvalTrigger::PreBlockClientSwap {
@@ -2415,12 +2563,13 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             let signed_opt = {
                                                 let st_ro = store_ing.read();
                                                 let alt_guard = alts_ing.load();
-                                                solve_and_build_v0_with_relay(
+                                                solve_and_build_v0_with_relay_and_client_alts(
                                                     &trigger,
                                                     &snap,
                                                     &st_ro,
                                                     &dirty_ing,
                                                     &alt_guard,
+                                                    &client_decode_alts,
                                                     bh,
                                                     &kamino_ing,
                                                     &payer_ing,
@@ -3221,6 +3370,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let rpc_alt = Arc::clone(&rpc_client);
         let payer_alt = Arc::clone(&payer);
         let alt_miss_cnt = Arc::clone(&alt_misses_total);
+        let alt_rent_cl = Arc::clone(&alt_rent_spent_lamports);
         let wal_alt = Arc::clone(&wallet_lamports);
         let effective_reserve_sol = config
             .execution
@@ -3417,7 +3567,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         warn!("[ALT] Failed persisting {}: {}", DEFAULT_ALT_PERSIST_PATH, e);
                                     }
                                     if let Ok(fresh_bal) = rpc_alt.get_balance(&payer_alt.pubkey()).await {
-                                        wal_alt.store(fresh_bal, Ordering::Relaxed);
+                                        let prev = wal_alt.swap(fresh_bal, Ordering::AcqRel);
+                                        if prev > fresh_bal {
+                                            alt_rent_cl.fetch_add(prev - fresh_bal, Ordering::Relaxed);
+                                        }
                                     }
                                     tokio::time::sleep(Duration::from_millis(500)).await;
                                     fresh
@@ -3484,7 +3637,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     }
                                 }
                                 if let Ok(fresh_bal) = rpc_alt.get_balance(&payer_alt.pubkey()).await {
-                                    wal_alt.store(fresh_bal, Ordering::Relaxed);
+                                    let prev = wal_alt.swap(fresh_bal, Ordering::AcqRel);
+                                    if prev > fresh_bal {
+                                        alt_rent_cl.fetch_add(prev - fresh_bal, Ordering::Relaxed);
+                                    }
                                 }
                                 backoff_secs = 15;
                             }
@@ -3512,7 +3668,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     }
                                 }
                                 if let Ok(fresh_bal) = rpc_alt.get_balance(&payer_alt.pubkey()).await {
-                                    wal_alt.store(fresh_bal, Ordering::Relaxed);
+                                    let prev = wal_alt.swap(fresh_bal, Ordering::AcqRel);
+                                    if prev > fresh_bal {
+                                        alt_rent_cl.fetch_add(prev - fresh_bal, Ordering::Relaxed);
+                                    }
                                 }
                                 tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                                 backoff_secs = (backoff_secs * 2).min(60);
@@ -3678,6 +3837,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         bg_tasks.push(tokio::spawn(async move {
             let mut inflight: HashMap<Signature, DispatchedPending> = HashMap::new();
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            let mut last_rec_err_log_ms: u64 = 0;
             loop {
                 tokio::select! {
                     _ = s_rx.changed() => {
@@ -3693,7 +3853,19 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             continue;
                         }
                         let sigs: Vec<Signature> = inflight.keys().take(128).copied().collect();
-                        if let Ok(resp) = rpc_rec.get_signature_statuses(&sigs).await {
+                        match rpc_rec.get_signature_statuses(&sigs).await {
+                            Err(e) => {
+                                let now_ms = now_unix_ms();
+                                if now_ms.saturating_sub(last_rec_err_log_ms) >= 10_000 {
+                                    last_rec_err_log_ms = now_ms;
+                                    warn!(
+                                        pending = sigs.len(),
+                                        err = %arb_config::redact_url(&e.to_string()),
+                                        "[RECONCILER] get_signature_statuses RPC error"
+                                    );
+                                }
+                            }
+                            Ok(resp) => {
                             for (sig, status_opt) in sigs.into_iter().zip(resp.value.into_iter()) {
                                 let Some(st) = status_opt else {
                                     continue;
@@ -3822,6 +3994,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     });
                                 }
                             }
+                            }
                         }
                         let cur_slot = store_rec.read().max_slot();
                         if cur_slot > 150 {
@@ -3920,7 +4093,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 };
                 let mode_lbl = if dry_run { "STAGE-1-SHADOW" } else { "STAGE-2-LIVE" };
                 info!(
-                    "[STREAM PULSE] mode={} geyser_updates={} mint_evals={} cands={} simgate_pass={} simgate_abort={} simgate_stale_abort={} ofa_sent={} ofa_err={} landed={} reverted={} expired={} net_pnl_lamports={} wallet_lamports={} shadow_sims={} onchain_sim_pass={} onchain_sim_fail={} alt_misses={} warm_alts={} shred_txs={} shred_cands={} promotable={}/{} ready_pools={}/{} routes={} clock_ok={} bh_ok={}",
+                    "[STREAM PULSE] mode={} geyser_updates={} mint_evals={} cands={} simgate_pass={} simgate_abort={} simgate_stale_abort={} ofa_sent={} ofa_err={} landed={} reverted={} expired={} net_pnl_lamports={} alt_rent_lamports={} wallet_lamports={} shadow_sims={} onchain_sim_pass={} onchain_sim_fail={} alt_misses={} warm_alts={} shred_txs={} shred_pool={} shred_dec={} shred_gate_skip={} shred_cands={} promotable={}/{} ready_pools={}/{} routes={} clock_ok={} bh_ok={}",
                     mode_lbl,
                     geyser_updates_total.load(Ordering::Relaxed),
                     mint_evals_total.load(Ordering::Relaxed),
@@ -3934,6 +4107,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     snap.reconciled_reverted,
                     snap.reconciled_expired,
                     snap.cumulative_net_wsol_lamports,
+                    alt_rent_spent_lamports.load(Ordering::Relaxed),
                     wallet_lamports.load(Ordering::Relaxed),
                     shadow_sims_total.load(Ordering::Relaxed),
                     onchain_sim_pass_total.load(Ordering::Relaxed),
@@ -3941,6 +4115,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     alt_misses_total.load(Ordering::Relaxed),
                     snap.warm_alts,
                     shred_watched_txs_total.load(Ordering::Relaxed),
+                    shred_touches_pool_total.load(Ordering::Relaxed),
+                    shred_decode_ok_total.load(Ordering::Relaxed),
+                    shred_gate_skip_total.load(Ordering::Relaxed),
                     shred_preblock_cands_total.load(Ordering::Relaxed),
                     curated_promotable.load(Ordering::Relaxed),
                     curated_total.load(Ordering::Relaxed),

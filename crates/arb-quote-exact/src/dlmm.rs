@@ -354,6 +354,55 @@ fn fill(price: u128, amount: u64, max_out: u64, swap_for_y: bool) -> Result<Fill
     }
 }
 
+fn dlmm_variable_fee(
+    variable_fee_control: u32,
+    bin_step: u16,
+    va: u32,
+) -> Result<u128, QuoteError> {
+    if variable_fee_control == 0 {
+        return Ok(0);
+    }
+    let v = U256::from(va) * U256::from(bin_step);
+    let sq = v.checked_mul(v).ok_or(QuoteError::Math)?;
+    let num = U256::from(variable_fee_control)
+        .checked_mul(sq)
+        .and_then(|p| p.checked_add(U256::from(99_999_999_999u128)))
+        .ok_or(QuoteError::Math)?;
+    let res = num / U256::from(100_000_000_000u128);
+    if res >= U256::from(MAX_FEE_RATE) {
+        Ok(MAX_FEE_RATE)
+    } else {
+        Ok(res.low_u128())
+    }
+}
+
+fn dlmm_compute_fee(
+    base_fee: u128,
+    variable_fee_control: u32,
+    bin_step: u16,
+    va: u32,
+    amount: u64,
+) -> Result<u64, QuoteError> {
+    let rate = base_fee
+        .saturating_add(dlmm_variable_fee(variable_fee_control, bin_step, va)?)
+        .min(MAX_FEE_RATE);
+    let den = FEE_PRECISION - rate;
+    to_u64(Some((u128::from(amount) * rate + den - 1) / den))
+}
+
+fn dlmm_compute_fee_from_amount(
+    base_fee: u128,
+    variable_fee_control: u32,
+    bin_step: u16,
+    va: u32,
+    amount: u64,
+) -> Result<u64, QuoteError> {
+    let rate = base_fee
+        .saturating_add(dlmm_variable_fee(variable_fee_control, bin_step, va)?)
+        .min(MAX_FEE_RATE);
+    to_u64(Some((u128::from(amount) * rate + FEE_PRECISION - 1) / FEE_PRECISION))
+}
+
 impl DlmmPool {
     pub fn from_accounts(
         lb_pair: &[u8],
@@ -450,34 +499,31 @@ impl DlmmPool {
         let pow10 = 10u128.saturating_pow(u32::from(self.base_fee_power_factor));
         (u128::from(self.base_factor) * u128::from(self.bin_step) * 10).saturating_mul(pow10)
     }
+    #[cfg(test)]
     fn variable_fee(&self, va: u32) -> Result<u128, QuoteError> {
-        if self.variable_fee_control == 0 {
-            return Ok(0);
-        }
-        let v = U256::from(va) * U256::from(self.bin_step);
-        let sq = v.checked_mul(v).ok_or(QuoteError::Math)?;
-        let num = U256::from(self.variable_fee_control)
-            .checked_mul(sq)
-            .and_then(|p| p.checked_add(U256::from(99_999_999_999u128)))
-            .ok_or(QuoteError::Math)?;
-        let res = num / U256::from(100_000_000_000u128);
-        if res >= U256::from(MAX_FEE_RATE) {
-            Ok(MAX_FEE_RATE)
-        } else {
-            Ok(res.low_u128())
-        }
+        dlmm_variable_fee(self.variable_fee_control, self.bin_step, va)
     }
+    #[cfg(test)]
     fn total_fee(&self, va: u32) -> Result<u128, QuoteError> {
         Ok(self.base_fee().saturating_add(self.variable_fee(va)?).min(MAX_FEE_RATE))
     }
     fn compute_fee(&self, va: u32, amount: u64) -> Result<u64, QuoteError> {
-        let rate = self.total_fee(va)?;
-        let den = FEE_PRECISION - rate;
-        to_u64(Some((u128::from(amount) * rate + den - 1) / den))
+        dlmm_compute_fee(
+            self.base_fee(),
+            self.variable_fee_control,
+            self.bin_step,
+            va,
+            amount,
+        )
     }
     fn compute_fee_from_amount(&self, va: u32, amount: u64) -> Result<u64, QuoteError> {
-        let rate = self.total_fee(va)?;
-        to_u64(Some((u128::from(amount) * rate + FEE_PRECISION - 1) / FEE_PRECISION))
+        dlmm_compute_fee_from_amount(
+            self.base_fee(),
+            self.variable_fee_control,
+            self.bin_step,
+            va,
+            amount,
+        )
     }
 
     /// Next bin-array index with liquidity in the internal bitmap.
@@ -831,6 +877,169 @@ impl DlmmPool {
             traversed_arrays,
         ))
     }
+
+    /// Apply a client swap virtually to a cloned [`DlmmPool`] (`0-ULP`), updating traversed bin
+    /// liquidity, `active_id`, and volatility accumulator state without touching `AccountStore`.
+    pub fn apply_virtual_swap_exact_in(
+        &self,
+        amount_in: u64,
+        swap_for_y: bool,
+        max_arrays: usize,
+    ) -> Result<(Self, Quote), QuoteError> {
+        if amount_in == 0 {
+            return Err(QuoteError::ZeroAmount);
+        }
+        if (self.token_x_is_2022 || self.token_y_is_2022) && !self.verified_zero_fee_2022 {
+            return Err(QuoteError::Unsupported("dlmm token-2022 transfer fee"));
+        }
+        if max_arrays == 0 {
+            return Err(QuoteError::InsufficientLiquidity);
+        }
+        if self.status != 0 {
+            return Err(QuoteError::Disabled);
+        }
+        if matches!(self.pair_type, 1 | 2 | 3) {
+            let point = if self.activation_type == 0 {
+                self.now_slot
+            } else {
+                u64::try_from(self.now_ts).unwrap_or(0)
+            };
+            if point < self.activation_point {
+                return Err(QuoteError::Disabled);
+            }
+        }
+        let mut next = self.clone();
+        let mut va = next.volatility_accumulator;
+        let mut vr = next.volatility_reference;
+        let mut index_ref = next.index_reference;
+        let elapsed = next.now_ts.saturating_sub(next.last_update_timestamp).max(0);
+        if elapsed >= i64::from(next.filter_period) {
+            index_ref = next.active_id;
+            if elapsed < i64::from(next.decay_period) {
+                vr = ((u64::from(va) * u64::from(next.reduction_factor)) / BASIS_POINT_MAX) as u32;
+            } else {
+                vr = 0;
+            }
+        }
+        let lo = next.support_limit_order();
+        let fee_on_input = next.fee_on_input(swap_for_y)?;
+        let mut active_id = next.active_id;
+        let mut left = amount_in;
+        let mut total_out: u64 = 0;
+        let mut total_fee: u64 = 0;
+        let mut traversed_count = 0usize;
+        let mut last_arr_idx: Option<i32> = None;
+
+        while left > 0 {
+            let arr_idx = next.next_array_with_liquidity(active_id, swap_for_y)?;
+            if last_arr_idx != Some(arr_idx) {
+                if traversed_count >= max_arrays {
+                    return Err(QuoteError::InsufficientLiquidity);
+                }
+                traversed_count += 1;
+                last_arr_idx = Some(arr_idx);
+            }
+            let lower = arr_idx * MAX_BIN_PER_ARRAY;
+            let upper = lower + MAX_BIN_PER_ARRAY - 1;
+            if bin_id_to_bin_array_index(active_id) != arr_idx {
+                active_id = if swap_for_y { upper } else { lower };
+            }
+            let base_fee = next.base_fee();
+            let vf_ctrl = next.variable_fee_control;
+            let bin_step = next.bin_step;
+            let max_va = next.max_volatility_accumulator;
+            let compute_fee_local = |v: u32, amt: u64| -> Result<u64, QuoteError> {
+                dlmm_compute_fee(base_fee, vf_ctrl, bin_step, v, amt)
+            };
+            let compute_fee_from_amount_local = |v: u32, amt: u64| -> Result<u64, QuoteError> {
+                dlmm_compute_fee_from_amount(base_fee, vf_ctrl, bin_step, v, amt)
+            };
+
+            let bins = next
+                .bin_arrays
+                .get_mut(&i64::from(arr_idx))
+                .ok_or(QuoteError::MissingArrays)?;
+
+            loop {
+                if !(lower..=upper).contains(&active_id) || left == 0 {
+                    break;
+                }
+                let bin = &mut bins[(active_id - lower) as usize];
+                let max_out = bin.max_out(swap_for_y, lo);
+                if max_out > 0 {
+                    let delta = (i64::from(index_ref) - i64::from(active_id)).unsigned_abs();
+                    let acc = u64::from(vr) + delta * BASIS_POINT_MAX;
+                    va = acc.min(u64::from(max_va)) as u32;
+
+                    let price = if bin.price == 0 {
+                        get_price_from_id(active_id, bin_step).ok_or(QuoteError::Math)?
+                    } else {
+                        bin.price
+                    };
+                    let mut trading_fee = 0u64;
+                    let mut excl_in = left;
+                    if fee_on_input {
+                        trading_fee = compute_fee_from_amount_local(va, left)?;
+                        excl_in = left.checked_sub(trading_fee).ok_or(QuoteError::Math)?;
+                    }
+                    let mm = if swap_for_y { bin.amount_y } else { bin.amount_x };
+                    let mm_fill = fill(price, excl_in, mm, swap_for_y)?;
+                    if lo && mm_fill.amount_left > 0 {
+                        return Err(QuoteError::Unsupported("dlmm virtual limit order fill"));
+                    }
+                    let (f_in, f_out) = (mm_fill.amount_in, mm_fill.out);
+                    let amount_left_bin = excl_in.checked_sub(f_in).ok_or(QuoteError::Math)?;
+                    let mut incl_in = left;
+                    if amount_left_bin > 0 {
+                        excl_in = excl_in.checked_sub(amount_left_bin).ok_or(QuoteError::Math)?;
+                        if fee_on_input {
+                            trading_fee = compute_fee_local(va, excl_in)?;
+                            incl_in = excl_in.checked_add(trading_fee).ok_or(QuoteError::Math)?;
+                        } else {
+                            incl_in = excl_in;
+                        }
+                    }
+                    let mut out = f_out;
+                    if !fee_on_input {
+                        trading_fee = compute_fee_from_amount_local(va, f_out)?;
+                        out = f_out.checked_sub(trading_fee).ok_or(QuoteError::Math)?;
+                    }
+                    if incl_in > 0 {
+                        if swap_for_y {
+                            bin.amount_y = bin.amount_y.saturating_sub(f_out);
+                            bin.amount_x = bin.amount_x.saturating_add(f_in);
+                        } else {
+                            bin.amount_x = bin.amount_x.saturating_sub(f_out);
+                            bin.amount_y = bin.amount_y.saturating_add(f_in);
+                        }
+                        left = left.checked_sub(incl_in).ok_or(QuoteError::Math)?;
+                        total_out = total_out.checked_add(out).ok_or(QuoteError::Math)?;
+                        total_fee = total_fee.checked_add(trading_fee).ok_or(QuoteError::Math)?;
+                    }
+                }
+                if left > 0 {
+                    active_id = if swap_for_y { active_id - 1 } else { active_id + 1 };
+                    if !(MIN_BIN_ID..=MAX_BIN_ID).contains(&active_id) {
+                        return Err(QuoteError::InsufficientLiquidity);
+                    }
+                }
+            }
+        }
+        if total_out == 0 {
+            return Err(QuoteError::ZeroAmount);
+        }
+        next.active_id = active_id;
+        next.volatility_accumulator = va;
+        next.volatility_reference = vr;
+        next.index_reference = index_ref;
+        if next.now_ts > 0 {
+            next.last_update_timestamp = next.now_ts;
+        }
+        Ok((
+            next,
+            Quote { amount_in, amount_out: total_out, fee: total_fee },
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1153,6 +1362,39 @@ mod tests {
         assert_eq!(asc_margin_2, vec![-2, -1, 0, 1]);
 
         let spl_q = pool_desc.quote_exact_in(1_500, true).unwrap();
+        let (virt_pool, virt_q) = pool_desc.apply_virtual_swap_exact_in(1_500, true, 3).unwrap();
+        assert_eq!(virt_q, spl_q);
+        assert_eq!(virt_pool.active_id, -1);
+
+        // With large bin reserves (100_000 per bin, bin_step = 100 bps = 1%), virtual swap cleanly shifts
+        // reverse quote higher and same-direction quote lower.
+        let mut large_pool = pool_desc.clone();
+        large_pool.bin_step = 100;
+        for (arr_idx, bins) in large_pool.bin_arrays.iter_mut() {
+            let lower = (*arr_idx as i32) * MAX_BIN_PER_ARRAY;
+            bins[0] = Bin {
+                amount_x: 100_000,
+                amount_y: 100_000,
+                price: get_price_from_id(lower, 100).unwrap(),
+                ..Default::default()
+            };
+            bins[69] = Bin {
+                amount_x: 100_000,
+                amount_y: 100_000,
+                price: get_price_from_id(lower + 69, 100).unwrap(),
+                ..Default::default()
+            };
+        }
+        let (virt_large, q_large) = large_pool.apply_virtual_swap_exact_in(150_000, true, 3).unwrap();
+        assert_eq!(q_large, large_pool.quote_exact_in_bounded(150_000, true, 3).unwrap());
+        assert_eq!(virt_large.active_id, -1);
+        let rev_before = large_pool.quote_exact_in(50_000, false).unwrap();
+        let rev_after = virt_large.quote_exact_in(50_000, false).unwrap();
+        assert!(rev_after.amount_out > rev_before.amount_out);
+        let fwd_before = large_pool.quote_exact_in(50_000, true).unwrap();
+        let fwd_after = virt_large.quote_exact_in(50_000, true).unwrap();
+        assert!(fwd_after.amount_out < fwd_before.amount_out);
+
         let mut t22_pool = pool_desc;
         t22_pool.token_x_is_2022 = true;
         assert_eq!(

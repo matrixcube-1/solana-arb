@@ -18,7 +18,7 @@ use crate::client_tx_decoder::{
 };
 use crate::exact_int_solver::{
     compute_min_gross_req_and_cu, leg_spot_ceiling_ratio, mul_ceil_ratio,
-    optimize_route_exact_int_with_context, quote_pool_state_exact, spot_slope_profitable,
+    optimize_route_exact_int_with_refs, quote_pool_state_exact, spot_slope_profitable,
     spot_upper_bound_gross, SolverConfigInt, PPM_DENOM,
 };
 #[cfg(feature = "solana")]
@@ -560,27 +560,63 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
         rustc_hash::FxHashMap::default();
     let mut best: Option<ArbOpportunity> = None;
     let mut best_net_lamports: Option<u128> = None;
+    let mut seen_three_hop_pairs: smallvec::SmallVec<[(u16, bool, u16, bool); 16]> =
+        smallvec::SmallVec::new();
+    let mut three_hop_evaluated: usize = 0;
+    const MAX_THREE_HOP_EVALS_PER_MINT: usize = 6;
 
     for (r_idx, spot_opt) in candidates {
         let route = &routes[r_idx];
-        let cand = optimize_route_exact_int_with_context(
+        if route.legs.len() >= 3 {
+            if three_hop_evaluated >= MAX_THREE_HOP_EVALS_PER_MINT {
+                continue;
+            }
+            // Candidates are already sorted by widest spot ratio; for a fixed `(leg0, leg1)` pair,
+            // keep only the single best `WSOL <-> USDC` bridge pool instead of re-solving all bridges.
+            let pair_key = (
+                route.legs[0].pool_id,
+                route.legs[0].a_to_b,
+                route.legs[1].pool_id,
+                route.legs[1].a_to_b,
+            );
+            if seen_three_hop_pairs.contains(&pair_key) {
+                continue;
+            }
+            seen_three_hop_pairs.push(pair_key);
+            three_hop_evaluated += 1;
+        }
+        let mut leg_refs: smallvec::SmallVec<[&PoolStateEnum; 4]> =
+            smallvec::SmallVec::with_capacity(route.legs.len());
+        let mut refs_ok = true;
+        for leg in &route.legs {
+            let st_ref = if let Some((ov_id, ref ov_state)) = overlay_opt {
+                if ov_id == leg.pool_id {
+                    ov_state
+                } else if let Some(cached) = hydrated_cache.get(&leg.pool_id) {
+                    cached
+                } else {
+                    refs_ok = false;
+                    break;
+                }
+            } else if let Some(cached) = hydrated_cache.get(&leg.pool_id) {
+                cached
+            } else {
+                refs_ok = false;
+                break;
+            };
+            leg_refs.push(st_ref);
+        }
+        if !refs_ok {
+            continue;
+        }
+        let cand = optimize_route_exact_int_with_refs(
             universe,
             route,
             detect_slot,
             wsol_mint,
             &live_cfg,
             &policy,
-            |pid| {
-                if let Some((ov_id, ref ov_state)) = overlay_opt {
-                    if ov_id == pid {
-                        return ov_state.clone();
-                    }
-                }
-                hydrated_cache
-                    .get(&pid)
-                    .cloned()
-                    .unwrap_or(PoolStateEnum::Unready)
-            },
+            &leg_refs,
             best_net_lamports,
             Some(spot_opt),
             Some(&mut leg_memo),
@@ -1235,6 +1271,50 @@ pub fn solve_and_build_v0_with_relay(
     relay_tip_account: Option<Pubkey>,
     jitodontfront: bool,
 ) -> Option<SignedV0Payload> {
+    solve_and_build_v0_with_relay_and_client_alts(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        warm_alts,
+        &[],
+        recent_blockhash,
+        kamino_reserves,
+        payer,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        relay_tip_account,
+        jitodontfront,
+    )
+}
+
+/// Variant accepting extra read-only 3rd-party client ALTs ONLY for decoding pre-block client
+/// V0 transactions (outgoing solver transactions still compress strictly against `warm_alts`).
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn solve_and_build_v0_with_relay_and_client_alts(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    client_decode_alts: &[AddressLookupTableAccount],
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    relay_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
+) -> Option<SignedV0Payload> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use solana_sdk::{
         message::VersionedMessage, signature::Signer, transaction::VersionedTransaction,
@@ -1251,6 +1331,19 @@ pub fn solve_and_build_v0_with_relay(
 
     let detect_slot_hint = exact_store.watermark_slot().max(exact_store.max_slot());
     let active_alts = warm_alts.active_lookup_accounts_at_slot(detect_slot_hint);
+    let decode_alts: Vec<AddressLookupTableAccount> = if client_decode_alts.is_empty() {
+        Vec::new()
+    } else {
+        let mut merged = Vec::with_capacity(active_alts.len() + client_decode_alts.len());
+        merged.extend(active_alts.iter().cloned());
+        merged.extend(client_decode_alts.iter().cloned());
+        merged
+    };
+    let decode_alt_slice: &[AddressLookupTableAccount] = if client_decode_alts.is_empty() {
+        &active_alts
+    } else {
+        decode_alts.as_slice()
+    };
     let mut hydrated_cache: rustc_hash::FxHashMap<u16, PoolStateEnum> =
         rustc_hash::FxHashMap::default();
 
@@ -1259,7 +1352,7 @@ pub fn solve_and_build_v0_with_relay(
         universe,
         exact_store,
         dirty_set,
-        &active_alts,
+        decode_alt_slice,
         wsol_mint,
         usdc_mint,
         solver_cfg,

@@ -774,10 +774,156 @@ pub fn simulate_virtual_post_client_swap(
                 next.swap_reserves().ok()?;
                 Some(PoolStateEnum::Core(Arc::new(ExactPool::RaydiumCpmm(next))))
             }
-            _ => None,
+            ExactPool::RaydiumClmm(cl) => {
+                let (next, _) = cl
+                    .apply_virtual_swap_exact_in(amount_in, client_a_to_b, 3)
+                    .ok()?;
+                Some(PoolStateEnum::Core(Arc::new(ExactPool::RaydiumClmm(next))))
+            }
+            ExactPool::Whirlpool(wp) => {
+                let (next, _) = wp
+                    .apply_virtual_swap_exact_in(amount_in, client_a_to_b, 3)
+                    .ok()?;
+                Some(PoolStateEnum::Core(Arc::new(ExactPool::Whirlpool(next))))
+            }
+            ExactPool::MeteoraDlmm(dl) => {
+                let (next, _) = dl
+                    .apply_virtual_swap_exact_in(amount_in, client_a_to_b, 3)
+                    .ok()?;
+                Some(PoolStateEnum::Core(Arc::new(ExactPool::MeteoraDlmm(next))))
+            }
         },
         PoolStateEnum::Unready => None,
     }
+}
+
+/// Extract V0 `address_table_lookups` table Pubkeys from a serialized `VersionedTransaction`
+/// or `VersionedMessage` (zero allocations beyond the returned `SmallVec`, zero floats).
+pub fn extract_v0_alt_table_keys(raw_bytes: &[u8]) -> SmallVec<[Pubkey; 4]> {
+    let mut out: SmallVec<[Pubkey; 4]> = SmallVec::new();
+    if raw_bytes.first() == Some(&0x81) {
+        return out;
+    }
+    let msg: &[u8] = if raw_bytes.first() == Some(&0x80) {
+        raw_bytes
+    } else {
+        let mut c = 0usize;
+        let Some(num_sigs) = read_compact_u16(raw_bytes, &mut c) else {
+            return out;
+        };
+        if num_sigs == 0 || num_sigs > 16 {
+            return out;
+        }
+        let Some(msg_start) = num_sigs.checked_mul(64).and_then(|n| c.checked_add(n)) else {
+            return out;
+        };
+        let Some(slice) = raw_bytes.get(msg_start..) else {
+            return out;
+        };
+        if slice.first() != Some(&0x80) {
+            return out;
+        }
+        slice
+    };
+
+    let mut c = 1usize; // skip 0x80 V0 version prefix
+    if msg.get(c..c + 3).is_none() {
+        return out;
+    }
+    c += 3;
+    let Some(num_static) = read_compact_u16(msg, &mut c) else {
+        return out;
+    };
+    if num_static == 0 || num_static > 128 {
+        return out;
+    }
+    let Some(after_keys_bh) = num_static
+        .checked_mul(32)
+        .and_then(|n| n.checked_add(32))
+        .and_then(|n| c.checked_add(n))
+    else {
+        return out;
+    };
+    if after_keys_bh > msg.len() {
+        return out;
+    }
+    c = after_keys_bh;
+
+    let Some(num_ixs) = read_compact_u16(msg, &mut c) else {
+        return out;
+    };
+    if num_ixs > 64 {
+        return out;
+    }
+    for _ in 0..num_ixs {
+        if c >= msg.len() {
+            return out;
+        }
+        c += 1; // prog_idx
+        let Some(acct_len) = read_compact_u16(msg, &mut c) else {
+            return out;
+        };
+        let Some(next_c) = c.checked_add(acct_len) else {
+            return out;
+        };
+        if next_c > msg.len() {
+            return out;
+        }
+        c = next_c;
+        let Some(data_len) = read_compact_u16(msg, &mut c) else {
+            return out;
+        };
+        let Some(next_c) = c.checked_add(data_len) else {
+            return out;
+        };
+        if next_c > msg.len() {
+            return out;
+        }
+        c = next_c;
+    }
+
+    let Some(num_lookups) = read_compact_u16(msg, &mut c) else {
+        return out;
+    };
+    if num_lookups > 16 {
+        return out;
+    }
+    for _ in 0..num_lookups {
+        let Some(tbl_end) = c.checked_add(32) else {
+            break;
+        };
+        let Some(tbl_bytes) = msg.get(c..tbl_end) else {
+            break;
+        };
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(tbl_bytes);
+        let pk = Pubkey::from(arr);
+        if !out.contains(&pk) {
+            out.push(pk);
+        }
+        c = tbl_end;
+        let Some(w_len) = read_compact_u16(msg, &mut c) else {
+            break;
+        };
+        let Some(w_end) = c.checked_add(w_len) else {
+            break;
+        };
+        if w_end > msg.len() {
+            break;
+        }
+        c = w_end;
+        let Some(r_len) = read_compact_u16(msg, &mut c) else {
+            break;
+        };
+        let Some(r_end) = c.checked_add(r_len) else {
+            break;
+        };
+        if r_end > msg.len() {
+            break;
+        }
+        c = r_end;
+    }
+    out
 }
 
 #[cfg(test)]

@@ -13,9 +13,10 @@ pub use blackbox_v0::{
 pub use blackbox_v0::{
     compile_v0_message_for_opportunity, compile_v0_message_for_opportunity_with_relay,
     encode_unsigned_sim_v0_base64, solve_and_build_v0, solve_and_build_v0_with_relay,
+    solve_and_build_v0_with_relay_and_client_alts,
 };
 pub use client_tx_decoder::{
-    decode_client_swap_bytes, decode_client_swap_bytes_with_alts,
+    decode_client_swap_bytes, decode_client_swap_bytes_with_alts, extract_v0_alt_table_keys,
     simulate_virtual_post_client_swap, DecodedClientSwap,
 };
 pub use exact_int_solver::{
@@ -1882,5 +1883,280 @@ mod tests {
         })
         .expect("tip spike above max_tip must clamp to max_tip instead of blacking out solver");
         assert_eq!(opp.relay_tip_lamports, 250_000);
+    }
+
+    #[test]
+    fn dynamic_relay_tip_uncapped_scales_to_65pct_and_preserves_min_net() {
+        let wsol: Pubkey = arb_config::SOL_MINT.parse().unwrap();
+        let usdc: Pubkey = arb_config::USDC_MINT.parse().unwrap();
+        let meme = Pubkey::new_unique();
+        let tok: Pubkey = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".parse().unwrap();
+
+        let meta_a = CuratedPoolMeta {
+            pool_pk: Pubkey::new_unique(),
+            pool_b58: String::new(),
+            dex: ExecutableDex::RaydiumV4,
+            program_id: Pubkey::new_unique(),
+            token_a_mint: wsol,
+            token_b_mint: meme,
+            token_a_program: tok,
+            token_b_program: tok,
+            decimals_a: 9,
+            decimals_b: 6,
+            vault_a: None,
+            vault_b: None,
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2_500,
+            empirical_leg_cu_p99: 0,
+            mev_score_scaled: 1,
+        };
+        let meta_b = CuratedPoolMeta {
+            pool_pk: Pubkey::new_unique(),
+            ..meta_a.clone()
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            100,
+            vec![meta_a, meta_b],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let route = &uni.routes_by_mint[&meme][0];
+
+        // (a) Wide spread (~20 SOL dislocation -> distributable profit >> 250k): uncapped tip scales at 65%
+        let p0 = PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+            status: 6,
+            swap_fee_numerator: 25,
+            swap_fee_denominator: 10_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            pool_open_time: 0,
+            coin_vault_amount: 100_000_000_000,
+            pc_vault_amount: 100_000_000_000,
+            now: None,
+        })));
+        let p1 = PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+            status: 6,
+            swap_fee_numerator: 25,
+            swap_fee_denominator: 10_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            pool_open_time: 0,
+            coin_vault_amount: 100_000_000_000,
+            pc_vault_amount: 80_000_000_000,
+            now: None,
+        })));
+        let cfg = SolverConfigInt {
+            allow_usdc_borrow: false,
+            max_borrow_wsol_raw: 10_000_000_000,
+            min_net_profit_wsol_raw: 25_000,
+            relay_tip_share_bps: 6_500,
+            relay_tip_floor_lamports: 10_000,
+            relay_tip_max_lamports: 0, // uncapped!
+            relay_tip_min_protocol_lamports: 1_000,
+            ..SolverConfigInt::default()
+        };
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
+            rev_recv_address: Pubkey::new_unique(),
+            priority_micro_lamports: 2_500,
+        });
+        let opp_big = optimize_route_exact_int(&uni, route, 1_000, &wsol, &cfg, &policy, |id| {
+            if id == 0 { p0.clone() } else { p1.clone() }
+        })
+        .expect("uncapped 65% dynamic tip finds large arb");
+        assert!(
+            opp_big.relay_tip_lamports > 250_000,
+            "uncapped tip must surpass old 250k cap, got {}",
+            opp_big.relay_tip_lamports
+        );
+        let dist = opp_big.gross_profit_raw - opp_big.base_tx_fee_lamports;
+        assert_eq!(opp_big.relay_tip_lamports, ((dist as u128 * 6_500) / 10_000) as u64);
+        assert!(opp_big.net_profit_raw >= cfg.min_net_profit_wsol_raw);
+
+        // (b) Tight spread where 65% tip would dip below min_net=25_000: tip clamps down to preserve min_net
+        let p_tight = PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+            status: 6,
+            swap_fee_numerator: 25,
+            swap_fee_denominator: 10_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            pool_open_time: 0,
+            coin_vault_amount: 1_000_000_000,
+            pc_vault_amount: 988_000_000,
+            now: None,
+        })));
+        let p_tight_base = PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+            status: 6,
+            swap_fee_numerator: 25,
+            swap_fee_denominator: 10_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            pool_open_time: 0,
+            coin_vault_amount: 1_000_000_000,
+            pc_vault_amount: 1_000_000_000,
+            now: None,
+        })));
+        let cfg_tight = SolverConfigInt {
+            relay_tip_floor_lamports: 1_000,
+            max_borrow_wsol_raw: 1_000_000_000,
+            ..cfg
+        };
+        if let Some(opp_tight) =
+            optimize_route_exact_int(&uni, route, 1_000, &wsol, &cfg_tight, &policy, |id| {
+                if id == 0 { p_tight_base.clone() } else { p_tight.clone() }
+            })
+        {
+            assert!(opp_tight.net_profit_raw >= cfg_tight.min_net_profit_wsol_raw);
+            assert!(opp_tight.relay_tip_lamports >= 1_000);
+        }
+    }
+
+    #[test]
+    fn simulate_virtual_post_client_swap_concentrated_all_3_venues() {
+        let dlmm = build_test_dlmm(0, 10, 2_000, 4_000_000_000);
+        let post_dlmm = simulate_virtual_post_client_swap(&dlmm, 50_000_000, true)
+            .expect("MeteoraDlmm virtual post-swap must succeed");
+        let fwd_before = quote_pool_state_exact(&dlmm, 10_000_000, true).unwrap();
+        let fwd_after = quote_pool_state_exact(&post_dlmm, 10_000_000, true).unwrap();
+        assert!(fwd_after.amount_out <= fwd_before.amount_out);
+
+        let clmm = build_test_clmm(1u128 << 64, 0, 8_000_000_000_000, 2_500);
+        let post_clmm = simulate_virtual_post_client_swap(&clmm, 50_000_000, true)
+            .expect("RaydiumClmm virtual post-swap must succeed");
+        let fwd_c0 = quote_pool_state_exact(&clmm, 10_000_000, true).unwrap();
+        let fwd_c1 = quote_pool_state_exact(&post_clmm, 10_000_000, true).unwrap();
+        assert!(fwd_c1.amount_out < fwd_c0.amount_out);
+
+        let whirl = build_test_whirlpool(1u128 << 64, 0, 8_000_000_000_000, 3_000);
+        let post_whirl = simulate_virtual_post_client_swap(&whirl, 50_000_000, true)
+            .expect("Whirlpool virtual post-swap must succeed");
+        let fwd_w0 = quote_pool_state_exact(&whirl, 10_000_000, true).unwrap();
+        let fwd_w1 = quote_pool_state_exact(&post_whirl, 10_000_000, true).unwrap();
+        assert!(fwd_w1.amount_out < fwd_w0.amount_out);
+    }
+
+    #[test]
+    fn three_hop_concentrated_dedup_bridges_and_fast_solve() {
+        use crate::blackbox_v0::solve_best_opportunity_int_with_cache;
+        use arb_network::ShredDirtySet;
+        use arb_quote_exact::store::AccountStore;
+        use rustc_hash::FxHashMap;
+
+        let wsol: Pubkey = arb_config::SOL_MINT.parse().unwrap();
+        let usdc: Pubkey = arb_config::USDC_MINT.parse().unwrap();
+        let meme = Pubkey::new_unique();
+        let tok: Pubkey = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".parse().unwrap();
+
+        let mk_meta = |dex: ExecutableDex, a: Pubkey, b: Pubkey| {
+            let pk = Pubkey::new_unique();
+            CuratedPoolMeta {
+                pool_pk: pk,
+                pool_b58: pk.to_string(),
+                dex,
+                program_id: dex.program_id_str().parse().unwrap(),
+                token_a_mint: a,
+                token_b_mint: b,
+                token_a_program: tok,
+                token_b_program: tok,
+                decimals_a: 9,
+                decimals_b: 9,
+                vault_a: Some(Pubkey::new_unique()),
+                vault_b: Some(Pubkey::new_unique()),
+                amm_config: None,
+                prewarmed_arrays: Vec::new(),
+                base_fee_ppm: 2_500,
+                empirical_leg_cu_p99: 60_000,
+                mev_score_scaled: 1,
+            }
+        };
+
+        // Pool 0: WSOL <-> MEME (OrcaWhirlpool)
+        // Pool 1: MEME <-> USDC (RaydiumCpmm, dislocated high USDC per MEME)
+        // Pools 2..6: 5 concentrated WSOL <-> USDC bridge pools (Pool 6 has highest WSOL/USDC rate)
+        let metas = vec![
+            mk_meta(ExecutableDex::OrcaWhirlpool, wsol, meme),
+            mk_meta(ExecutableDex::RaydiumCpmm, meme, usdc),
+            mk_meta(ExecutableDex::OrcaWhirlpool, usdc, wsol),
+            mk_meta(ExecutableDex::OrcaWhirlpool, usdc, wsol),
+            mk_meta(ExecutableDex::RaydiumClmm, usdc, wsol),
+            mk_meta(ExecutableDex::MeteoraDlmm, usdc, wsol),
+            mk_meta(ExecutableDex::OrcaWhirlpool, usdc, wsol),
+        ];
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            500_000_000,
+            metas,
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let mut hydrated_cache: FxHashMap<u16, PoolStateEnum> = FxHashMap::default();
+        hydrated_cache.insert(0, build_test_whirlpool(1u128 << 64, 0, 10_000_000_000_000, 3_000));
+        hydrated_cache.insert(
+            1,
+            PoolStateEnum::Core(Arc::new(ExactPool::RaydiumCpmm(CpmmPool {
+                amm_config: [0u8; 32],
+                status: 0,
+                protocol_fees_token_0: 0,
+                protocol_fees_token_1: 0,
+                fund_fees_token_0: 0,
+                fund_fees_token_1: 0,
+                creator_fees_token_0: 0,
+                creator_fees_token_1: 0,
+                enable_creator_fee: false,
+                creator_fee_on: 0,
+                trade_fee_rate: 2_500,
+                protocol_fee_rate: 0,
+                fund_fee_rate: 0,
+                creator_fee_rate: 0,
+                vault_0: 50_000_000_000,
+                vault_1: 60_000_000_000, // 1.2 USDC per MEME -> +20% spread
+                open_time: 0,
+                now: None,
+                token_0_is_2022: false,
+                token_1_is_2022: false,
+                verified_zero_fee_2022: true,
+            }))),
+        );
+        for pid in 2..=5u16 {
+            hydrated_cache.insert(pid, build_test_whirlpool(1u128 << 64, 0, 8_000_000_000_000, 3_000));
+        }
+        // Bridge 6 has 1.1x price vs 1.0x -> clear winner among bridges
+        hydrated_cache.insert(
+            6,
+            build_test_whirlpool((1u128 << 64) + (1u128 << 60), 0, 12_000_000_000_000, 1_000),
+        );
+
+        let mut store = AccountStore::new();
+        store.upsert([9u8; 32], 500_000_001, &[1u8; 32]);
+        let dirty = ShredDirtySet::new();
+        let cfg = SolverConfigInt {
+            allow_usdc_borrow: false,
+            max_borrow_wsol_raw: 20_000_000_000,
+            min_net_profit_wsol_raw: 15_000,
+            ..SolverConfigInt::default()
+        };
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::BackrunOnlySignal {
+            rev_recv_address: Pubkey::new_unique(),
+        });
+        let trigger = EvalTrigger::MintUpdated { mint: meme, policy };
+        let opp = solve_best_opportunity_int_with_cache(
+            &trigger,
+            &uni,
+            &store,
+            &dirty,
+            &[],
+            &wsol,
+            &usdc,
+            &cfg,
+            0,
+            2,
+            &mut hydrated_cache,
+        )
+        .expect("finds profitable 3-hop concentrated opp across best bridge");
+        assert_eq!(opp.legs.len(), 3);
+        assert_eq!(opp.legs[2].pool_id, 6);
     }
 }

@@ -247,6 +247,34 @@ impl WhirlpoolPool {
         sqrt_price_limit: u128,
         max_arrays: usize,
     ) -> Result<Quote, QuoteError> {
+        self.swap_internal_with_end_state(amount_in, a_to_b, sqrt_price_limit, max_arrays)
+            .map(|(q, _, _, _)| q)
+    }
+
+    /// Apply a client swap virtually to a cloned [`WhirlpoolPool`] (`0-ULP`), returning the
+    /// updated pool (`sqrt_price`, `tick_current_index`, `liquidity`) and the exact [`Quote`].
+    pub fn apply_virtual_swap_exact_in(
+        &self,
+        amount_in: u64,
+        a_to_b: bool,
+        max_arrays: usize,
+    ) -> Result<(Self, Quote), QuoteError> {
+        let (q, end_sqrt_price, end_tick, end_liquidity) =
+            self.swap_internal_with_end_state(amount_in, a_to_b, 0, max_arrays)?;
+        let mut next = self.clone();
+        next.sqrt_price = end_sqrt_price;
+        next.tick_current_index = end_tick;
+        next.liquidity = end_liquidity;
+        Ok((next, q))
+    }
+
+    fn swap_internal_with_end_state(
+        &self,
+        amount_in: u64,
+        a_to_b: bool,
+        sqrt_price_limit: u128,
+        max_arrays: usize,
+    ) -> Result<(Quote, u128, i32, u128), QuoteError> {
         if self.is_adaptive_fee() {
             return Err(QuoteError::Unsupported("whirlpool adaptive fee"));
         }
@@ -262,9 +290,6 @@ impl WhirlpoolPool {
         }
         let seq = owc::TickArraySequence::new(seq, self.tick_spacing)
             .map_err(|_| QuoteError::MissingArrays)?;
-        // Stop at the edge of the known/budgeted arrays: the 1.0.4 core keeps
-        // returning the sequence edge as next tick (it would spin there),
-        // and the program itself errors past the arrays it was given.
         let edge_tick = if a_to_b { seq.start_index() } else { seq.end_index() };
         let edge_tick = edge_tick.clamp(owc::MIN_TICK_INDEX, owc::MAX_TICK_INDEX);
         let mut limit: u128 = owc::tick_index_to_sqrt_price(edge_tick).into();
@@ -277,17 +302,12 @@ impl WhirlpoolPool {
         if user_limit_binds {
             limit = sqrt_price_limit;
         }
-        let facade = owc::WhirlpoolFacade {
-            tick_spacing: self.tick_spacing,
-            fee_rate: self.fee_rate,
-            protocol_fee_rate: self.protocol_fee_rate,
-            liquidity: self.liquidity,
-            sqrt_price: self.sqrt_price,
-            tick_current_index: self.tick_current_index,
-            ..Default::default()
-        };
-        let r = owc::compute_swap(amount_in, limit, facade, seq, a_to_b, true, 0).map_err(|e| {
-            if e == owc::TICK_INDEX_OUT_OF_BOUNDS || e == owc::TICK_ARRAY_NOT_EVENLY_SPACED || e == owc::TICK_INDEX_NOT_IN_ARRAY {
+
+        let map_err = |e: owc::CoreError| {
+            if e == owc::TICK_INDEX_OUT_OF_BOUNDS
+                || e == owc::TICK_ARRAY_NOT_EVENLY_SPACED
+                || e == owc::TICK_INDEX_NOT_IN_ARRAY
+            {
                 if capped_by_budget {
                     QuoteError::InsufficientLiquidity
                 } else {
@@ -296,19 +316,169 @@ impl WhirlpoolPool {
             } else {
                 QuoteError::Math
             }
-        })?;
-        let (consumed, out) = if a_to_b { (r.token_a, r.token_b) } else { (r.token_b, r.token_a) };
+        };
+
+        let mut amount_remaining = amount_in;
+        let mut amount_calculated: u64 = 0;
+        let mut trade_fee: u64 = 0;
+        let mut current_sqrt_price = self.sqrt_price;
+        let mut current_tick_index = self.tick_current_index;
+        let mut current_liquidity = self.liquidity;
+
+        while amount_remaining > 0 && limit != current_sqrt_price {
+            let (next_tick, next_tick_index) = if a_to_b {
+                seq.prev_initialized_tick(current_tick_index)
+                    .map_err(map_err)?
+            } else {
+                seq.next_initialized_tick(current_tick_index)
+                    .map_err(map_err)?
+            };
+            let next_tick_sqrt_price: u128 =
+                owc::tick_index_to_sqrt_price(next_tick_index.into()).into();
+            let target_sqrt_price = if a_to_b {
+                next_tick_sqrt_price.max(limit)
+            } else {
+                next_tick_sqrt_price.min(limit)
+            };
+
+            let initial_fixed_delta = if a_to_b {
+                owc::try_get_amount_delta_a(
+                    current_sqrt_price,
+                    target_sqrt_price,
+                    current_liquidity,
+                    true,
+                )
+            } else {
+                owc::try_get_amount_delta_b(
+                    current_sqrt_price,
+                    target_sqrt_price,
+                    current_liquidity,
+                    true,
+                )
+            };
+            let is_initial_overflow = initial_fixed_delta == Err(owc::AMOUNT_EXCEEDS_MAX_U64);
+            let amount_after_fee =
+                owc::try_apply_swap_fee(amount_remaining, self.fee_rate).map_err(map_err)?;
+            let next_sqrt_price: u128 =
+                if !is_initial_overflow && initial_fixed_delta.map_err(map_err)? <= amount_after_fee
+                {
+                    target_sqrt_price
+                } else if a_to_b {
+                    owc::try_get_next_sqrt_price_from_a(
+                        current_sqrt_price,
+                        current_liquidity,
+                        amount_after_fee,
+                        true,
+                    )
+                    .map_err(map_err)?
+                } else {
+                    owc::try_get_next_sqrt_price_from_b(
+                        current_sqrt_price,
+                        current_liquidity,
+                        amount_after_fee,
+                        true,
+                    )
+                    .map_err(map_err)?
+                };
+            let is_max_swap = next_sqrt_price == target_sqrt_price;
+            let step_out = if a_to_b {
+                owc::try_get_amount_delta_b(
+                    current_sqrt_price,
+                    next_sqrt_price,
+                    current_liquidity,
+                    false,
+                )
+                .map_err(map_err)?
+            } else {
+                owc::try_get_amount_delta_a(
+                    current_sqrt_price,
+                    next_sqrt_price,
+                    current_liquidity,
+                    false,
+                )
+                .map_err(map_err)?
+            };
+            let step_in = if !is_max_swap || is_initial_overflow {
+                if a_to_b {
+                    owc::try_get_amount_delta_a(
+                        current_sqrt_price,
+                        next_sqrt_price,
+                        current_liquidity,
+                        true,
+                    )
+                    .map_err(map_err)?
+                } else {
+                    owc::try_get_amount_delta_b(
+                        current_sqrt_price,
+                        next_sqrt_price,
+                        current_liquidity,
+                        true,
+                    )
+                    .map_err(map_err)?
+                }
+            } else {
+                initial_fixed_delta.map_err(map_err)?
+            };
+            let step_fee = if !is_max_swap {
+                amount_remaining
+                    .checked_sub(step_in)
+                    .ok_or(QuoteError::Math)?
+            } else {
+                let pre_fee =
+                    owc::try_reverse_apply_swap_fee(step_in, self.fee_rate).map_err(map_err)?;
+                pre_fee.checked_sub(step_in).ok_or(QuoteError::Math)?
+            };
+
+            trade_fee = trade_fee.checked_add(step_fee).ok_or(QuoteError::Math)?;
+            amount_remaining = amount_remaining
+                .checked_sub(step_in)
+                .ok_or(QuoteError::Math)?
+                .checked_sub(step_fee)
+                .ok_or(QuoteError::Math)?;
+            amount_calculated = amount_calculated
+                .checked_add(step_out)
+                .ok_or(QuoteError::Math)?;
+
+            if next_sqrt_price == next_tick_sqrt_price {
+                let liq_net = next_tick.map(|t| t.liquidity_net).unwrap_or(0);
+                let abs = liq_net.unsigned_abs();
+                let add_pos = if a_to_b { liq_net < 0 } else { liq_net >= 0 };
+                current_liquidity = if add_pos {
+                    current_liquidity.checked_add(abs).ok_or(QuoteError::Math)?
+                } else {
+                    current_liquidity.checked_sub(abs).ok_or(QuoteError::Math)?
+                };
+                current_tick_index = if a_to_b {
+                    next_tick_index - 1
+                } else {
+                    next_tick_index
+                };
+            } else if next_sqrt_price != current_sqrt_price {
+                current_tick_index = owc::sqrt_price_to_tick_index(next_sqrt_price).into();
+            }
+            current_sqrt_price = next_sqrt_price;
+        }
+
+        let consumed = amount_in - amount_remaining;
         if consumed != amount_in && !user_limit_binds {
-            // stopped at the known/budgeted array edge (or the global price bound)
             return Err(if capped_by_budget {
                 QuoteError::InsufficientLiquidity
             } else {
                 QuoteError::MissingArrays
             });
         }
-        if out == 0 || consumed == 0 {
+        if amount_calculated == 0 || consumed == 0 {
             return Err(QuoteError::ZeroAmount);
         }
-        Ok(Quote { amount_in: consumed, amount_out: out, fee: r.trade_fee })
+        Ok((
+            Quote {
+                amount_in: consumed,
+                amount_out: amount_calculated,
+                fee: trade_fee,
+            },
+            current_sqrt_price,
+            current_tick_index,
+            current_liquidity,
+        ))
     }
 }

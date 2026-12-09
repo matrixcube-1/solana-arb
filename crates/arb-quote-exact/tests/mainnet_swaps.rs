@@ -268,3 +268,72 @@ fn account_store_rebuilds_fixture_pools() {
     }
     assert!(n > 40);
 }
+
+#[test]
+fn mainnet_virtual_swaps_concentrated_match_and_move_price() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mainnet");
+    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    files.sort();
+    let mut tested_clmm = 0usize;
+    let mut tested_whirl = 0usize;
+    let mut tested_dlmm = 0usize;
+    for f in &files {
+        if f.extension().map_or(true, |e| e != "json") {
+            continue;
+        }
+        let c = load(f);
+        if c.v.get("exact_in").and_then(|v| v.as_bool()) != Some(true) {
+            continue;
+        }
+        let ix = hex(c.s("ix_data_hex"));
+        let a_to_b = c.v["a_to_b"].as_bool().unwrap();
+        let amount_in = c.u("vault_in_delta");
+        let is_limited = matches!(c.s("venue"), "raydium_clmm" | "orca_whirlpool")
+            && ix.len() >= 40
+            && u64::from_le_bytes(ix[8..16].try_into().unwrap()) != amount_in;
+        if is_limited {
+            continue;
+        }
+        match build(&c) {
+            Ok(ExactPool::RaydiumClmm(p)) => {
+                if let Ok((virt, qv)) = p.apply_virtual_swap_exact_in(amount_in, a_to_b, 3) {
+                    let q0 = p.quote_exact_in_bounded(amount_in, a_to_b, 3).unwrap();
+                    assert_eq!(qv, q0);
+                    if a_to_b {
+                        assert!(virt.sqrt_price_x64 <= p.sqrt_price_x64);
+                    } else {
+                        assert!(virt.sqrt_price_x64 >= p.sqrt_price_x64);
+                    }
+                    tested_clmm += 1;
+                }
+            }
+            Ok(ExactPool::Whirlpool(p)) => {
+                if let Ok((virt, qv)) = p.apply_virtual_swap_exact_in(amount_in, a_to_b, 3) {
+                    let q0 = p.quote_exact_in_bounded(amount_in, a_to_b, 3).unwrap();
+                    assert_eq!(qv, q0);
+                    if a_to_b {
+                        assert!(virt.sqrt_price <= p.sqrt_price);
+                    } else {
+                        assert!(virt.sqrt_price >= p.sqrt_price);
+                    }
+                    tested_whirl += 1;
+                }
+            }
+            Ok(ExactPool::MeteoraDlmm(p)) => {
+                if let Ok((virt, qv)) = p.apply_virtual_swap_exact_in(amount_in, a_to_b, 3) {
+                    let q0 = p.quote_exact_in_bounded(amount_in, a_to_b, 3).unwrap();
+                    assert_eq!(qv, q0);
+                    if a_to_b {
+                        assert!(virt.active_id <= p.active_id);
+                    } else {
+                        assert!(virt.active_id >= p.active_id);
+                    }
+                    tested_dlmm += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(tested_clmm > 0 && tested_whirl > 0 && tested_dlmm > 0,
+        "clmm={tested_clmm} whirl={tested_whirl} dlmm={tested_dlmm}");
+}

@@ -332,19 +332,49 @@ fn apply_bid_policy_int(
         num.div_ceil(cfg.usdc_to_lamports_num.max(1) as u128) as u64
     };
 
+    let min_net_borrow_raw = if is_wsol_borrow {
+        cfg.min_net_profit_wsol_raw
+    } else {
+        cfg.min_net_profit_usdc_raw
+    };
+    let after_rebate = distributable_raw.checked_sub(rebate_in_borrow_raw)?;
+    let max_surplus_borrow_raw = after_rebate.checked_sub(min_net_borrow_raw)?;
+    let max_affordable_tip_lamports = if is_wsol_borrow {
+        max_surplus_borrow_raw
+    } else {
+        ((max_surplus_borrow_raw as u128 * cfg.usdc_to_lamports_num as u128)
+            / cfg.usdc_to_lamports_den.max(1) as u128) as u64
+    };
+
     let relay_tip_lamports: u64 = match policy {
         B2bBidPolicy::SelfOriginatingOfa(_)
             if cfg.relay_tip_share_bps > 0
                 || cfg.relay_tip_floor_lamports > 0
                 || cfg.relay_tip_min_protocol_lamports > 0 =>
         {
+            if cfg.relay_tip_max_lamports > 0
+                && cfg.relay_tip_min_protocol_lamports > cfg.relay_tip_max_lamports
+            {
+                return None;
+            }
+            let mut floor_eff = cfg.relay_tip_floor_lamports;
+            if cfg.relay_tip_max_lamports > 0 {
+                floor_eff = floor_eff.min(cfg.relay_tip_max_lamports);
+            }
+            floor_eff = floor_eff.max(cfg.relay_tip_min_protocol_lamports);
+            if max_affordable_tip_lamports < floor_eff {
+                return None;
+            }
             let bps = cfg.relay_tip_share_bps.min(9_800) as u128;
             let share_tip = ((distributable_lamports as u128 * bps) / BPS_DENOM) as u64;
-            let mut tip = share_tip.max(cfg.relay_tip_floor_lamports);
+            let prop_cap_bps = bps.max(7_500);
+            let prop_cap = ((distributable_lamports as u128 * prop_cap_bps) / BPS_DENOM) as u64;
+            let dynamic_cap = max_affordable_tip_lamports.min(prop_cap);
+            let mut tip = share_tip.max(floor_eff).min(dynamic_cap.max(floor_eff));
             if cfg.relay_tip_max_lamports > 0 {
                 tip = tip.min(cfg.relay_tip_max_lamports);
             }
-            if tip < cfg.relay_tip_min_protocol_lamports {
+            if tip < cfg.relay_tip_min_protocol_lamports || max_affordable_tip_lamports < tip {
                 return None;
             }
             tip
@@ -360,8 +390,10 @@ fn apply_bid_policy_int(
         num.div_ceil(cfg.usdc_to_lamports_num.max(1) as u128) as u64
     };
 
-    let after_rebate = distributable_raw.checked_sub(rebate_in_borrow_raw)?;
     let net_profit_raw = after_rebate.checked_sub(relay_tip_in_borrow_raw)?;
+    if net_profit_raw < min_net_borrow_raw {
+        return None;
+    }
     Some((
         rebate_lamports,
         rebate_in_borrow_raw,
@@ -384,7 +416,7 @@ enum EvalClass {
 #[inline]
 fn eval_route_chain(
     route: &PrecomputedRoute,
-    leg_states: &[PoolStateEnum],
+    leg_states: &[&PoolStateEnum],
     cfg: &SolverConfigInt,
     q: u64,
     mut leg_memo: Option<&mut FxHashMap<(u16, bool, u64), Result<u64, QuoteError>>>,
@@ -405,12 +437,12 @@ fn eval_route_chain(
             if let Some(&cached) = memo.get(&key) {
                 cached
             } else {
-                let res = quote_pool_state_exact(&leg_states[idx], amt, leg.a_to_b).map(|r| r.amount_out);
+                let res = quote_pool_state_exact(leg_states[idx], amt, leg.a_to_b).map(|r| r.amount_out);
                 memo.insert(key, res);
                 res
             }
         } else {
-            quote_pool_state_exact(&leg_states[idx], amt, leg.a_to_b).map(|r| r.amount_out)
+            quote_pool_state_exact(leg_states[idx], amt, leg.a_to_b).map(|r| r.amount_out)
         };
         match quoted {
             Ok(0) => return EvalClass::TooSmall,
@@ -730,22 +762,7 @@ pub(crate) fn compute_min_gross_req_and_cu(
                         return None;
                     }
                     floor_eff = floor_eff.max(cfg.relay_tip_min_protocol_lamports);
-                    let bound_floor = req_net_raw.saturating_add(floor_eff as u128);
-                    let bps = cfg.relay_tip_share_bps.min(9_800) as u128;
-                    let bound_share = if bps > 0 {
-                        let keep_bps = BPS_DENOM - bps;
-                        let b = (req_net_raw.saturating_mul(BPS_DENOM))
-                            .saturating_sub(BPS_DENOM - 1)
-                            .div_ceil(keep_bps);
-                        if cfg.relay_tip_max_lamports > 0 {
-                            b.min(req_net_raw.saturating_add(cfg.relay_tip_max_lamports as u128))
-                        } else {
-                            b
-                        }
-                    } else {
-                        bound_floor
-                    };
-                    bound_floor.max(bound_share)
+                    req_net_raw.saturating_add(floor_eff as u128)
                 } else {
                     req_net_raw
                 }
@@ -777,7 +794,7 @@ pub fn optimize_route_exact_int<'a, F>(
 where
     F: Fn(u16) -> PoolStateEnum + 'a,
 {
-    optimize_route_exact_int_impl(
+    optimize_route_exact_int_from_cb(
         universe,
         route,
         detect_slot,
@@ -789,6 +806,35 @@ where
         None,
         None,
         None,
+    )
+}
+
+/// Zero-clone entry point accepting already-borrowed `&PoolStateEnum` leg references.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn optimize_route_exact_int_with_refs<'a>(
+    universe: &PoolUniverse,
+    route: &PrecomputedRoute,
+    detect_slot: u64,
+    wsol_mint: &Pubkey,
+    cfg: &SolverConfigInt,
+    policy: &B2bBidPolicy,
+    leg_states: &[&'a PoolStateEnum],
+    best_net_lamports_so_far: Option<u128>,
+    spot_ratio_override: Option<Option<(u128, u128)>>,
+    leg_memo: Option<&mut FxHashMap<(u16, bool, u64), Result<u64, QuoteError>>>,
+) -> Option<ArbOpportunity> {
+    optimize_route_exact_int_impl(
+        universe,
+        route,
+        detect_slot,
+        wsol_mint,
+        cfg,
+        policy,
+        leg_states,
+        true,
+        best_net_lamports_so_far,
+        spot_ratio_override,
+        leg_memo,
     )
 }
 
@@ -809,7 +855,7 @@ pub fn optimize_route_exact_int_with_context<'a, F>(
 where
     F: Fn(u16) -> PoolStateEnum + 'a,
 {
-    optimize_route_exact_int_impl(
+    optimize_route_exact_int_from_cb(
         universe,
         route,
         detect_slot,
@@ -838,7 +884,7 @@ pub(crate) fn optimize_route_exact_int_reference<'a, F>(
 where
     F: Fn(u16) -> PoolStateEnum + 'a,
 {
-    optimize_route_exact_int_impl(
+    optimize_route_exact_int_from_cb(
         universe,
         route,
         detect_slot,
@@ -854,7 +900,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn optimize_route_exact_int_impl<'a, F>(
+fn optimize_route_exact_int_from_cb<'a, F>(
     universe: &PoolUniverse,
     route: &PrecomputedRoute,
     detect_slot: u64,
@@ -865,7 +911,7 @@ fn optimize_route_exact_int_impl<'a, F>(
     fast_monotone_prune: bool,
     best_net_lamports_so_far: Option<u128>,
     spot_ratio_override: Option<Option<(u128, u128)>>,
-    mut leg_memo: Option<&mut FxHashMap<(u16, bool, u64), Result<u64, QuoteError>>>,
+    leg_memo: Option<&mut FxHashMap<(u16, bool, u64), Result<u64, QuoteError>>>,
 ) -> Option<ArbOpportunity>
 where
     F: Fn(u16) -> PoolStateEnum + 'a,
@@ -873,16 +919,54 @@ where
     if route.legs.len() < 2 {
         return None;
     }
-    let mut leg_states: SmallVec<[PoolStateEnum; 4]> = SmallVec::with_capacity(route.legs.len());
-    let mut leg_metas: SmallVec<[&CuratedPoolMeta; 4]> = SmallVec::with_capacity(route.legs.len());
+    let mut owned: SmallVec<[PoolStateEnum; 4]> = SmallVec::with_capacity(route.legs.len());
     for leg in &route.legs {
-        let meta = universe.pools.get(usize::from(leg.pool_id))?;
         let st = pool_state_of(leg.pool_id);
         if matches!(st, PoolStateEnum::Unready) {
             return None;
         }
+        owned.push(st);
+    }
+    let refs: SmallVec<[&PoolStateEnum; 4]> = owned.iter().collect();
+    optimize_route_exact_int_impl(
+        universe,
+        route,
+        detect_slot,
+        wsol_mint,
+        cfg,
+        policy,
+        &refs,
+        fast_monotone_prune,
+        best_net_lamports_so_far,
+        spot_ratio_override,
+        leg_memo,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn optimize_route_exact_int_impl<'a>(
+    universe: &PoolUniverse,
+    route: &PrecomputedRoute,
+    detect_slot: u64,
+    wsol_mint: &Pubkey,
+    cfg: &SolverConfigInt,
+    policy: &B2bBidPolicy,
+    leg_states: &[&'a PoolStateEnum],
+    fast_monotone_prune: bool,
+    best_net_lamports_so_far: Option<u128>,
+    spot_ratio_override: Option<Option<(u128, u128)>>,
+    mut leg_memo: Option<&mut FxHashMap<(u16, bool, u64), Result<u64, QuoteError>>>,
+) -> Option<ArbOpportunity> {
+    if route.legs.len() < 2 || leg_states.len() != route.legs.len() {
+        return None;
+    }
+    let mut leg_metas: SmallVec<[&CuratedPoolMeta; 4]> = SmallVec::with_capacity(route.legs.len());
+    for (idx, leg) in route.legs.iter().enumerate() {
+        let meta = universe.pools.get(usize::from(leg.pool_id))?;
+        if matches!(leg_states[idx], PoolStateEnum::Unready) {
+            return None;
+        }
         leg_metas.push(meta);
-        leg_states.push(st);
     }
 
     let is_wsol = &route.borrow_mint == wsol_mint;
@@ -942,7 +1026,7 @@ where
     // 1. Exponential + binary search for `lo_ok` (smallest valid input `>= 1` raw units).
     let start_probe = 10_000u64.min(q_max).max(1);
     let mut lo_ok = start_probe;
-    let lo_eval: (u64, i128) = match eval_route_chain(route, &leg_states, cfg, start_probe, leg_memo.as_deref_mut()) {
+    let lo_eval: (u64, i128) = match eval_route_chain(route, leg_states, cfg, start_probe, leg_memo.as_deref_mut()) {
         EvalClass::Ok {
             out,
             gross_after_kamino,
@@ -957,7 +1041,7 @@ where
                     break;
                 }
                 let mid = lo + (hi - lo) / 2;
-                match eval_route_chain(route, &leg_states, cfg, mid, leg_memo.as_deref_mut()) {
+                match eval_route_chain(route, leg_states, cfg, mid, leg_memo.as_deref_mut()) {
                     EvalClass::Ok {
                         out,
                         gross_after_kamino,
@@ -978,7 +1062,7 @@ where
             let mut found = None;
             while lo_ok < q_max {
                 let cand = start_probe.saturating_add(step).min(q_max);
-                match eval_route_chain(route, &leg_states, cfg, cand, leg_memo.as_deref_mut()) {
+                match eval_route_chain(route, leg_states, cfg, cand, leg_memo.as_deref_mut()) {
                     EvalClass::TooSmall => {
                         if cand == q_max {
                             return None;
@@ -1002,7 +1086,7 @@ where
                                 break;
                             }
                             let mid = lo + (hi - lo) / 2;
-                            match eval_route_chain(route, &leg_states, cfg, mid, leg_memo.as_deref_mut()) {
+                            match eval_route_chain(route, leg_states, cfg, mid, leg_memo.as_deref_mut()) {
                                 EvalClass::Ok {
                                     out,
                                     gross_after_kamino,
@@ -1058,7 +1142,7 @@ where
             if next_q <= last_ok {
                 break;
             }
-            match eval_route_chain(route, &leg_states, cfg, next_q, leg_memo.as_deref_mut()) {
+            match eval_route_chain(route, leg_states, cfg, next_q, leg_memo.as_deref_mut()) {
                 EvalClass::Ok {
                     out,
                     gross_after_kamino,
@@ -1088,7 +1172,7 @@ where
                         while bad - good > (good >> 10).max(1) && steps < 14 {
                             steps += 1;
                             let mid = good + (bad - good) / 2;
-                            match eval_route_chain(route, &leg_states, cfg, mid, leg_memo.as_deref_mut()) {
+                            match eval_route_chain(route, leg_states, cfg, mid, leg_memo.as_deref_mut()) {
                                 EvalClass::Ok {
                                     out,
                                     gross_after_kamino,
@@ -1121,8 +1205,8 @@ where
         // Optional O(1) analytical `u128::isqrt` seed for 2-hop Constant-Product cycles.
         if route.legs.len() == 2 {
             if let (Some(r1), Some(r2)) = (
-                extract_cp_reserves(&leg_states[0], route.legs[0].a_to_b),
-                extract_cp_reserves(&leg_states[1], route.legs[1].a_to_b),
+                extract_cp_reserves(leg_states[0], route.legs[0].a_to_b),
+                extract_cp_reserves(leg_states[1], route.legs[1].a_to_b),
             ) {
                 let seed_opt = closed_form_cpmm_two_hop_seed_u64(
                     r1.0,
@@ -1144,7 +1228,7 @@ where
                         if let EvalClass::Ok {
                             out,
                             gross_after_kamino,
-                        } = eval_route_chain(route, &leg_states, cfg, probe_q, leg_memo.as_deref_mut())
+                        } = eval_route_chain(route, leg_states, cfg, probe_q, leg_memo.as_deref_mut())
                         {
                             probes.push((probe_q, out));
                             if gross_after_kamino > best_gross {
@@ -1215,7 +1299,7 @@ where
                                 best_q: &mut u64,
                                 best_out: &mut u64|
              -> (i128, Option<u64>) {
-                match eval_route_chain(route, &leg_states, cfg, q, memo.as_deref_mut()) {
+                match eval_route_chain(route, leg_states, cfg, q, memo.as_deref_mut()) {
                     EvalClass::Ok {
                         out,
                         gross_after_kamino,
@@ -1237,7 +1321,7 @@ where
             cur_thresh = cur_thresh.max(f1).max(f2);
             let mut pruned_early = false;
 
-            for _ in 0..96 {
+            for _ in 0..64 {
                 if b.saturating_sub(a) <= 8 {
                     break;
                 }
@@ -1293,7 +1377,7 @@ where
                 }
             }
             if !pruned_early {
-                let scan_end = a.saturating_add(16).min(b);
+                let scan_end = a.saturating_add(8).min(b);
                 for q_scan in a..=scan_end {
                     let _ = eval_and_rec(
                         q_scan,
@@ -1305,72 +1389,103 @@ where
                 }
             }
 
-            if coarse_anchor_q > 0 && active_span > 32 {
+            if coarse_anchor_q > 0 && active_span > 32 && (coarse_anchor_q < a || coarse_anchor_q > b)
+            {
                 let radius = (active_span / 8).max(16);
                 let mut la = coarse_anchor_q.saturating_sub(radius).max(lo_ok);
                 let mut lb = coarse_anchor_q.saturating_add(radius).min(hi_ok);
-                if lb.saturating_sub(la) < active_span {
+                if lb.saturating_sub(la) < active_span && la < lb {
+                    let (_, mut lo_b) = eval_and_rec(
+                        lb,
+                        &mut leg_memo,
+                        &mut best_gross,
+                        &mut best_q,
+                        &mut best_out,
+                    );
                     let mut lx1 = lb - (((lb - la) as u128 * INV_PHI_NUM) / INV_PHI_DEN) as u64;
                     let mut lx2 = la + (((lb - la) as u128 * INV_PHI_NUM) / INV_PHI_DEN) as u64;
-                    let (mut lf1, _) = eval_and_rec(
+                    let (mut lf1, mut lo1) = eval_and_rec(
                         lx1,
                         &mut leg_memo,
                         &mut best_gross,
                         &mut best_q,
                         &mut best_out,
                     );
-                    let (mut lf2, _) = eval_and_rec(
+                    let (mut lf2, mut lo2) = eval_and_rec(
                         lx2,
                         &mut leg_memo,
                         &mut best_gross,
                         &mut best_q,
                         &mut best_out,
                     );
-                    for _ in 0..64 {
+                    let mut sec_thresh = cur_thresh.max(lf1).max(lf2);
+                    let mut sec_pruned = false;
+                    for _ in 0..48 {
                         if lb.saturating_sub(la) <= 8 {
                             break;
+                        }
+                        if let Some(ob) = lo_b {
+                            let repay_la = (la as i128)
+                                + (kamino_fee_ceil_raw(la, cfg.kamino_fee_ppm).unwrap_or(0) as i128);
+                            let mut ub = (ob as i128) - repay_la;
+                            if let Some(sub) = spot_ratio_opt
+                                .and_then(|r| spot_upper_bound_gross(lb, r, cfg.kamino_fee_ppm))
+                            {
+                                ub = ub.min(sub.saturating_add(2));
+                            }
+                            if ub <= sec_thresh {
+                                sec_pruned = true;
+                                break;
+                            }
                         }
                         if lf1 < lf2 {
                             la = lx1;
                             lx1 = lx2;
                             lf1 = lf2;
+                            lo1 = lo2;
                             lx2 = la + (((lb - la) as u128 * INV_PHI_NUM) / INV_PHI_DEN) as u64;
                             if lx2 <= lx1 {
                                 lx2 = (lx1 + 1).min(lb);
                             }
-                            (lf2, _) = eval_and_rec(
+                            (lf2, lo2) = eval_and_rec(
                                 lx2,
                                 &mut leg_memo,
                                 &mut best_gross,
                                 &mut best_q,
                                 &mut best_out,
                             );
+                            sec_thresh = sec_thresh.max(lf2);
                         } else {
                             lb = lx2;
+                            lo_b = lo2;
                             lx2 = lx1;
                             lf2 = lf1;
+                            lo2 = lo1;
                             lx1 = lb - (((lb - la) as u128 * INV_PHI_NUM) / INV_PHI_DEN) as u64;
                             if lx1 >= lx2 {
                                 lx1 = lx2.saturating_sub(1).max(la);
                             }
-                            (lf1, _) = eval_and_rec(
+                            (lf1, lo1) = eval_and_rec(
                                 lx1,
                                 &mut leg_memo,
                                 &mut best_gross,
                                 &mut best_q,
                                 &mut best_out,
                             );
+                            sec_thresh = sec_thresh.max(lf1);
                         }
                     }
-                    let l_scan_end = la.saturating_add(16).min(lb);
-                    for q_scan in la..=l_scan_end {
-                        let _ = eval_and_rec(
-                            q_scan,
-                            &mut leg_memo,
-                            &mut best_gross,
-                            &mut best_q,
-                            &mut best_out,
-                        );
+                    if !sec_pruned {
+                        let l_scan_end = la.saturating_add(8).min(lb);
+                        for q_scan in la..=l_scan_end {
+                            let _ = eval_and_rec(
+                                q_scan,
+                                &mut leg_memo,
+                                &mut best_gross,
+                                &mut best_q,
+                                &mut best_out,
+                            );
+                        }
                     }
                 }
             }
@@ -1378,7 +1493,7 @@ where
     } else {
         // Unpruned exhaustive reference path (used strictly by test parity verification).
         let mut eval_and_record = |q: u64| -> i128 {
-            match eval_route_chain(route, &leg_states, cfg, q, None) {
+            match eval_route_chain(route, leg_states, cfg, q, None) {
                 EvalClass::Ok {
                     out,
                     gross_after_kamino,
@@ -1400,7 +1515,7 @@ where
                 let mut bad = q_max;
                 while bad - good > 1 {
                     let mid = good + (bad - good) / 2;
-                    if matches!(eval_route_chain(route, &leg_states, cfg, mid, None), EvalClass::Ok { .. }) {
+                    if matches!(eval_route_chain(route, leg_states, cfg, mid, None), EvalClass::Ok { .. }) {
                         good = mid;
                     } else {
                         bad = mid;
@@ -1415,8 +1530,8 @@ where
 
         if route.legs.len() == 2 {
             if let (Some(r1), Some(r2)) = (
-                extract_cp_reserves(&leg_states[0], route.legs[0].a_to_b),
-                extract_cp_reserves(&leg_states[1], route.legs[1].a_to_b),
+                extract_cp_reserves(leg_states[0], route.legs[0].a_to_b),
+                extract_cp_reserves(leg_states[1], route.legs[1].a_to_b),
             ) {
                 if let Some(seed_q) = closed_form_cpmm_two_hop_seed_u64(
                     r1.0,
@@ -1591,7 +1706,7 @@ where
         if idx > 0 {
             cur_in = apply_cascade_int(cur_in, cfg.inter_leg_safety_ppm, cfg.inter_leg_atomic_guard);
         }
-        let q_leg = quote_pool_state_exact(&leg_states[idx], cur_in, leg.a_to_b).ok()?;
+        let q_leg = quote_pool_state_exact(leg_states[idx], cur_in, leg.a_to_b).ok()?;
         let min_out_raw = if idx == last_idx {
             let floor_out = best_q
                 .checked_add(kamino_fee_raw)?
