@@ -232,6 +232,12 @@ impl AccountStore {
         self.watermark_slot
     }
 
+    /// Last slot at which `pk` was written to this store (`None` if not tracked/cached).
+    #[inline]
+    pub fn last_write_slot(&self, pk: &Pubkey) -> Option<u64> {
+        self.accounts.get(pk).map(|e| e.last_write_slot)
+    }
+
     /// [AUDIT-4 P0.2] Declare which accounts the live stream actually
     /// subscribes when running in `pool_accounts` allowlist mode. `None`
     /// (default) restores owner-mode promotion. `dynamic` MUST be the

@@ -1459,8 +1459,15 @@ async fn submit_jito_eu_fanout(
                 let cl_st = j_cl.clone();
                 let sig_st = sig_b58.to_string();
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(3_000)).await;
-                    match arb_network::get_inflight_bundle_status(&cl_st, &ep, &bundle_id).await {
+                    tokio::time::sleep(Duration::from_millis(3_500)).await;
+                    let mut st_res =
+                        arb_network::get_inflight_bundle_status(&cl_st, &ep, &bundle_id).await;
+                    if matches!(st_res.as_deref(), Ok("Pending")) {
+                        tokio::time::sleep(Duration::from_millis(3_500)).await;
+                        st_res =
+                            arb_network::get_inflight_bundle_status(&cl_st, &ep, &bundle_id).await;
+                    }
+                    match st_res {
                         Ok(status) => info!(
                             source,
                             detect_slot,
@@ -2902,11 +2909,16 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         shred_gate_ing.fetch_add(1, Ordering::Relaxed);
                                     } else {
                                         let snap = uni_ing.load();
-                                        let cur_slot = {
+                                        let (cur_slot, already_applied_in_store) = {
                                             let st = store_ing.read();
-                                            st.watermark_slot().max(st.max_slot())
+                                            let cs = st.watermark_slot().max(st.max_slot());
+                                            let applied = shred_slot <= cs
+                                                && writable_watched
+                                                    .iter()
+                                                    .any(|k| st.last_write_slot(k).is_some_and(|s| s >= shred_slot));
+                                            (cs, applied)
                                         };
-                                        if shred_slot < cur_slot {
+                                        if shred_slot < cur_slot || already_applied_in_store {
                                             shred_gate_ing.fetch_add(1, Ordering::Relaxed);
                                         } else if extract_first_tx_sig(&raw_tx)
                                             .is_some_and(|s| seen_shred_sig_set.contains(&s))
@@ -3600,7 +3612,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 last_d_cl.store(now_unix_ms(), Ordering::Relaxed);
                                             }
                                             sg_pass_cl.fetch_add(1, Ordering::Relaxed);
-                                            let max_targets = if tip_lamports >= 500_000 { 2 } else { 1 };
+                                            let max_targets = if simulate_before_send || tip_lamports >= 100_000 {
+                                                2
+                                            } else {
+                                                1
+                                            };
                                             let (kol_res, jito_fanout) = if jito_direct_enabled
                                                 && tip_lamports >= 1_000
                                             {

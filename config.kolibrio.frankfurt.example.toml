@@ -86,11 +86,11 @@ synth_penalty_bps = 2.5
 
 [fees]
 base_tx_fee_sol = 0.000005
-priority_fee_micro_lamports = 2500
+priority_fee_micro_lamports = 5000
 jito_tip_sol = 0.00004
 default_pool_fee_rate = 0.003
 kamino_flash_fee_bps = 0.1
-tip_profit_share_pct = 65.0
+tip_profit_share_pct = 85.0
 max_tip_lamports = 50000000
 priority_fee_profit_share_pct = 5.0
 max_priority_fee_lamports = 50000
@@ -112,7 +112,7 @@ timeout_ms = 250
 bundle_rate_limit_ms = 50
 jito_bundle_min_interval_ms = 1100
 compute_unit_limit = 600000
-simulate_before_send = false
+simulate_before_send = true
 simulate_in_dry_run = false
 jitodontfront_enabled = false
 simgate_min_slot_retry_ms = 12
@@ -229,7 +229,7 @@ rev_recv_address = ""
 # `true`  = BackrunOnlySignal (`?rev_recv=<PK>&tx_broadcast_mode=backrun_only` — held until backrun bundle lands)
 backrun_only = false
 broadcast_mode = "jito"
-priority_micro_lamports = 2500
+priority_micro_lamports = 5000
 timeout_ms = 500
 
 [b2b.monitor]
