@@ -911,6 +911,157 @@ async fn simulate_v0_rpc(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn simulate_v0_post_send_diag(
+    http_client: reqwest::Client,
+    rpc_url: String,
+    base64_tx: String,
+    sig: String,
+    source: &'static str,
+    route: String,
+    detect_slot: u64,
+    cu_limit: u32,
+    tip_lamports: u64,
+    expected_net_raw: u64,
+) {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "simulateTransaction",
+        "params": [
+            base64_tx,
+            {
+                "encoding": "base64",
+                "sigVerify": false,
+                "replaceRecentBlockhash": false,
+                "commitment": "processed"
+            }
+        ]
+    });
+    let resp = match http_client.post(&rpc_url).json(&body).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(
+                source,
+                detect_slot,
+                %route,
+                sig = %sig,
+                err = %arb_config::redact_err_str(&e.to_string()),
+                "[POST-SEND SIM RPC-ERR] simulateTransaction transport failed"
+            );
+            return;
+        }
+    };
+    let v: serde_json::Value = match resp.json().await {
+        Ok(val) => val,
+        Err(e) => {
+            warn!(
+                source,
+                detect_slot,
+                %route,
+                sig = %sig,
+                err = %arb_config::redact_err_str(&e.to_string()),
+                "[POST-SEND SIM RPC-ERR] simulateTransaction JSON parse failed"
+            );
+            return;
+        }
+    };
+    if let Some(rpc_err) = v.get("error") {
+        warn!(
+            source,
+            detect_slot,
+            %route,
+            sig = %sig,
+            err = %arb_config::redact_err_str(&rpc_err.to_string()),
+            "[POST-SEND SIM RPC-ERR] simulateTransaction JSON-RPC error"
+        );
+        return;
+    }
+    let sim_slot = v
+        .get("result")
+        .and_then(|r| r.get("context"))
+        .and_then(|c| c.get("slot"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let Some(val) = v.get("result").and_then(|r| r.get("value")) else {
+        warn!(
+            source,
+            detect_slot,
+            sim_slot,
+            %route,
+            sig = %sig,
+            "[POST-SEND SIM RPC-ERR] simulateTransaction missing result.value"
+        );
+        return;
+    };
+    let units_consumed = val
+        .get("unitsConsumed")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+
+    if let Some(sim_err) = val.get("err").filter(|e| !e.is_null()) {
+        let mut interesting: Vec<&str> = Vec::new();
+        let all_logs: Vec<&str> = val
+            .get("logs")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        for l in &all_logs {
+            if l.contains("failed")
+                || l.contains("Error")
+                || l.contains("error")
+                || l.contains("Custom")
+                || l.contains("consumed")
+                || l.contains("Program log:")
+            {
+                interesting.push(*l);
+            }
+        }
+        let chosen: Vec<&str> = if interesting.is_empty() {
+            all_logs.iter().rev().take(8).copied().collect::<Vec<_>>().into_iter().rev().collect()
+        } else {
+            let n = interesting.len();
+            interesting[n.saturating_sub(8)..].to_vec()
+        };
+        let mut logs_summary = chosen.join(" | ");
+        if logs_summary.len() > 700 {
+            let mut end = 700;
+            while !logs_summary.is_char_boundary(end) {
+                end = end.saturating_sub(1);
+            }
+            logs_summary.truncate(end);
+            logs_summary.push_str("...");
+        }
+        warn!(
+            source,
+            detect_slot,
+            sim_slot,
+            %route,
+            err = %sim_err,
+            units_consumed,
+            cu_limit,
+            tip_lamports,
+            expected_net_raw,
+            logs = %logs_summary,
+            sig = %sig,
+            "[POST-SEND SIM ERR] On-chain simulation failed"
+        );
+    } else {
+        info!(
+            source,
+            detect_slot,
+            sim_slot,
+            %route,
+            units_consumed,
+            cu_limit,
+            tip_lamports,
+            expected_net_raw,
+            sig = %sig,
+            "[POST-SEND SIM OK] Simulated cleanly on RPC"
+        );
+    }
+}
+
 async fn resolve_funded_sim_payer_pubkey(
     http_client: &reqwest::Client,
     rpc_url: &str,
@@ -2645,6 +2796,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             let jito_http_opt = jito_http_ing.clone();
                                                             let jito_url_cl = jito_url_ing.clone();
                                                             let last_jito_cl = Arc::clone(&last_jito_ing);
+                                                            let sim_cl = sim_http_ing.clone();
+                                                            let rpc_cl = rpc_url_ing.clone();
                                                             let chan_name = cl.channel_name();
                                                             io_handle.spawn(async move {
                                                                 let _http_guard = http_guard;
@@ -2665,7 +2818,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                 let jito_ok = jito_res.is_ok();
                                                                 if kol_ok || jito_ok {
                                                                     if send_jito && !jito_ok {
-                                                                        debug!(
+                                                                        warn!(
                                                                             shred_slot,
                                                                             jito_err = ?jito_res.as_ref().err(),
                                                                             sig = %signed.signature_b58,
@@ -2694,6 +2847,18 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                         sig = %signed.signature_b58,
                                                                         "[SHRED OFA SENT] Pre-block V0 accepted by relay(s)"
                                                                     );
+                                                                    tokio::spawn(simulate_v0_post_send_diag(
+                                                                        sim_cl,
+                                                                        rpc_cl,
+                                                                        signed.base64_tx.clone(),
+                                                                        signed.signature_b58.clone(),
+                                                                        "SHRED",
+                                                                        route.clone(),
+                                                                        shred_slot,
+                                                                        signed.opportunity.calibrated_cu_limit,
+                                                                        signed.opportunity.relay_tip_lamports,
+                                                                        signed.opportunity.net_profit_raw,
+                                                                    ));
                                                                 } else {
                                                                     ofa_e_cl.fetch_add(1, Ordering::Relaxed);
                                                                     warn!(
@@ -2706,6 +2871,22 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                     );
                                                                 }
                                                             });
+                                                        } else if wal_lamports_ing.load(Ordering::Relaxed)
+                                                            < min_sol_lamports
+                                                                .saturating_add(rent_needed)
+                                                        {
+                                                            io_handle.spawn(simulate_v0_post_send_diag(
+                                                                sim_http_ing.clone(),
+                                                                rpc_url_ing.clone(),
+                                                                signed.base64_tx.clone(),
+                                                                signed.signature_b58.clone(),
+                                                                "SHRED-DIAG",
+                                                                route.clone(),
+                                                                shred_slot,
+                                                                signed.opportunity.calibrated_cu_limit,
+                                                                signed.opportunity.relay_tip_lamports,
+                                                                signed.opportunity.net_profit_raw,
+                                                            ));
                                                         }
                                                     } else {
                                                         info!(
@@ -3038,6 +3219,18 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 "[WALLET] Skipping live OFA TX: {} lamports < min_hub {} + rent {}",
                                                 cur_wal, min_sol_lamports, rent_needed
                                             );
+                                            io_handle.spawn(simulate_v0_post_send_diag(
+                                                sim_http_ing.clone(),
+                                                rpc_url_ing.clone(),
+                                                signed.base64_tx.clone(),
+                                                signed.signature_b58.clone(),
+                                                "GEYSER-DIAG",
+                                                route.clone(),
+                                                signed.opportunity.detect_slot,
+                                                signed.opportunity.calibrated_cu_limit,
+                                                signed.opportunity.relay_tip_lamports,
+                                                signed.opportunity.net_profit_raw,
+                                            ));
                                             continue;
                                         }
                                         if !simulate_before_send
@@ -3167,7 +3360,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             let jito_ok = jito_res.is_ok();
                                             if kol_ok || jito_ok {
                                                 if send_jito && !jito_ok {
-                                                    debug!(
+                                                    warn!(
                                                         slot = detect_slot,
                                                         jito_err = ?jito_res.as_ref().err(),
                                                         sig = %signed.signature_b58,
@@ -3218,6 +3411,18 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     sig = %signed.signature_b58,
                                                     "[OFA SENT] Signed V0 accepted by relay(s)"
                                                 );
+                                                tokio::spawn(simulate_v0_post_send_diag(
+                                                    sim_cl,
+                                                    rpc_cl,
+                                                    signed.base64_tx.clone(),
+                                                    signed.signature_b58.clone(),
+                                                    "GEYSER",
+                                                    route_lbl.clone(),
+                                                    detect_slot,
+                                                    cu_limit,
+                                                    tip_lamports,
+                                                    exp_net_raw,
+                                                ));
                                             } else if let Err(e) = kol_res {
                                                 ofa_err_cl.fetch_add(1, Ordering::Relaxed);
                                                 tel_cl.record_solve_us(solve_us);
