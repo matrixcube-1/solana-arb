@@ -887,7 +887,9 @@ mod tests {
         .is_none());
 
         // Adaptive intermediate-leg safety cushion relaxes leg-0 min_out while preserving zero-loss final floor
-        let mut wide_uni = PoolUniverse::build_from_curated_pools(
+        let wide_uni = PoolUniverse::from_curated_pools(
+            1,
+            100,
             vec![
                 CuratedPoolMeta {
                     pool_pk: p1,
@@ -896,8 +898,8 @@ mod tests {
                     program_id: ExecutableDex::RaydiumV4.program_id_str().parse().unwrap(),
                     token_a_mint: wsol,
                     token_b_mint: meme,
-                    token_a_program: tok,
-                    token_b_program: tok,
+                    token_a_program: spl_tok,
+                    token_b_program: spl_tok,
                     decimals_a: 9,
                     decimals_b: 6,
                     vault_a: None,
@@ -915,8 +917,8 @@ mod tests {
                     program_id: ExecutableDex::RaydiumV4.program_id_str().parse().unwrap(),
                     token_a_mint: meme,
                     token_b_mint: wsol,
-                    token_a_program: tok,
-                    token_b_program: tok,
+                    token_a_program: spl_tok,
+                    token_b_program: spl_tok,
                     decimals_a: 6,
                     decimals_b: 9,
                     vault_a: None,
@@ -932,7 +934,6 @@ mod tests {
             usdc,
             DEFAULT_CALIBRATED_REBATE_BPS,
         );
-        let _ = &mut wide_uni;
         let wsol_route = &wide_uni.routes_by_mint[&meme][0];
         let v_in = V4Pool {
             status: 1,
