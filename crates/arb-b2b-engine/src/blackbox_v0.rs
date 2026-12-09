@@ -397,6 +397,7 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
                     decoded.amount_in_raw,
                     decoded.client_a_to_b,
                 )?;
+                hydrated_cache.insert(decoded.pool_id, post.clone());
                 (decoded.non_hub_mint, *policy, Some((decoded.pool_id, post)))
             }
         };
@@ -890,6 +891,23 @@ fn compile_v0_message_with_cache(
 
         let swap_ix = match meta.dex {
             ExecutableDex::RaydiumClmm => {
+                let mut patched_pool: Option<Vec<u8>> = None;
+                if let Some(PoolStateEnum::Core(ep)) =
+                    hydrated_cache.and_then(|c| c.get(&leg.pool_id))
+                {
+                    if let ExactPool::RaydiumClmm(cl) = ep.as_ref() {
+                        let off_tick = dex_cpi::raydium_clmm::off::TICK_CURRENT;
+                        if pool_raw.len() >= off_tick + 4 {
+                            let cur_bytes = cl.tick_current.to_le_bytes();
+                            if pool_raw[off_tick..off_tick + 4] != cur_bytes {
+                                let mut cloned = pool_raw.to_vec();
+                                cloned[off_tick..off_tick + 4].copy_from_slice(&cur_bytes);
+                                patched_pool = Some(cloned);
+                            }
+                        }
+                    }
+                }
+                let eff_pool_raw = patched_pool.as_deref().unwrap_or(pool_raw);
                 let clmm_ext = cached_bitmap_ext_pda(ExecutableDex::RaydiumClmm, &meta.pool_pk)
                     .filter(|pk| {
                         exact_store
@@ -901,7 +919,7 @@ fn compile_v0_message_with_cache(
                 if uses_t22 {
                     dex_cpi::raydium_clmm::real::swap_v2_ix_with_ext_data(
                         &meta.pool_pk,
-                        pool_raw,
+                        eff_pool_raw,
                         &payer_pk,
                         &leg.input_mint,
                         &leg.output_mint,
@@ -916,7 +934,7 @@ fn compile_v0_message_with_cache(
                 } else {
                     dex_cpi::raydium_clmm::real::swap_ix_with_ext_data(
                         &meta.pool_pk,
-                        pool_raw,
+                        eff_pool_raw,
                         &payer_pk,
                         &leg.input_mint,
                         &leg.output_mint,
@@ -984,6 +1002,23 @@ fn compile_v0_message_with_cache(
             )
             .ok()?,
             ExecutableDex::OrcaWhirlpool => {
+                let mut patched_pool: Option<Vec<u8>> = None;
+                if let Some(PoolStateEnum::Core(ep)) =
+                    hydrated_cache.and_then(|c| c.get(&leg.pool_id))
+                {
+                    if let ExactPool::Whirlpool(wp) = ep.as_ref() {
+                        let off_tick = dex_cpi::orca_whirlpool::off::TICK_CURRENT_INDEX;
+                        if pool_raw.len() >= off_tick + 4 {
+                            let cur_bytes = wp.tick_current_index.to_le_bytes();
+                            if pool_raw[off_tick..off_tick + 4] != cur_bytes {
+                                let mut cloned = pool_raw.to_vec();
+                                cloned[off_tick..off_tick + 4].copy_from_slice(&cur_bytes);
+                                patched_pool = Some(cloned);
+                            }
+                        }
+                    }
+                }
+                let eff_pool_raw = patched_pool.as_deref().unwrap_or(pool_raw);
                 let (ata_a, ata_b, prog_a, prog_b) = if leg.a_to_b {
                     (in_ata, out_ata, in_prog, out_prog)
                 } else {
@@ -993,7 +1028,7 @@ fn compile_v0_message_with_cache(
                 // to avoid `3002 AccountDiscriminatorMismatch` / `3012` on adaptive/v2 pools.
                 dex_cpi::orca_whirlpool::real::swap_v2_ix(
                     &meta.pool_pk,
-                    pool_raw,
+                    eff_pool_raw,
                     &payer_pk,
                     &leg.input_mint,
                     &leg.output_mint,

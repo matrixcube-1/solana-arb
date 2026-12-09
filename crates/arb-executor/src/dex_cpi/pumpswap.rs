@@ -93,6 +93,13 @@ pub mod real {
         Pubkey::find_program_address(&[b"fee_config", pump_amm.as_ref()], &fee_prog).0
     }
 
+    /// Pool-v2 PDA (`["pool-v2", base_mint]`) required as trailing readonly account for
+    /// PumpSwap `sell` / `buy_exact_quote_in` on upgraded pools (prevents `Custom(6062) InvalidPoolV2`).
+    pub fn pool_v2_pda(base_mint: &Pubkey) -> Pubkey {
+        let prog = Pubkey::from_str(PUMPSWAP_PROGRAM).expect("pumpswap const");
+        Pubkey::find_program_address(&[b"pool-v2", base_mint.as_ref()], &prog).0
+    }
+
     /// Build exact-in Direct-CPI instruction for PumpSwap (`sell` when `input_mint == base_mint`,
     /// `buy_exact_quote_in` when `input_mint == quote_mint`).
     #[allow(clippy::too_many_arguments)]
@@ -188,7 +195,7 @@ pub mod real {
         let fee_cfg = fee_config_pda();
         let fee_prog = parse_pk(PUMPSWAP_FEE_PROGRAM)?;
 
-        let mut accounts = Vec::with_capacity(23);
+        let mut accounts = Vec::with_capacity(24);
         accounts.push(AccountMeta::new(*pool, false));                   // 0: pool
         accounts.push(AccountMeta::new(*payer, true));                   // 1: user
         accounts.push(AccountMeta::new_readonly(global_cfg, false));     // 2: global_config
@@ -209,15 +216,18 @@ pub mod real {
         accounts.push(AccountMeta::new(creator_vault_ata, false));       // 17: coin_creator_vault_ata
         accounts.push(AccountMeta::new_readonly(creator_vault_auth, false)); // 18: coin_creator_vault_authority
 
+        let pool_v2 = pool_v2_pda(&base_mint);
         let data = if is_sell {
             accounts.push(AccountMeta::new_readonly(fee_cfg, false));    // 19: fee_config
             accounts.push(AccountMeta::new_readonly(fee_prog, false));   // 20: fee_program
+            accounts.push(AccountMeta::new_readonly(pool_v2, false));    // 21: pool_v2 remaining account
             sell_data(amount_in, minimum_amount_out.max(1))
         } else {
             accounts.push(AccountMeta::new_readonly(global_volume_accumulator_pda(), false)); // 19
             accounts.push(AccountMeta::new(user_volume_accumulator_pda(payer), false));       // 20
             accounts.push(AccountMeta::new_readonly(fee_cfg, false));                         // 21
             accounts.push(AccountMeta::new_readonly(fee_prog, false));                        // 22
+            accounts.push(AccountMeta::new_readonly(pool_v2, false));                         // 23: pool_v2 remaining account
             buy_exact_quote_in_data(amount_in, minimum_amount_out.max(1))
         };
 
@@ -247,5 +257,64 @@ mod tests {
         assert_eq!(&s[..8], &SELL_DISC);
         assert_eq!(&s[8..16], &999_000u64.to_le_bytes());
         assert_eq!(&s[16..24], &45_000u64.to_le_bytes());
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn swap_exact_in_ix_appends_readonly_pool_v2_pda_on_sell_and_buy() {
+        use solana_sdk::pubkey::Pubkey;
+        let pool = Pubkey::new_unique();
+        let payer = Pubkey::new_unique();
+        let base_mint = Pubkey::new_unique();
+        let quote_mint = Pubkey::new_unique();
+        let mut pool_data = vec![0u8; 301];
+        pool_data[..8].copy_from_slice(&[0xf1, 0x9a, 0x6d, 0x04, 0x11, 0xb1, 0x6d, 0xbc]);
+        pool_data[off::BASE_MINT..off::BASE_MINT + 32].copy_from_slice(base_mint.as_ref());
+        pool_data[off::QUOTE_MINT..off::QUOTE_MINT + 32].copy_from_slice(quote_mint.as_ref());
+        pool_data[off::POOL_BASE_VAULT..off::POOL_BASE_VAULT + 32]
+            .copy_from_slice(Pubkey::new_unique().as_ref());
+        pool_data[off::POOL_QUOTE_VAULT..off::POOL_QUOTE_VAULT + 32]
+            .copy_from_slice(Pubkey::new_unique().as_ref());
+        let expected_v2 = real::pool_v2_pda(&base_mint);
+
+        let sell_ix = real::swap_exact_in_ix(
+            &pool,
+            &pool_data,
+            &payer,
+            &base_mint,
+            &quote_mint,
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+            10_000,
+            1_000,
+            None,
+            None,
+            None,
+        )
+        .expect("sell ix builds");
+        assert_eq!(sell_ix.accounts.len(), 22);
+        assert_eq!(sell_ix.accounts[21].pubkey, expected_v2);
+        assert!(!sell_ix.accounts[21].is_writable);
+        assert!(!sell_ix.accounts[21].is_signer);
+
+        let buy_ix = real::swap_exact_in_ix(
+            &pool,
+            &pool_data,
+            &payer,
+            &quote_mint,
+            &base_mint,
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+            10_000,
+            1_000,
+            None,
+            None,
+            None,
+        )
+        .expect("buy_exact_quote_in ix builds");
+        assert_eq!(buy_ix.accounts.len(), 24);
+        assert_eq!(buy_ix.accounts[23].pubkey, expected_v2);
+        assert!(!buy_ix.accounts[23].is_writable);
+        assert!(!buy_ix.accounts[23].is_signer);
     }
 }

@@ -922,17 +922,15 @@ impl AccountStore {
         let (Some(e1), Some(e2)) = (self.accounts.get(k1), self.accounts.get(k2)) else {
             return Ok(());
         };
-        if e1.last_txn_sig.is_some() || e2.last_txn_sig.is_some() {
-            if e1.last_write_slot != e2.last_write_slot
-                || (e1.last_txn_sig.is_some()
-                    && e2.last_txn_sig.is_some()
-                    && e1.last_txn_sig != e2.last_txn_sig)
-            {
-                return Err(QuoteError::SlotMismatch {
-                    stored: e1.last_write_slot.min(e2.last_write_slot),
-                    requested,
-                });
-            }
+        if e1.last_write_slot != e2.last_write_slot
+            || (e1.last_txn_sig.is_some()
+                && e2.last_txn_sig.is_some()
+                && e1.last_txn_sig != e2.last_txn_sig)
+        {
+            return Err(QuoteError::SlotMismatch {
+                stored: e1.last_write_slot.min(e2.last_write_slot),
+                requested,
+            });
         }
         Ok(())
     }
@@ -952,9 +950,6 @@ impl AccountStore {
         let Some(pool_entry) = self.accounts.get(pool) else {
             return Ok(());
         };
-        if pool_entry.last_txn_sig.is_none() {
-            return Ok(());
-        }
         for id in self.array_ids(venue, pool_data, radius).unwrap_or_default() {
             let Some(k) = self.array_key_ro(venue, pool, id) else {
                 continue;
@@ -963,7 +958,8 @@ impl AccountStore {
                 continue;
             };
             let torn_future_slot = ae.last_write_slot > pool_entry.last_write_slot;
-            let torn_same_slot_diff_tx = ae.last_write_slot == pool_entry.last_write_slot
+            let torn_same_slot_diff_tx = pool_entry.last_txn_sig.is_some()
+                && ae.last_write_slot == pool_entry.last_write_slot
                 && ae.last_txn_sig.is_some()
                 && ae.last_txn_sig != pool_entry.last_txn_sig;
             if torn_future_slot || torn_same_slot_diff_tx {
@@ -1080,35 +1076,6 @@ impl AccountStore {
                 )?))
             }
             Venue::MeteoraDlmm => {
-                if max_lag != u64::MAX {
-                    if let (Some(pool_entry), Some(active_id)) = (
-                        self.accounts.get(pool),
-                        crate::bytes::i32_at(d, dlmm::off::ACTIVE_ID),
-                    ) {
-                        if pool_entry.last_txn_sig.is_some() {
-                            let active_arr_idx = i64::from(dlmm::bin_id_to_bin_array_index(active_id));
-                            if let Some(active_arr_pk) =
-                                self.array_key_ro(venue, pool, active_arr_idx)
-                            {
-                                let arr_ok = self.accounts.get(&active_arr_pk).is_some_and(|ae| {
-                                    ae.last_write_slot > pool_entry.last_write_slot
-                                        || (ae.last_write_slot == pool_entry.last_write_slot
-                                            && ae.last_txn_sig == pool_entry.last_txn_sig)
-                                });
-                                if !arr_ok {
-                                    return Err(QuoteError::SlotMismatch {
-                                        stored: self
-                                            .accounts
-                                            .get(&active_arr_pk)
-                                            .map(|ae| ae.last_write_slot)
-                                            .unwrap_or(0),
-                                        requested: now_slot,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
                 let ext_key = self.bitmap_ext_ro(Venue::MeteoraDlmm, pool);
                 let has_ext = match ext_key {
                     Some(k) => !self.absent.contains(&k),
@@ -1132,6 +1099,55 @@ impl AccountStore {
                 );
                 if refs.is_empty() {
                     return Err(QuoteError::MissingArrays);
+                }
+                if max_lag != u64::MAX {
+                    if let (Some(pool_entry), Some(active_id)) = (
+                        self.accounts.get(pool),
+                        crate::bytes::i32_at(d, dlmm::off::ACTIVE_ID),
+                    ) {
+                        for id in self.array_ids(venue, d, dlmm_radius).unwrap_or_default() {
+                            let Some(k) = self.array_key_ro(venue, pool, id) else {
+                                continue;
+                            };
+                            let Some(ae) = self.accounts.get(&k) else {
+                                continue;
+                            };
+                            let torn_future_slot = ae.last_write_slot > pool_entry.last_write_slot;
+                            let torn_same_slot_diff_tx = pool_entry.last_txn_sig.is_some()
+                                && ae.last_write_slot == pool_entry.last_write_slot
+                                && ae.last_txn_sig.is_some()
+                                && ae.last_txn_sig != pool_entry.last_txn_sig;
+                            if torn_future_slot || torn_same_slot_diff_tx {
+                                return Err(QuoteError::SlotMismatch {
+                                    stored: ae.last_write_slot,
+                                    requested: now_slot,
+                                });
+                            }
+                        }
+                        let active_arr_idx = i64::from(dlmm::bin_id_to_bin_array_index(active_id));
+                        if let Some(active_arr_pk) =
+                            self.array_key_ro(venue, pool, active_arr_idx)
+                        {
+                            let arr_ok = self.accounts.get(&active_arr_pk).is_some_and(|ae| {
+                                if pool_entry.last_txn_sig.is_some() {
+                                    ae.last_write_slot == pool_entry.last_write_slot
+                                        && ae.last_txn_sig == pool_entry.last_txn_sig
+                                } else {
+                                    ae.last_write_slot == pool_entry.last_write_slot
+                                }
+                            });
+                            if !arr_ok {
+                                return Err(QuoteError::SlotMismatch {
+                                    stored: self
+                                        .accounts
+                                        .get(&active_arr_pk)
+                                        .map(|ae| ae.last_write_slot)
+                                        .unwrap_or(0),
+                                    requested: now_slot,
+                                });
+                            }
+                        }
+                    }
                 }
                 Ok(ExactPool::MeteoraDlmm(
                     dlmm::DlmmPool::from_accounts(d, &refs, has_ext, now_ts, now_slot)?
@@ -1186,6 +1202,30 @@ impl AccountStore {
         let quote_pk =
             key_at(d, pumpswap::OFF_QUOTE_VAULT).ok_or(QuoteError::BadAccount("pumpswap qv"))?;
         self.check_sibling_pair_coherent(&base_pk, &quote_pk, now_slot, max_lag)?;
+        if max_lag != u64::MAX {
+            if let (Some(pe), Some(be), Some(qe)) = (
+                self.accounts.get(pool),
+                self.accounts.get(&base_pk),
+                self.accounts.get(&quote_pk),
+            ) {
+                let pool_ahead = pe.last_write_slot > be.last_write_slot
+                    || pe.last_write_slot > qe.last_write_slot;
+                let same_slot_diff_b = pe.last_write_slot == be.last_write_slot
+                    && pe.last_txn_sig.is_some()
+                    && be.last_txn_sig.is_some()
+                    && pe.last_txn_sig != be.last_txn_sig;
+                let same_slot_diff_q = pe.last_write_slot == qe.last_write_slot
+                    && pe.last_txn_sig.is_some()
+                    && qe.last_txn_sig.is_some()
+                    && pe.last_txn_sig != qe.last_txn_sig;
+                if pool_ahead || same_slot_diff_b || same_slot_diff_q {
+                    return Err(QuoteError::SlotMismatch {
+                        stored: pe.last_write_slot,
+                        requested: now_slot,
+                    });
+                }
+            }
+        }
         let base_v = self.vault_at_slot(d, pumpswap::OFF_BASE_VAULT, now_slot, max_lag)?;
         let quote_v = self.vault_at_slot(d, pumpswap::OFF_QUOTE_VAULT, now_slot, max_lag)?;
         let gcfg_pk = pda::from_b58(pumpswap::PUMPSWAP_GLOBAL_CONFIG_STR)
@@ -1205,6 +1245,9 @@ impl AccountStore {
         let base_mint_supply = key_at(d, pumpswap::OFF_BASE_MINT)
             .and_then(|pk| self.get(&pk))
             .and_then(|m| crate::bytes::u64_at(m, 36));
+        if max_lag != u64::MAX && (fcfg.is_none() || base_mint_supply.is_none()) {
+            return Err(QuoteError::BadAccount("pumpswap fee_cfg or base_mint missing"));
+        }
         pumpswap::PumpSwapPool::from_accounts_with_fee_config(
             d,
             gcfg,
@@ -1738,5 +1781,122 @@ mod tests {
             store.build_at_slot(Venue::Whirlpool, &wpool, 0, 0, 301, 2),
             Err(QuoteError::SlotMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn dlmm_and_pumpswap_reject_torn_future_and_rpc_mismatched_siblings() {
+        let mut store = AccountStore::with_max_slot_lag(2);
+
+        // 1. MeteoraDlmm: BinArray at slot 201 ahead of LbPair at slot 200 MUST be rejected!
+        let dpool = key(101);
+        let dvx = key(102);
+        let dvy = key(103);
+        let mut d_dlmm = vec![0u8; dlmm::LB_PAIR_LEN];
+        d_dlmm[..8].copy_from_slice(&[33, 11, 49, 98, 181, 101, 177, 13]);
+        d_dlmm[dlmm::off::TOKEN_MINT_X_PROGRAM_FLAG] = 0;
+        d_dlmm[dlmm::off::TOKEN_MINT_Y_PROGRAM_FLAG] = 0;
+        d_dlmm[dlmm::off::BIN_STEP..dlmm::off::BIN_STEP + 2].copy_from_slice(&10u16.to_le_bytes());
+        d_dlmm[dlmm::off::RESERVE_X..dlmm::off::RESERVE_X + 32].copy_from_slice(&dvx);
+        d_dlmm[dlmm::off::RESERVE_Y..dlmm::off::RESERVE_Y + 32].copy_from_slice(&dvy);
+        let mut bin_arr = vec![0u8; dlmm::BIN_ARRAY_LEN];
+        bin_arr[..8].copy_from_slice(&[92, 142, 92, 220, 5, 148, 70, 181]);
+        let arr0_pk = pda::dlmm_bin_array(&dpool, 0).expect("dlmm bin_array pda");
+
+        store.upsert_with_meta(dpool, 200, 1, Some([1u8; 8]), &d_dlmm);
+        store.upsert_with_meta(dvx, 200, 2, Some([1u8; 8]), &[1u8; 72]);
+        store.upsert_with_meta(dvy, 200, 3, Some([1u8; 8]), &[1u8; 72]);
+        store.upsert_with_meta(arr0_pk, 201, 4, Some([2u8; 8]), &bin_arr);
+        assert!(matches!(
+            store.build_at_slot(Venue::MeteoraDlmm, &dpool, 0, 0, 201, 2),
+            Err(QuoteError::SlotMismatch { .. })
+        ));
+
+        // 2. MeteoraDlmm: stale active BinArray at slot 199 with Geyser LbPair at slot 200 MUST be rejected!
+        let dpool2 = key(110);
+        let dvx2 = key(111);
+        let dvy2 = key(112);
+        let mut d_dlmm2 = vec![0u8; dlmm::LB_PAIR_LEN];
+        d_dlmm2[..8].copy_from_slice(&[33, 11, 49, 98, 181, 101, 177, 13]);
+        d_dlmm2[dlmm::off::TOKEN_MINT_X_PROGRAM_FLAG] = 0;
+        d_dlmm2[dlmm::off::TOKEN_MINT_Y_PROGRAM_FLAG] = 0;
+        d_dlmm2[dlmm::off::BIN_STEP..dlmm::off::BIN_STEP + 2].copy_from_slice(&10u16.to_le_bytes());
+        d_dlmm2[dlmm::off::RESERVE_X..dlmm::off::RESERVE_X + 32].copy_from_slice(&dvx2);
+        d_dlmm2[dlmm::off::RESERVE_Y..dlmm::off::RESERVE_Y + 32].copy_from_slice(&dvy2);
+        let arr0_pk2 = pda::dlmm_bin_array(&dpool2, 0).expect("dlmm bin_array2 pda");
+        store.upsert_with_meta(dpool2, 200, 10, Some([3u8; 8]), &d_dlmm2);
+        store.upsert_with_meta(dvx2, 200, 11, Some([3u8; 8]), &[1u8; 72]);
+        store.upsert_with_meta(dvy2, 200, 12, Some([3u8; 8]), &[1u8; 72]);
+        store.upsert_with_meta(arr0_pk2, 199, 9, Some([4u8; 8]), &bin_arr);
+        assert!(matches!(
+            store.build_at_slot(Venue::MeteoraDlmm, &dpool2, 0, 0, 200, 2),
+            Err(QuoteError::SlotMismatch { .. })
+        ));
+
+        // 3. RPC-hydrated sibling vaults (`last_txn_sig == None`) at mismatched slots MUST be rejected!
+        let k1 = key(104);
+        let k2 = key(105);
+        store.upsert_from_rpc(k1, 300, &[0u8; 72]);
+        store.upsert_from_rpc(k2, 305, &[0u8; 72]);
+        assert!(matches!(
+            store.check_sibling_pair_coherent(&k1, &k2, 305, 2),
+            Err(QuoteError::SlotMismatch { .. })
+        ));
+        store.upsert_from_rpc(k1, 305, &[0u8; 72]);
+        assert!(store.check_sibling_pair_coherent(&k1, &k2, 305, 2).is_ok());
+
+        // 4. PumpSwap: future-slot pool (401) vs older vaults (400) rejected, while older pool (400) vs vaults (401) accepted!
+        let ppool = key(106);
+        let pva = key(107);
+        let pvb = key(108);
+        let base_mint = key(109);
+        let mut ps = vec![0u8; 301];
+        ps[..8].copy_from_slice(&crate::pumpswap::POOL_DISC);
+        ps[crate::pumpswap::OFF_LP_SUPPLY..crate::pumpswap::OFF_LP_SUPPLY + 8]
+            .copy_from_slice(&1_000u64.to_le_bytes());
+        ps[crate::pumpswap::OFF_BASE_MINT..crate::pumpswap::OFF_BASE_MINT + 32]
+            .copy_from_slice(&base_mint);
+        ps[crate::pumpswap::OFF_QUOTE_MINT..crate::pumpswap::OFF_QUOTE_MINT + 32]
+            .copy_from_slice(&[2u8; 32]);
+        ps[crate::pumpswap::OFF_BASE_VAULT..crate::pumpswap::OFF_BASE_VAULT + 32]
+            .copy_from_slice(&pva);
+        ps[crate::pumpswap::OFF_QUOTE_VAULT..crate::pumpswap::OFF_QUOTE_VAULT + 32]
+            .copy_from_slice(&pvb);
+
+        let gcfg_pk = pda::from_b58(crate::pumpswap::PUMPSWAP_GLOBAL_CONFIG_STR).unwrap();
+        let fcfg_pk = pda::from_b58(crate::pumpswap::PUMPSWAP_FEE_CONFIG_STR).unwrap();
+        let mut gcfg = vec![0u8; 64];
+        gcfg[8..40].copy_from_slice(&[7u8; 32]);
+        gcfg[40..48].copy_from_slice(&20u64.to_le_bytes());
+        let mut fcfg = vec![0u8; 160];
+        fcfg[..8].copy_from_slice(&crate::pumpswap::FEE_CONFIG_DISC);
+        let mut mint_bytes = vec![0u8; 82];
+        mint_bytes[36..44].copy_from_slice(&1_000_000_000_000u64.to_le_bytes());
+
+        let mut spl_tok = vec![0u8; 72];
+        spl_tok[64..72].copy_from_slice(&5_000_000_000u64.to_le_bytes());
+
+        store.upsert(gcfg_pk, 401, &gcfg);
+        store.upsert(fcfg_pk, 401, &fcfg);
+        store.upsert(base_mint, 401, &mint_bytes);
+        store.upsert_with_meta(ppool, 401, 2, Some([9u8; 8]), &ps);
+        store.upsert_with_meta(pva, 400, 1, Some([8u8; 8]), &spl_tok);
+        store.upsert_with_meta(pvb, 400, 1, Some([8u8; 8]), &spl_tok);
+        assert!(matches!(
+            store.build_pumpswap_at_slot_ro(&ppool, 401, 2),
+            Err(QuoteError::SlotMismatch { .. })
+        ));
+
+        let ppool2 = key(113);
+        let pva2 = key(114);
+        let pvb2 = key(115);
+        let mut ps2 = ps;
+        ps2[crate::pumpswap::OFF_BASE_VAULT..crate::pumpswap::OFF_BASE_VAULT + 32]
+            .copy_from_slice(&pva2);
+        ps2[crate::pumpswap::OFF_QUOTE_VAULT..crate::pumpswap::OFF_QUOTE_VAULT + 32]
+            .copy_from_slice(&pvb2);
+        store.upsert_with_meta(ppool2, 400, 1, Some([8u8; 8]), &ps2);
+        store.upsert_with_meta(pva2, 401, 3, Some([0xA1u8; 8]), &spl_tok);
+        store.upsert_with_meta(pvb2, 401, 4, Some([0xA1u8; 8]), &spl_tok);
+        assert!(store.build_pumpswap_at_slot_ro(&ppool2, 401, 2).is_ok());
     }
 }

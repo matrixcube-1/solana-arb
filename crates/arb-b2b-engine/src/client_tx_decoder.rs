@@ -314,6 +314,7 @@ fn decode_as_message(
         alt_readonly.get(ro_rel).copied().flatten()
     };
 
+    let mut matched: Option<DecodedClientSwap> = None;
     for wix in &wire_ixs {
         let prog_pk = resolve_key_at(wix.prog_idx)?;
         let mut matched_pool_id: Option<u16> = None;
@@ -349,12 +350,16 @@ fn decode_as_message(
             if amount_in_raw == 0 {
                 continue;
             }
+            if matched.is_some() {
+                // Multi-leg / competitor atomic arb TX: fail closed instead of half-simulating leg 1!
+                return None;
+            }
             let non_hub_mint = if !a_is_hub {
                 meta.token_a_mint
             } else {
                 meta.token_b_mint
             };
-            return Some(DecodedClientSwap {
+            matched = Some(DecodedClientSwap {
                 pool_id,
                 non_hub_mint,
                 amount_in_raw,
@@ -362,7 +367,7 @@ fn decode_as_message(
             });
         }
     }
-    None
+    matched
 }
 
 #[inline]
@@ -1002,5 +1007,33 @@ mod tests {
         assert_eq!(dec.non_hub_mint, memecoin);
         assert_eq!(dec.amount_in_raw, 500_000_000);
         assert!(dec.client_a_to_b);
+
+        // 2 non-hub swap instructions (multi-leg / competitor atomic arb) -> fail-closed None
+        let mut v1_two = Vec::new();
+        v1_two.push(0x81);
+        v1_two.extend_from_slice(&[1u8, 0u8, 4u8]);
+        v1_two.extend_from_slice(&0u32.to_le_bytes());
+        v1_two.extend_from_slice(&[0u8; 32]);
+        v1_two.push(2u8); // n_ixs = 2
+        v1_two.push(6u8); // n_addr = 6
+        v1_two.extend_from_slice(Pubkey::new_unique().as_ref());
+        v1_two.extend_from_slice(cpmm_prog.as_ref());
+        v1_two.extend_from_slice(pool_pk.as_ref());
+        v1_two.extend_from_slice(va.as_ref());
+        v1_two.extend_from_slice(vb.as_ref());
+        v1_two.extend_from_slice(wsol.as_ref());
+        for _ in 0..2 {
+            v1_two.push(1u8);
+            v1_two.push(accts.len() as u8);
+            v1_two.extend_from_slice(&(ix_data.len() as u16).to_le_bytes());
+            v1_two.extend_from_slice(&accts);
+            v1_two.extend_from_slice(&ix_data);
+        }
+        v1_two.extend_from_slice(&[0u8; 64]);
+        assert!(
+            decode_client_swap_bytes_with_alts(&v1_two, &uni, &wsol, &Pubkey::new_unique(), &[])
+                .is_none(),
+            "multi-leg client swaps must return None"
+        );
     }
 }

@@ -825,8 +825,8 @@ mod tests {
         let usdc_routes = p1.ne(&p2).then(|| p2); // keep compiler happy
         let _ = usdc_routes;
         let route = &v4.routes_by_mint[&meme][0];
-        // 72_000 base + 24_000 (meme ATA) + 66_000 + 6_000 (T22) + 95_000 + 6_000 (T22) = 269_000
-        assert_eq!(calibrate_route_cu_limit(&v4, route), 269_000);
+        // 130_000 base + 32_000 (meme ATA) + (66_000 + 25_000) + 6_000 (T22) + (95_000 + 25_000) + 6_000 (T22) = 385_000
+        assert_eq!(calibrate_route_cu_limit(&v4, route), 385_000);
 
         // `allow_usdc_borrow = false` rejects USDC routes cleanly
         let v_a = V4Pool {

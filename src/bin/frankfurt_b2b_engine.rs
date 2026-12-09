@@ -621,6 +621,7 @@ async fn hydrate_missing_accounts_into_store(
     fallback_rpc_url: Option<&str>,
     exact_store: &Arc<PlRwLock<AccountStore>>,
     keys: &[Pubkey],
+    universe_opt: Option<&PoolUniverse>,
 ) -> (usize, usize) {
     let mut hydrated = 0usize;
     let mut marked_absent = 0usize;
@@ -641,7 +642,94 @@ async fn hydrate_missing_accounts_into_store(
             break;
         }
 
-        for (idx, chunk) in missing.chunks(100).enumerate() {
+        // Pack each pool's root (`pool_pk`) together with ALL of its siblings (`vault_a`, `vault_b`,
+        // `amm_config`, `prewarmed_arrays`, bitmap ext, PumpSwap mints) into the SAME `<= 100`-key
+        // `getMultipleAccounts` chunk so sibling accounts never hydrate across different slots.
+        let mut chunks: Vec<Vec<Pubkey>> = Vec::new();
+        let mut cur_chunk: Vec<Pubkey> = Vec::with_capacity(100);
+        let mut cur_set: HashSet<Pubkey> = HashSet::with_capacity(100);
+        let mut emitted: HashSet<Pubkey> = HashSet::with_capacity(missing.len());
+
+        if let Some(uni) = universe_opt {
+            let missing_set: HashSet<Pubkey> = missing.iter().copied().collect();
+            for meta in &uni.pools {
+                let mut group: Vec<Pubkey> = Vec::with_capacity(8 + meta.prewarmed_arrays.len());
+                group.push(meta.pool_pk);
+                if let Some(va) = meta.vault_a {
+                    group.push(va);
+                }
+                if let Some(vb) = meta.vault_b {
+                    group.push(vb);
+                }
+                if let Some(cfg) = meta.amm_config {
+                    group.push(cfg);
+                }
+                for arr in &meta.prewarmed_arrays {
+                    group.push(*arr);
+                }
+                match meta.dex {
+                    ExecutableDex::MeteoraDlmm => {
+                        if let Some(ext) =
+                            arb_quote_exact::pda::dlmm_bitmap_extension(&meta.pool_pk.to_bytes())
+                        {
+                            group.push(Pubkey::new_from_array(ext));
+                        }
+                    }
+                    ExecutableDex::RaydiumClmm => {
+                        if let Some(ext) =
+                            arb_quote_exact::pda::clmm_bitmap_extension(&meta.pool_pk.to_bytes())
+                        {
+                            group.push(Pubkey::new_from_array(ext));
+                        }
+                    }
+                    ExecutableDex::PumpSwap => {
+                        group.push(meta.token_a_mint);
+                        group.push(meta.token_b_mint);
+                    }
+                    _ => {}
+                }
+                if !group.iter().any(|pk| missing_set.contains(pk)) {
+                    continue;
+                }
+                // Deduplicate within group
+                let mut uniq_group: Vec<Pubkey> = Vec::with_capacity(group.len());
+                for pk in group {
+                    if !uniq_group.contains(&pk) {
+                        uniq_group.push(pk);
+                    }
+                }
+                let to_add: usize = uniq_group
+                    .iter()
+                    .filter(|pk| !cur_set.contains(pk))
+                    .count();
+                if !cur_chunk.is_empty() && cur_chunk.len() + to_add > 100 {
+                    chunks.push(std::mem::take(&mut cur_chunk));
+                    cur_set.clear();
+                }
+                for pk in uniq_group {
+                    if cur_chunk.len() < 100 && cur_set.insert(pk) {
+                        cur_chunk.push(pk);
+                    }
+                    emitted.insert(pk);
+                }
+            }
+        }
+        for pk in &missing {
+            if emitted.insert(*pk) {
+                if cur_chunk.len() >= 100 {
+                    chunks.push(std::mem::take(&mut cur_chunk));
+                    cur_set.clear();
+                }
+                if cur_set.insert(*pk) {
+                    cur_chunk.push(*pk);
+                }
+            }
+        }
+        if !cur_chunk.is_empty() {
+            chunks.push(cur_chunk);
+        }
+
+        for (idx, chunk) in chunks.into_iter().enumerate() {
             if idx > 0 {
                 let pace_ms = if active_url == rpc_url { 120 } else { 250 };
                 tokio::time::sleep(Duration::from_millis(pace_ms)).await;
@@ -924,58 +1012,66 @@ async fn simulate_v0_post_send_diag(
     tip_lamports: u64,
     expected_net_raw: u64,
 ) {
+    let mut cfg = serde_json::Map::new();
+    cfg.insert("encoding".to_string(), serde_json::json!("base64"));
+    cfg.insert("sigVerify".to_string(), serde_json::json!(false));
+    cfg.insert("replaceRecentBlockhash".to_string(), serde_json::json!(false));
+    cfg.insert("commitment".to_string(), serde_json::json!("processed"));
+    if detect_slot > 0 {
+        cfg.insert("minContextSlot".to_string(), serde_json::json!(detect_slot));
+    }
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "simulateTransaction",
-        "params": [
-            base64_tx,
-            {
-                "encoding": "base64",
-                "sigVerify": false,
-                "replaceRecentBlockhash": false,
-                "commitment": "processed"
-            }
-        ]
+        "params": [base64_tx, serde_json::Value::Object(cfg)]
     });
-    let resp = match http_client.post(&rpc_url).json(&body).send().await {
-        Ok(r) => r,
-        Err(e) => {
+    let mut v = serde_json::Value::Null;
+    for attempt in 0..=3u32 {
+        let resp = match http_client.post(&rpc_url).json(&body).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(
+                    source,
+                    detect_slot,
+                    %route,
+                    sig = %sig,
+                    err = %arb_config::redact_err_str(&e.to_string()),
+                    "[POST-SEND SIM RPC-ERR] simulateTransaction transport failed"
+                );
+                return;
+            }
+        };
+        v = match resp.json().await {
+            Ok(val) => val,
+            Err(e) => {
+                warn!(
+                    source,
+                    detect_slot,
+                    %route,
+                    sig = %sig,
+                    err = %arb_config::redact_err_str(&e.to_string()),
+                    "[POST-SEND SIM RPC-ERR] simulateTransaction JSON parse failed"
+                );
+                return;
+            }
+        };
+        if let Some(rpc_err) = v.get("error") {
+            if attempt < 3 && parse_min_context_slot_not_reached(rpc_err).is_some() {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                continue;
+            }
             warn!(
                 source,
                 detect_slot,
                 %route,
                 sig = %sig,
-                err = %arb_config::redact_err_str(&e.to_string()),
-                "[POST-SEND SIM RPC-ERR] simulateTransaction transport failed"
+                err = %arb_config::redact_err_str(&rpc_err.to_string()),
+                "[POST-SEND SIM RPC-ERR] simulateTransaction JSON-RPC error"
             );
             return;
         }
-    };
-    let v: serde_json::Value = match resp.json().await {
-        Ok(val) => val,
-        Err(e) => {
-            warn!(
-                source,
-                detect_slot,
-                %route,
-                sig = %sig,
-                err = %arb_config::redact_err_str(&e.to_string()),
-                "[POST-SEND SIM RPC-ERR] simulateTransaction JSON parse failed"
-            );
-            return;
-        }
-    };
-    if let Some(rpc_err) = v.get("error") {
-        warn!(
-            source,
-            detect_slot,
-            %route,
-            sig = %sig,
-            err = %arb_config::redact_err_str(&rpc_err.to_string()),
-            "[POST-SEND SIM RPC-ERR] simulateTransaction JSON-RPC error"
-        );
-        return;
+        break;
     }
     let sim_slot = v
         .get("result")
@@ -2386,6 +2482,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     fb_rpc_for_cur.as_deref(),
                                     &store_cur,
                                     &sub_keys,
+                                    Some(&staged_snap),
                                 )
                                 .await;
                                 let promotable_cnt = {
@@ -2496,7 +2593,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     let relay_tipping_active = solver_cfg.relay_tip_min_protocol_lamports > 0;
     let jitodontfront_enabled = config.execution.jitodontfront_enabled;
     let effective_rate_limit_ms = config.execution.bundle_rate_limit_ms.max(25);
-    let jito_min_interval_ms = config.execution.jito_bundle_min_interval_ms.max(1_000);
+    let jito_min_interval_ms = config.execution.jito_bundle_min_interval_ms.max(250);
     let jito_direct_enabled = !dry_run
         && !config.b2b.ofa.backrun_only
         && config.execution.jito_bundle_enabled
@@ -2669,7 +2766,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             let st = store_ing.read();
                                             st.watermark_slot().max(st.max_slot())
                                         };
-                                        if let Some(bh_bytes) = global_confirmed_blockhash_cache()
+                                        if shred_slot <= cur_slot {
+                                            shred_gate_ing.fetch_add(1, Ordering::Relaxed);
+                                        } else if let Some(bh_bytes) = global_confirmed_blockhash_cache()
                                             .load_fresh_with_ttl(cur_slot, 90, 45_000)
                                         {
                                             let decoded_precheck = {
@@ -2731,7 +2830,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     array_radius,
                                                     Some(&alt_miss_ing),
                                                     tip_pk_opt,
-                                                    jitodontfront_enabled,
+                                                    false,
                                                 )
                                             };
                                             if let Some(signed) = signed_opt {
@@ -3580,7 +3679,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let effective_reserve_sol = config
             .execution
             .min_alt_extend_balance_sol
-            .max(0.0)
+            .max(0.08)
             .max(config.risk.min_hub_balance_sol.max(0.0));
         let mut s_rx = shutdown_rx.clone();
 
