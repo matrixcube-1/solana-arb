@@ -824,8 +824,8 @@ mod tests {
         let usdc_routes = p1.ne(&p2).then(|| p2); // keep compiler happy
         let _ = usdc_routes;
         let route = &v4.routes_by_mint[&meme][0];
-        // 72_000 base + 24_000 (meme ATA) + 66_000 + 6_000 (T22) + 68_000 + 6_000 (T22) = 242_000
-        assert_eq!(calibrate_route_cu_limit(&v4, route), 242_000);
+        // 72_000 base + 24_000 (meme ATA) + 66_000 + 6_000 (T22) + 95_000 + 6_000 (T22) = 269_000
+        assert_eq!(calibrate_route_cu_limit(&v4, route), 269_000);
 
         // `allow_usdc_borrow = false` rejects USDC routes cleanly
         let v_a = V4Pool {
@@ -1664,5 +1664,223 @@ mod tests {
         let keys = uni.all_subscribed_account_pubkeys();
         assert!(keys.contains(&meme), "base_mint must be subscribed for PumpSwap FeeConfig tiers");
         assert!(!keys.contains(&wsol));
+    }
+
+    #[test]
+    fn shred_dirty_same_slot_does_not_poison_geyser_mint_updated_but_next_slot_does() {
+        use crate::blackbox_v0::solve_best_opportunity_int;
+        use arb_network::ShredDirtySet;
+        use arb_quote_exact::store::AccountStore;
+
+        let wsol: Pubkey = arb_config::SOL_MINT.parse().unwrap();
+        let usdc: Pubkey = arb_config::USDC_MINT.parse().unwrap();
+        let meme = Pubkey::new_unique();
+        let tok: Pubkey = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".parse().unwrap();
+        let p0_pk = Pubkey::new_unique();
+        let p1_pk = Pubkey::new_unique();
+
+        let make_cpmm_bytes = |cfg: Pubkey, v0: Pubkey, v1: Pubkey, mint_a: Pubkey, mint_b: Pubkey| {
+            let mut b = vec![0u8; 637];
+            b[0..8].copy_from_slice(&[247, 237, 227, 245, 215, 195, 222, 70]);
+            b[8..40].copy_from_slice(&cfg.to_bytes());
+            b[72..104].copy_from_slice(&v0.to_bytes());
+            b[104..136].copy_from_slice(&v1.to_bytes());
+            b[168..200].copy_from_slice(&mint_a.to_bytes());
+            b[200..232].copy_from_slice(&mint_b.to_bytes());
+            b
+        };
+        let make_vault_bytes = |amount: u64| {
+            let mut v = vec![0u8; 165];
+            v[64..72].copy_from_slice(&amount.to_le_bytes());
+            v[108] = 1; // SPL Token AccountState::Initialized
+            v
+        };
+        let make_amm_cfg = || {
+            let mut c = vec![0u8; 236];
+            c[0..8].copy_from_slice(&[218, 244, 33, 104, 203, 203, 43, 111]);
+            c[12..20].copy_from_slice(&2_500u64.to_le_bytes()); // 25 bps trade fee
+            c
+        };
+
+        let va0 = Pubkey::new_unique();
+        let vb0 = Pubkey::new_unique();
+        let va1 = Pubkey::new_unique();
+        let vb1 = Pubkey::new_unique();
+        let cfg0 = Pubkey::new_unique();
+        let cfg1 = Pubkey::new_unique();
+
+        let meta_a = CuratedPoolMeta {
+            pool_pk: p0_pk,
+            pool_b58: String::new(),
+            dex: ExecutableDex::RaydiumCpmm,
+            program_id: ExecutableDex::RaydiumCpmm.program_id_str().parse().unwrap(),
+            token_a_mint: wsol,
+            token_b_mint: meme,
+            token_a_program: tok,
+            token_b_program: tok,
+            decimals_a: 9,
+            decimals_b: 6,
+            vault_a: Some(va0),
+            vault_b: Some(vb0),
+            amm_config: Some(cfg0),
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2_500,
+            empirical_leg_cu_p99: 0,
+            mev_score_scaled: 1,
+        };
+        let meta_b = CuratedPoolMeta {
+            pool_pk: p1_pk,
+            vault_a: Some(va1),
+            vault_b: Some(vb1),
+            amm_config: Some(cfg1),
+            ..meta_a.clone()
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            500,
+            vec![meta_a, meta_b],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+
+        let mut store = AccountStore::new();
+        let p0_data = make_cpmm_bytes(cfg0, va0, vb0, wsol, meme);
+        let p1_data = make_cpmm_bytes(cfg1, va1, vb1, wsol, meme);
+
+        for (pk, bytes) in [
+            (p0_pk, p0_data),
+            (p1_pk, p1_data),
+            (va0, make_vault_bytes(100_000_000_000)),
+            (vb0, make_vault_bytes(100_000_000_000)),
+            (va1, make_vault_bytes(125_000_000_000)),
+            (vb1, make_vault_bytes(100_000_000_000)),
+            (cfg0, make_amm_cfg()),
+            (cfg1, make_amm_cfg()),
+        ] {
+            store.upsert(pk.to_bytes(), 500, &bytes);
+        }
+
+        let dirty = ShredDirtySet::new();
+        dirty.mark_write_locked(&p0_pk.to_bytes(), 500);
+        dirty.mark_write_locked(&va0.to_bytes(), 500);
+
+        let cfg = SolverConfigInt {
+            allow_usdc_borrow: false,
+            max_borrow_wsol_raw: 10_000_000_000,
+            min_net_profit_wsol_raw: 25_000,
+            ..SolverConfigInt::default()
+        };
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
+            rev_recv_address: Pubkey::new_unique(),
+            priority_micro_lamports: 1_000,
+        });
+        let trigger = EvalTrigger::MintUpdated { mint: meme, policy };
+
+        let opp_same_slot = solve_best_opportunity_int(
+            &trigger, &uni, &store, &dirty, &wsol, &usdc, &cfg, 2, 3,
+        );
+        assert!(
+            opp_same_slot.is_some(),
+            "Geyser MintUpdated at slot S must NOT be blocked by ShredDirtySet at exact same slot S"
+        );
+
+        dirty.mark_write_locked(&p0_pk.to_bytes(), 501);
+        let opp_next_slot = solve_best_opportunity_int(
+            &trigger, &uni, &store, &dirty, &wsol, &usdc, &cfg, 2, 3,
+        );
+        assert!(
+            opp_next_slot.is_none(),
+            "Geyser MintUpdated at slot S must collide when ShredStream is already on slot S+1"
+        );
+    }
+
+    #[test]
+    fn relay_tip_floor_above_max_tip_caps_instead_of_blackout() {
+        let wsol: Pubkey = arb_config::SOL_MINT.parse().unwrap();
+        let usdc: Pubkey = arb_config::USDC_MINT.parse().unwrap();
+        let meme = Pubkey::new_unique();
+        let tok: Pubkey = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".parse().unwrap();
+
+        let meta_a = CuratedPoolMeta {
+            pool_pk: Pubkey::new_unique(),
+            pool_b58: String::new(),
+            dex: ExecutableDex::RaydiumV4,
+            program_id: Pubkey::new_unique(),
+            token_a_mint: wsol,
+            token_b_mint: meme,
+            token_a_program: tok,
+            token_b_program: tok,
+            decimals_a: 9,
+            decimals_b: 6,
+            vault_a: None,
+            vault_b: None,
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2_500,
+            empirical_leg_cu_p99: 0,
+            mev_score_scaled: 1,
+        };
+        let meta_b = CuratedPoolMeta {
+            pool_pk: Pubkey::new_unique(),
+            ..meta_a.clone()
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            100,
+            vec![meta_a, meta_b],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let route = &uni.routes_by_mint[&meme][0];
+
+        let p0 = PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+            status: 6,
+            swap_fee_numerator: 25,
+            swap_fee_denominator: 10_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            pool_open_time: 0,
+            coin_vault_amount: 100_000_000_000,
+            pc_vault_amount: 100_000_000_000,
+            now: None,
+        })));
+        let p1 = PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+            status: 6,
+            swap_fee_numerator: 25,
+            swap_fee_denominator: 10_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            pool_open_time: 0,
+            coin_vault_amount: 100_000_000_000,
+            pc_vault_amount: 80_000_000_000,
+            now: None,
+        })));
+
+        // Simulate Jito p75 spiking to 900_000 > relay_tip_max_lamports (250_000)
+        let cfg = SolverConfigInt {
+            allow_usdc_borrow: false,
+            max_borrow_wsol_raw: 10_000_000_000,
+            min_net_profit_wsol_raw: 25_000,
+            relay_tip_share_bps: 5_000,
+            relay_tip_floor_lamports: 900_000,
+            relay_tip_max_lamports: 250_000,
+            relay_tip_min_protocol_lamports: 1_000,
+            ..SolverConfigInt::default()
+        };
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
+            rev_recv_address: Pubkey::new_unique(),
+            priority_micro_lamports: 2_500,
+        });
+        let opp = optimize_route_exact_int(&uni, route, 1_000, &wsol, &cfg, &policy, |id| {
+            if id == 0 {
+                p0.clone()
+            } else {
+                p1.clone()
+            }
+        })
+        .expect("tip spike above max_tip must clamp to max_tip instead of blacking out solver");
+        assert_eq!(opp.relay_tip_lamports, 250_000);
     }
 }

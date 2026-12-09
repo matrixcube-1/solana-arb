@@ -720,12 +720,16 @@ pub(crate) fn compute_min_gross_req_and_cu(
                     || cfg.relay_tip_floor_lamports > 0
                     || cfg.relay_tip_min_protocol_lamports > 0
                 {
-                    let floor_eff = cfg
-                        .relay_tip_floor_lamports
-                        .max(cfg.relay_tip_min_protocol_lamports);
-                    if cfg.relay_tip_max_lamports > 0 && floor_eff > cfg.relay_tip_max_lamports {
+                    let mut floor_eff = cfg.relay_tip_floor_lamports;
+                    if cfg.relay_tip_max_lamports > 0 {
+                        floor_eff = floor_eff.min(cfg.relay_tip_max_lamports);
+                    }
+                    if cfg.relay_tip_max_lamports > 0
+                        && cfg.relay_tip_min_protocol_lamports > cfg.relay_tip_max_lamports
+                    {
                         return None;
                     }
+                    floor_eff = floor_eff.max(cfg.relay_tip_min_protocol_lamports);
                     let bound_floor = req_net_raw.saturating_add(floor_eff as u128);
                     let bps = cfg.relay_tip_share_bps.min(9_800) as u128;
                     let bound_share = if bps > 0 {

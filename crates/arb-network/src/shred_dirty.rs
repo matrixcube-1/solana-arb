@@ -71,11 +71,16 @@ impl LockFreeBlockhashCache {
                 Arc::clone(cur)
             } else {
                 accepted = true;
+                let effective_ms = if blockhash == cur.blockhash && cur.stored_unix_ms > 0 {
+                    cur.stored_unix_ms
+                } else {
+                    stored_unix_ms
+                };
                 Arc::new(BlockhashStamp {
                     slot,
                     blockhash,
                     block_height,
-                    stored_unix_ms,
+                    stored_unix_ms: effective_ms,
                 })
             }
         });
@@ -406,6 +411,17 @@ mod tests {
         assert_eq!(cache.load_fresh(200, 90), None);
         assert_eq!(cache.load_fresh_with_ttl(200, 90, 45_000), None);
         assert_eq!(cache.load_fresh_with_ttl(200, 90, 0), Some(bh));
+    }
+
+    #[test]
+    fn lock_free_blockhash_cache_stalled_rpc_same_blockhash_does_not_reset_ttl() {
+        let cache = LockFreeBlockhashCache::new();
+        let bh = [0xDDu8; 32];
+        let now = now_unix_ms();
+        assert!(cache.store_with_ms(300, bh, 290, now.saturating_sub(46_000)));
+        // Re-storing the exact same blockhash on the same or bumped slot must preserve age.
+        assert!(cache.store_with_ms(300, bh, 290, now));
+        assert_eq!(cache.load_fresh_with_ttl(300, 90, 45_000), None);
     }
 
     #[test]

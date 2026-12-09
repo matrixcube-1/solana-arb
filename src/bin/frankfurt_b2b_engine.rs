@@ -471,14 +471,21 @@ fn build_solver_config_int(config: &AppConfig) -> SolverConfigInt {
         0
     };
     let inter_leg_atomic_guard = config.execution.inter_leg_atomic_guard.min(1_000);
+    let has_tip_accounts = config
+        .network
+        .jito_tip_accounts
+        .iter()
+        .any(|s| Pubkey::from_str(s.trim()).is_ok());
     let mode_lower = config.b2b.ofa.broadcast_mode.trim().to_ascii_lowercase();
     let kolibrio_jito = config.b2b.ofa.enabled
         && config.b2b.ofa.is_kolibrio()
         && !config.b2b.ofa.backrun_only
+        && has_tip_accounts
         && matches!(mode_lower.as_str(), "jito" | "tips_rebate");
     let jito_direct = config.execution.jito_bundle_enabled
+        && !config.b2b.ofa.backrun_only
         && !config.network.jito_block_engine_url.trim().is_empty()
-        && !config.network.jito_tip_accounts.is_empty();
+        && has_tip_accounts;
     let (relay_tip_share_bps, relay_tip_max_lamports, relay_tip_min_protocol_lamports) =
         if kolibrio_jito || jito_direct {
             let pct = if config.fees.tip_profit_share_pct.is_finite()
@@ -1781,6 +1788,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let j_cl = j_http.clone();
         let j_url = jito_url.clone();
         let floor_arc = Arc::clone(&jito_tip_floor_lamports);
+        let max_tip_cap = config.fees.max_tip_lamports;
         let mut s_rx = shutdown_rx.clone();
         bg_tasks.push(tokio::spawn(async move {
             let mut floor_ticker = tokio::time::interval(Duration::from_secs(15));
@@ -1800,9 +1808,12 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     _ = floor_ticker.tick() => {
                         if let Ok(tip_floor) = arb_network::fetch_tip_floor(&j_cl).await {
                             if tip_floor.p75_sol.is_finite() && tip_floor.p75_sol > 0.0 {
-                                let p75_lamports =
+                                let mut p75_lamports =
                                     ((tip_floor.p75_sol * 1_000_000_000.0).round() as u64)
                                         .max(1_000);
+                                if max_tip_cap > 0 {
+                                    p75_lamports = p75_lamports.min(max_tip_cap);
+                                }
                                 floor_arc.store(p75_lamports, Ordering::Relaxed);
                             }
                         }
@@ -1978,6 +1989,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let cur_prom_cnt = Arc::clone(&curated_promotable);
         let cur_tot_cnt = Arc::clone(&curated_total);
         let bin_watch_cur = Arc::clone(&bin_watch_arc);
+        let watch_cur = Arc::clone(&watch_arc);
         let pinax_url = config.b2b.pinax_endpoint.clone();
         let pinax_jwt = config.b2b.resolve_pinax_jwt();
         let rpc_for_cur = rpc_url.clone();
@@ -2064,7 +2076,6 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     sub_keys.iter().map(|pk| pk.to_bytes()).collect();
                                 let prefetched = pinax_arc.drain_prefetched_accounts();
                                 let mut prefetched_reused = 0usize;
-                                *bin_watch_cur.write() = active_bytes.iter().copied().collect();
                                 {
                                     let mut st = store_cur.write();
                                     st.retain_tracked(&active_bytes);
@@ -2086,6 +2097,13 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 let _ = rep_watch_tx.send(replace_list).await;
                                 // Allow Geyser subscribe filter to apply and edge RPC slot to catch up past tracked_since
                                 tokio::time::sleep(Duration::from_millis(1_500)).await;
+                                if let Ok(w_guard) = watch_cur.read() {
+                                    let confirmed_bin: FxHashSet<[u8; 32]> = w_guard
+                                        .iter()
+                                        .filter_map(|s| arb_quote_exact::pda::from_b58(s))
+                                        .collect();
+                                    *bin_watch_cur.write() = confirmed_bin;
+                                }
                                 let (hydrated, absent) = hydrate_missing_accounts_into_store(
                                     &http_hydr,
                                     &rpc_for_cur,
@@ -2185,12 +2203,26 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
 
     // 5. Outbound OFA Dual-Mode Transport + Geyser `AccountStore` Differential Consumer
     let ofa_pair = build_ofa_transport(&config.b2b.ofa, payer_pk, dry_run)?;
+    let ofa_mode_lower = config.b2b.ofa.broadcast_mode.trim().to_ascii_lowercase();
+    if !dry_run
+        && config.b2b.ofa.enabled
+        && config.b2b.ofa.is_kolibrio()
+        && !config.b2b.ofa.backrun_only
+        && matches!(ofa_mode_lower.as_str(), "jito" | "tips_rebate")
+        && jito_tip_pubkeys.is_empty()
+    {
+        bail!(
+            "b2b.ofa.broadcast_mode='{}' requires non-empty network.jito_tip_accounts",
+            config.b2b.ofa.broadcast_mode
+        );
+    }
     let solver_cfg = build_solver_config_int(&config);
     let relay_tipping_active = solver_cfg.relay_tip_min_protocol_lamports > 0;
     let jitodontfront_enabled = config.execution.jitodontfront_enabled;
     let effective_rate_limit_ms = config.execution.bundle_rate_limit_ms.max(25);
     let jito_min_interval_ms = config.execution.jito_bundle_min_interval_ms.max(1_000);
     let jito_direct_enabled = !dry_run
+        && !config.b2b.ofa.backrun_only
         && config.execution.jito_bundle_enabled
         && !jito_url.is_empty()
         && !jito_tip_pubkeys.is_empty()
@@ -2199,16 +2231,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         && config.b2b.ofa.is_kolibrio()
         && (config.b2b.ofa.backrun_only
             || matches!(
-                config
-                    .b2b
-                    .ofa
-                    .broadcast_mode
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str(),
+                ofa_mode_lower.as_str(),
                 "jito" | "tips_rebate" | "subsidy" | "backrun_only"
             )))
-        || (config.execution.jito_bundle_enabled
+        || (!config.b2b.ofa.backrun_only
+            && config.execution.jito_bundle_enabled
             && !jito_url.is_empty()
             && !jito_tip_pubkeys.is_empty());
     let simulate_before_send =
@@ -2451,6 +2478,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         if wal_lamports_ing.load(Ordering::Relaxed)
                                                             >= min_sol_lamports
                                                                 .saturating_add(rent_needed)
+                                                            && try_claim_jito_interval(
+                                                                &last_disp_ing,
+                                                                effective_rate_limit_ms,
+                                                            )
                                                         {
                                                             let cl = Arc::clone(ofa_client);
                                                             let tel_cl = tel_ing.clone();
@@ -2466,10 +2497,6 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             let jito_url_cl = jito_url_ing.clone();
                                                             let last_jito_cl = Arc::clone(&last_jito_ing);
                                                             let chan_name = cl.channel_name();
-                                                            last_disp_ing.store(
-                                                                now_unix_ms(),
-                                                                Ordering::Relaxed,
-                                                            );
                                                             io_handle.spawn(async move {
                                                                 let _http_guard = http_guard;
                                                                 let send_jito = jito_direct_enabled
@@ -2488,6 +2515,14 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                 let kol_ok = matches!(&kol_res, Ok(r) if r.accepted);
                                                                 let jito_ok = jito_res.is_ok();
                                                                 if kol_ok || jito_ok {
+                                                                    if send_jito && !jito_ok {
+                                                                        debug!(
+                                                                            shred_slot,
+                                                                            jito_err = ?jito_res.as_ref().err(),
+                                                                            sig = %signed.signature_b58,
+                                                                            "[SHRED JITO] Direct fan-out failed while Kolibrio accepted"
+                                                                        );
+                                                                    }
                                                                     ofa_s_cl.fetch_add(1, Ordering::Relaxed);
                                                                     infl_cl.fetch_add(1, Ordering::Relaxed);
                                                                     let used_chan = if kol_ok { chan_name } else { "jito_bundle_only" };
@@ -2512,6 +2547,14 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                     );
                                                                 } else {
                                                                     ofa_e_cl.fetch_add(1, Ordering::Relaxed);
+                                                                    warn!(
+                                                                        shred_slot,
+                                                                        %route,
+                                                                        kol_err = ?kol_res.as_ref().err(),
+                                                                        jito_err = ?jito_res.as_ref().err(),
+                                                                        sig = %signed.signature_b58,
+                                                                        "[SHRED OFA ERROR] Pre-block submission failed on relay(s)"
+                                                                    );
                                                                 }
                                                             });
                                                         }
@@ -2848,6 +2891,14 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             );
                                             continue;
                                         }
+                                        if !simulate_before_send
+                                            && !try_claim_jito_interval(
+                                                &last_disp_ing,
+                                                effective_rate_limit_ms,
+                                            )
+                                        {
+                                            continue;
+                                        }
                                         let client_cl = Arc::clone(ofa_client);
                                         let tel_cl = tel_ing.clone();
                                         let rec_cl = rec_ing.clone();
@@ -2933,7 +2984,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     }
                                                 }
                                             }
-                                            last_d_cl.store(now_unix_ms(), Ordering::Relaxed);
+                                            if simulate_before_send {
+                                                last_d_cl.store(now_unix_ms(), Ordering::Relaxed);
+                                            }
                                             sg_pass_cl.fetch_add(1, Ordering::Relaxed);
                                             let send_jito = jito_direct_enabled
                                                 && tip_lamports >= 1_000
@@ -2964,6 +3017,14 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 matches!(&kol_res, Ok(receipt) if receipt.accepted);
                                             let jito_ok = jito_res.is_ok();
                                             if kol_ok || jito_ok {
+                                                if send_jito && !jito_ok {
+                                                    debug!(
+                                                        slot = detect_slot,
+                                                        jito_err = ?jito_res.as_ref().err(),
+                                                        sig = %signed.signature_b58,
+                                                        "[JITO] Direct fan-out failed while Kolibrio accepted"
+                                                    );
+                                                }
                                                 ofa_sent_cl.fetch_add(1, Ordering::Relaxed);
                                                 arb_metrics::METRICS.record_tx_submitted(
                                                     arb_metrics::RelayType::Jito,
@@ -3015,6 +3076,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     slot = detect_slot,
                                                     route = %route_lbl,
                                                     solve_us,
+                                                    jito_err = ?(send_jito.then(|| jito_res.as_ref().err())).flatten(),
                                                     sig = %signed.signature_b58,
                                                     "[OFA ERROR] Submit error: {}",
                                                     arb_config::redact_url(&e.to_string())
@@ -3026,6 +3088,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     slot = detect_slot,
                                                     route = %route_lbl,
                                                     solve_us,
+                                                    jito_err = ?(send_jito.then(|| jito_res.as_ref().err())).flatten(),
                                                     sig = %signed.signature_b58,
                                                     "[OFA REJECTED] Endpoint did not accept submission (accepted=false)"
                                                 );

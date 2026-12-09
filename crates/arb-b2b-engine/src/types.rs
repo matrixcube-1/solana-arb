@@ -80,7 +80,7 @@ impl ExecutableDex {
             Self::PumpSwap => 60_000,
             Self::RaydiumClmm => 66_000,
             Self::OrcaWhirlpool => 60_000,
-            Self::MeteoraDlmm => 68_000,
+            Self::MeteoraDlmm => 95_000,
             Self::MeteoraDammV2 => 60_000,
             Self::MeteoraDynamic => 50_000,
         }

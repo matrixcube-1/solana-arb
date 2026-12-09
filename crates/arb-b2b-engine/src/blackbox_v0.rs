@@ -407,6 +407,14 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
     let mut candidates: smallvec::SmallVec<[(usize, Option<(u128, u128)>); 64]> =
         smallvec::SmallVec::new();
 
+    let dirty_min_slot = match trigger {
+        // For post-execution Geyser `MintUpdated` at `detect_slot`, ignore ShredStream
+        // write-locks from the exact same `detect_slot` (or older) because Geyser is already
+        // reflecting that executed state; only collide if ShredStream is already at `detect_slot + 1`.
+        EvalTrigger::MintUpdated { .. } => detect_slot.saturating_add(1),
+        EvalTrigger::PreBlockClientSwap { .. } => detect_slot,
+    };
+
     for (r_idx, route) in routes.iter().enumerate() {
         let is_wsol = &route.borrow_mint == wsol_mint;
         if !is_wsol && !live_cfg.allow_usdc_borrow {
@@ -421,13 +429,13 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
                 continue;
             }
             if let Some(meta) = universe.pools.get(usize::from(leg.pool_id)) {
-                if dirty_set.is_dirty_at_or_after(&meta.pool_pk.to_bytes(), detect_slot)
+                if dirty_set.is_dirty_at_or_after(&meta.pool_pk.to_bytes(), dirty_min_slot)
                     || meta
                         .vault_a
-                        .is_some_and(|v| dirty_set.is_dirty_at_or_after(&v.to_bytes(), detect_slot))
+                        .is_some_and(|v| dirty_set.is_dirty_at_or_after(&v.to_bytes(), dirty_min_slot))
                     || meta
                         .vault_b
-                        .is_some_and(|v| dirty_set.is_dirty_at_or_after(&v.to_bytes(), detect_slot))
+                        .is_some_and(|v| dirty_set.is_dirty_at_or_after(&v.to_bytes(), dirty_min_slot))
                 {
                     collided = true;
                     break;
