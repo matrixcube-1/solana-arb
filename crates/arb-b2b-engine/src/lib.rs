@@ -6,16 +6,21 @@ pub mod exact_int_solver;
 pub mod types;
 
 pub use blackbox_v0::{
-    hydrate_pool_state_ro, read_passive_sysvar_clock_ts, solve_best_opportunity_int,
-    solve_best_opportunity_int_with_alts, verify_onchain_mint_orientation, SYSVAR_CLOCK_B58,
+    compute_dual_rail_fee_split, hydrate_pool_state_ro, read_passive_sysvar_clock_ts,
+    solve_best_opportunity_int, solve_best_opportunity_int_with_alts,
+    verify_onchain_mint_orientation, BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS,
+    BLOCKRAZOR_MIN_MEV_BUDGET_LAMPORTS, BLOCKRAZOR_MIN_PRIORITY_FEE_LAMPORTS,
+    BLOCKRAZOR_MIN_TIP_LAMPORTS, JITO_MAX_PRIORITY_FEE_LAMPORTS, JITO_MIN_TIP_LAMPORTS,
+    SYSVAR_CLOCK_B58,
 };
 #[cfg(feature = "solana")]
 pub use blackbox_v0::{
     compile_v0_message_for_opportunity, compile_v0_message_for_opportunity_with_relay,
-    encode_unsigned_sim_v0_base64, solve_and_build_v0, solve_and_build_v0_with_relay,
+    encode_unsigned_sim_v0_base64, solve_and_build_v0,
+    solve_and_build_v0_dual_jito_and_blockrazor, solve_and_build_v0_with_relay,
     solve_and_build_v0_with_relay_and_client_alts,
     solve_and_build_v0_with_tiered_relay_and_client_alts,
-    solve_and_build_v0_with_tiered_relay_and_jito_fallback,
+    solve_and_build_v0_with_tiered_relay_and_jito_fallback, DualSignedV0Payloads,
 };
 pub use client_tx_decoder::{
     decode_client_swap_bytes, decode_client_swap_bytes_with_alts, extract_v0_alt_table_keys,
@@ -2607,6 +2612,74 @@ mod tests {
         assert!(fb_jito_msg.account_keys.contains(&tip_pk));
         assert!(!fb_jito_msg.account_keys.contains(&br_tip));
         assert!(fb_jito_msg.account_keys.contains(&jdf_pk));
+
+        // Dual-Build (`solve_and_build_v0_dual_jito_and_blockrazor`):
+        // Single-pass solve produces two differently-priced signed V0 TXs in parallel.
+        assert!(
+            fb_primary.opportunity.relay_tip_lamports >= BLOCKRAZOR_MIN_MEV_BUDGET_LAMPORTS,
+            "fixture spread must exceed 115k L MEV threshold"
+        );
+        let dual = solve_and_build_v0_dual_jito_and_blockrazor(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            solana_sdk::hash::Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            Some(tip_pk),
+            Some(br_tip),
+            true,
+        )
+        .expect("dual-build must succeed");
+        let dual_jito = dual.tx_jito.expect("tx_jito must build");
+        let dual_br = dual.tx_br.expect("tx_br must build");
+        assert_ne!(dual_jito.signature_b58, dual_br.signature_b58);
+
+        let jito_prio = priority_fee_lamports_int(
+            dual_jito.opportunity.calibrated_cu_limit,
+            dual_jito.opportunity.priority_micro_lamports,
+        );
+        let br_prio = priority_fee_lamports_int(
+            dual_br.opportunity.calibrated_cu_limit,
+            dual_br.opportunity.priority_micro_lamports,
+        );
+        assert!(jito_prio <= JITO_MAX_PRIORITY_FEE_LAMPORTS);
+        assert!(
+            (BLOCKRAZOR_MIN_PRIORITY_FEE_LAMPORTS..=BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS)
+                .contains(&br_prio),
+            "tx_br prio must sit in 15_000..=20_000 L, got {br_prio}"
+        );
+        assert!(dual_br.opportunity.relay_tip_lamports >= BLOCKRAZOR_MIN_TIP_LAMPORTS);
+        assert_eq!(
+            jito_prio + dual_jito.opportunity.relay_tip_lamports,
+            br_prio + dual_br.opportunity.relay_tip_lamports
+        );
+
+        let dj_vtx: solana_sdk::transaction::VersionedTransaction =
+            bincode::deserialize(&dual_jito.raw_tx_bytes).unwrap();
+        let db_vtx: solana_sdk::transaction::VersionedTransaction =
+            bincode::deserialize(&dual_br.raw_tx_bytes).unwrap();
+        let solana_sdk::message::VersionedMessage::V0(dj_msg) = dj_vtx.message else {
+            panic!("expected V0");
+        };
+        let solana_sdk::message::VersionedMessage::V0(db_msg) = db_vtx.message else {
+            panic!("expected V0");
+        };
+        assert!(dj_msg.account_keys.contains(&tip_pk));
+        assert!(!dj_msg.account_keys.contains(&br_tip));
+        assert!(dj_msg.account_keys.contains(&jdf_pk));
+        assert!(db_msg.account_keys.contains(&br_tip));
+        assert!(!db_msg.account_keys.contains(&tip_pk));
+        assert!(!db_msg.account_keys.contains(&jdf_pk));
     }
 
     #[test]
@@ -2740,5 +2813,54 @@ mod tests {
             opp_adapt.legs[0].min_out_raw < opp_flat.legs[0].min_out_raw,
             "adaptive safety must relax leg0 min_out even when inter_leg_safety_ppm == 50"
         );
+    }
+
+    #[test]
+    fn compute_dual_rail_fee_split_enforces_jito_and_blockrazor_budgets_and_conservation() {
+        let cu_limit = 340_000u32;
+        let orig_micro = 5_000u64; // ceil(340_000 * 5_000 / 1_000_000) = 1_700 L
+        let orig_prio = priority_fee_lamports_int(cu_limit, orig_micro);
+        assert_eq!(orig_prio, 1_700);
+
+        // 1. Below 25_000 L minimum -> neither rail builds.
+        assert_eq!(compute_dual_rail_fee_split(cu_limit, orig_micro, 20_000), (None, None));
+
+        // 2. Between 25_000 L and < 115_000 total budget -> tx_jito only (prio <= 1_500 L).
+        let (jito_only, br_none) = compute_dual_rail_fee_split(cu_limit, orig_micro, 50_000);
+        let (j_micro, j_tip) = jito_only.expect("50k tip must build tx_jito");
+        assert!(br_none.is_none(), "51.7k total budget must not build tx_br (< 115k)");
+        let j_prio = priority_fee_lamports_int(cu_limit, j_micro);
+        assert!(j_prio <= JITO_MAX_PRIORITY_FEE_LAMPORTS);
+        assert_eq!(j_prio + j_tip, 50_000 + orig_prio);
+        assert!(j_tip >= 50_000);
+
+        // 3. Exact 115_000 L floor (zero orig prio) -> both tx_jito and tx_br build with exact conservation.
+        let (j_115, b_115) = compute_dual_rail_fee_split(cu_limit, 0, 115_000);
+        let (jm, jt) = j_115.unwrap();
+        let (bm, bt) = b_115.expect("115k budget must build tx_br");
+        assert_eq!(priority_fee_lamports_int(cu_limit, jm) + jt, 115_000);
+        let bp = priority_fee_lamports_int(cu_limit, bm);
+        assert!(
+            (BLOCKRAZOR_MIN_PRIORITY_FEE_LAMPORTS..=BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS).contains(&bp),
+            "expected BR prio in 15_000..=20_000 L, got {bp}"
+        );
+        assert!(bt >= BLOCKRAZOR_MIN_TIP_LAMPORTS);
+        assert_eq!(bp + bt, 115_000);
+        assert_ne!(jm, bm);
+
+        // 4. High tip (327_573 L like shred candidate 3kuTAon...) -> BR prio strictly capped <= 20_000 L.
+        let (j_hi, b_hi) = compute_dual_rail_fee_split(cu_limit, orig_micro, 327_573);
+        let (jm_hi, jt_hi) = j_hi.unwrap();
+        let (bm_hi, bt_hi) = b_hi.unwrap();
+        let jp_hi = priority_fee_lamports_int(cu_limit, jm_hi);
+        let bp_hi = priority_fee_lamports_int(cu_limit, bm_hi);
+        assert!(jp_hi <= JITO_MAX_PRIORITY_FEE_LAMPORTS);
+        assert_eq!(jp_hi + jt_hi, 327_573 + orig_prio);
+        assert!(
+            (19_999..=BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS).contains(&bp_hi),
+            "expected high-tip BR prio near 20_000 L ceiling, got {bp_hi}"
+        );
+        assert_eq!(bp_hi + bt_hi, 327_573 + orig_prio);
+        assert!(bt_hi >= 309_000);
     }
 }

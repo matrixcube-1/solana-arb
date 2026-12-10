@@ -749,4 +749,35 @@ mod tests {
             vec![[5u8; 32], [6u8; 32]]
         );
     }
+
+    #[test]
+    fn mainnet_buy_exact_quote_in_v2_hdngvf_slot_479863804_exact_0_ulp() {
+        // Real Mainnet BuyExactQuoteInV2 TX 32wEP8Umn... (slot 479863804, pool HdngvF...):
+        // pool_base_token_reserves = 28_961_889_755_808, quote_vault = 908_145_798_523,
+        // virtual_quote_reserves = +480_636_169, fees (lp=20, proto=5, creator=50),
+        // spendable_quote_in = 3_045_682_929 -> on-chain base_amount_out = 96_037_016_130.
+        let mut raw = vec![0u8; 301];
+        raw[..8].copy_from_slice(&POOL_DISC);
+        raw[OFF_BASE_MINT..OFF_BASE_MINT + 32].copy_from_slice(&[1u8; 32]);
+        raw[OFF_QUOTE_MINT..OFF_QUOTE_MINT + 32].copy_from_slice(&[2u8; 32]);
+        raw[OFF_LP_SUPPLY..OFF_LP_SUPPLY + 8].copy_from_slice(&1_000_000u64.to_le_bytes());
+        raw[OFF_COIN_CREATOR..OFF_COIN_CREATOR + 32].copy_from_slice(&[9u8; 32]);
+        let vqr: i128 = 480_636_169;
+        raw[OFF_VIRTUAL_QUOTE_RESERVES..OFF_VIRTUAL_QUOTE_RESERVES + 16]
+            .copy_from_slice(&vqr.to_le_bytes());
+
+        let mut pool = PumpSwapPool::from_accounts(
+            &raw,
+            None,
+            28_961_889_755_808,
+            908_145_798_523,
+        )
+        .unwrap();
+        pool.lp_fee_bps = 20;
+        pool.protocol_fee_bps = 5;
+        pool.creator_fee_bps = 50;
+
+        let q = pool.quote_exact_in(3_045_682_929, false).unwrap();
+        assert_eq!(q.amount_out, 96_037_016_130);
+    }
 }

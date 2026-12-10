@@ -16,10 +16,12 @@
 use crate::client_tx_decoder::{
     decode_client_swap_bytes_with_alts, simulate_virtual_post_client_swap_with_constraints,
 };
+#[cfg(feature = "solana")]
+use crate::exact_int_solver::BASE_SIGNATURE_FEE_LAMPORTS;
 use crate::exact_int_solver::{
     compute_min_gross_req_and_cu, leg_spot_ceiling_ratio, mul_ceil_ratio,
-    optimize_route_exact_int_with_refs, quote_pool_state_exact, spot_slope_profitable,
-    spot_upper_bound_gross, SolverConfigInt, PPM_DENOM,
+    optimize_route_exact_int_with_refs, priority_fee_lamports_int, quote_pool_state_exact,
+    spot_slope_profitable, spot_upper_bound_gross, SolverConfigInt, PPM_DENOM,
 };
 #[cfg(feature = "solana")]
 use crate::types::SignedV0Payload;
@@ -43,6 +45,74 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub const SYSVAR_CLOCK_B58: &str = "SysvarC1ock11111111111111111111111111111111";
+
+pub const JITO_MIN_TIP_LAMPORTS: u64 = 25_000;
+pub const JITO_MAX_PRIORITY_FEE_LAMPORTS: u64 = 1_500;
+pub const BLOCKRAZOR_MIN_TIP_LAMPORTS: u64 = 100_000;
+pub const BLOCKRAZOR_MIN_MEV_BUDGET_LAMPORTS: u64 = 115_000;
+pub const BLOCKRAZOR_MIN_PRIORITY_FEE_LAMPORTS: u64 = 15_000;
+pub const BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS: u64 = 20_000;
+
+#[cfg(feature = "solana")]
+#[derive(Debug, Clone)]
+pub struct DualSignedV0Payloads {
+    pub tx_jito: Option<SignedV0Payload>,
+    pub tx_br: Option<SignedV0Payload>,
+}
+
+#[inline]
+fn floor_cu_price_for_lamport_budget(cu_limit: u32, max_prio_lamports: u64) -> u64 {
+    if max_prio_lamports == 0 || cu_limit == 0 {
+        return 0;
+    }
+    let cu = u128::from(cu_limit);
+    let mut micro = (u128::from(max_prio_lamports).saturating_mul(1_000_000)) / cu;
+    while micro > 0 && priority_fee_lamports_int(cu_limit, micro as u64) > max_prio_lamports {
+        micro -= 1;
+    }
+    micro as u64
+}
+
+/// Pure-integer dual-rail MEV split returning `(jito_split, br_split)`, each as
+/// `Some((cu_price_micro_lamports, tip_lamports))` conserving `actual_prio + tip == total_mev_budget`.
+#[inline]
+pub fn compute_dual_rail_fee_split(
+    cu_limit: u32,
+    orig_priority_micro_lamports: u64,
+    orig_relay_tip_lamports: u64,
+) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
+    if orig_relay_tip_lamports < JITO_MIN_TIP_LAMPORTS {
+        return (None, None);
+    }
+    let eff_cu = cu_limit.max(1);
+    let orig_prio_lamports = priority_fee_lamports_int(eff_cu, orig_priority_micro_lamports);
+    let total_mev_budget = orig_relay_tip_lamports.saturating_add(orig_prio_lamports);
+
+    let jito_cu_price_micro =
+        floor_cu_price_for_lamport_budget(eff_cu, JITO_MAX_PRIORITY_FEE_LAMPORTS);
+    let actual_jito_prio = priority_fee_lamports_int(eff_cu, jito_cu_price_micro);
+    let jito_tip = total_mev_budget.saturating_sub(actual_jito_prio);
+    let jito_split = (jito_tip >= JITO_MIN_TIP_LAMPORTS).then_some((jito_cu_price_micro, jito_tip));
+
+    let br_split = if total_mev_budget >= BLOCKRAZOR_MIN_MEV_BUDGET_LAMPORTS {
+        let target_br_prio = total_mev_budget
+            .saturating_sub(BLOCKRAZOR_MIN_TIP_LAMPORTS)
+            .clamp(
+                BLOCKRAZOR_MIN_PRIORITY_FEE_LAMPORTS,
+                BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS,
+            );
+        let br_cu_price_micro = floor_cu_price_for_lamport_budget(eff_cu, target_br_prio);
+        let actual_br_prio = priority_fee_lamports_int(eff_cu, br_cu_price_micro);
+        let br_tip = total_mev_budget.saturating_sub(actual_br_prio);
+        (actual_br_prio <= BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS
+            && br_tip >= BLOCKRAZOR_MIN_TIP_LAMPORTS)
+            .then_some((br_cu_price_micro, br_tip))
+    } else {
+        None
+    };
+
+    (jito_split, br_split)
+}
 
 /// Read `SysvarClock.unix_timestamp` (`i64 @ 32..40`) passively from `AccountStore` (`0` RPC!).
 /// Returns `None` if `SysvarClock` is absent or non-positive so callers never pass `Some(0)` into CLMM/CPMM.
@@ -1634,4 +1704,159 @@ fn solve_and_build_v0_tiered_inner(
     };
 
     Some((primary, used_high_tip, jito_fallback))
+}
+
+/// Single-pass `< 2 ms` solver producing TWO independently optimized V0 payloads in parallel:
+/// - `tx_jito`: `tip >= 25_000 L`, minimal `SetComputeUnitPrice <= 1_500 L` total, full Jito tip.
+/// - `tx_br`: built when `total_mev_budget >= 115_000 L`, `tip >= 100_000 L`, elevated
+///   `SetComputeUnitPrice` in `15_000..=20_000 L` max total for PrioGraph block placement.
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn solve_and_build_v0_dual_jito_and_blockrazor(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    client_decode_alts: &[AddressLookupTableAccount],
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    jito_tip_account: Option<Pubkey>,
+    br_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
+) -> Option<DualSignedV0Payloads> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    use solana_sdk::{
+        message::VersionedMessage, signature::Signer, transaction::VersionedTransaction,
+    };
+
+    if recent_blockhash == Hash::default() {
+        return None;
+    }
+    if jito_tip_account.is_none() && br_tip_account.is_none() {
+        return None;
+    }
+
+    let policy = match trigger {
+        EvalTrigger::MintUpdated { policy, .. }
+        | EvalTrigger::PreBlockClientSwap { policy, .. } => *policy,
+    };
+
+    let detect_slot_hint = exact_store.watermark_slot().max(exact_store.max_slot());
+    let active_alts = warm_alts.active_lookup_accounts_at_slot(detect_slot_hint);
+    let decode_alts: Vec<AddressLookupTableAccount> = if client_decode_alts.is_empty() {
+        Vec::new()
+    } else {
+        let mut merged = Vec::with_capacity(active_alts.len() + client_decode_alts.len());
+        merged.extend(active_alts.iter().cloned());
+        merged.extend(client_decode_alts.iter().cloned());
+        merged
+    };
+    let decode_alt_slice: &[AddressLookupTableAccount] = if client_decode_alts.is_empty() {
+        &active_alts
+    } else {
+        decode_alts.as_slice()
+    };
+    let mut hydrated_cache: rustc_hash::FxHashMap<u16, PoolStateEnum> =
+        rustc_hash::FxHashMap::default();
+
+    let opp = solve_best_opportunity_int_with_cache(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        decode_alt_slice,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        &mut hydrated_cache,
+    )?;
+
+    let (jito_split, br_split) = compute_dual_rail_fee_split(
+        opp.calibrated_cu_limit,
+        opp.priority_micro_lamports,
+        opp.relay_tip_lamports,
+    );
+    if jito_split.is_none() && br_split.is_none() {
+        return None;
+    }
+
+    let active_alts = if opp.detect_slot == detect_slot_hint {
+        active_alts
+    } else {
+        warm_alts.active_lookup_accounts_at_slot(opp.detect_slot)
+    };
+
+    let compile_variant =
+        |variant_opp: ArbOpportunity, tip_acct: Pubkey, jdf: bool| -> Option<SignedV0Payload> {
+            let msg = compile_v0_message_with_cache(
+                &variant_opp,
+                policy,
+                payer.pubkey(),
+                universe,
+                exact_store,
+                &active_alts,
+                kamino_reserves,
+                wsol_mint,
+                recent_blockhash,
+                max_slot_lag,
+                array_radius,
+                alt_miss_tx,
+                Some(&hydrated_cache),
+                Some(tip_acct),
+                jdf,
+            )?;
+            let vtx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[payer]).ok()?;
+            let raw_tx_bytes = bincode::serialize(&vtx).ok()?;
+            if raw_tx_bytes.len() > MAX_TX_SIZE {
+                return None;
+            }
+            let sig_b58 = vtx.signatures.first()?.to_string();
+            let base64_tx = B64.encode(&raw_tx_bytes);
+            Some(SignedV0Payload {
+                raw_tx_bytes,
+                base64_tx,
+                signature_b58: sig_b58,
+                opportunity: variant_opp,
+            })
+        };
+
+    let tx_jito = match (jito_tip_account, jito_split) {
+        (Some(jito_pk), Some((cu_price_micro, tip_lamports))) => {
+            let mut jito_opp = opp.clone();
+            jito_opp.priority_micro_lamports = cu_price_micro;
+            jito_opp.relay_tip_lamports = tip_lamports;
+            jito_opp.base_tx_fee_lamports = BASE_SIGNATURE_FEE_LAMPORTS
+                .saturating_add(priority_fee_lamports_int(jito_opp.calibrated_cu_limit, cu_price_micro));
+            compile_variant(jito_opp, jito_pk, jitodontfront)
+        }
+        _ => None,
+    };
+
+    let tx_br = match (br_tip_account, br_split) {
+        (Some(br_pk), Some((cu_price_micro, tip_lamports))) => {
+            let mut br_opp = opp;
+            br_opp.priority_micro_lamports = cu_price_micro;
+            br_opp.relay_tip_lamports = tip_lamports;
+            br_opp.base_tx_fee_lamports = BASE_SIGNATURE_FEE_LAMPORTS
+                .saturating_add(priority_fee_lamports_int(br_opp.calibrated_cu_limit, cu_price_micro));
+            compile_variant(br_opp, br_pk, false)
+        }
+        _ => None,
+    };
+
+    if tx_jito.is_none() && tx_br.is_none() {
+        return None;
+    }
+
+    Some(DualSignedV0Payloads { tx_jito, tx_br })
 }

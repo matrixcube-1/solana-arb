@@ -1222,8 +1222,14 @@ impl AccountStore {
                 self.accounts.get(&base_pk),
                 self.accounts.get(&quote_pk),
             ) {
-                let pool_ahead = pe.last_write_slot > be.last_write_slot
-                    || pe.last_write_slot > qe.last_write_slot;
+                let is_v2_virtual = d.len() >= pumpswap::OFF_VIRTUAL_QUOTE_RESERVES + 16;
+                let slot_mismatch = if is_v2_virtual {
+                    pe.last_write_slot != be.last_write_slot
+                        || pe.last_write_slot != qe.last_write_slot
+                } else {
+                    pe.last_write_slot > be.last_write_slot
+                        || pe.last_write_slot > qe.last_write_slot
+                };
                 let same_slot_diff_b = pe.last_write_slot == be.last_write_slot
                     && pe.last_txn_sig.is_some()
                     && be.last_txn_sig.is_some()
@@ -1232,7 +1238,7 @@ impl AccountStore {
                     && pe.last_txn_sig.is_some()
                     && qe.last_txn_sig.is_some()
                     && pe.last_txn_sig != qe.last_txn_sig;
-                if pool_ahead || same_slot_diff_b || same_slot_diff_q {
+                if slot_mismatch || same_slot_diff_b || same_slot_diff_q {
                     return Err(QuoteError::SlotMismatch {
                         stored: pe.last_write_slot,
                         requested: now_slot,
@@ -1858,7 +1864,8 @@ mod tests {
         store.upsert_from_rpc(k1, 305, &[0u8; 72]);
         assert!(store.check_sibling_pair_coherent(&k1, &k2, 305, 2).is_ok());
 
-        // 4. PumpSwap: future-slot pool (401) vs older vaults (400) rejected, while older pool (400) vs vaults (401) accepted!
+        // 4. PumpSwap V2 (len=301 with virtual_quote_reserves): ANY slot mismatch between pool & vaults rejected!
+        //    PumpSwap V1 (len=211): older pool (400) vs newer vaults (401) accepted while future pool (401) vs older vaults (400) rejected.
         let ppool = key(106);
         let pva = key(107);
         let pvb = key(108);
@@ -1903,7 +1910,7 @@ mod tests {
         let ppool2 = key(113);
         let pva2 = key(114);
         let pvb2 = key(115);
-        let mut ps2 = ps;
+        let mut ps2 = ps.clone();
         ps2[crate::pumpswap::OFF_BASE_VAULT..crate::pumpswap::OFF_BASE_VAULT + 32]
             .copy_from_slice(&pva2);
         ps2[crate::pumpswap::OFF_QUOTE_VAULT..crate::pumpswap::OFF_QUOTE_VAULT + 32]
@@ -1911,6 +1918,28 @@ mod tests {
         store.upsert_with_meta(ppool2, 400, 1, Some([8u8; 8]), &ps2);
         store.upsert_with_meta(pva2, 401, 3, Some([0xA1u8; 8]), &spl_tok);
         store.upsert_with_meta(pvb2, 401, 4, Some([0xA1u8; 8]), &spl_tok);
+        assert!(matches!(
+            store.build_pumpswap_at_slot_ro(&ppool2, 401, 2),
+            Err(QuoteError::SlotMismatch { .. })
+        ));
+
+        // Synchronized V2 pool + vaults in the same slot + tx_sig passes cleanly.
+        store.upsert_with_meta(ppool2, 401, 5, Some([0xA1u8; 8]), &ps2);
         assert!(store.build_pumpswap_at_slot_ro(&ppool2, 401, 2).is_ok());
+
+        // Legacy V1 pool (len = MIN_POOL_LEN = 211, no virtual_quote_reserves) still accepts older pool (400) vs newer vaults (401).
+        let ppool_v1 = key(116);
+        let pva_v1 = key(117);
+        let pvb_v1 = key(118);
+        let mut ps_v1 = vec![0u8; crate::pumpswap::MIN_POOL_LEN];
+        ps_v1.copy_from_slice(&ps[..crate::pumpswap::MIN_POOL_LEN]);
+        ps_v1[crate::pumpswap::OFF_BASE_VAULT..crate::pumpswap::OFF_BASE_VAULT + 32]
+            .copy_from_slice(&pva_v1);
+        ps_v1[crate::pumpswap::OFF_QUOTE_VAULT..crate::pumpswap::OFF_QUOTE_VAULT + 32]
+            .copy_from_slice(&pvb_v1);
+        store.upsert_with_meta(ppool_v1, 400, 1, Some([8u8; 8]), &ps_v1);
+        store.upsert_with_meta(pva_v1, 401, 6, Some([0xB1u8; 8]), &spl_tok);
+        store.upsert_with_meta(pvb_v1, 401, 7, Some([0xB1u8; 8]), &spl_tok);
+        assert!(store.build_pumpswap_at_slot_ro(&ppool_v1, 401, 2).is_ok());
     }
 }
