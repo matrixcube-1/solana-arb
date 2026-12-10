@@ -32,7 +32,7 @@
 #
 #   [STAGE-2: SUPERVISED LIVE KOLIBRIO OFA LAUNCH]
 #     - Copy to `config.kolibrio.frankfurt.live.toml` after 24h clean Stage-1 soak (`p99 < 2000 us`).
-#     - Fund solver wallet with >= 0.15 SOL (ATA/ALT rent + base fee reserve; flash principal is Kamino).
+#     - Fund solver wallet with >= 0.75-1.0 SOL (8 managed ALTs + ATA/PDA rent + 0.08 SOL reserve; flash principal is Kamino).
 #     - Flip `dry_run = false` and `live_enabled = true` under `[execution]`.
 #     - Re-run `--check-only` (verifies all `{VAR}` secrets expanded & keypair valid), then start via systemd.
 #     - Clean stop: `systemctl stop solana-arb-frankfurt` (`SIGTERM` flushes WAL/SQLite cleanly)
@@ -112,7 +112,7 @@ timeout_ms = 250
 bundle_rate_limit_ms = 50
 jito_bundle_min_interval_ms = 1100
 compute_unit_limit = 600000
-simulate_before_send = true
+simulate_before_send = false
 simulate_in_dry_run = false
 jitodontfront_enabled = false
 simgate_min_slot_retry_ms = 12

@@ -168,11 +168,12 @@ pub fn parse_inflight_bundle_status(resp: &serde_json::Value) -> Result<String, 
     }
 }
 
-/// Query Jito `getInflightBundleStatuses` for a submitted bundle UUID.
-pub async fn get_inflight_bundle_status(
+/// Query Jito `getInflightBundleStatuses` for a submitted bundle UUID with optional `x-jito-auth`.
+pub async fn get_inflight_bundle_status_with_auth(
     client: &Client,
     jito_url: &str,
     bundle_id: &str,
+    auth_uuid: Option<&str>,
 ) -> Result<String, JitoSubmitError> {
     let url = format!("{}/api/v1/bundles", jito_url.trim_end_matches('/'));
     let payload = json!({
@@ -181,13 +182,26 @@ pub async fn get_inflight_bundle_status(
         "method": "getInflightBundleStatuses",
         "params": [[bundle_id]]
     });
-    let resp = client.post(&url).json(&payload).send().await?;
+    let mut req = client.post(&url).json(&payload);
+    if let Some(uuid) = auth_uuid.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("x-jito-auth", uuid);
+    }
+    let resp = req.send().await?;
     let status = resp.status();
     if !status.is_success() {
         return Err(JitoSubmitError::BadStatus(status.as_u16()));
     }
     let json_resp = resp.json::<serde_json::Value>().await?;
     parse_inflight_bundle_status(&json_resp)
+}
+
+/// Query Jito `getInflightBundleStatuses` for a submitted bundle UUID (unauthenticated).
+pub async fn get_inflight_bundle_status(
+    client: &Client,
+    jito_url: &str,
+    bundle_id: &str,
+) -> Result<String, JitoSubmitError> {
+    get_inflight_bundle_status_with_auth(client, jito_url, bundle_id, None).await
 }
 
 /// Parse a `getBundleStatuses` JSON-RPC response into a compact status string.

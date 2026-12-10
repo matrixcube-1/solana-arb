@@ -125,7 +125,24 @@ fn decode_tx_v1_simd0385(
         Some(Pubkey::from(b))
     };
 
-    for wix in &wire_ixs {
+    scan_wire_ixs_for_client_swap(&wire_ixs, &resolve_key_at, universe, wsol_mint, usdc_mint)
+}
+
+fn scan_wire_ixs_for_client_swap<F>(
+    wire_ixs: &[WireIx<'_>],
+    resolve_key_at: &F,
+    universe: &PoolUniverse,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+) -> Option<DecodedClientSwap>
+where
+    F: Fn(usize) -> Option<Pubkey>,
+{
+    let mut matched: Option<DecodedClientSwap> = None;
+    let mut hub_matched: Option<DecodedClientSwap> = None;
+    let mut hub_count: usize = 0;
+
+    for wix in wire_ixs {
         let prog_pk = resolve_key_at(wix.prog_idx)?;
         let mut matched_pool_id: Option<u16> = None;
         for &a_idx in wix.acct_indices {
@@ -142,26 +159,43 @@ fn decode_tx_v1_simd0385(
         let meta = universe.pools.get(usize::from(pool_id))?;
         let a_is_hub = &meta.token_a_mint == wsol_mint || &meta.token_a_mint == usdc_mint;
         let b_is_hub = &meta.token_b_mint == wsol_mint || &meta.token_b_mint == usdc_mint;
-        if a_is_hub && b_is_hub {
-            continue;
-        }
+
         if let Some((amount_in_raw, min_out_raw, client_a_to_b)) = decode_dex_ix_payload(
             meta.dex,
             &prog_pk,
             wix.acct_indices,
-            &resolve_key_at,
+            resolve_key_at,
             meta,
             wix.ix_data,
         ) {
             if amount_in_raw == 0 {
                 continue;
             }
+            if a_is_hub && b_is_hub {
+                hub_count += 1;
+                if hub_count == 1 {
+                    hub_matched = Some(DecodedClientSwap {
+                        pool_id,
+                        non_hub_mint: *wsol_mint,
+                        amount_in_raw,
+                        min_out_raw,
+                        client_a_to_b,
+                    });
+                } else {
+                    hub_matched = None;
+                }
+                continue;
+            }
+            if matched.is_some() {
+                // Multi-leg / competitor atomic arb TX: fail closed instead of half-simulating leg 1!
+                return None;
+            }
             let non_hub_mint = if !a_is_hub {
                 meta.token_a_mint
             } else {
                 meta.token_b_mint
             };
-            return Some(DecodedClientSwap {
+            matched = Some(DecodedClientSwap {
                 pool_id,
                 non_hub_mint,
                 amount_in_raw,
@@ -170,7 +204,7 @@ fn decode_tx_v1_simd0385(
             });
         }
     }
-    None
+    matched.or(if hub_count == 1 { hub_matched } else { None })
 }
 
 struct WireIx<'a> {
@@ -316,61 +350,7 @@ fn decode_as_message(
         alt_readonly.get(ro_rel).copied().flatten()
     };
 
-    let mut matched: Option<DecodedClientSwap> = None;
-    for wix in &wire_ixs {
-        let prog_pk = resolve_key_at(wix.prog_idx)?;
-        let mut matched_pool_id: Option<u16> = None;
-        for &a_idx in wix.acct_indices {
-            if let Some(pk) = resolve_key_at(usize::from(a_idx)) {
-                if let Some(&pid) = universe.pool_index_by_pk.get(&pk) {
-                    matched_pool_id = Some(pid);
-                    break;
-                }
-            }
-        }
-        let Some(pool_id) = matched_pool_id else {
-            continue;
-        };
-        let meta = universe.pools.get(usize::from(pool_id))?;
-
-        // Skip hub-to-hub (`WSOL <-> USDC`) bridge hops so 2-hop client swaps (`WSOL -> USDC -> Mint`)
-        // advance to the actual Long-Tail dislocation leg!
-        let a_is_hub = &meta.token_a_mint == wsol_mint || &meta.token_a_mint == usdc_mint;
-        let b_is_hub = &meta.token_b_mint == wsol_mint || &meta.token_b_mint == usdc_mint;
-        if a_is_hub && b_is_hub {
-            continue;
-        }
-
-        if let Some((amount_in_raw, min_out_raw, client_a_to_b)) = decode_dex_ix_payload(
-            meta.dex,
-            &prog_pk,
-            wix.acct_indices,
-            &resolve_key_at,
-            meta,
-            wix.ix_data,
-        ) {
-            if amount_in_raw == 0 {
-                continue;
-            }
-            if matched.is_some() {
-                // Multi-leg / competitor atomic arb TX: fail closed instead of half-simulating leg 1!
-                return None;
-            }
-            let non_hub_mint = if !a_is_hub {
-                meta.token_a_mint
-            } else {
-                meta.token_b_mint
-            };
-            matched = Some(DecodedClientSwap {
-                pool_id,
-                non_hub_mint,
-                amount_in_raw,
-                min_out_raw,
-                client_a_to_b,
-            });
-        }
-    }
-    matched
+    scan_wire_ixs_for_client_swap(&wire_ixs, &resolve_key_at, universe, wsol_mint, usdc_mint)
 }
 
 #[inline]
@@ -1179,5 +1159,77 @@ mod tests {
                 .is_none(),
             "victim swap exceeding simulated output must be rejected"
         );
+    }
+
+    #[test]
+    fn decodes_single_leg_wsol_usdc_hub_swap_in_v0_and_v1() {
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+        let pool_pk = Pubkey::new_unique();
+        let va = Pubkey::new_unique();
+        let vb = Pubkey::new_unique();
+        let cpmm_prog = Pubkey::from_str_const(raydium_cpmm::CPMM_PROGRAM);
+        let spl_prog = Pubkey::new_unique();
+
+        let meta = CuratedPoolMeta {
+            pool_pk,
+            pool_b58: pool_pk.to_string(),
+            dex: ExecutableDex::RaydiumCpmm,
+            program_id: cpmm_prog,
+            token_a_mint: wsol,
+            token_b_mint: usdc,
+            token_a_program: spl_prog,
+            token_b_program: spl_prog,
+            decimals_a: 9,
+            decimals_b: 6,
+            vault_a: Some(va),
+            vault_b: Some(vb),
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2_500,
+            empirical_leg_cu_p99: 45_000,
+            mev_score_scaled: 1,
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            1,
+            vec![meta],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+
+        let mut ix_data = raydium_cpmm::SWAP_BASE_INPUT_DISC.to_vec();
+        ix_data.extend_from_slice(&250_000_000u64.to_le_bytes());
+        ix_data.extend_from_slice(&5_000u64.to_le_bytes());
+        let accts: [u8; 11] = [0, 0, 0, 2, 0, 0, 3, 4, 0, 0, 5];
+
+        let mut v1 = Vec::new();
+        v1.push(0x81);
+        v1.extend_from_slice(&[1u8, 0u8, 4u8]);
+        v1.extend_from_slice(&0u32.to_le_bytes());
+        v1.extend_from_slice(&[0u8; 32]);
+        v1.push(1u8);
+        v1.push(6u8);
+        v1.extend_from_slice(Pubkey::new_unique().as_ref());
+        v1.extend_from_slice(cpmm_prog.as_ref());
+        v1.extend_from_slice(pool_pk.as_ref());
+        v1.extend_from_slice(va.as_ref());
+        v1.extend_from_slice(vb.as_ref());
+        v1.extend_from_slice(wsol.as_ref());
+        v1.push(1u8);
+        v1.push(accts.len() as u8);
+        v1.extend_from_slice(&(ix_data.len() as u16).to_le_bytes());
+        v1.extend_from_slice(&accts);
+        v1.extend_from_slice(&ix_data);
+        v1.extend_from_slice(&[0u8; 64]);
+
+        let dec = decode_client_swap_bytes_with_alts(&v1, &uni, &wsol, &usdc, &[])
+            .expect("single-leg WSOL/USDC hub swap must decode");
+        assert_eq!(dec.pool_id, 0);
+        assert_eq!(dec.non_hub_mint, wsol);
+        assert_eq!(dec.amount_in_raw, 250_000_000);
+        assert_eq!(dec.min_out_raw, 5_000);
+        assert!(dec.client_a_to_b);
     }
 }

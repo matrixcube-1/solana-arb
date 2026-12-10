@@ -273,6 +273,9 @@ impl RiskManager {
 
     /// Persist the current state atomically (tmp file + rename).
     pub fn save_state(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
         let tmp = path.with_extension("json.tmp");
         let body = serde_json::to_vec(&self.snapshot())
             .map_err(std::io::Error::other)?;

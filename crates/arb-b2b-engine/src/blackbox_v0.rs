@@ -562,7 +562,7 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
         rustc_hash::FxHashMap::default();
     let mut best: Option<ArbOpportunity> = None;
     let mut best_net_lamports: Option<u128> = None;
-    let mut seen_three_hop_pairs: smallvec::SmallVec<[(u16, bool, u16, bool); 16]> =
+    let mut seen_three_hop_pairs: smallvec::SmallVec<[(bool, u16, bool, u16, bool); 16]> =
         smallvec::SmallVec::new();
     let mut three_hop_evaluated: usize = 0;
     const MAX_THREE_HOP_EVALS_PER_MINT: usize = 12;
@@ -573,14 +573,17 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
             if three_hop_evaluated >= MAX_THREE_HOP_EVALS_PER_MINT {
                 continue;
             }
-            // Candidates are already sorted by widest spot ratio; for a fixed `(leg0, leg1)` pair,
-            // keep only the single best `WSOL <-> USDC` bridge pool instead of re-solving all bridges.
-            let pair_key = (
-                route.legs[0].pool_id,
-                route.legs[0].a_to_b,
-                route.legs[1].pool_id,
-                route.legs[1].a_to_b,
-            );
+            // Candidates are sorted by widest spot ratio; deduplicate across `WSOL <-> USDC`
+            // bridge pools using the two non-bridge mint legs (forward `(leg0, leg1)` vs reverse
+            // `(leg1, leg2)`) so reverse 3-hops keep distinct `(p_usdc, p_wsol)` exit pairs.
+            let is_reverse =
+                route.legs[0].output_mint == *wsol_mint || route.legs[0].output_mint == *usdc_mint;
+            let (la, lb) = if is_reverse {
+                (&route.legs[1], &route.legs[2])
+            } else {
+                (&route.legs[0], &route.legs[1])
+            };
+            let pair_key = (is_reverse, la.pool_id, la.a_to_b, lb.pool_id, lb.a_to_b);
             if seen_three_hop_pairs.contains(&pair_key) {
                 continue;
             }
@@ -1189,15 +1192,16 @@ fn compile_v0_message_with_cache(
     if exact_ixs_account_locks(&payer_pk, &ixs) > MAX_TX_ACCOUNT_LOCKS {
         return None;
     }
-    let needs_alt_filter = active_alts.iter().any(|alt| {
+    const ALT_MASK_SENTINEL: Pubkey = Pubkey::new_from_array([0xFF; 32]);
+    let needs_alt_mask = active_alts.iter().any(|alt| {
         alt.addresses.iter().any(|pk| {
             relay_tip_account == Some(*pk)
                 || (jitodontfront && *pk == JITODONTFRONT_PK)
         })
     });
-    let filtered_alts_owned: Vec<AddressLookupTableAccount>;
-    let alts_for_compile: &[AddressLookupTableAccount] = if needs_alt_filter {
-        filtered_alts_owned = active_alts
+    let masked_alts_owned: Vec<AddressLookupTableAccount>;
+    let alts_for_compile: &[AddressLookupTableAccount] = if needs_alt_mask {
+        masked_alts_owned = active_alts
             .iter()
             .map(|alt| AddressLookupTableAccount {
                 key: alt.key,
@@ -1205,14 +1209,21 @@ fn compile_v0_message_with_cache(
                     .addresses
                     .iter()
                     .copied()
-                    .filter(|pk| {
-                        relay_tip_account != Some(*pk)
-                            && !(jitodontfront && *pk == JITODONTFRONT_PK)
+                    .map(|pk| {
+                        // Replace masked keys in place with an unused sentinel so remaining
+                        // 0-based on-chain ALT lookup indices (`u8`) never shift.
+                        if relay_tip_account == Some(pk)
+                            || (jitodontfront && pk == JITODONTFRONT_PK)
+                        {
+                            ALT_MASK_SENTINEL
+                        } else {
+                            pk
+                        }
                     })
                     .collect(),
             })
             .collect();
-        &filtered_alts_owned
+        &masked_alts_owned
     } else {
         active_alts
     };
@@ -1223,7 +1234,7 @@ fn compile_v0_message_with_cache(
         // Queue only shared protocol/pool/vault/array pubkeys (never ephemeral partner revshare/tip
         // recipients, jitodontfront marker, or payer-specific ATAs) for background `ExtendLookupTable`.
         if let Some(tx_miss) = alt_miss_tx {
-            let warm_set: rustc_hash::FxHashSet<Pubkey> = alts_for_compile
+            let warm_set: rustc_hash::FxHashSet<Pubkey> = active_alts
                 .iter()
                 .flat_map(|a| a.addresses.iter().copied())
                 .collect();

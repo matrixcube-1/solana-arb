@@ -152,6 +152,7 @@ mod imp {
         let mut delay = std::time::Duration::from_secs(1);
         let max_delay = std::time::Duration::from_secs(15);
         while !*shutdown_rx.borrow() {
+            let connected_at = std::time::Instant::now();
             match connect_and_stream(&endpoint, x_token.clone(), &sender, &mut shutdown_rx).await {
                 Ok(()) => {
                     if *shutdown_rx.borrow() {
@@ -161,6 +162,9 @@ mod imp {
                     delay = std::time::Duration::from_millis(250);
                 }
                 Err(e) => {
+                    if connected_at.elapsed() >= std::time::Duration::from_secs(30) {
+                        delay = std::time::Duration::from_secs(1);
+                    }
                     error!(
                         "[SHRED] {} ({}). Reconnecting in {:?}",
                         arb_config::redact_err_str(&e),

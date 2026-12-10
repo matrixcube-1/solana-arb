@@ -203,10 +203,10 @@ impl Default for SolverConfigInt {
     }
 }
 
-/// Calibrate cold-wallet-safe `SetComputeUnitLimit` (`135_000 ..= max_cu_limit`) with tight
-/// per-leg CU (`min(default_leg_cu_p99, 72_000) + 12_000`), Kamino+ComputeBudget overhead
-/// (`78_000 CU`), idempotent ATA overhead (`22_000 CU` per unique non-borrow ATA), and
-/// Token-2022 extension overhead (`6_000 CU`).
+/// Calibrate cold-wallet-safe `SetComputeUnitLimit` (`135_000 ..= max_cu_limit`) with venue
+/// per-leg CU (`min(default_leg_cu_p99, 95_000) + 15_000`), Kamino+ComputeBudget overhead
+/// (`96_000 CU` covering cold WSOL ATA create+close), idempotent ATA overhead
+/// (`28_000 CU` per unique non-borrow ATA), and Token-2022 extension overhead (`6_000 CU`).
 pub fn calibrate_route_cu_limit_with_cap(
     universe: &PoolUniverse,
     route: &PrecomputedRoute,
@@ -214,12 +214,12 @@ pub fn calibrate_route_cu_limit_with_cap(
 ) -> u32 {
     const TOKEN_2022_BYTES: [u8; 32] =
         solana_sdk::pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb").to_bytes();
-    let mut total: u32 = 78_000;
+    let mut total: u32 = 96_000;
     let mut non_borrow_atas: SmallVec<[Pubkey; 4]> = SmallVec::new();
     for leg in &route.legs {
         if leg.output_mint != route.borrow_mint && !non_borrow_atas.contains(&leg.output_mint) {
             non_borrow_atas.push(leg.output_mint);
-            total = total.saturating_add(22_000);
+            total = total.saturating_add(28_000);
         }
         let leg_cu = universe
             .pools
@@ -230,9 +230,9 @@ pub fn calibrate_route_cu_limit_with_cap(
                 {
                     total = total.saturating_add(6_000);
                 }
-                m.dex.default_leg_cu_p99().min(72_000).saturating_add(12_000)
+                m.dex.default_leg_cu_p99().min(95_000).saturating_add(15_000)
             })
-            .unwrap_or(72_000);
+            .unwrap_or(85_000);
         total = total.saturating_add(leg_cu);
     }
     let ceil = max_cu_limit.max(135_000);
@@ -1699,15 +1699,14 @@ fn optimize_route_exact_int_impl<'a>(
     // relaxes `min_out_raw` on legs `0..N-1` (capped at `1/8` of gross bps and `adaptive_inter_leg_safety_max_ppm`)
     // so intra-slot reserve movement does not trigger `6018`/`6036`/`6040` on intermediate hops,
     // while strictly enforcing zero-loss full repayment + tip + min_net on the final leg.
-    if cfg.inter_leg_safety_ppm == 0
-        && cfg.adaptive_inter_leg_safety_max_ppm > 0
+    if cfg.adaptive_inter_leg_safety_max_ppm > cfg.inter_leg_safety_ppm
         && route.legs.len() >= 2
     {
         let gross_ppm =
             ((init_gross_profit_raw as u128).saturating_mul(PPM_DENOM)) / (best_q.max(1) as u128);
         let cand_ppm =
             ((gross_ppm / 8).min(cfg.adaptive_inter_leg_safety_max_ppm as u128)) as u64;
-        if cand_ppm > 0 {
+        if cand_ppm > cfg.inter_leg_safety_ppm {
             let mut safe_cfg = *cfg;
             safe_cfg.inter_leg_safety_ppm = cand_ppm;
             if let EvalClass::Ok {

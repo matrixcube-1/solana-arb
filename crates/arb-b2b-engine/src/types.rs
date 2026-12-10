@@ -239,7 +239,9 @@ impl PoolUniverse {
             })
             .collect();
 
-        const MAX_ROUTES_PER_MINT: usize = 96;
+        const MAX_ROUTES_PER_MINT: usize = 160;
+        const MAX_THREE_HOP_FWD_WSOL: usize = 40;
+        const MAX_THREE_HOP_REV_WSOL: usize = 40;
         let mut routes_by_mint: FxHashMap<Pubkey, Arc<[PrecomputedRoute]>> = FxHashMap::default();
         for (&mint, pool_ids) in &pools_by_mint {
             if mint == wsol_mint || mint == usdc_mint || pool_ids.len() < 2 {
@@ -247,8 +249,7 @@ impl PoolUniverse {
             }
             let mut routes: Vec<PrecomputedRoute> = Vec::new();
 
-            // 1. 2-hop cycles: `Hub -> Mint (pool i) -> Hub (pool j)` for Hub in {WSOL, USDC}
-            for hub in [wsol_mint, usdc_mint] {
+            let append_two_hop_for_hub = |hub: Pubkey, routes: &mut Vec<PrecomputedRoute>| {
                 for &p_buy in pool_ids.iter() {
                     let meta_buy = &pools[usize::from(p_buy)];
                     let buy_a_to_b = if meta_buy.token_a_mint == hub && meta_buy.token_b_mint == mint {
@@ -263,7 +264,7 @@ impl PoolUniverse {
                             continue;
                         }
                         if routes.len() >= MAX_ROUTES_PER_MINT {
-                            break;
+                            return;
                         }
                         let meta_sell = &pools[usize::from(p_sell)];
                         let sell_a_to_b =
@@ -301,108 +302,45 @@ impl PoolUniverse {
                         });
                     }
                 }
-            }
+            };
 
-            // 2. 3-hop cross-hub cycles (WSOL-borrowed directions first so reverse cross-hub routes
-            //    `WSOL -> USDC (bridge) -> Mint (USDC pool) -> WSOL (WSOL pool)` are never clipped
-            //    by unused USDC-borrow combinations).
-            'three_hop: for (hub_start, hub_mid) in [(wsol_mint, usdc_mint), (usdc_mint, wsol_mint)] {
-                for &p_leg1 in pool_ids.iter() {
-                    let m1 = &pools[usize::from(p_leg1)];
-                    let l1_ab = if m1.token_a_mint == hub_start && m1.token_b_mint == mint {
-                        true
-                    } else if m1.token_b_mint == hub_start && m1.token_a_mint == mint {
-                        false
-                    } else {
-                        continue;
-                    };
-                    for &p_leg2 in pool_ids.iter() {
-                        if p_leg2 == p_leg1 {
-                            continue;
-                        }
-                        let m2 = &pools[usize::from(p_leg2)];
-                        let l2_ab = if m2.token_a_mint == mint && m2.token_b_mint == hub_mid {
+            let append_three_hop_fwd =
+                |hub_start: Pubkey,
+                 hub_mid: Pubkey,
+                 max_added: usize,
+                 routes: &mut Vec<PrecomputedRoute>| {
+                    let mut added = 0usize;
+                    for &p_leg1 in pool_ids.iter() {
+                        let m1 = &pools[usize::from(p_leg1)];
+                        let l1_ab = if m1.token_a_mint == hub_start && m1.token_b_mint == mint {
                             true
-                        } else if m2.token_b_mint == mint && m2.token_a_mint == hub_mid {
+                        } else if m1.token_b_mint == hub_start && m1.token_a_mint == mint {
                             false
                         } else {
                             continue;
                         };
-                        for &p_bridge in &bridge_hub_pools {
-                            if routes.len() >= MAX_ROUTES_PER_MINT {
-                                break 'three_hop;
+                        for &p_leg2 in pool_ids.iter() {
+                            if p_leg2 == p_leg1 {
+                                continue;
                             }
-                            let mb = &pools[usize::from(p_bridge)];
-                            let lb_ab =
-                                if mb.token_a_mint == hub_mid && mb.token_b_mint == hub_start {
-                                    true
-                                } else if mb.token_b_mint == hub_mid && mb.token_a_mint == hub_start
-                                {
-                                    false
-                                } else {
-                                    continue;
-                                };
-                            let mut legs = SmallVec::new();
-                            legs.push(PrecomputedLeg {
-                                pool_id: p_leg1,
-                                a_to_b: l1_ab,
-                                input_mint: hub_start,
-                                output_mint: mint,
-                            });
-                            legs.push(PrecomputedLeg {
-                                pool_id: p_leg2,
-                                a_to_b: l2_ab,
-                                input_mint: mint,
-                                output_mint: hub_mid,
-                            });
-                            legs.push(PrecomputedLeg {
-                                pool_id: p_bridge,
-                                a_to_b: lb_ab,
-                                input_mint: hub_mid,
-                                output_mint: hub_start,
-                            });
-                            routes.push(PrecomputedRoute {
-                                borrow_mint: hub_start,
-                                complexity: RouteComplexityClass::ThreeHopMixedDlmm,
-                                legs,
-                            });
-                        }
-                    }
-                }
-                if hub_start == wsol_mint {
-                    for &p_bridge in &bridge_hub_pools {
-                        let mb = &pools[usize::from(p_bridge)];
-                        let b_wsol_to_usdc =
-                            if mb.token_a_mint == wsol_mint && mb.token_b_mint == usdc_mint {
+                            let m2 = &pools[usize::from(p_leg2)];
+                            let l2_ab = if m2.token_a_mint == mint && m2.token_b_mint == hub_mid {
                                 true
-                            } else if mb.token_b_mint == wsol_mint && mb.token_a_mint == usdc_mint {
+                            } else if m2.token_b_mint == mint && m2.token_a_mint == hub_mid {
                                 false
                             } else {
                                 continue;
                             };
-                        for &p_usdc in pool_ids.iter() {
-                            let mu = &pools[usize::from(p_usdc)];
-                            let u_usdc_to_mint =
-                                if mu.token_a_mint == usdc_mint && mu.token_b_mint == mint {
-                                    true
-                                } else if mu.token_b_mint == usdc_mint && mu.token_a_mint == mint {
-                                    false
-                                } else {
-                                    continue;
-                                };
-                            for &p_wsol in pool_ids.iter() {
-                                if p_wsol == p_usdc {
-                                    continue;
+                            for &p_bridge in &bridge_hub_pools {
+                                if added >= max_added || routes.len() >= MAX_ROUTES_PER_MINT {
+                                    return;
                                 }
-                                if routes.len() >= MAX_ROUTES_PER_MINT {
-                                    break 'three_hop;
-                                }
-                                let mw = &pools[usize::from(p_wsol)];
-                                let w_mint_to_wsol =
-                                    if mw.token_a_mint == mint && mw.token_b_mint == wsol_mint {
+                                let mb = &pools[usize::from(p_bridge)];
+                                let lb_ab =
+                                    if mb.token_a_mint == hub_mid && mb.token_b_mint == hub_start {
                                         true
-                                    } else if mw.token_b_mint == mint
-                                        && mw.token_a_mint == wsol_mint
+                                    } else if mb.token_b_mint == hub_mid
+                                        && mb.token_a_mint == hub_start
                                     {
                                         false
                                     } else {
@@ -410,33 +348,109 @@ impl PoolUniverse {
                                     };
                                 let mut legs = SmallVec::new();
                                 legs.push(PrecomputedLeg {
-                                    pool_id: p_bridge,
-                                    a_to_b: b_wsol_to_usdc,
-                                    input_mint: wsol_mint,
-                                    output_mint: usdc_mint,
-                                });
-                                legs.push(PrecomputedLeg {
-                                    pool_id: p_usdc,
-                                    a_to_b: u_usdc_to_mint,
-                                    input_mint: usdc_mint,
+                                    pool_id: p_leg1,
+                                    a_to_b: l1_ab,
+                                    input_mint: hub_start,
                                     output_mint: mint,
                                 });
                                 legs.push(PrecomputedLeg {
-                                    pool_id: p_wsol,
-                                    a_to_b: w_mint_to_wsol,
+                                    pool_id: p_leg2,
+                                    a_to_b: l2_ab,
                                     input_mint: mint,
-                                    output_mint: wsol_mint,
+                                    output_mint: hub_mid,
+                                });
+                                legs.push(PrecomputedLeg {
+                                    pool_id: p_bridge,
+                                    a_to_b: lb_ab,
+                                    input_mint: hub_mid,
+                                    output_mint: hub_start,
                                 });
                                 routes.push(PrecomputedRoute {
-                                    borrow_mint: wsol_mint,
+                                    borrow_mint: hub_start,
                                     complexity: RouteComplexityClass::ThreeHopMixedDlmm,
                                     legs,
                                 });
+                                added += 1;
                             }
                         }
                     }
+                };
+
+            let append_three_hop_rev_wsol = |max_added: usize, routes: &mut Vec<PrecomputedRoute>| {
+                let mut added = 0usize;
+                for &p_bridge in &bridge_hub_pools {
+                    let mb = &pools[usize::from(p_bridge)];
+                    let b_wsol_to_usdc =
+                        if mb.token_a_mint == wsol_mint && mb.token_b_mint == usdc_mint {
+                            true
+                        } else if mb.token_b_mint == wsol_mint && mb.token_a_mint == usdc_mint {
+                            false
+                        } else {
+                            continue;
+                        };
+                    for &p_usdc in pool_ids.iter() {
+                        let mu = &pools[usize::from(p_usdc)];
+                        let u_usdc_to_mint =
+                            if mu.token_a_mint == usdc_mint && mu.token_b_mint == mint {
+                                true
+                            } else if mu.token_b_mint == usdc_mint && mu.token_a_mint == mint {
+                                false
+                            } else {
+                                continue;
+                            };
+                        for &p_wsol in pool_ids.iter() {
+                            if p_wsol == p_usdc {
+                                continue;
+                            }
+                            if added >= max_added || routes.len() >= MAX_ROUTES_PER_MINT {
+                                return;
+                            }
+                            let mw = &pools[usize::from(p_wsol)];
+                            let w_mint_to_wsol =
+                                if mw.token_a_mint == mint && mw.token_b_mint == wsol_mint {
+                                    true
+                                } else if mw.token_b_mint == mint && mw.token_a_mint == wsol_mint {
+                                    false
+                                } else {
+                                    continue;
+                                };
+                            let mut legs = SmallVec::new();
+                            legs.push(PrecomputedLeg {
+                                pool_id: p_bridge,
+                                a_to_b: b_wsol_to_usdc,
+                                input_mint: wsol_mint,
+                                output_mint: usdc_mint,
+                            });
+                            legs.push(PrecomputedLeg {
+                                pool_id: p_usdc,
+                                a_to_b: u_usdc_to_mint,
+                                input_mint: usdc_mint,
+                                output_mint: mint,
+                            });
+                            legs.push(PrecomputedLeg {
+                                pool_id: p_wsol,
+                                a_to_b: w_mint_to_wsol,
+                                input_mint: mint,
+                                output_mint: wsol_mint,
+                            });
+                            routes.push(PrecomputedRoute {
+                                borrow_mint: wsol_mint,
+                                complexity: RouteComplexityClass::ThreeHopMixedDlmm,
+                                legs,
+                            });
+                            added += 1;
+                        }
+                    }
                 }
-            }
+            };
+
+            // Strictly order WSOL routes first so unused USDC-borrow combinations or dense
+            // 3-hop forward pairs can NEVER clip WSOL 2-hop, forward 3-hop, or reverse 3-hop.
+            append_two_hop_for_hub(wsol_mint, &mut routes);
+            append_three_hop_fwd(wsol_mint, usdc_mint, MAX_THREE_HOP_FWD_WSOL, &mut routes);
+            append_three_hop_rev_wsol(MAX_THREE_HOP_REV_WSOL, &mut routes);
+            append_two_hop_for_hub(usdc_mint, &mut routes);
+            append_three_hop_fwd(usdc_mint, wsol_mint, MAX_ROUTES_PER_MINT, &mut routes);
 
             if !routes.is_empty() {
                 routes_by_mint.insert(mint, routes.into());

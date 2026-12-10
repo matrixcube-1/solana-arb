@@ -829,8 +829,8 @@ mod tests {
         let usdc_routes = p1.ne(&p2).then(|| p2); // keep compiler happy
         let _ = usdc_routes;
         let route = &v4.routes_by_mint[&meme][0];
-        // 78_000 base + 22_000 (meme ATA) + (66_000 + 12_000) + 6_000 (T22) + (72_000 + 12_000) + 6_000 (T22) = 274_000
-        assert_eq!(calibrate_route_cu_limit(&v4, route), 274_000);
+        // 96_000 base + 28_000 (meme ATA) + (66_000 + 15_000) + 6_000 (T22) + (95_000 + 15_000) + 6_000 (T22) = 327_000
+        assert_eq!(calibrate_route_cu_limit(&v4, route), 327_000);
 
         // `allow_usdc_borrow = false` rejects USDC routes cleanly
         let v_a = V4Pool {
@@ -2427,6 +2427,7 @@ mod tests {
         let mk_tok = |amt: u64| {
             let mut b = vec![0u8; 165];
             b[64..72].copy_from_slice(&amt.to_le_bytes());
+            b[108] = 1; // AccountState::Initialized (required by spl_token_amount)
             b
         };
         store.upsert(va0.to_bytes(), 10, &mk_tok(100_000_000_000));
@@ -2439,7 +2440,7 @@ mod tests {
         let warm = arb_executor::WarmAltSnapshot::default().merge_extended_table(
             AddressLookupTableAccount {
                 key: Pubkey::new_unique(),
-                addresses: vec![va0, tip_pk, jdf_pk],
+                addresses: vec![tip_pk, jdf_pk, va0],
             },
             0,
         );
@@ -2494,5 +2495,146 @@ mod tests {
         };
         assert!(v0_msg.account_keys.contains(&tip_pk));
         assert!(v0_msg.account_keys.contains(&jdf_pk));
+        assert_eq!(v0_msg.address_table_lookups.len(), 1);
+        assert_eq!(
+            v0_msg.address_table_lookups[0].writable_indexes,
+            vec![2],
+            "va0 must retain exact on-chain ALT index 2 even when earlier entries are masked"
+        );
+        assert!(!v0_msg.address_table_lookups[0].readonly_indexes.contains(&0));
+        assert!(!v0_msg.address_table_lookups[0].readonly_indexes.contains(&1));
+    }
+
+    #[test]
+    fn dense_mint_keeps_both_forward_and_reverse_3hop_and_adaptive_safety_runs_with_nonzero_floor() {
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+        let meme = Pubkey::new_unique();
+        let spl = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let ps_prog = Pubkey::from_str_const(ps_cpi::PUMPSWAP_PROGRAM);
+        let mk = |a: Pubkey, b: Pubkey| CuratedPoolMeta {
+            pool_pk: Pubkey::new_unique(),
+            pool_b58: String::new(),
+            dex: ExecutableDex::PumpSwap,
+            program_id: ps_prog,
+            token_a_mint: a,
+            token_b_mint: b,
+            token_a_program: spl,
+            token_b_program: spl,
+            decimals_a: 6,
+            decimals_b: 9,
+            vault_a: Some(Pubkey::new_unique()),
+            vault_b: Some(Pubkey::new_unique()),
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2_500,
+            empirical_leg_cu_p99: 60_000,
+            mev_score_scaled: 1,
+        };
+        let mut metas = Vec::new();
+        // 6 WSOL<->MEME pools + 6 USDC<->MEME pools (dense 12-pool mint) + 4 WSOL<->USDC bridges
+        for _ in 0..6 {
+            metas.push(mk(wsol, meme));
+        }
+        for _ in 0..6 {
+            metas.push(mk(usdc, meme));
+        }
+        for _ in 0..4 {
+            metas.push(mk(wsol, usdc));
+        }
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            1,
+            metas,
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let routes = uni.routes_by_mint.get(&meme).expect("dense meme routes");
+        let fwd_3hop = routes.iter().any(|r| {
+            r.borrow_mint == wsol
+                && r.legs.len() == 3
+                && r.legs[0].input_mint == wsol
+                && r.legs[0].output_mint == meme
+                && r.legs[1].output_mint == usdc
+                && r.legs[2].output_mint == wsol
+        });
+        let rev_3hop = routes.iter().any(|r| {
+            r.borrow_mint == wsol
+                && r.legs.len() == 3
+                && r.legs[0].input_mint == wsol
+                && r.legs[0].output_mint == usdc
+                && r.legs[1].output_mint == meme
+                && r.legs[2].output_mint == wsol
+        });
+        assert!(fwd_3hop, "dense mint must keep forward WSOL 3-hop routes");
+        assert!(rev_3hop, "dense mint must keep reverse WSOL 3-hop routes");
+
+        // Verify adaptive cushion activates even when `inter_leg_safety_ppm` is non-zero (`50 < 1_200`).
+        let p_in = V4Pool {
+            status: 1,
+            coin_vault_amount: 100_000_000_000,
+            pc_vault_amount: 100_000_000_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            swap_fee_numerator: 25,
+            swap_fee_denominator: 10_000,
+            pool_open_time: 0,
+            now: None,
+        };
+        let p_out = V4Pool {
+            pc_vault_amount: 60_000_000_000,
+            ..p_in
+        };
+        let small_uni = PoolUniverse::from_curated_pools(
+            1,
+            1,
+            vec![
+                CuratedPoolMeta {
+                    dex: ExecutableDex::RaydiumV4,
+                    program_id: ExecutableDex::RaydiumV4.program_id_str().parse().unwrap(),
+                    token_a_mint: wsol,
+                    token_b_mint: meme,
+                    ..mk(wsol, meme)
+                },
+                CuratedPoolMeta {
+                    dex: ExecutableDex::RaydiumV4,
+                    program_id: ExecutableDex::RaydiumV4.program_id_str().parse().unwrap(),
+                    token_a_mint: wsol,
+                    token_b_mint: meme,
+                    ..mk(wsol, meme)
+                },
+            ],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let st = [
+            PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(p_in))),
+            PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(p_out))),
+        ];
+        let route_2 = &small_uni.routes_by_mint[&meme][0];
+        let mut cfg = SolverConfigInt {
+            inter_leg_safety_ppm: 50,
+            adaptive_inter_leg_safety_max_ppm: 1_200,
+            min_net_profit_wsol_raw: 15_000,
+            ..SolverConfigInt::default()
+        };
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::BackrunOnlySignal {
+            rev_recv_address: Pubkey::new_unique(),
+        });
+        let opp_adapt = optimize_route_exact_int(&small_uni, route_2, 100, &wsol, &cfg, &policy, |id| {
+            st[usize::from(id)].clone()
+        })
+        .expect("adaptive cushion with non-zero base floor must solve");
+        cfg.adaptive_inter_leg_safety_max_ppm = 50;
+        let opp_flat = optimize_route_exact_int(&small_uni, route_2, 100, &wsol, &cfg, &policy, |id| {
+            st[usize::from(id)].clone()
+        })
+        .expect("flat floor must solve");
+        assert!(
+            opp_adapt.legs[0].min_out_raw < opp_flat.legs[0].min_out_raw,
+            "adaptive safety must relax leg0 min_out even when inter_leg_safety_ppm == 50"
+        );
     }
 }

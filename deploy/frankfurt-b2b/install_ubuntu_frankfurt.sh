@@ -15,7 +15,7 @@ echo "[1/6] Installing Ubuntu build dependencies..."
 sudo apt-get update -qq
 sudo apt-get install -y -qq \
     build-essential clang libclang-dev cmake pkg-config libssl-dev \
-    protobuf-compiler curl git python3 libcap2-bin
+    perl protobuf-compiler curl git python3 libcap2-bin
 
 if ! command -v cargo >/dev/null 2>&1; then
     echo "[2/6] Installing Rust stable toolchain via rustup..."
