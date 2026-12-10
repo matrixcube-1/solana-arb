@@ -1679,6 +1679,7 @@ fn mc_layer6_curator_token2022_tlv_fuzz_and_shred_dirty_set() {
                 gross_profit_raw: 4_990_000,
                 base_tx_fee_lamports: 5_000,
                 partner_rebate_lamports: 0,
+                relay_tip_lamports: 0,
                 net_profit_raw: 4_985_000,
                 calibrated_cu_limit: cu_est,
                 priority_micro_lamports: 0,
