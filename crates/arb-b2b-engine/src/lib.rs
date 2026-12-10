@@ -14,6 +14,7 @@ pub use blackbox_v0::{
     compile_v0_message_for_opportunity, compile_v0_message_for_opportunity_with_relay,
     encode_unsigned_sim_v0_base64, solve_and_build_v0, solve_and_build_v0_with_relay,
     solve_and_build_v0_with_relay_and_client_alts,
+    solve_and_build_v0_with_tiered_relay_and_client_alts,
 };
 pub use client_tx_decoder::{
     decode_client_swap_bytes, decode_client_swap_bytes_with_alts, extract_v0_alt_table_keys,
@@ -833,8 +834,8 @@ mod tests {
         let usdc_routes = p1.ne(&p2).then(|| p2); // keep compiler happy
         let _ = usdc_routes;
         let route = &v4.routes_by_mint[&meme][0];
-        // 96_000 base + 28_000 (meme ATA) + (66_000 + 15_000) + 6_000 (T22) + (95_000 + 15_000) + 6_000 (T22) = 327_000
-        assert_eq!(calibrate_route_cu_limit(&v4, route), 327_000);
+        // 76_000 base + 18_000 (meme ATA) + (66_000 + 5_000) + 6_000 (T22) + (75_000 + 5_000) + 6_000 (T22) = 257_000
+        assert_eq!(calibrate_route_cu_limit(&v4, route), 257_000);
 
         // `allow_usdc_borrow = false` rejects USDC routes cleanly
         let v_a = V4Pool {
@@ -2507,6 +2508,63 @@ mod tests {
         );
         assert!(!v0_msg.address_table_lookups[0].readonly_indexes.contains(&0));
         assert!(!v0_msg.address_table_lookups[0].readonly_indexes.contains(&1));
+
+        // Tiered relay selection: when `opp.relay_tip_lamports >= min_tip`, select `br_tip`
+        // statically (and omit `jitodontfront`); otherwise fall back to `tip_pk`.
+        let br_tip = Pubkey::new_unique();
+        let (tiered_signed, used_hi) = solve_and_build_v0_with_tiered_relay_and_client_alts(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            solana_sdk::hash::Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            Some(tip_pk),
+            Some((br_tip, 1_000)),
+            true,
+        )
+        .expect("tiered relay compile must succeed");
+        assert!(used_hi);
+        let tiered_vtx: solana_sdk::transaction::VersionedTransaction =
+            bincode::deserialize(&tiered_signed.raw_tx_bytes).unwrap();
+        let solana_sdk::message::VersionedMessage::V0(tiered_msg) = tiered_vtx.message else {
+            panic!("expected V0");
+        };
+        assert!(tiered_msg.account_keys.contains(&br_tip));
+        assert!(!tiered_msg.account_keys.contains(&tip_pk));
+        assert!(!tiered_msg.account_keys.contains(&jdf_pk));
+
+        let (_, used_hi_low_cap) = solve_and_build_v0_with_tiered_relay_and_client_alts(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            solana_sdk::hash::Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            Some(tip_pk),
+            Some((br_tip, 999_999_999)),
+            true,
+        )
+        .expect("tiered relay fallback must succeed");
+        assert!(!used_hi_low_cap);
     }
 
     #[test]

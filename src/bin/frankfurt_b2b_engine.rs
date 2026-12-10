@@ -23,10 +23,10 @@
 use anyhow::{bail, Context, Result};
 use arb_b2b_engine::{
     decode_client_swap_bytes_with_alts, extract_v0_alt_table_keys, new_shared_pool_universe,
-    solve_and_build_v0_with_relay, solve_and_build_v0_with_relay_and_client_alts, B2bBidPolicy,
-    EvalTrigger, ExecutableDex, OfaSubmissionConfig, PoolUniverse, SharedPoolUniverse,
-    SignedV0Payload, SolverConfigInt, DEFAULT_CALIBRATED_REBATE_BPS, KAMINO_DEFAULT_FEE_PPM,
-    SYSVAR_CLOCK_B58,
+    solve_and_build_v0_with_relay, solve_and_build_v0_with_tiered_relay_and_client_alts,
+    B2bBidPolicy, EvalTrigger, ExecutableDex, OfaSubmissionConfig, PoolUniverse,
+    SharedPoolUniverse, SignedV0Payload, SolverConfigInt, DEFAULT_CALIBRATED_REBATE_BPS,
+    KAMINO_DEFAULT_FEE_PPM, SYSVAR_CLOCK_B58,
 };
 use arb_config::{AppConfig, B2bOfaConfig, B2bWsPartnerConfig, SOL_MINT, USDC_MINT};
 use arb_executor::{
@@ -44,8 +44,8 @@ use arb_monitor::{
 };
 use arb_network::{
     for_each_shred_tx, global_confirmed_blockhash_cache, run_shredstream_with_shutdown,
-    run_yellowstone_stream_with_control, ExactAccountUpdate, ExactFeedControl, PoolUpdate,
-    ShredBatch, ShredDirtySet, VaultFeed,
+    run_yellowstone_stream_with_control, BlockrazorClient, ExactAccountUpdate, ExactFeedControl,
+    PoolUpdate, ShredBatch, ShredDirtySet, VaultFeed,
 };
 use arb_ofa_b2b::{
     prepare_outbound_b2b_reply, run_b2b_websocket_supervisor_with_dry_run, B2bPartnerKind,
@@ -1697,6 +1697,104 @@ async fn submit_jito_eu_fanout(
     (true, any_ok, first_err)
 }
 
+#[inline]
+fn pick_blockrazor_tip_override(
+    br_client: Option<&BlockrazorClient>,
+    br_tips: &[Pubkey],
+    br_cursor: &AtomicUsize,
+    last_br_ms: &AtomicU64,
+    br_min_interval_ms: u64,
+    min_tip_lamports: u64,
+) -> Option<(Pubkey, u64)> {
+    br_client?;
+    if br_tips.is_empty()
+        || now_unix_ms().saturating_sub(last_br_ms.load(Ordering::Relaxed)) < br_min_interval_ms
+    {
+        return None;
+    }
+    let idx = br_cursor.fetch_add(1, Ordering::Relaxed) % br_tips.len();
+    Some((br_tips[idx], min_tip_lamports))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_blockrazor_and_record(
+    br_cl: &BlockrazorClient,
+    tel_cl: &TelemetryHandle,
+    rec_cl: &mpsc::Sender<DispatchedPending>,
+    infl_cl: &AtomicUsize,
+    ofa_sent_cl: &AtomicU64,
+    ofa_err_cl: &AtomicU64,
+    sim_cl: reqwest::Client,
+    rpc_cl: String,
+    signed: &SignedV0Payload,
+    source: &'static str,
+    route_lbl: String,
+    detect_slot: u64,
+    solve_us: u64,
+    wsol_mint: Pubkey,
+    out_atas: Vec<Pubkey>,
+) {
+    let t0 = Instant::now();
+    match br_cl.send_transaction(&signed.base64_tx).await {
+        Ok(br_sig) => {
+            let br_rtt_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            ofa_sent_cl.fetch_add(1, Ordering::Relaxed);
+            arb_metrics::METRICS.record_tx_submitted(arb_metrics::RelayType::Blockrazor);
+            infl_cl.fetch_add(1, Ordering::Relaxed);
+            record_dispatch_and_maybe_queue_reconcile(
+                tel_cl,
+                Some(rec_cl),
+                "blockrazor_swqos",
+                signed,
+                solve_us,
+                wsol_mint,
+                out_atas,
+            );
+            info!(
+                source,
+                slot = detect_slot,
+                route = %route_lbl,
+                borrow_raw = signed.opportunity.flash_borrow_raw,
+                expected_net_raw = signed.opportunity.net_profit_raw,
+                tip_lamports = signed.opportunity.relay_tip_lamports,
+                cu_limit = signed.opportunity.calibrated_cu_limit,
+                wire_bytes = signed.raw_tx_bytes.len(),
+                solve_us,
+                br_rtt_us,
+                br_sig = %br_sig,
+                sig = %signed.signature_b58,
+                "[BLOCKRAZOR SENT] Signed V0 accepted by Frankfurt SWQoS"
+            );
+            tokio::spawn(simulate_v0_post_send_diag(
+                sim_cl,
+                rpc_cl,
+                signed.base64_tx.clone(),
+                signed.signature_b58.clone(),
+                source,
+                route_lbl,
+                detect_slot,
+                signed.opportunity.calibrated_cu_limit,
+                signed.opportunity.relay_tip_lamports,
+                signed.opportunity.net_profit_raw,
+            ));
+        }
+        Err(e) => {
+            ofa_err_cl.fetch_add(1, Ordering::Relaxed);
+            tel_cl.record_solve_us(solve_us);
+            warn!(
+                source,
+                slot = detect_slot,
+                route = %route_lbl,
+                solve_us,
+                tip_lamports = signed.opportunity.relay_tip_lamports,
+                sig = %signed.signature_b58,
+                "[BLOCKRAZOR ERROR] Submit error: {}",
+                arb_config::redact_url(&e.to_string())
+            );
+        }
+    }
+}
+
 async fn seed_known_open_atas(
     http_client: &reqwest::Client,
     rpc_url: &str,
@@ -1961,6 +2059,23 @@ fn run_check_only(config_path: &str) -> Result<()> {
         config.b2b.curator_refresh_secs.max(90)
     );
     println!(" Outbound OFA     : {}", ofa_summary);
+    println!(
+        " BlockRazor SWQoS : {}",
+        if config.blockrazor.enabled {
+            format!(
+                "ENABLED ({}, mode={}, apikey={})",
+                arb_config::redact_url(&config.blockrazor.endpoint),
+                config.blockrazor.mode,
+                if config.blockrazor.resolve_api_key().trim().is_empty() {
+                    "UNSET"
+                } else {
+                    "SET"
+                }
+            )
+        } else {
+            "DISABLED".to_string()
+        }
+    );
     println!(
         " Inbound B2B WS   : {} configured session(s)",
         ws_sessions.len()
@@ -2994,6 +3109,70 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             config.execution.simulate_before_send
         };
     const MAX_CONCURRENT_HTTP_SUBMITS: usize = 8;
+    const BLOCKRAZOR_MIN_TIP_LAMPORTS: u64 = 100_000;
+    let br_min_interval_ms = arb_config::BLOCKRAZOR_MIN_SEND_INTERVAL_MS;
+    let mut br_client_opt: Option<BlockrazorClient> = None;
+    let mut br_tip_pubkeys: Vec<Pubkey> = Vec::new();
+    if !dry_run && config.blockrazor.enabled {
+        let br_http = reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .timeout(Duration::from_millis(800))
+            .build()
+            .context("failed to build BlockRazor HTTP client")?;
+        let br = BlockrazorClient::new(&br_http, &config.blockrazor)
+            .context("invalid [blockrazor] configuration")?;
+        match br.get_tip_accounts().await {
+            Ok(tips) => {
+                br_tip_pubkeys = tips
+                    .iter()
+                    .filter_map(|s| Pubkey::from_str(s).ok())
+                    .collect();
+                if br_tip_pubkeys.is_empty() {
+                    warn!("[BLOCKRAZOR] Disabled: /getTipAccounts returned 0 valid pubkeys");
+                } else {
+                    info!(
+                        mode = %config.blockrazor.mode,
+                        endpoint = %arb_config::redact_url(&config.blockrazor.endpoint),
+                        tip_accounts = br_tip_pubkeys.len(),
+                        "[BLOCKRAZOR] Armed Frankfurt SWQoS channel"
+                    );
+                    let br_keep = br.clone();
+                    let mut s_br = shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        let mut tick = tokio::time::interval(Duration::from_secs(30));
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = s_br.changed() => {
+                                    if *s_br.borrow() { break; }
+                                }
+                                _ = tick.tick() => {
+                                    if let Err(e) = br_keep.health().await {
+                                        debug!(
+                                            "[BLOCKRAZOR] Keep-alive /health ping failed: {}",
+                                            arb_config::redact_url(&e.to_string())
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    br_client_opt = Some(br);
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "[BLOCKRAZOR] Disabled at boot (/getTipAccounts failed): {}",
+                    arb_config::redact_url(&e.to_string())
+                );
+            }
+        }
+    }
+    let br_tip_pubkeys: Arc<Vec<Pubkey>> = Arc::new(br_tip_pubkeys);
+    let br_tip_cursor = Arc::new(AtomicUsize::new(0));
+    let last_br_dispatch_ms = Arc::new(AtomicU64::new(0));
     let http_submits_inflight = Arc::new(AtomicUsize::new(0));
     struct SubmitInflightGuard(Arc<AtomicUsize>);
     impl Drop for SubmitInflightGuard {
@@ -3030,6 +3209,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let jito_tip_strs_ing = Arc::clone(&jito_tip_strs);
         let jito_http_ing = jito_http_client.clone();
         let jito_pool_ing = Arc::clone(&jito_eu_endpoints);
+        let br_cl_ing = br_client_opt.clone();
+        let br_tips_ing = Arc::clone(&br_tip_pubkeys);
+        let br_cursor_ing = Arc::clone(&br_tip_cursor);
+        let last_br_ing = Arc::clone(&last_br_dispatch_ms);
         let atas_ing = Arc::clone(&known_open_atas);
         let last_disp_ing = Arc::clone(&last_dispatch_ms);
         let wal_lamports_ing = Arc::clone(&wallet_lamports);
@@ -3227,10 +3410,22 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             } else {
                                                 None
                                             };
-                                            let signed_opt = {
+                                            let br_override = if !dry_run && shredstream_live_send {
+                                                pick_blockrazor_tip_override(
+                                                    br_cl_ing.as_ref(),
+                                                    &br_tips_ing,
+                                                    &br_cursor_ing,
+                                                    &last_br_ing,
+                                                    br_min_interval_ms,
+                                                    BLOCKRAZOR_MIN_TIP_LAMPORTS,
+                                                )
+                                            } else {
+                                                None
+                                            };
+                                            let solved_pair = {
                                                 let st_ro = store_ing.read();
                                                 let alt_guard = alts_ing.load();
-                                                solve_and_build_v0_with_relay_and_client_alts(
+                                                solve_and_build_v0_with_tiered_relay_and_client_alts(
                                                     &trigger,
                                                     &snap,
                                                     &st_ro,
@@ -3247,10 +3442,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     array_radius,
                                                     Some(&alt_miss_ing),
                                                     tip_pk_opt,
+                                                    br_override,
                                                     jitodontfront_enabled,
                                                 )
                                             };
-                                            if let Some(signed) = signed_opt {
+                                            if let Some((signed, used_blockrazor)) = solved_pair {
                                                 if !decoded_ok {
                                                     shred_dec_ing.fetch_add(1, Ordering::Relaxed);
                                                 }
@@ -3297,10 +3493,17 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         if wal_lamports_ing.load(Ordering::Relaxed)
                                                             >= min_sol_lamports
                                                                 .saturating_add(rent_needed)
-                                                            && try_claim_jito_interval(
-                                                                &last_disp_ing,
-                                                                effective_rate_limit_ms,
-                                                            )
+                                                            && if used_blockrazor {
+                                                                try_claim_jito_interval(
+                                                                    &last_br_ing,
+                                                                    br_min_interval_ms,
+                                                                )
+                                                            } else {
+                                                                try_claim_jito_interval(
+                                                                    &last_disp_ing,
+                                                                    effective_rate_limit_ms,
+                                                                )
+                                                            }
                                                         {
                                                             let cl = Arc::clone(ofa_client);
                                                             let tel_cl = tel_ing.clone();
@@ -3315,11 +3518,35 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             let jito_http_opt = jito_http_ing.clone();
                                                             let jito_pool_cl = Arc::clone(&jito_pool_ing);
                                                             let jito_tips_cl = Arc::clone(&jito_tip_strs_ing);
+                                                            let br_cl_opt = br_cl_ing.clone();
                                                             let sim_cl = sim_http_ing.clone();
                                                             let rpc_cl = rpc_url_ing.clone();
                                                             let chan_name = cl.channel_name();
                                                             io_handle.spawn(async move {
                                                                 let _http_guard = http_guard;
+                                                                if used_blockrazor {
+                                                                    if let Some(ref br_cl) = br_cl_opt {
+                                                                        submit_blockrazor_and_record(
+                                                                            br_cl,
+                                                                            &tel_cl,
+                                                                            &rec_cl,
+                                                                            &infl_cl,
+                                                                            &ofa_s_cl,
+                                                                            &ofa_e_cl,
+                                                                            sim_cl,
+                                                                            rpc_cl,
+                                                                            &signed,
+                                                                            "SHRED",
+                                                                            route,
+                                                                            shred_slot,
+                                                                            solve_us,
+                                                                            wsol_mint,
+                                                                            out_atas,
+                                                                        )
+                                                                        .await;
+                                                                    }
+                                                                    return;
+                                                                }
                                                                 let max_targets = if signed.opportunity.relay_tip_lamports >= 500_000 {
                                                                     2
                                                                 } else {
@@ -3523,15 +3750,28 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 } else {
                                     None
                                 };
-                                let signed_opt = {
+                                let br_override = if !dry_run {
+                                    pick_blockrazor_tip_override(
+                                        br_cl_ing.as_ref(),
+                                        &br_tips_ing,
+                                        &br_cursor_ing,
+                                        &last_br_ing,
+                                        br_min_interval_ms,
+                                        BLOCKRAZOR_MIN_TIP_LAMPORTS,
+                                    )
+                                } else {
+                                    None
+                                };
+                                let solved_pair = {
                                     let st_ro = store_ing.read();
                                     let alt_guard = alts_ing.load();
-                                    solve_and_build_v0_with_relay(
+                                    solve_and_build_v0_with_tiered_relay_and_client_alts(
                                         &trigger,
                                         &snap,
                                         &st_ro,
                                         &dirty_ing,
                                         &alt_guard,
+                                        &[],
                                         bh,
                                         &kamino_ing,
                                         &payer_ing,
@@ -3542,10 +3782,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         array_radius,
                                         Some(&alt_miss_ing),
                                         tip_pk_opt,
+                                        br_override,
                                         jitodontfront_enabled,
                                     )
                                 };
-                                if let Some(signed) = signed_opt {
+                                if let Some((signed, used_blockrazor)) = solved_pair {
                                     if signed.raw_tx_bytes.len() > MAX_TX_SIZE {
                                         warn!(
                                             "[OFA] Dropping oversized V0 payload ({} B > {} B)",
@@ -3738,13 +3979,21 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             ));
                                             continue;
                                         }
-                                        if !simulate_before_send
-                                            && !try_claim_jito_interval(
-                                                &last_disp_ing,
-                                                effective_rate_limit_ms,
-                                            )
-                                        {
-                                            continue;
+                                        if !simulate_before_send {
+                                            let claimed = if used_blockrazor {
+                                                try_claim_jito_interval(
+                                                    &last_br_ing,
+                                                    br_min_interval_ms,
+                                                )
+                                            } else {
+                                                try_claim_jito_interval(
+                                                    &last_disp_ing,
+                                                    effective_rate_limit_ms,
+                                                )
+                                            };
+                                            if !claimed {
+                                                continue;
+                                            }
                                         }
                                         let client_cl = Arc::clone(ofa_client);
                                         let tel_cl = tel_ing.clone();
@@ -3755,6 +4004,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             SubmitInflightGuard(Arc::clone(&http_submits_ing))
                                         };
                                         let last_d_cl = Arc::clone(&last_disp_ing);
+                                        let last_br_cl = Arc::clone(&last_br_ing);
+                                        let br_cl_opt = br_cl_ing.clone();
                                         let sim_cl = sim_http_ing.clone();
                                         let rpc_cl = rpc_url_ing.clone();
                                         let jito_http_opt = jito_http_ing.clone();
@@ -3831,15 +4082,46 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     }
                                                 }
                                             }
-                                            if simulate_before_send
-                                                && !try_claim_jito_interval(
-                                                    &last_d_cl,
-                                                    effective_rate_limit_ms,
-                                                )
-                                            {
-                                                return;
+                                            if simulate_before_send {
+                                                let claimed = if used_blockrazor {
+                                                    try_claim_jito_interval(
+                                                        &last_br_cl,
+                                                        br_min_interval_ms,
+                                                    )
+                                                } else {
+                                                    try_claim_jito_interval(
+                                                        &last_d_cl,
+                                                        effective_rate_limit_ms,
+                                                    )
+                                                };
+                                                if !claimed {
+                                                    return;
+                                                }
                                             }
                                             sg_pass_cl.fetch_add(1, Ordering::Relaxed);
+                                            if used_blockrazor {
+                                                if let Some(ref br_cl) = br_cl_opt {
+                                                    submit_blockrazor_and_record(
+                                                        br_cl,
+                                                        &tel_cl,
+                                                        &rec_cl,
+                                                        &infl_cl,
+                                                        &ofa_sent_cl,
+                                                        &ofa_err_cl,
+                                                        sim_cl,
+                                                        rpc_cl,
+                                                        &signed,
+                                                        "GEYSER",
+                                                        route_lbl,
+                                                        detect_slot,
+                                                        solve_us,
+                                                        wsol_mint,
+                                                        out_atas,
+                                                    )
+                                                    .await;
+                                                }
+                                                return;
+                                            }
                                             let max_targets = if simulate_before_send || tip_lamports >= 100_000 {
                                                 2
                                             } else {

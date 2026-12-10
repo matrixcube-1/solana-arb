@@ -1390,6 +1390,55 @@ pub fn solve_and_build_v0_with_relay_and_client_alts(
     relay_tip_account: Option<Pubkey>,
     jitodontfront: bool,
 ) -> Option<SignedV0Payload> {
+    solve_and_build_v0_with_tiered_relay_and_client_alts(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        warm_alts,
+        client_decode_alts,
+        recent_blockhash,
+        kamino_reserves,
+        payer,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        relay_tip_account,
+        None,
+        jitodontfront,
+    )
+    .map(|(p, _)| p)
+}
+
+/// Complete `< 2 ms` Black-Box entry point with single-pass solve and tiered relay tip override:
+/// when `high_tip_override = Some((hi_pk, min_tip))` and `opp.relay_tip_lamports >= min_tip`,
+/// emits the tip transfer directly to `hi_pk` (without `jitodontfront` Jito marker) and returns
+/// `(payload, true)`; otherwise uses `default_tip_account` and returns `(payload, false)`.
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn solve_and_build_v0_with_tiered_relay_and_client_alts(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    client_decode_alts: &[AddressLookupTableAccount],
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    default_tip_account: Option<Pubkey>,
+    high_tip_override: Option<(Pubkey, u64)>,
+    jitodontfront: bool,
+) -> Option<(SignedV0Payload, bool)> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use solana_sdk::{
         message::VersionedMessage, signature::Signer, transaction::VersionedTransaction,
@@ -1436,6 +1485,12 @@ pub fn solve_and_build_v0_with_relay_and_client_alts(
         &mut hydrated_cache,
     )?;
 
+    let (chosen_tip_account, used_high_tip) = match high_tip_override {
+        Some((hi_pk, min_tip)) if opp.relay_tip_lamports >= min_tip => (Some(hi_pk), true),
+        _ => (default_tip_account, false),
+    };
+    let use_jdf = jitodontfront && !used_high_tip;
+
     let active_alts = if opp.detect_slot == detect_slot_hint {
         active_alts
     } else {
@@ -1456,8 +1511,8 @@ pub fn solve_and_build_v0_with_relay_and_client_alts(
         array_radius,
         alt_miss_tx,
         Some(&hydrated_cache),
-        relay_tip_account,
-        jitodontfront,
+        chosen_tip_account,
+        use_jdf,
     )?;
 
     let vtx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[payer]).ok()?;
@@ -1468,10 +1523,13 @@ pub fn solve_and_build_v0_with_relay_and_client_alts(
     let sig_b58 = vtx.signatures.first()?.to_string();
     let base64_tx = B64.encode(&raw_tx_bytes);
 
-    Some(SignedV0Payload {
-        raw_tx_bytes,
-        base64_tx,
-        signature_b58: sig_b58,
-        opportunity: opp,
-    })
+    Some((
+        SignedV0Payload {
+            raw_tx_bytes,
+            base64_tx,
+            signature_b58: sig_b58,
+            opportunity: opp,
+        },
+        used_high_tip,
+    ))
 }
