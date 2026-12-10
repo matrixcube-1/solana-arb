@@ -286,7 +286,7 @@ mod tests {
         let global_cfg = Pubkey::new_unique();
         let user_base_ata = Pubkey::new_unique();
         let user_quote_ata = Pubkey::new_unique();
-        let payer = Keypair::new();
+        let payer = solana_sdk::signer::keypair::keypair_from_seed(&[0x11u8; 32]).unwrap();
         let pump_prog: Pubkey = ExecutableDex::PumpSwap.program_id_str().parse().unwrap();
 
         // Canonical (`token_a = base = meme`, `token_b = quote = wsol`) and inverted (`token_a = wsol`, `token_b = meme`)
@@ -499,7 +499,7 @@ mod tests {
         let global_cfg = Pubkey::new_unique();
         let user_base_ata = Pubkey::new_unique();
         let user_quote_ata = Pubkey::new_unique();
-        let payer = Keypair::new();
+        let payer = solana_sdk::signer::keypair::keypair_from_seed(&[0x22u8; 32]).unwrap();
         let pump_prog: Pubkey = ExecutableDex::PumpSwap.program_id_str().parse().unwrap();
 
         let uni_inv = build_single_pumpswap_universe(
@@ -2444,7 +2444,7 @@ mod tests {
             },
             0,
         );
-        let payer = solana_sdk::signature::Keypair::new();
+        let payer = solana_sdk::signer::keypair::keypair_from_seed(&[0x33u8; 32]).unwrap();
         let mk_kamino = |mint: Pubkey| arb_executor::KaminoFlashAccounts {
             user_authority: payer.pubkey().to_string(),
             lending_market_authority: Pubkey::new_unique().to_string(),
