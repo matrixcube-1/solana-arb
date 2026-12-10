@@ -18,10 +18,15 @@ pub mod pool_update;
 pub mod shred_dirty;
 pub mod shred_entries;
 pub mod shredstream_grpc;
+pub mod leader_schedule;
 pub mod tip_oracle;
 pub mod vault_tracker;
 
 pub use blockrazor::{BlockrazorClient, BlockrazorError};
+pub use leader_schedule::{
+    run_leader_schedule_poller, LeaderScheduleSnapshot, LeaderScheduleTracker,
+    DEFAULT_JITO_VALIDATORS_URL,
+};
 pub use grpc_stream::{
     run_yellowstone_stream, run_yellowstone_stream_with_control, ExactAccountUpdate,
     ExactFeedControl, VaultFeed,

@@ -83,6 +83,7 @@ mod tests {
                 net_profit_raw,
                 calibrated_cu_limit: 260_000,
                 priority_micro_lamports: 1_000,
+                use_own_wsol: false,
                 complexity: RouteComplexityClass::ThreeHopMixedDlmm,
                 legs: SmallVec::new(),
             },

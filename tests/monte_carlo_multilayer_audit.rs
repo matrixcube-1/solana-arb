@@ -1683,6 +1683,7 @@ fn mc_layer6_curator_token2022_tlv_fuzz_and_shred_dirty_set() {
                 net_profit_raw: 4_985_000,
                 calibrated_cu_limit: cu_est,
                 priority_micro_lamports: 0,
+                use_own_wsol: false,
                 complexity: RouteComplexityClass::TwoHopConcentrated,
                 legs: Default::default(),
             },

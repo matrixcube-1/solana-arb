@@ -25,11 +25,12 @@ pub use blackbox_v0::{
 pub use client_tx_decoder::{
     decode_client_swap_bytes, decode_client_swap_bytes_with_alts, extract_v0_alt_table_keys,
     for_each_v0_alt_resolved_key, simulate_virtual_post_client_swap, DecodedClientSwap,
+    JUPITER_V6_PROGRAM,
 };
 pub use exact_int_solver::{
-    calibrate_route_cu_limit, closed_form_cpmm_two_hop_seed_u64, kamino_fee_ceil_raw,
-    optimize_route_exact_int, priority_fee_lamports_int, quote_pool_state_exact, SolverConfigInt,
-    KAMINO_DEFAULT_FEE_PPM,
+    calibrate_route_cu_limit, calibrate_route_cu_limit_for_mode, closed_form_cpmm_two_hop_seed_u64,
+    kamino_fee_ceil_raw, optimize_route_exact_int, priority_fee_lamports_int,
+    quote_pool_state_exact, SolverConfigInt, KAMINO_DEFAULT_FEE_PPM,
 };
 pub use types::{
     new_shared_pool_universe, ArbOpportunity, B2bBidPolicy, CuratedPoolMeta, EvalTrigger,
@@ -2862,5 +2863,140 @@ mod tests {
         );
         assert_eq!(bp_hi + bt_hi, 327_573 + orig_prio);
         assert!(bt_hi >= 309_000);
+    }
+
+    #[test]
+    fn own_wsol_fast_path_omits_kamino_cuts_cu_below_150k_and_falls_back_when_insufficient() {
+        use arb_network::ShredDirtySet;
+        use arb_quote_exact::store::AccountStore;
+
+        let wsol = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+        let usdc = Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let meme = Pubkey::new_unique();
+        let spl = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let p_a = Pubkey::new_unique();
+        let p_b = Pubkey::new_unique();
+        let va0 = Pubkey::new_unique();
+        let vb0 = Pubkey::new_unique();
+        let va1 = Pubkey::new_unique();
+        let vb1 = Pubkey::new_unique();
+
+        let mk_v4 = |pool_pk: Pubkey, va: Pubkey, vb: Pubkey, c_amt: u64, pc_amt: u64| {
+            let mut raw = vec![0u8; 752];
+            raw[0..8].copy_from_slice(&1u64.to_le_bytes());
+            raw[336..368].copy_from_slice(va.as_ref());
+            raw[368..400].copy_from_slice(vb.as_ref());
+            raw[400..432].copy_from_slice(wsol.as_ref());
+            raw[432..464].copy_from_slice(meme.as_ref());
+            raw[176..184].copy_from_slice(&25u64.to_le_bytes());
+            raw[184..192].copy_from_slice(&10_000u64.to_le_bytes());
+            let mut sa = vec![0u8; 72];
+            sa[64..72].copy_from_slice(&c_amt.to_le_bytes());
+            let mut sb = vec![0u8; 72];
+            sb[64..72].copy_from_slice(&pc_amt.to_le_bytes());
+            let meta = CuratedPoolMeta {
+                pool_pk,
+                pool_b58: pool_pk.to_string(),
+                dex: ExecutableDex::RaydiumV4,
+                program_id: ExecutableDex::RaydiumV4.program_id_str().parse().unwrap(),
+                token_a_mint: wsol,
+                token_b_mint: meme,
+                token_a_program: spl,
+                token_b_program: spl,
+                decimals_a: 9,
+                decimals_b: 6,
+                vault_a: Some(va),
+                vault_b: Some(vb),
+                amm_config: None,
+                prewarmed_arrays: Vec::new(),
+                base_fee_ppm: 2_500,
+                empirical_leg_cu_p99: 36_000,
+                mev_score_scaled: 1,
+            };
+            (meta, raw, sa, sb)
+        };
+
+        let (m0, r0, va0_d, vb0_d) = mk_v4(p_a, va0, vb0, 10_000_000_000, 10_000_000_000);
+        let (m1, r1, va1_d, vb1_d) = mk_v4(p_b, va1, vb1, 5_000_000_000, 10_000_000_000);
+        let uni = PoolUniverse::from_curated_pools(
+            1, 1, vec![m0, m1], wsol, usdc, DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let mut store = AccountStore::with_max_slot_lag(2);
+        for (pk, d) in [
+            (p_a, r0), (va0, va0_d), (vb0, vb0_d),
+            (p_b, r1), (va1, va1_d), (vb1, vb1_d),
+        ] {
+            store.track(pk.to_bytes());
+            store.upsert(pk.to_bytes(), 100, &d);
+        }
+        store.advance_watermark(100);
+
+        let payer = solana_sdk::signer::keypair::keypair_from_seed(&[0x44u8; 32]).unwrap();
+        let kamino_resv = Pubkey::new_unique();
+        let mk_kamino = |mint: Pubkey| arb_executor::KaminoFlashAccounts {
+            user_authority: payer.pubkey().to_string(),
+            lending_market_authority: Pubkey::new_unique().to_string(),
+            lending_market: Pubkey::new_unique().to_string(),
+            reserve: kamino_resv.to_string(),
+            reserve_liquidity_mint: mint.to_string(),
+            reserve_source_liquidity: Pubkey::new_unique().to_string(),
+            user_destination_liquidity: Pubkey::new_unique().to_string(),
+            reserve_liquidity_fee_receiver: Pubkey::new_unique().to_string(),
+        };
+        let reserves = arb_executor::KaminoReservePair {
+            wsol: mk_kamino(wsol),
+            usdc: mk_kamino(usdc),
+        };
+        let warm = arb_executor::WarmAltSnapshot::default();
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
+            rev_recv_address: payer.pubkey(),
+            priority_micro_lamports: 0,
+        });
+        let tip_pk = Pubkey::new_unique();
+
+        // 1. Funded Own-WSOL inventory (`5 SOL`) >= `best_q` -> omits Kamino & drops CU < 150k!
+        let cfg_own = SolverConfigInt {
+            own_wsol_balance_raw: 5_000_000_000,
+            relay_tip_share_bps: 5_000,
+            relay_tip_min_protocol_lamports: 1_000,
+            relay_tip_max_lamports: 10_000_000,
+            ..SolverConfigInt::default()
+        };
+        let own_payload = solve_and_build_v0_with_relay(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni, &store, &ShredDirtySet::new(), &warm, Hash::new_unique(),
+            &reserves, &payer, &wsol, &usdc, &cfg_own, 2, 2, None, Some(tip_pk), false,
+        )
+        .expect("own-wsol solve must succeed");
+        assert!(own_payload.opportunity.use_own_wsol);
+        assert_eq!(own_payload.opportunity.kamino_fee_raw, 0);
+        assert!(
+            own_payload.opportunity.calibrated_cu_limit < 150_000,
+            "own-wsol calibrated_cu_limit={} must be < 150_000",
+            own_payload.opportunity.calibrated_cu_limit
+        );
+        let kamino_prog = Pubkey::from_str_const("KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
+        let own_vtx: VersionedTransaction = bincode::deserialize(&own_payload.raw_tx_bytes).unwrap();
+        let VersionedMessage::V0(own_msg) = own_vtx.message else { panic!("V0") };
+        assert!(!own_msg.account_keys.contains(&kamino_prog));
+        assert!(!own_msg.account_keys.contains(&kamino_resv));
+
+        // 2. Insufficient Own-WSOL (`1_000` < `best_q`) -> automatic Kamino fallback!
+        let cfg_fb = SolverConfigInt {
+            own_wsol_balance_raw: 1_000,
+            ..cfg_own
+        };
+        let fb_payload = solve_and_build_v0_with_relay(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni, &store, &ShredDirtySet::new(), &warm, Hash::new_unique(),
+            &reserves, &payer, &wsol, &usdc, &cfg_fb, 2, 2, None, Some(tip_pk), false,
+        )
+        .expect("kamino fallback solve must succeed");
+        assert!(!fb_payload.opportunity.use_own_wsol);
+        assert!(fb_payload.opportunity.kamino_fee_raw > 0);
+        let fb_vtx: VersionedTransaction = bincode::deserialize(&fb_payload.raw_tx_bytes).unwrap();
+        let VersionedMessage::V0(fb_msg) = fb_vtx.message else { panic!("V0") };
+        assert!(fb_msg.account_keys.contains(&kamino_prog));
+        assert!(fb_msg.account_keys.contains(&kamino_resv));
     }
 }

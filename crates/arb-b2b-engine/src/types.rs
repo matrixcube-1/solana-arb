@@ -638,6 +638,7 @@ pub struct ArbOpportunity {
     pub net_profit_raw: u64,
     pub calibrated_cu_limit: u32,
     pub priority_micro_lamports: u64,
+    pub use_own_wsol: bool,
     pub complexity: RouteComplexityClass,
     pub legs: SmallVec<[ResolvedLegInt; 4]>,
 }

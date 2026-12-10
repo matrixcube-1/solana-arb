@@ -706,6 +706,15 @@ pub struct ExecutionConfig {
     /// Whether Stage-2 may dispatch ShredStream `PreBlockClientSwap` candidates directly before RPC simulation (`false` = shadow+ShredDirtySet guard only).
     #[serde(default)]
     pub shredstream_preblock_live_send: bool,
+    /// Enable fast-path execution using persistent own-inventory WSOL ATA (omitting Kamino flash borrow/repay).
+    #[serde(default)]
+    pub own_wsol_enabled: bool,
+    /// Enable in-RAM SVM (`LiteSVM`) pre-send simulation prior to HTTP RPC fallback on Geyser `tx_br`.
+    #[serde(default = "default_true")]
+    pub in_ram_svm_sim_enabled: bool,
+    /// Enable local `LeaderScheduleTracker` to skip direct Jito bundle submissions on non-Jito slots.
+    #[serde(default = "default_true")]
+    pub leader_schedule_enabled: bool,
 }
 
 fn default_simgate_min_slot_retry_ms() -> u64 {
@@ -2120,6 +2129,9 @@ mod tests {
             capture_journal_path: "capture_journal.jsonl".into(),
             simgate_min_slot_retry_ms: 12,
             shredstream_preblock_live_send: false,
+            own_wsol_enabled: false,
+            in_ram_svm_sim_enabled: true,
+            leader_schedule_enabled: true,
         }
     }
 

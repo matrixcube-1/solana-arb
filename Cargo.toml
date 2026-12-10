@@ -16,6 +16,7 @@ members = [
     "crates/arb-b2b-engine",
     "crates/arb-graph-curator",
     "crates/arb-ofa-b2b",
+    "crates/arb-svm-sim",
     "crates/arb-monitor",
     ".",
 ]
@@ -70,7 +71,7 @@ required-features = ["solana"]
 # `solana-client`, keeping the no-feature build fast.
 [features]
 default = []
-solana = ["arb-executor/solana", "arb-b2b-engine/solana", "arb-ofa-b2b/solana", "dep:solana-client"]
+solana = ["arb-executor/solana", "arb-b2b-engine/solana", "arb-ofa-b2b/solana", "dep:solana-client", "dep:arb-svm-sim"]
 
 [dependencies]
 arb-config = { path = "crates/arb-config" }
@@ -105,6 +106,7 @@ arb-rt = { path = "crates/arb-rt" }
 # transitive deps beyond `tokio` (already in this Cargo.toml) — adding it
 # does not lengthen the build chain.
 arb-metrics = { path = "crates/arb-metrics" }
+arb-svm-sim = { path = "crates/arb-svm-sim", optional = true }
 # Solana SDK types (keypair, signature, VersionedTransaction) — used by
 # the `solana` feature path (real compile/sign/simulate/submit).
 solana-sdk = { workspace = true }

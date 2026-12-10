@@ -879,8 +879,13 @@ fn compile_v0_message_with_cache(
         return None;
     }
 
-    let borrow_mint_str = opp.borrow_mint.to_string();
-    let kamino_accts = kamino_reserves.for_mint_str(&borrow_mint_str)?;
+    let use_own_wsol = opp.use_own_wsol && &opp.borrow_mint == wsol_mint;
+    let kamino_accts_opt = if use_own_wsol {
+        None
+    } else {
+        let borrow_mint_str = opp.borrow_mint.to_string();
+        Some(kamino_reserves.for_mint_str(&borrow_mint_str)?)
+    };
     const ATA_PROG: Pubkey = Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
     const SPL_TOK_PROG: Pubkey =
         Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -895,24 +900,26 @@ fn compile_v0_message_with_cache(
         opp.priority_micro_lamports,
     ));
 
-    // 1. Always emit `CreateIdempotent` for `opp.borrow_mint` (`WSOL` or `USDC`) FIRST so
-    //    Kamino `flash_borrow_reserve_liquidity` never hits `AccountNotInitialized` (including
-    //    after inline `CloseAccount` WSOL unwraps!).
+    // 1. In Kamino flash-loan mode, emit `CreateIdempotent` for `opp.borrow_mint` FIRST so
+    //    `flash_borrow_reserve_liquidity` never hits `AccountNotInitialized`. In Own-WSOL fast-path,
+    //    skip creation (persistent WSOL ATA is already funded).
     let borrow_ata = cached_derive_ata(payer_pk, SPL_TOK_PROG, opp.borrow_mint, &ATA_PROG);
     let mut created_mints: smallvec::SmallVec<[Pubkey; 4]> = smallvec::SmallVec::new();
     let mut user_atas: smallvec::SmallVec<[Pubkey; 6]> = smallvec::SmallVec::new();
-    ixs.push(Instruction {
-        program_id: ATA_PROG,
-        accounts: vec![
-            AccountMeta::new(payer_pk, true),
-            AccountMeta::new(borrow_ata, false),
-            AccountMeta::new_readonly(payer_pk, false),
-            AccountMeta::new_readonly(opp.borrow_mint, false),
-            AccountMeta::new_readonly(solana_sdk::system_program::id(), false),
-            AccountMeta::new_readonly(SPL_TOK_PROG, false),
-        ],
-        data: vec![1u8], // CreateIdempotent
-    });
+    if !use_own_wsol {
+        ixs.push(Instruction {
+            program_id: ATA_PROG,
+            accounts: vec![
+                AccountMeta::new(payer_pk, true),
+                AccountMeta::new(borrow_ata, false),
+                AccountMeta::new_readonly(payer_pk, false),
+                AccountMeta::new_readonly(opp.borrow_mint, false),
+                AccountMeta::new_readonly(solana_sdk::system_program::id(), false),
+                AccountMeta::new_readonly(SPL_TOK_PROG, false),
+            ],
+            data: vec![1u8], // CreateIdempotent
+        });
+    }
     created_mints.push(opp.borrow_mint);
     user_atas.push(borrow_ata);
 
@@ -943,10 +950,15 @@ fn compile_v0_message_with_cache(
         }
     }
 
-    // 3. Exact top-level index of `flash_borrow_reserve_liquidity` (Invariant #4).
-    let borrow_ix_index = u8::try_from(ixs.len()).ok()?;
-    let borrow_ix = kamino_flash::real::flash_borrow_ix(kamino_accts, opp.flash_borrow_raw).ok()?;
-    ixs.push(borrow_ix);
+    // 3. Exact top-level index of `flash_borrow_reserve_liquidity` (Invariant #4) when using Kamino.
+    let borrow_ix_index_opt = if let Some(kamino_accts) = kamino_accts_opt {
+        let borrow_ix_index = u8::try_from(ixs.len()).ok()?;
+        let borrow_ix = kamino_flash::real::flash_borrow_ix(kamino_accts, opp.flash_borrow_raw).ok()?;
+        ixs.push(borrow_ix);
+        Some((kamino_accts, borrow_ix_index))
+    } else {
+        None
+    };
 
     // 4. Typed Direct-CPI swap legs (all 6 venues + Token-2022 + verified DLMM BinArrays, 0 Base58 String allocs).
     let eff_lag = AccountStore::effective_max_lag(max_slot_lag);
@@ -1207,16 +1219,20 @@ fn compile_v0_message_with_cache(
         ixs.push(swap_ix);
     }
 
-    // 5. Kamino `flash_repay_reserve_liquidity` (`principal + exact borrow_ix_index`).
-    let repay_ix =
-        kamino_flash::real::flash_repay_ix(kamino_accts, opp.flash_borrow_raw, borrow_ix_index)
-            .ok()?;
-    ixs.push(repay_ix);
+    // 5. Kamino `flash_repay_reserve_liquidity` (`principal + exact borrow_ix_index`) when using Kamino.
+    if let Some((kamino_accts, borrow_ix_index)) = borrow_ix_index_opt {
+        let repay_ix = kamino_flash::real::flash_repay_ix(
+            kamino_accts,
+            opp.flash_borrow_raw,
+            borrow_ix_index,
+        )
+        .ok()?;
+        ixs.push(repay_ix);
+    }
 
-    // 6. Inline SPL Token `CloseAccount` (tag `9`) on `borrow_ata` when `opp.borrow_mint == wsol_mint`:
-    //    unwraps 100% of realized WSOL profit + rent into native SOL on `payer_pk` BEFORE paying
-    //    `partner_rebate_lamports`, preventing native SOL starvation (`0` extra account locks!).
-    if &opp.borrow_mint == wsol_mint {
+    // 6. Inline SPL Token `CloseAccount` (tag `9`) on `borrow_ata` in Kamino WSOL mode.
+    //    In Own-WSOL fast-path (`use_own_wsol == true`), keep the persistent WSOL ATA open.
+    if !use_own_wsol && &opp.borrow_mint == wsol_mint {
         ixs.push(Instruction {
             program_id: SPL_TOK_PROG,
             accounts: vec![

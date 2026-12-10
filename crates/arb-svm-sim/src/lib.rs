@@ -1,0 +1,654 @@
+//! In-RAM Solana SVM transaction pre-simulator backed by `litesvm` (`0.5.0`)
+//! and fed directly from `arb_quote_exact::AccountStore` (`(owner, lamports, data)`).
+//!
+//! Eliminates HTTP `-32016 StaleRpcMinContextSlot` blocks on Geyser `tx_br` gating by
+//! simulating assembled `VersionedTransaction`s in-process in sub-millisecond time.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use arb_quote_exact::store::AccountStore;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use litesvm::LiteSVM;
+use parking_lot::Mutex;
+use rustc_hash::FxHashSet;
+use serde_json::json;
+use solana_sdk::{
+    account::Account,
+    address_lookup_table::AddressLookupTableAccount,
+    clock::Clock,
+    message::VersionedMessage,
+    pubkey::Pubkey,
+    system_program,
+    transaction::VersionedTransaction,
+};
+
+/// BPF Upgradeable Loader v3 program ID (whose programdata accounts store the ELF).
+const BPF_LOADER_UPGRADEABLE: Pubkey =
+    solana_sdk::pubkey!("BPFLoaderUpgradeab1e11111111111111111111111");
+
+const ALT_PROGRAM_ID: Pubkey =
+    solana_sdk::pubkey!("AddressLookupTab1e1111111111111111111111111");
+const ATA_PROGRAM_ID: Pubkey =
+    solana_sdk::pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+const CLOCK_SYSVAR_ID: Pubkey =
+    solana_sdk::pubkey!("SysvarC1ock11111111111111111111111111111111");
+const ALT_META_SIZE: usize = 56;
+
+/// Built-in / default-loaded programs & sysvars already available inside `LiteSVM`.
+const BUILTIN_OR_PRELOADED_IDS: &[Pubkey] = &[
+    solana_sdk::pubkey!("11111111111111111111111111111111"), // System Program
+    solana_sdk::pubkey!("ComputeBudget111111111111111111111111111111"), // ComputeBudget
+    solana_sdk::pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"), // SPL Token
+    solana_sdk::pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), // Token-2022
+    solana_sdk::pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"), // Associated Token
+    solana_sdk::pubkey!("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"), // SPL Memo
+    solana_sdk::pubkey!("Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo"), // SPL Memo v1
+    solana_sdk::pubkey!("AddressLookupTab1e1111111111111111111111111"), // ALT Program
+    solana_sdk::pubkey!("SysvarC1ock11111111111111111111111111111111"),
+    solana_sdk::pubkey!("SysvarRent111111111111111111111111111111111"),
+    solana_sdk::pubkey!("Sysvar1nstructions1111111111111111111111111"),
+    solana_sdk::pubkey!("SysvarS1otHashes111111111111111111111111111"),
+    solana_sdk::pubkey!("SysvarRecentB1ockHashes11111111111111111111"),
+    solana_sdk::pubkey!("SysvarEpochSchedu1e111111111111111111111111"),
+    solana_sdk::pubkey!("SysvarStakeHistory1111111111111111111111111"),
+    solana_sdk::pubkey!("SysvarFees111111111111111111111111111111111"),
+];
+
+/// Outcome of an in-RAM SVM pre-simulation.
+#[derive(Debug, Clone)]
+pub enum InRamSvmOutcome {
+    /// Simulation succeeded on-chain semantics with `units_consumed <= cu_limit`.
+    Ok { units_consumed: u64, sim_us: u64 },
+    /// Simulation reverted on-chain (slippage, profit assertion, custom error, CU exceeded).
+    RuntimeError { err: String, sim_us: u64 },
+    /// One or more invoked programs or referenced accounts were missing/incomplete in RAM.
+    /// Callers MUST safely fall back to RPC simulation or skip-gate instead of false-rejecting.
+    IncompleteState { reason: String, sim_us: u64 },
+}
+
+#[inline]
+fn is_builtin_or_sysvar(pk: &Pubkey) -> bool {
+    BUILTIN_OR_PRELOADED_IDS.iter().any(|b| b == pk)
+}
+
+fn serialize_alt_account_bytes(addresses: &[Pubkey]) -> Vec<u8> {
+    let mut data = vec![0u8; ALT_META_SIZE + addresses.len().saturating_mul(32)];
+    data[0..4].copy_from_slice(&1u32.to_le_bytes()); // ProgramState::LookupTable
+    data[4..12].copy_from_slice(&u64::MAX.to_le_bytes()); // deactivation_slot = active
+    for (idx, addr) in addresses.iter().enumerate() {
+        let off = ALT_META_SIZE + idx * 32;
+        data[off..off + 32].copy_from_slice(addr.as_ref());
+    }
+    data
+}
+
+/// Thread-safe in-RAM SVM pre-simulator wrapping `litesvm::LiteSVM`.
+pub struct InRamSvmSimulator {
+    svm: Mutex<LiteSVM>,
+    loaded_programs: Mutex<FxHashSet<Pubkey>>,
+}
+
+impl Default for InRamSvmSimulator {
+    fn default() -> Self {
+        Self::new_empty()
+    }
+}
+
+impl InRamSvmSimulator {
+    /// Create a new simulator with `sigverify` and `blockhash_check` disabled so
+    /// fresh mainnet `recent_blockhash` values never trigger false blockhash errors.
+    pub fn new_empty() -> Self {
+        let svm = LiteSVM::new()
+            .with_sigverify(false)
+            .with_blockhash_check(false);
+        Self {
+            svm: Mutex::new(svm),
+            loaded_programs: Mutex::new(FxHashSet::default()),
+        }
+    }
+
+    /// Deploy an sBPF program ELF into the in-RAM SVM cache.
+    pub fn load_program_elf(&self, program_id: Pubkey, elf: &[u8]) {
+        let mut svm = self.svm.lock();
+        let _ = svm.add_program(program_id, elf);
+        self.loaded_programs.lock().insert(program_id);
+    }
+
+    /// Returns true if `program_id` ELF has been loaded (or is a LiteSVM builtin).
+    pub fn has_program(&self, program_id: &Pubkey) -> bool {
+        is_builtin_or_sysvar(program_id) || self.loaded_programs.lock().contains(program_id)
+    }
+
+    /// Number of external DEX / router program ELFs loaded in RAM.
+    pub fn loaded_program_count(&self) -> usize {
+        self.loaded_programs.lock().len()
+    }
+
+    /// Load cached `<program_id>.so` ELFs from `cache_dir`, and fetch any missing
+    /// upgradeable BPF programs from `rpc_url` (persisting to `cache_dir` when set).
+    /// Failures on individual programs are logged and skipped cleanly.
+    pub async fn fetch_and_cache_mainnet_programs(
+        &self,
+        rpc_url: &str,
+        program_ids: &[Pubkey],
+        cache_dir: Option<&Path>,
+    ) -> usize {
+        if let Some(dir) = cache_dir {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                tracing::warn!(error = %e, dir = %dir.display(), "Failed creating SVM program cache dir");
+            }
+        }
+
+        let mut loaded = 0usize;
+        let mut to_fetch = Vec::new();
+        for &pid in program_ids {
+            if is_builtin_or_sysvar(&pid) || self.has_program(&pid) {
+                continue;
+            }
+            if let Some(dir) = cache_dir {
+                let p = dir.join(format!("{pid}.so"));
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if !bytes.is_empty() {
+                        self.load_program_elf(pid, &bytes);
+                        loaded += 1;
+                        continue;
+                    }
+                }
+            }
+            to_fetch.push(pid);
+        }
+
+        if to_fetch.is_empty() || rpc_url.trim().is_empty() {
+            return loaded;
+        }
+
+        let client = match reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed building reqwest client for ELF fetch");
+                return loaded;
+            }
+        };
+
+        for pid in to_fetch {
+            match fetch_program_elf_rpc(&client, rpc_url, pid).await {
+                Ok(elf) if !elf.is_empty() => {
+                    if let Some(dir) = cache_dir {
+                        let p = dir.join(format!("{pid}.so"));
+                        if let Err(e) = std::fs::write(&p, &elf) {
+                            tracing::warn!(program = %pid, error = %e, "Failed writing cached ELF");
+                        }
+                    }
+                    self.load_program_elf(pid, &elf);
+                    loaded += 1;
+                }
+                Ok(_) => {
+                    tracing::warn!(program = %pid, "Fetched empty ELF from RPC");
+                }
+                Err(e) => {
+                    tracing::warn!(program = %pid, error = %e, "Failed fetching BPF program ELF from RPC");
+                }
+            }
+        }
+
+        loaded
+    }
+
+    /// Pre-simulate raw bincode-serialized `VersionedTransaction` bytes in RAM.
+    pub fn simulate_v0_bytes_from_store(
+        &self,
+        raw_tx_bytes: &[u8],
+        store: &AccountStore,
+        alt_tables: &[AddressLookupTableAccount],
+        cu_limit: u64,
+    ) -> InRamSvmOutcome {
+        let t0 = std::time::Instant::now();
+        let Ok(tx) = bincode::deserialize::<VersionedTransaction>(raw_tx_bytes) else {
+            return InRamSvmOutcome::IncompleteState {
+                reason: "failed bincode deserialization of VersionedTransaction".to_string(),
+                sim_us: t0.elapsed().as_micros() as u64,
+            };
+        };
+        self.simulate_v0_from_store(&tx, store, alt_tables, cu_limit)
+    }
+
+    /// Pre-simulate a `VersionedTransaction` completely in RAM using accounts from
+    /// `AccountStore`, resolving V0 `address_table_lookups` against `alt_tables`.
+    pub fn simulate_v0_from_store(
+        &self,
+        tx: &VersionedTransaction,
+        store: &AccountStore,
+        alt_tables: &[AddressLookupTableAccount],
+        cu_limit: u64,
+    ) -> InRamSvmOutcome {
+        let t0 = std::time::Instant::now();
+        let el_us = || t0.elapsed().as_micros() as u64;
+
+        let static_keys = tx.message.static_account_keys();
+        let mut all_keys: Vec<Pubkey> = Vec::with_capacity(static_keys.len() + 64);
+        all_keys.extend_from_slice(static_keys);
+
+        let mut alt_updates: Vec<(Pubkey, Account)> = Vec::new();
+        if let VersionedMessage::V0(v0) = &tx.message {
+            let mut writable_keys = Vec::new();
+            let mut readonly_keys = Vec::new();
+            for lookup in &v0.address_table_lookups {
+                let Some(table) = alt_tables.iter().find(|t| t.key == lookup.account_key) else {
+                    return InRamSvmOutcome::IncompleteState {
+                        reason: format!("missing ALT {}", lookup.account_key),
+                        sim_us: el_us(),
+                    };
+                };
+                for &idx in &lookup.writable_indexes {
+                    let Some(&pk) = table.addresses.get(usize::from(idx)) else {
+                        return InRamSvmOutcome::IncompleteState {
+                            reason: format!(
+                                "ALT {} writable index {} out of range ({})",
+                                lookup.account_key,
+                                idx,
+                                table.addresses.len()
+                            ),
+                            sim_us: el_us(),
+                        };
+                    };
+                    writable_keys.push(pk);
+                }
+                for &idx in &lookup.readonly_indexes {
+                    let Some(&pk) = table.addresses.get(usize::from(idx)) else {
+                        return InRamSvmOutcome::IncompleteState {
+                            reason: format!(
+                                "ALT {} readonly index {} out of range ({})",
+                                lookup.account_key,
+                                idx,
+                                table.addresses.len()
+                            ),
+                            sim_us: el_us(),
+                        };
+                    };
+                    readonly_keys.push(pk);
+                }
+                let alt_bytes = serialize_alt_account_bytes(&table.addresses);
+                alt_updates.push((
+                    table.key,
+                    Account {
+                        lamports: 10_000_000,
+                        data: alt_bytes,
+                        owner: ALT_PROGRAM_ID,
+                        executable: false,
+                        rent_epoch: 0,
+                    },
+                ));
+            }
+            all_keys.extend_from_slice(&writable_keys);
+            all_keys.extend_from_slice(&readonly_keys);
+        }
+
+        let loaded_progs = self.loaded_programs.lock().clone();
+
+        // Collect transient destinations so missing tip accounts / newly-created ATAs do not
+        // spuriously force IncompleteState fallbacks.
+        let mut transfer_dests: FxHashSet<Pubkey> = FxHashSet::default();
+        let mut ata_targets: FxHashSet<Pubkey> = FxHashSet::default();
+
+        for ix in tx.message.instructions() {
+            let pid_idx = ix.program_id_index as usize;
+            let Some(&pid) = all_keys.get(pid_idx) else {
+                return InRamSvmOutcome::IncompleteState {
+                    reason: format!("missing top-level program index {pid_idx}"),
+                    sim_us: el_us(),
+                };
+            };
+            if !is_builtin_or_sysvar(&pid) && !loaded_progs.contains(&pid) {
+                return InRamSvmOutcome::IncompleteState {
+                    reason: format!("unloaded program {pid}"),
+                    sim_us: el_us(),
+                };
+            }
+            // SystemProgram::Transfer discriminant is 2u32 LE (`data[0..4] == [2,0,0,0]`).
+            if pid == system_program::ID
+                && ix.data.len() >= 4
+                && ix.data[..4] == 2u32.to_le_bytes()
+                && ix.accounts.len() >= 2
+            {
+                if let Some(&dest_pk) = all_keys.get(usize::from(ix.accounts[1])) {
+                    transfer_dests.insert(dest_pk);
+                }
+            }
+            // AssociatedToken Create / CreateIdempotent target ATA is account index 1.
+            if pid == ATA_PROGRAM_ID && ix.accounts.len() >= 2 {
+                if let Some(&ata_pk) = all_keys.get(usize::from(ix.accounts[1])) {
+                    ata_targets.insert(ata_pk);
+                }
+            }
+        }
+
+        let mut updates: Vec<(Pubkey, Account)> = Vec::with_capacity(all_keys.len());
+        let mut seen: FxHashSet<Pubkey> = FxHashSet::default();
+        seen.reserve(all_keys.len());
+        let mut clock_override: Option<Clock> = None;
+
+        for &pk in &all_keys {
+            if !seen.insert(pk) {
+                continue;
+            }
+            if pk == CLOCK_SYSVAR_ID {
+                if let Some((_owner, _lamports, data)) = store.get_account_for_svm(&pk.to_bytes()) {
+                    if data.len() >= 40 {
+                        if let (Ok(s), Ok(ets), Ok(ep), Ok(le), Ok(uts)) = (
+                            data[0..8].try_into().map(u64::from_le_bytes),
+                            data[8..16].try_into().map(i64::from_le_bytes),
+                            data[16..24].try_into().map(u64::from_le_bytes),
+                            data[24..32].try_into().map(u64::from_le_bytes),
+                            data[32..40].try_into().map(i64::from_le_bytes),
+                        ) {
+                            clock_override = Some(Clock {
+                                slot: s,
+                                epoch_start_timestamp: ets,
+                                epoch: ep,
+                                leader_schedule_epoch: le,
+                                unix_timestamp: uts,
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+            if is_builtin_or_sysvar(&pk) || loaded_progs.contains(&pk) {
+                continue;
+            }
+            if let Some((owner_bytes, lamports, data)) = store.get_account_for_svm(&pk.to_bytes()) {
+                if owner_bytes == [0u8; 32] && !data.is_empty() {
+                    return InRamSvmOutcome::IncompleteState {
+                        reason: format!("account {pk} missing owner/lamports metadata"),
+                        sim_us: el_us(),
+                    };
+                }
+                let owner = Pubkey::new_from_array(owner_bytes);
+                if !is_builtin_or_sysvar(&owner) && !loaded_progs.contains(&owner) {
+                    return InRamSvmOutcome::IncompleteState {
+                        reason: format!("unloaded CPI owner program {owner}"),
+                        sim_us: el_us(),
+                    };
+                }
+                updates.push((
+                    pk,
+                    Account {
+                        lamports,
+                        data: data.to_vec(),
+                        owner,
+                        executable: false,
+                        rent_epoch: 0,
+                    },
+                ));
+                continue;
+            }
+
+            if transfer_dests.contains(&pk) {
+                updates.push((
+                    pk,
+                    Account {
+                        lamports: 1_000_000,
+                        data: Vec::new(),
+                        owner: system_program::ID,
+                        executable: false,
+                        rent_epoch: 0,
+                    },
+                ));
+                continue;
+            }
+            if ata_targets.contains(&pk) || pk.to_string().starts_with("jitodontfront") {
+                updates.push((pk, Account::default()));
+                continue;
+            }
+
+            return InRamSvmOutcome::IncompleteState {
+                reason: format!("account {pk} absent from AccountStore"),
+                sim_us: el_us(),
+            };
+        }
+
+        let mut svm = self.svm.lock();
+        if let Some(clk) = clock_override {
+            svm.set_sysvar(&clk);
+        }
+        for (pk, acc) in alt_updates {
+            if let Err(e) = svm.set_account(pk, acc) {
+                return InRamSvmOutcome::IncompleteState {
+                    reason: format!("set_account(ALT {pk}) failed: {e:?}"),
+                    sim_us: el_us(),
+                };
+            }
+        }
+        for (pk, acc) in updates {
+            if let Err(e) = svm.set_account(pk, acc) {
+                return InRamSvmOutcome::IncompleteState {
+                    reason: format!("set_account({pk}) failed: {e:?}"),
+                    sim_us: el_us(),
+                };
+            }
+        }
+
+        match svm.simulate_transaction(tx.clone()) {
+            Ok(info) => {
+                let units_consumed = info.meta.compute_units_consumed;
+                if cu_limit > 0 && units_consumed > cu_limit {
+                    InRamSvmOutcome::RuntimeError {
+                        err: format!("CU exceeded: {units_consumed} > {cu_limit}"),
+                        sim_us: el_us(),
+                    }
+                } else {
+                    InRamSvmOutcome::Ok {
+                        units_consumed,
+                        sim_us: el_us(),
+                    }
+                }
+            }
+            Err(failed) => InRamSvmOutcome::RuntimeError {
+                err: format!("{:?}", failed.err),
+                sim_us: el_us(),
+            },
+        }
+    }
+}
+
+async fn fetch_program_elf_rpc(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    program_id: Pubkey,
+) -> Result<Vec<u8>> {
+    let prog_data = fetch_account_bytes_rpc(client, rpc_url, &program_id.to_string()).await?;
+    // UpgradeableLoaderState::Program { programdata_address: Pubkey } =>
+    // 4-byte discriminant `2u32.to_le_bytes()` + 32-byte `programdata_address`.
+    if prog_data.0 == BPF_LOADER_UPGRADEABLE.to_bytes()
+        && prog_data.1.len() >= 36
+        && prog_data.1[0..4] == 2u32.to_le_bytes()
+    {
+        let pd_bytes: [u8; 32] = prog_data.1[4..36]
+            .try_into()
+            .context("invalid programdata pubkey")?;
+        let pd_pk = Pubkey::new_from_array(pd_bytes);
+        let (_, pd_raw) = fetch_account_bytes_rpc(client, rpc_url, &pd_pk.to_string()).await?;
+        // ProgramData header is 45 bytes: 4B enum(3) + 8B slot + 1B Option tag + 32B authority
+        anyhow::ensure!(
+            pd_raw.len() > 45 && pd_raw[0..4] == 3u32.to_le_bytes(),
+            "unexpected ProgramData header for {program_id}"
+        );
+        return Ok(pd_raw[45..].to_vec());
+    }
+    // Non-upgradeable BPF loader v2 program account holds the ELF directly.
+    Ok(prog_data.1)
+}
+
+async fn fetch_account_bytes_rpc(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    pubkey_b58: &str,
+) -> Result<([u8; 32], Vec<u8>)> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getAccountInfo",
+        "params": [pubkey_b58, { "encoding": "base64", "commitment": "confirmed" }]
+    });
+    let resp: serde_json::Value = client
+        .post(rpc_url)
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let val = resp
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .filter(|v| !v.is_null())
+        .with_context(|| format!("account {pubkey_b58} not found on RPC"))?;
+    let owner_str = val
+        .get("owner")
+        .and_then(|o| o.as_str())
+        .context("missing owner")?;
+    let owner_pk: Pubkey = owner_str.parse()?;
+    let data_b64 = val
+        .get("data")
+        .and_then(|d| d.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|s| s.as_str())
+        .context("missing base64 data")?;
+    let data = B64.decode(data_b64)?;
+    Ok((owner_pk.to_bytes(), data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solana_sdk::{
+        hash::Hash,
+        message::{v0::Message as V0Message, VersionedMessage},
+        signature::{keypair::keypair_from_seed, Signer},
+        system_instruction,
+        transaction::VersionedTransaction,
+    };
+
+    fn deterministic_kp(seed_byte: u8) -> solana_sdk::signature::Keypair {
+        keypair_from_seed(&[seed_byte; 32]).expect("deterministic 32B seed")
+    }
+
+    #[test]
+    fn simulates_v0_transfer_ok_in_ram_under_5ms() {
+        let sim = InRamSvmSimulator::new_empty();
+        let payer = deterministic_kp(1);
+        let recipient = deterministic_kp(2).pubkey();
+        let mut store = AccountStore::new();
+        let sys_owner = solana_sdk::system_program::ID.to_bytes();
+        store.upsert_with_full_meta(
+            payer.pubkey().to_bytes(),
+            100,
+            1,
+            None,
+            sys_owner,
+            1_000_000_000,
+            &[],
+        );
+        store.upsert_with_full_meta(recipient.to_bytes(), 100, 1, None, sys_owner, 0, &[]);
+
+        let ix = system_instruction::transfer(&payer.pubkey(), &recipient, 10_000_000);
+        let msg = V0Message::try_compile(&payer.pubkey(), &[ix], &[], Hash::new_unique())
+            .expect("v0 compile");
+        let tx =
+            VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&payer]).expect("sign");
+
+        let out = sim.simulate_v0_from_store(&tx, &store, &[], 200_000);
+        match out {
+            InRamSvmOutcome::Ok {
+                units_consumed,
+                sim_us,
+            } => {
+                assert!(units_consumed > 0 && units_consumed <= 5_000);
+                // First cold invocation may allocate internal SVM structures, should still be fast.
+                assert!(sim_us < 100_000, "unexpectedly slow: {sim_us} us");
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+
+        // Warm call must finish well below 5 ms (5_000 us).
+        let warm = sim.simulate_v0_from_store(&tx, &store, &[], 200_000);
+        match warm {
+            InRamSvmOutcome::Ok { sim_us, .. } => {
+                assert!(sim_us < 5_000, "warm in-RAM sim took {sim_us} us");
+            }
+            other => panic!("expected Ok on warm run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_insufficient_funds_as_runtime_error() {
+        let sim = InRamSvmSimulator::new_empty();
+        let payer = deterministic_kp(3);
+        let recipient = deterministic_kp(4).pubkey();
+        let mut store = AccountStore::new();
+        let sys_owner = solana_sdk::system_program::ID.to_bytes();
+        store.upsert_with_full_meta(
+            payer.pubkey().to_bytes(),
+            100,
+            1,
+            None,
+            sys_owner,
+            100_000, // far less than 1 SOL transfer
+            &[],
+        );
+        store.upsert_with_full_meta(recipient.to_bytes(), 100, 1, None, sys_owner, 0, &[]);
+
+        let ix = system_instruction::transfer(&payer.pubkey(), &recipient, 1_000_000_000);
+        let msg = V0Message::try_compile(&payer.pubkey(), &[ix], &[], Hash::new_unique())
+            .expect("v0 compile");
+        let tx =
+            VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&payer]).expect("sign");
+
+        let out = sim.simulate_v0_from_store(&tx, &store, &[], 200_000);
+        assert!(
+            matches!(out, InRamSvmOutcome::RuntimeError { .. }),
+            "expected RuntimeError, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn returns_incomplete_state_when_program_not_loaded() {
+        let sim = InRamSvmSimulator::new_empty();
+        let payer = deterministic_kp(5);
+        let fake_prog = Pubkey::new_unique();
+        let mut store = AccountStore::new();
+        let sys_owner = solana_sdk::system_program::ID.to_bytes();
+        store.upsert_with_full_meta(
+            payer.pubkey().to_bytes(),
+            100,
+            1,
+            None,
+            sys_owner,
+            1_000_000_000,
+            &[],
+        );
+
+        let ix = solana_sdk::instruction::Instruction {
+            program_id: fake_prog,
+            accounts: vec![],
+            data: vec![1, 2, 3],
+        };
+        let msg = V0Message::try_compile(&payer.pubkey(), &[ix], &[], Hash::new_unique())
+            .expect("v0 compile");
+        let tx =
+            VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&payer]).expect("sign");
+
+        let out = sim.simulate_v0_from_store(&tx, &store, &[], 200_000);
+        match out {
+            InRamSvmOutcome::IncompleteState { reason, .. } => {
+                assert!(reason.contains("unloaded program"));
+            }
+            other => panic!("expected IncompleteState, got {other:?}"),
+        }
+    }
+}

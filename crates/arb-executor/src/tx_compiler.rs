@@ -190,7 +190,8 @@ pub mod real {
             ));
         }
 
-        Keypair::try_from(bytes.as_slice())
+        #[allow(deprecated)]
+        Keypair::from_bytes(&bytes)
             .map_err(|e| TxCompileError::KeypairLoad(format!("Invalid keypair: {}", e)))
     }
 

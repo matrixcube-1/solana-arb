@@ -64,6 +64,10 @@ struct AccountEntry {
     /// advances `verified_slot` with the unbroken stream watermark even when the
     /// account (e.g. static `AmmConfig` or quiet tick/bin array) has not mutated.
     verified_slot: u64,
+    /// Program owner pubkey bytes (`[0u8; 32]` when populated by legacy byte-only callers).
+    owner: [u8; 32],
+    /// Account lamport balance (`0` when populated by legacy byte-only callers).
+    lamports: u64,
     data: Vec<u8>,
 }
 
@@ -429,11 +433,63 @@ impl AccountStore {
         false
     }
 
+    /// Selective Geyser stream upsert with full `(owner, lamports, data)` metadata
+    /// alongside `(slot, write_version, txn_sig_prefix)` for in-RAM SVM fidelity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_pool_or_tracked_with_full_meta(
+        &mut self,
+        key: &str,
+        slot: u64,
+        write_version: u64,
+        txn_sig_prefix: Option<[u8; 8]>,
+        owner: [u8; 32],
+        lamports: u64,
+        data: &[u8],
+        max_pool_entries: usize,
+    ) -> bool {
+        let Some(k) = pda::from_b58(key) else {
+            return false;
+        };
+        if self.tracked.contains(&k) || self.accounts.contains_key(&k) {
+            self.upsert_with_full_meta(k, slot, write_version, txn_sig_prefix, owner, lamports, data);
+            return true;
+        }
+        if data.len() <= 2048 && self.accounts.len() < max_pool_entries {
+            self.track(k);
+            self.upsert_with_full_meta(k, slot, write_version, txn_sig_prefix, owner, lamports, data);
+            return true;
+        }
+        false
+    }
+
     /// Ingest a `processed` RPC `getMultipleAccounts` snapshot without pushing
     /// `self.max_slot` ahead of the live Geyser `watermark_slot` (preventing false
     /// `SlotMismatch` rejections on sibling accounts when an HTTP RPC node leads Geyser
     /// by 1 slot, while never clamping stored `last_write_slot` to stale past slots).
     pub fn upsert_from_rpc(&mut self, key: Pubkey, rpc_slot: u64, data: &[u8]) {
+        self.upsert_from_rpc_inner(key, rpc_slot, None, data);
+    }
+
+    /// Ingest a `processed` RPC snapshot along with its `owner` and `lamports` metadata
+    /// so the in-RAM SVM simulator has complete Solana account headers.
+    pub fn upsert_from_rpc_with_meta(
+        &mut self,
+        key: Pubkey,
+        rpc_slot: u64,
+        owner: [u8; 32],
+        lamports: u64,
+        data: &[u8],
+    ) {
+        self.upsert_from_rpc_inner(key, rpc_slot, Some((owner, lamports)), data);
+    }
+
+    fn upsert_from_rpc_inner(
+        &mut self,
+        key: Pubkey,
+        rpc_slot: u64,
+        svm_meta: Option<([u8; 32], u64)>,
+        data: &[u8],
+    ) {
         self.absent.remove(&key);
         if self.max_slot == 0 {
             self.max_slot = rpc_slot;
@@ -444,11 +500,24 @@ impl AccountStore {
                 entry.write_version = 0;
                 entry.last_txn_sig = None;
                 entry.verified_slot = entry.verified_slot.max(rpc_slot);
+                if let Some((owner, lamports)) = svm_meta {
+                    entry.owner = owner;
+                    entry.lamports = lamports;
+                }
                 entry.data.clear();
                 entry.data.extend_from_slice(data);
             }
-            Some(_) => {}
+            Some(entry) => {
+                // Backfill missing SVM header if a legacy byte-only write arrived earlier at this slot.
+                if entry.owner == [0u8; 32] {
+                    if let Some((owner, lamports)) = svm_meta {
+                        entry.owner = owner;
+                        entry.lamports = lamports;
+                    }
+                }
+            }
             None => {
+                let (owner, lamports) = svm_meta.unwrap_or(([0u8; 32], 0));
                 self.accounts.insert(
                     key,
                     AccountEntry {
@@ -456,6 +525,8 @@ impl AccountStore {
                         write_version: 0,
                         last_txn_sig: None,
                         verified_slot: rpc_slot,
+                        owner,
+                        lamports,
                         data: data.to_vec(),
                     },
                 );
@@ -492,6 +563,41 @@ impl AccountStore {
         txn_sig_prefix: Option<[u8; 8]>,
         data: &[u8],
     ) {
+        self.upsert_with_meta_inner(key, slot, write_version, txn_sig_prefix, None, data);
+    }
+
+    /// Insert / replace `key`'s full account state `(owner, lamports, data)` respecting
+    /// `(slot, write_version)` ordering.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_with_full_meta(
+        &mut self,
+        key: Pubkey,
+        slot: u64,
+        write_version: u64,
+        txn_sig_prefix: Option<[u8; 8]>,
+        owner: [u8; 32],
+        lamports: u64,
+        data: &[u8],
+    ) {
+        self.upsert_with_meta_inner(
+            key,
+            slot,
+            write_version,
+            txn_sig_prefix,
+            Some((owner, lamports)),
+            data,
+        );
+    }
+
+    fn upsert_with_meta_inner(
+        &mut self,
+        key: Pubkey,
+        slot: u64,
+        write_version: u64,
+        txn_sig_prefix: Option<[u8; 8]>,
+        svm_meta: Option<([u8; 32], u64)>,
+        data: &[u8],
+    ) {
         self.absent.remove(&key);
         self.max_slot = self.max_slot.max(slot);
         match self.accounts.get_mut(&key) {
@@ -504,11 +610,16 @@ impl AccountStore {
                 entry.write_version = write_version;
                 entry.last_txn_sig = txn_sig_prefix;
                 entry.verified_slot = entry.verified_slot.max(slot);
+                if let Some((owner, lamports)) = svm_meta {
+                    entry.owner = owner;
+                    entry.lamports = lamports;
+                }
                 entry.data.clear();
                 entry.data.extend_from_slice(data);
             }
             Some(_) => {}
             None => {
+                let (owner, lamports) = svm_meta.unwrap_or(([0u8; 32], 0));
                 self.accounts.insert(
                     key,
                     AccountEntry {
@@ -516,6 +627,8 @@ impl AccountStore {
                         write_version,
                         last_txn_sig: txn_sig_prefix,
                         verified_slot: slot,
+                        owner,
+                        lamports,
                         data: data.to_vec(),
                     },
                 );
@@ -551,6 +664,13 @@ impl AccountStore {
 
     pub fn get(&self, key: &Pubkey) -> Option<&[u8]> {
         self.accounts.get(key).map(|e| e.data.as_slice())
+    }
+
+    /// Zero-copy read of `(owner, lamports, data)` for feeding an in-RAM SVM simulator.
+    pub fn get_account_for_svm(&self, key: &Pubkey) -> Option<([u8; 32], u64, &[u8])> {
+        self.accounts
+            .get(key)
+            .map(|e| (e.owner, e.lamports, e.data.as_slice()))
     }
 
     /// [issue #5 / SYN-F04] Slot-pinned read: returns the bytes for `key` ONLY
@@ -1941,5 +2061,24 @@ mod tests {
         store.upsert_with_meta(pva_v1, 401, 6, Some([0xB1u8; 8]), &spl_tok);
         store.upsert_with_meta(pvb_v1, 401, 7, Some([0xB1u8; 8]), &spl_tok);
         assert!(store.build_pumpswap_at_slot_ro(&ppool_v1, 401, 2).is_ok());
+    }
+
+    #[test]
+    fn svm_metadata_roundtrip_preserves_owner_and_lamports() {
+        let mut store = AccountStore::new();
+        let pk = key(201);
+        let owner = [0x42u8; 32];
+        store.upsert_from_rpc_with_meta(pk, 100, owner, 2_039_280, &[1, 2, 3]);
+        assert_eq!(
+            store.get_account_for_svm(&pk),
+            Some((owner, 2_039_280, [1u8, 2, 3].as_slice()))
+        );
+
+        let owner2 = [0x77u8; 32];
+        store.upsert_with_full_meta(pk, 101, 4, Some([0xAB; 8]), owner2, 5_000_000, &[9, 8]);
+        assert_eq!(
+            store.get_account_for_svm(&pk),
+            Some((owner2, 5_000_000, [9u8, 8].as_slice()))
+        );
     }
 }

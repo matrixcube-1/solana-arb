@@ -176,6 +176,8 @@ pub struct SolverConfigInt {
     pub relay_tip_max_lamports: u64,
     /// Protocol minimum tip floor required by the relay when tipping is active (`1_000` for Jito, `0` if off).
     pub relay_tip_min_protocol_lamports: u64,
+    /// Persistent on-chain WSOL ATA balance (`0` disables own-inventory fast-path and forces Kamino).
+    pub own_wsol_balance_raw: u64,
 }
 
 impl Default for SolverConfigInt {
@@ -199,6 +201,7 @@ impl Default for SolverConfigInt {
             relay_tip_floor_lamports: 0,
             relay_tip_max_lamports: 0,
             relay_tip_min_protocol_lamports: 0,
+            own_wsol_balance_raw: 0,
         }
     }
 }
@@ -212,9 +215,20 @@ pub fn calibrate_route_cu_limit_with_cap(
     route: &PrecomputedRoute,
     max_cu_limit: u32,
 ) -> u32 {
+    calibrate_route_cu_limit_for_mode(universe, route, max_cu_limit, false)
+}
+
+/// Calibrate tight `SetComputeUnitLimit` for either Kamino flash-loan (`76_000` CU base,
+/// `135_000` CU floor) or persistent own-inventory WSOL (`18_000` CU base, `95_000` CU floor).
+pub fn calibrate_route_cu_limit_for_mode(
+    universe: &PoolUniverse,
+    route: &PrecomputedRoute,
+    max_cu_limit: u32,
+    use_own_wsol: bool,
+) -> u32 {
     const TOKEN_2022_BYTES: [u8; 32] =
         solana_sdk::pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb").to_bytes();
-    let mut total: u32 = 76_000;
+    let mut total: u32 = if use_own_wsol { 18_000 } else { 76_000 };
     let mut non_borrow_atas: SmallVec<[Pubkey; 4]> = SmallVec::new();
     for leg in &route.legs {
         if leg.output_mint != route.borrow_mint && !non_borrow_atas.contains(&leg.output_mint) {
@@ -235,8 +249,9 @@ pub fn calibrate_route_cu_limit_with_cap(
             .unwrap_or(75_000);
         total = total.saturating_add(leg_cu);
     }
-    let ceil = max_cu_limit.max(135_000);
-    total.clamp(135_000, ceil)
+    let floor = if use_own_wsol { 95_000 } else { 135_000 };
+    let ceil = max_cu_limit.max(floor);
+    total.clamp(floor, ceil)
 }
 
 /// Calibrate tight `SetComputeUnitLimit` (`220_000 ..= 600_000 CU`) using default cap.
@@ -1664,8 +1679,25 @@ fn optimize_route_exact_int_impl<'a>(
         return None;
     }
 
-    let kamino_fee_raw = kamino_fee_ceil_raw(best_q, cfg.kamino_fee_ppm)?;
-    let init_gross_profit_raw = u64::try_from(best_gross).ok()?;
+    let use_own_wsol = is_wsol && cfg.own_wsol_balance_raw > 0 && best_q <= cfg.own_wsol_balance_raw;
+    let mut eff_cfg = *cfg;
+    let kamino_fee_raw = if use_own_wsol {
+        eff_cfg.kamino_fee_ppm = 0;
+        0
+    } else {
+        kamino_fee_ceil_raw(best_q, cfg.kamino_fee_ppm)?
+    };
+    let calibrated_cu_limit = if use_own_wsol {
+        calibrate_route_cu_limit_for_mode(universe, route, cfg.max_cu_limit, true)
+    } else {
+        calibrated_cu_limit
+    };
+    let init_gross_profit_raw = u64::try_from(
+        (best_out as i128)
+            .checked_sub(best_q as i128)?
+            .checked_sub(kamino_fee_raw as i128)?,
+    )
+    .ok()?;
     let complexity = if (is_wsol && best_q >= WHALE_BORROW_THRESHOLD_RAW)
         || (!is_wsol && best_q >= 2_500_000_000)
     {
@@ -1674,7 +1706,7 @@ fn optimize_route_exact_int_impl<'a>(
         route.complexity
     };
 
-    let mut eff_safety_ppm = cfg.inter_leg_safety_ppm;
+    let mut eff_safety_ppm = eff_cfg.inter_leg_safety_ppm;
     let mut eff_out = best_out;
     let mut eff_gross_profit_raw = init_gross_profit_raw;
     let mut bid = apply_bid_policy_int(
@@ -1682,14 +1714,14 @@ fn optimize_route_exact_int_impl<'a>(
         is_wsol,
         complexity,
         calibrated_cu_limit,
-        cfg,
+        &eff_cfg,
         policy,
     )?;
 
     let min_net = if is_wsol {
-        cfg.min_net_profit_wsol_raw
+        eff_cfg.min_net_profit_wsol_raw
     } else {
-        cfg.min_net_profit_usdc_raw
+        eff_cfg.min_net_profit_usdc_raw
     };
     if bid.5 < min_net {
         return None;
@@ -1699,15 +1731,15 @@ fn optimize_route_exact_int_impl<'a>(
     // relaxes `min_out_raw` on legs `0..N-1` (capped at `1/8` of gross bps and `adaptive_inter_leg_safety_max_ppm`)
     // so intra-slot reserve movement does not trigger `6018`/`6036`/`6040` on intermediate hops,
     // while strictly enforcing zero-loss full repayment + tip + min_net on the final leg.
-    if cfg.adaptive_inter_leg_safety_max_ppm > cfg.inter_leg_safety_ppm
+    if eff_cfg.adaptive_inter_leg_safety_max_ppm > eff_cfg.inter_leg_safety_ppm
         && route.legs.len() >= 2
     {
         let gross_ppm =
             ((init_gross_profit_raw as u128).saturating_mul(PPM_DENOM)) / (best_q.max(1) as u128);
         let cand_ppm =
-            ((gross_ppm / 8).min(cfg.adaptive_inter_leg_safety_max_ppm as u128)) as u64;
-        if cand_ppm > cfg.inter_leg_safety_ppm {
-            let mut safe_cfg = *cfg;
+            ((gross_ppm / 8).min(eff_cfg.adaptive_inter_leg_safety_max_ppm as u128)) as u64;
+        if cand_ppm > eff_cfg.inter_leg_safety_ppm {
+            let mut safe_cfg = eff_cfg;
             safe_cfg.inter_leg_safety_ppm = cand_ppm;
             if let EvalClass::Ok {
                 out: s_out,
@@ -1820,6 +1852,7 @@ fn optimize_route_exact_int_impl<'a>(
         net_profit_raw,
         calibrated_cu_limit,
         priority_micro_lamports,
+        use_own_wsol,
         complexity,
         legs: resolved_legs,
     })

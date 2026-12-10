@@ -23,6 +23,13 @@ const ATA_PROGRAM_BYTES: [u8; 32] = [
 const ORCA_SWAP_V2_DISC: [u8; 8] = [0x2b, 0x04, 0xed, 0x0b, 0x1a, 0xc9, 0x1e, 0x62];
 const ANCHOR_SWAP_V1_DISC: [u8; 8] = [0xf8, 0xc6, 0x9e, 0x91, 0xe1, 0x75, 0x87, 0xc8];
 
+pub const JUPITER_V6_PROGRAM: Pubkey =
+    solana_sdk::pubkey!("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4");
+const JUP_ROUTE_V1_DISC: [u8; 8] = [229, 23, 203, 151, 122, 227, 173, 42];
+const JUP_SHARED_ACCOUNTS_ROUTE_V1_DISC: [u8; 8] = [193, 32, 155, 51, 65, 214, 156, 129];
+const JUP_ROUTE_V2_DISC: [u8; 8] = [187, 100, 250, 204, 49, 196, 175, 20];
+const JUP_SHARED_ACCOUNTS_ROUTE_V2_DISC: [u8; 8] = [209, 152, 83, 147, 124, 254, 216, 233];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedClientSwap {
     pub pool_id: u16,
@@ -167,13 +174,23 @@ where
     for wix in wire_ixs {
         let prog_pk = resolve_key_at(wix.prog_idx)?;
         let mut matched_pool_id: Option<u16> = None;
+        let mut multiple_pools = false;
         for &a_idx in wix.acct_indices {
             if let Some(pk) = resolve_key_at(usize::from(a_idx)) {
                 if let Some(&pid) = universe.pool_index_by_pk.get(&pk) {
-                    matched_pool_id = Some(pid);
-                    break;
+                    if let Some(prev) = matched_pool_id {
+                        if prev != pid {
+                            multiple_pools = true;
+                            break;
+                        }
+                    } else {
+                        matched_pool_id = Some(pid);
+                    }
                 }
             }
+        }
+        if multiple_pools {
+            return None;
         }
         let Some(pool_id) = matched_pool_id else {
             if !is_benign_aux_program(&prog_pk) {
@@ -186,14 +203,18 @@ where
         let b_is_hub = &meta.token_b_mint == wsol_mint || &meta.token_b_mint == usdc_mint;
 
         let Some((amount_in_raw, min_out_raw, sqrt_price_limit_x64, client_a_to_b)) =
-            decode_dex_ix_payload(
-                meta.dex,
-                &prog_pk,
-                wix.acct_indices,
-                resolve_key_at,
-                meta,
-                wix.ix_data,
-            )
+            (if prog_pk == JUPITER_V6_PROGRAM {
+                decode_jupiter_v6_ix_payload(wix.acct_indices, resolve_key_at, meta, wix.ix_data)
+            } else {
+                decode_dex_ix_payload(
+                    meta.dex,
+                    &prog_pk,
+                    wix.acct_indices,
+                    resolve_key_at,
+                    meta,
+                    wix.ix_data,
+                )
+            })
         else {
             if !is_benign_aux_program(&prog_pk) {
                 return None;
@@ -540,6 +561,145 @@ where
     }
 
     proven
+}
+
+fn jup_direction_from_mint_pair(
+    in_mint: &Pubkey,
+    out_mint: &Pubkey,
+    meta: &CuratedPoolMeta,
+) -> Option<bool> {
+    if *in_mint == meta.token_a_mint && *out_mint == meta.token_b_mint {
+        Some(true)
+    } else if *in_mint == meta.token_b_mint && *out_mint == meta.token_a_mint {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Fail-closed decoder for single-hop Jupiter v6 swaps (`route`, `shared_accounts_route`,
+/// `route_v2`, `shared_accounts_route_v2`), enforcing `plan_len == 1`, `100%` unsplit step
+/// (`input_index == 0`, `output_index == 1`), and exact `(token_a_mint, token_b_mint)` direction proof.
+fn decode_jupiter_v6_ix_payload<F>(
+    acct_indices: &[u8],
+    key_at: &F,
+    meta: &CuratedPoolMeta,
+    data: &[u8],
+) -> Option<(u64, u64, u128, bool)>
+where
+    F: Fn(usize) -> Option<Pubkey>,
+{
+    if data.len() < 12 {
+        return None;
+    }
+    let disc: [u8; 8] = data[..8].try_into().ok()?;
+    let compute_min_out = |quoted_out: u64, slippage_bps: u16| -> Option<u64> {
+        if slippage_bps > 10_000 {
+            return None;
+        }
+        let keep = 10_000u128 - u128::from(slippage_bps);
+        u64::try_from((u128::from(quoted_out) * keep) / 10_000).ok()
+    };
+
+    if disc == JUP_ROUTE_V2_DISC || disc == JUP_SHARED_ACCOUNTS_ROUTE_V2_DISC {
+        let is_shared = disc == JUP_SHARED_ACCOUNTS_ROUTE_V2_DISC;
+        let off = if is_shared { 9usize } else { 8usize };
+        // `in_amount (8) + quoted_out (8) + slip (2) + plat (2) + pos_slip (2) + plan_len (4) + step (>= 6)`
+        if data.len() < off + 32 {
+            return None;
+        }
+        let in_amount = u64::from_le_bytes(data[off..off + 8].try_into().ok()?);
+        let quoted_out = u64::from_le_bytes(data[off + 8..off + 16].try_into().ok()?);
+        let slippage_bps = u16::from_le_bytes(data[off + 16..off + 18].try_into().ok()?);
+        let plan_len = u32::from_le_bytes(data[off + 22..off + 26].try_into().ok()?);
+        if in_amount == 0 || plan_len != 1 {
+            return None;
+        }
+        // Single unsplit V2 step ends with `bps = 10_000 (0x10, 0x27)`, `input_index = 0`, `output_index = 1`.
+        if data[data.len() - 4..] != [0x10, 0x27, 0, 1] {
+            return None;
+        }
+        let min_out = compute_min_out(quoted_out, slippage_bps)?;
+        let a_to_b = if is_shared {
+            let p67 = acct_indices
+                .get(6)
+                .and_then(|&i| key_at(usize::from(i)))
+                .zip(acct_indices.get(7).and_then(|&i| key_at(usize::from(i))))
+                .and_then(|(m0, m1)| jup_direction_from_mint_pair(&m0, &m1, meta));
+            p67.or_else(|| {
+                acct_indices
+                    .get(7)
+                    .and_then(|&i| key_at(usize::from(i)))
+                    .zip(acct_indices.get(8).and_then(|&i| key_at(usize::from(i))))
+                    .and_then(|(m0, m1)| jup_direction_from_mint_pair(&m0, &m1, meta))
+            })?
+        } else {
+            let in_mint = key_at(usize::from(*acct_indices.get(3)?))?;
+            let out_mint = key_at(usize::from(*acct_indices.get(4)?))?;
+            jup_direction_from_mint_pair(&in_mint, &out_mint, meta)?
+        };
+        return Some((in_amount, min_out, 0, a_to_b));
+    }
+
+    if disc == JUP_ROUTE_V1_DISC || disc == JUP_SHARED_ACCOUNTS_ROUTE_V1_DISC {
+        let is_shared = disc == JUP_SHARED_ACCOUNTS_ROUTE_V1_DISC;
+        let plan_off = if is_shared { 9usize } else { 8usize };
+        // `plan_len (4) + step_enum (>=1) + percent,in_idx,out_idx (3) + in_amt,quoted_out,slip,plat (19)`
+        if data.len() < plan_off + 27 {
+            return None;
+        }
+        let plan_len = u32::from_le_bytes(data[plan_off..plan_off + 4].try_into().ok()?);
+        if plan_len != 1 {
+            return None;
+        }
+        let tail_start = data.len() - 19;
+        // Single V1 step carries `percent: u8 = 100, input_index: u8 = 0, output_index: u8 = 1` before tail.
+        if data[tail_start - 3..tail_start] != [100, 0, 1] {
+            return None;
+        }
+        let in_amount = u64::from_le_bytes(data[tail_start..tail_start + 8].try_into().ok()?);
+        let quoted_out =
+            u64::from_le_bytes(data[tail_start + 8..tail_start + 16].try_into().ok()?);
+        let slippage_bps =
+            u16::from_le_bytes(data[tail_start + 16..tail_start + 18].try_into().ok()?);
+        if in_amount == 0 {
+            return None;
+        }
+        let min_out = compute_min_out(quoted_out, slippage_bps)?;
+        let a_to_b = if is_shared {
+            let in_mint = key_at(usize::from(*acct_indices.get(7)?))?;
+            let out_mint = key_at(usize::from(*acct_indices.get(8)?))?;
+            jup_direction_from_mint_pair(&in_mint, &out_mint, meta)?
+        } else {
+            let dst_mint = key_at(usize::from(*acct_indices.get(5)?))?;
+            let cand_a_to_b = if dst_mint == meta.token_b_mint {
+                true
+            } else if dst_mint == meta.token_a_mint {
+                false
+            } else {
+                return None;
+            };
+            // Cross-check `user_source_token_account` (`acct[2]`) if it is a canonical ATA for `acct[1]`:
+            // never accept if it proves to be the destination ATA instead of the source ATA.
+            if let (Some(user_owner), Some(user_src)) = (
+                acct_indices.get(1).and_then(|&i| key_at(usize::from(i))),
+                acct_indices.get(2).and_then(|&i| key_at(usize::from(i))),
+            ) {
+                let (dst_prog, dst_m) = if cand_a_to_b {
+                    (&meta.token_b_program, &meta.token_b_mint)
+                } else {
+                    (&meta.token_a_program, &meta.token_a_mint)
+                };
+                if user_src == derive_ata(&user_owner, dst_prog, dst_m) {
+                    return None;
+                }
+            }
+            cand_a_to_b
+        };
+        return Some((in_amount, min_out, 0, a_to_b));
+    }
+
+    None
 }
 
 fn decode_dex_ix_payload<F>(
@@ -1555,5 +1715,185 @@ mod tests {
             visited,
             vec![(writable_k.to_bytes(), true), (readonly_k.to_bytes(), false)]
         );
+    }
+
+    #[test]
+    fn decodes_jupiter_v6_v1_and_v2_routes_and_rejects_splits_or_multihops() {
+        let wsol = solana_sdk::pubkey!("So11111111111111111111111111111111111111112");
+        let usdc = solana_sdk::pubkey!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let meme = Pubkey::new_unique();
+        let spl = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let t22 = Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+        let pool_pk = Pubkey::new_unique();
+        let pool2_pk = Pubkey::new_unique();
+        let owner = Pubkey::new_unique();
+
+        let mk_meta = |pk: Pubkey| CuratedPoolMeta {
+            pool_pk: pk,
+            pool_b58: pk.to_string(),
+            dex: ExecutableDex::PumpSwap,
+            program_id: ExecutableDex::PumpSwap.program_id_str().parse().unwrap(),
+            token_a_mint: meme,
+            token_b_mint: wsol,
+            token_a_program: t22,
+            token_b_program: spl,
+            decimals_a: 6,
+            decimals_b: 9,
+            vault_a: Some(Pubkey::new_unique()),
+            vault_b: Some(Pubkey::new_unique()),
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 3_000,
+            empirical_leg_cu_p99: 60_000,
+            mev_score_scaled: 1,
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            1,
+            vec![mk_meta(pool_pk), mk_meta(pool2_pk)],
+            wsol,
+            usdc,
+            crate::types::DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+
+        let compile_single_ix = |accts: &[Pubkey], data: Vec<u8>| -> Vec<u8> {
+            use solana_sdk::hash::Hash;
+            use solana_sdk::instruction::{AccountMeta, Instruction};
+            use solana_sdk::message::{v0::Message as V0Message, VersionedMessage};
+            use solana_sdk::signer::keypair::keypair_from_seed;
+            use solana_sdk::signer::Signer;
+            use solana_sdk::transaction::VersionedTransaction;
+            let payer = keypair_from_seed(&[11u8; 32]).unwrap();
+            let ix = Instruction {
+                program_id: JUPITER_V6_PROGRAM,
+                accounts: accts
+                    .iter()
+                    .map(|pk| AccountMeta::new_readonly(*pk, false))
+                    .collect(),
+                data,
+            };
+            let msg = V0Message::try_compile(&payer.pubkey(), &[ix], &[], Hash::new_unique()).unwrap();
+            let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&payer]).unwrap();
+            bincode::serialize(&tx).unwrap()
+        };
+
+        // 1. Exact Mainnet `route_v2` payload from TX 32wEP8Umn... (`wsol -> meme`, `a_to_b = false`).
+        let mut route_v2_data = Vec::new();
+        route_v2_data.extend_from_slice(&JUP_ROUTE_V2_DISC);
+        route_v2_data.extend_from_slice(&3_045_682_929u64.to_le_bytes());
+        route_v2_data.extend_from_slice(&96_101_609_731u64.to_le_bytes());
+        route_v2_data.extend_from_slice(&400u16.to_le_bytes());
+        route_v2_data.extend_from_slice(&0u16.to_le_bytes());
+        route_v2_data.extend_from_slice(&0u16.to_le_bytes());
+        route_v2_data.extend_from_slice(&1u32.to_le_bytes());
+        route_v2_data.extend_from_slice(&[0xc1, 0x00, 0x10, 0x27, 0x00, 0x01]);
+        assert_eq!(route_v2_data.len(), 40);
+
+        let route_v2_accts = vec![
+            spl, Pubkey::new_unique(), Pubkey::new_unique(),
+            wsol, meme, spl, t22, JUPITER_V6_PROGRAM, Pubkey::new_unique(), JUPITER_V6_PROGRAM,
+            Pubkey::from_str_const(ExecutableDex::PumpSwap.program_id_str()),
+            pool_pk,
+        ];
+        let raw_v2 = compile_single_ix(&route_v2_accts, route_v2_data.clone());
+        let dec_v2 = decode_client_swap_bytes_with_alts(&raw_v2, &uni, &wsol, &usdc, &[])
+            .expect("Mainnet route_v2 must decode");
+        assert_eq!(dec_v2.pool_id, 0);
+        assert_eq!(dec_v2.non_hub_mint, meme);
+        assert_eq!(dec_v2.amount_in_raw, 3_045_682_929);
+        assert_eq!(
+            dec_v2.min_out_raw,
+            ((96_101_609_731u128 * 9_600) / 10_000) as u64
+        );
+        assert!(!dec_v2.client_a_to_b);
+
+        // 2. `shared_accounts_route_v2` (`meme -> wsol`, `a_to_b = true`).
+        let mut shared_v2_data = Vec::new();
+        shared_v2_data.extend_from_slice(&JUP_SHARED_ACCOUNTS_ROUTE_V2_DISC);
+        shared_v2_data.push(1u8); // id
+        shared_v2_data.extend_from_slice(&50_000_000u64.to_le_bytes());
+        shared_v2_data.extend_from_slice(&1_200_000_000u64.to_le_bytes());
+        shared_v2_data.extend_from_slice(&50u16.to_le_bytes());
+        shared_v2_data.extend_from_slice(&0u16.to_le_bytes());
+        shared_v2_data.extend_from_slice(&0u16.to_le_bytes());
+        shared_v2_data.extend_from_slice(&1u32.to_le_bytes());
+        shared_v2_data.extend_from_slice(&[0xc1, 0x00, 0x01, 0x10, 0x27, 0x00, 0x01]);
+        let shared_v2_accts = vec![
+            Pubkey::new_unique(), owner, Pubkey::new_unique(), Pubkey::new_unique(),
+            Pubkey::new_unique(), Pubkey::new_unique(), meme, wsol,
+            pool_pk,
+        ];
+        let raw_sv2 = compile_single_ix(&shared_v2_accts, shared_v2_data);
+        let dec_sv2 = decode_client_swap_bytes_with_alts(&raw_sv2, &uni, &wsol, &usdc, &[])
+            .expect("shared_accounts_route_v2 must decode");
+        assert!(dec_sv2.client_a_to_b);
+        assert_eq!(dec_sv2.amount_in_raw, 50_000_000);
+
+        // 3. V1 `route` (`wsol -> meme`, `acct[5] = meme`).
+        let mut route_v1_data = Vec::new();
+        route_v1_data.extend_from_slice(&JUP_ROUTE_V1_DISC);
+        route_v1_data.extend_from_slice(&1u32.to_le_bytes());
+        route_v1_data.extend_from_slice(&[50u8, 1u8, 100u8, 0u8, 1u8]);
+        route_v1_data.extend_from_slice(&2_000_000_000u64.to_le_bytes());
+        route_v1_data.extend_from_slice(&10_000_000u64.to_le_bytes());
+        route_v1_data.extend_from_slice(&100u16.to_le_bytes());
+        route_v1_data.push(0u8);
+        let wsol_ata = derive_ata(&owner, &spl, &wsol);
+        let route_v1_accts = vec![
+            spl, owner, wsol_ata, Pubkey::new_unique(), Pubkey::new_unique(),
+            meme, Pubkey::new_unique(), pool_pk,
+        ];
+        let raw_v1 = compile_single_ix(&route_v1_accts, route_v1_data);
+        let dec_v1 = decode_client_swap_bytes_with_alts(&raw_v1, &uni, &wsol, &usdc, &[])
+            .expect("V1 route must decode");
+        assert!(!dec_v1.client_a_to_b);
+        assert_eq!(dec_v1.amount_in_raw, 2_000_000_000);
+
+        // 4. V1 `shared_accounts_route` (`meme -> wsol`, `acct[7] = meme, acct[8] = wsol`).
+        let mut shared_v1_data = Vec::new();
+        shared_v1_data.extend_from_slice(&JUP_SHARED_ACCOUNTS_ROUTE_V1_DISC);
+        shared_v1_data.push(2u8);
+        shared_v1_data.extend_from_slice(&1u32.to_le_bytes());
+        shared_v1_data.extend_from_slice(&[10u8, 100u8, 0u8, 1u8]);
+        shared_v1_data.extend_from_slice(&75_000_000u64.to_le_bytes());
+        shared_v1_data.extend_from_slice(&500_000_000u64.to_le_bytes());
+        shared_v1_data.extend_from_slice(&200u16.to_le_bytes());
+        shared_v1_data.push(0u8);
+        let shared_v1_accts = vec![
+            Pubkey::new_unique(), spl, Pubkey::new_unique(), owner, Pubkey::new_unique(),
+            Pubkey::new_unique(), Pubkey::new_unique(), meme, wsol, pool_pk,
+        ];
+        let raw_sv1 = compile_single_ix(&shared_v1_accts, shared_v1_data);
+        let dec_sv1 = decode_client_swap_bytes_with_alts(&raw_sv1, &uni, &wsol, &usdc, &[])
+            .expect("V1 shared_accounts_route must decode");
+        assert!(dec_sv1.client_a_to_b);
+        assert_eq!(dec_sv1.amount_in_raw, 75_000_000);
+
+        // 5. Reject split step (`bps != 10_000`), `plan_len != 1`, and two curated pools in one ix.
+        let mut split_v2 = route_v2_data.clone();
+        let l = split_v2.len();
+        split_v2[l - 4] = 0x88;
+        split_v2[l - 3] = 0x13; // 5_000 bps (50%)
+        assert!(decode_client_swap_bytes_with_alts(
+            &compile_single_ix(&route_v2_accts, split_v2),
+            &uni, &wsol, &usdc, &[],
+        )
+        .is_none());
+
+        let mut plan2_v2 = route_v2_data.clone();
+        plan2_v2[30..34].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode_client_swap_bytes_with_alts(
+            &compile_single_ix(&route_v2_accts, plan2_v2),
+            &uni, &wsol, &usdc, &[],
+        )
+        .is_none());
+
+        let mut two_pool_accts = route_v2_accts.clone();
+        two_pool_accts.push(pool2_pk);
+        assert!(decode_client_swap_bytes_with_alts(
+            &compile_single_ix(&two_pool_accts, route_v2_data),
+            &uni, &wsol, &usdc, &[],
+        )
+        .is_none());
     }
 }

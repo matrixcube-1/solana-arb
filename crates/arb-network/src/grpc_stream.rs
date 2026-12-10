@@ -127,6 +127,8 @@ pub struct ExactAccountUpdate {
     pub slot: u64,
     pub write_version: u64,
     pub txn_sig: Option<[u8; 8]>,
+    pub owner: [u8; 32],
+    pub lamports: u64,
     pub data: Vec<u8>,
 }
 
@@ -724,12 +726,16 @@ async fn connect_and_stream(
                                     .as_deref()
                                     .and_then(|b| b.get(..8))
                                     .and_then(|s| <[u8; 8]>::try_from(s).ok());
+                                let owner = <[u8; 32]>::try_from(account_info.owner.as_slice())
+                                    .unwrap_or([0u8; 32]);
                                 if mtx
                                     .try_send(ExactAccountUpdate {
                                         pubkey: pubkey.clone(),
                                         slot,
                                         write_version: account_info.write_version,
                                         txn_sig,
+                                        owner,
+                                        lamports: account_info.lamports,
                                         data: account_info.data.clone(),
                                     })
                                     .is_err()
