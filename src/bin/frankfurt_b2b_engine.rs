@@ -580,41 +580,164 @@ fn push_touched_mints(snap: &PoolUniverse, key_b58: &str, out: &mut Vec<Pubkey>)
     }
 }
 
-fn drain_geyser_updates_into_store(
+const GEYSER_TX_COALESCE_QUIET_US: u64 = 800;
+const GEYSER_TX_COALESCE_MAX_AGE_US: u64 = 2_000;
+const GEYSER_TX_COALESCE_MAX_STAGED: usize = 256;
+
+struct StagedGeyserTx {
+    updates: Vec<ExactAccountUpdate>,
+    first_seen: Instant,
+    last_seen: Instant,
+}
+
+/// Groups intra-slot Yellowstone account updates sharing the same `(slot, txn_sig)`
+/// before committing them atomically to `AccountStore`, preventing pool-vault/array state tearing.
+struct GeyserTxCoalescer {
+    staged: FxHashMap<(u64, [u8; 8]), StagedGeyserTx>,
+    max_seen_slot: u64,
+    immediate: Vec<ExactAccountUpdate>,
+}
+
+impl GeyserTxCoalescer {
+    fn new() -> Self {
+        Self {
+            staged: FxHashMap::default(),
+            max_seen_slot: 0,
+            immediate: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, upd: ExactAccountUpdate, now: Instant) {
+        self.max_seen_slot = self.max_seen_slot.max(upd.slot);
+        if let Some(sig) = upd.txn_sig {
+            let entry = self
+                .staged
+                .entry((upd.slot, sig))
+                .or_insert_with(|| StagedGeyserTx {
+                    updates: Vec::with_capacity(4),
+                    first_seen: now,
+                    last_seen: now,
+                });
+            entry.last_seen = now;
+            entry.updates.push(upd);
+        } else {
+            self.immediate.push(upd);
+        }
+    }
+
+    fn clear_staged(&mut self) {
+        self.staged.clear();
+    }
+
+    fn next_flush_deadline(&self) -> Option<Instant> {
+        let quiet = Duration::from_micros(GEYSER_TX_COALESCE_QUIET_US);
+        let max_age = Duration::from_micros(GEYSER_TX_COALESCE_MAX_AGE_US);
+        self.staged
+            .values()
+            .map(|st| (st.last_seen + quiet).min(st.first_seen + max_age))
+            .min()
+    }
+
+    fn drain_ready(&mut self, now: Instant, force_all: bool) -> (Vec<ExactAccountUpdate>, u64, u64) {
+        let quiet = Duration::from_micros(GEYSER_TX_COALESCE_QUIET_US);
+        let max_age = Duration::from_micros(GEYSER_TX_COALESCE_MAX_AGE_US);
+        let mut ready: Vec<ExactAccountUpdate> = Vec::new();
+        if !self.immediate.is_empty() {
+            ready.append(&mut self.immediate);
+        }
+        let mut ready_keys: Vec<(u64, [u8; 8])> = Vec::new();
+        for (&key, st) in &self.staged {
+            if force_all
+                || key.0 < self.max_seen_slot
+                || now.saturating_duration_since(st.last_seen) >= quiet
+                || now.saturating_duration_since(st.first_seen) >= max_age
+            {
+                ready_keys.push(key);
+            }
+        }
+        let mut ready_txs: Vec<(u64, u64, Vec<ExactAccountUpdate>)> =
+            Vec::with_capacity(ready_keys.len());
+        for key in ready_keys {
+            if let Some(mut st) = self.staged.remove(&key) {
+                st.updates.sort_by_key(|u| u.write_version);
+                let min_wv = st.updates.first().map_or(0, |u| u.write_version);
+                ready_txs.push((key.0, min_wv, st.updates));
+            }
+        }
+        if self.staged.len() > GEYSER_TX_COALESCE_MAX_STAGED {
+            let overflow = self.staged.len() - GEYSER_TX_COALESCE_MAX_STAGED;
+            let mut by_age: Vec<((u64, [u8; 8]), Instant)> = self
+                .staged
+                .iter()
+                .map(|(&k, st)| (k, st.first_seen))
+                .collect();
+            by_age.sort_by_key(|(_, ts)| *ts);
+            for (key, _) in by_age.into_iter().take(overflow) {
+                if let Some(mut st) = self.staged.remove(&key) {
+                    st.updates.sort_by_key(|u| u.write_version);
+                    let min_wv = st.updates.first().map_or(0, |u| u.write_version);
+                    ready_txs.push((key.0, min_wv, st.updates));
+                }
+            }
+        }
+        ready_txs.sort_by_key(|(slot, min_wv, _)| (*slot, *min_wv));
+        let mut tx_batches = 0u64;
+        let mut multi_acct_batches = 0u64;
+        for (_, _, mut ups) in ready_txs {
+            tx_batches += 1;
+            if ups.len() >= 2 {
+                multi_acct_batches += 1;
+            }
+            ready.append(&mut ups);
+        }
+        (ready, tx_batches, multi_acct_batches)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_and_commit_geyser_updates(
     first_opt: Option<ExactAccountUpdate>,
     exact_meta_rx: &mut mpsc::Receiver<ExactAccountUpdate>,
+    coalescer: &mut GeyserTxCoalescer,
     drops_ing: &AtomicU64,
     store_ing: &PlRwLock<AccountStore>,
     snap: &PoolUniverse,
     geyser_upd_ing: &AtomicU64,
+    geyser_tx_batches_ing: &AtomicU64,
+    geyser_tx_multi_ing: &AtomicU64,
     touched_mints: &mut Vec<Pubkey>,
+    force_flush: bool,
 ) -> Option<(u64, u64)> {
+    let now = Instant::now();
+    if let Some(first) = first_opt {
+        coalescer.push(first, now);
+    }
+    for _ in 0..511 {
+        let Ok(upd) = exact_meta_rx.try_recv() else {
+            break;
+        };
+        coalescer.push(upd, now);
+    }
+    let dropped = drops_ing.swap(0, Ordering::AcqRel);
+    if dropped > 0 {
+        coalescer.clear_staged();
+    }
+    let (ready, tx_batches, multi_batches) = coalescer.drain_ready(now, force_flush);
+    if ready.is_empty() {
+        if dropped > 0 {
+            store_ing.write().reset_watermark();
+        }
+        return None;
+    }
+
     let mut batch_upd_cnt = 0u64;
     let mut max_slot = 0u64;
     let mut max_wv = 0u64;
     let mut st = store_ing.write();
-    let dropped = drops_ing.swap(0, Ordering::AcqRel);
     if dropped > 0 {
         st.reset_watermark();
     }
-    if let Some(first) = first_opt {
-        batch_upd_cnt += 1;
-        max_slot = max_slot.max(first.slot);
-        max_wv = max_wv.max(first.write_version);
-        st.upsert_pool_or_tracked_with_meta(
-            &first.pubkey,
-            first.slot,
-            first.write_version,
-            first.txn_sig,
-            &first.data,
-            65_536,
-        );
-        push_touched_mints(snap, &first.pubkey, touched_mints);
-    }
-    for _ in 0..255 {
-        let Ok(upd) = exact_meta_rx.try_recv() else {
-            break;
-        };
+    for upd in ready {
         batch_upd_cnt += 1;
         max_slot = max_slot.max(upd.slot);
         max_wv = max_wv.max(upd.write_version);
@@ -628,10 +751,13 @@ fn drain_geyser_updates_into_store(
         );
         push_touched_mints(snap, &upd.pubkey, touched_mints);
     }
-    if batch_upd_cnt == 0 {
-        return None;
-    }
     geyser_upd_ing.fetch_add(batch_upd_cnt, Ordering::Relaxed);
+    if tx_batches > 0 {
+        geyser_tx_batches_ing.fetch_add(tx_batches, Ordering::Relaxed);
+    }
+    if multi_batches > 0 {
+        geyser_tx_multi_ing.fetch_add(multi_batches, Ordering::Relaxed);
+    }
     arb_metrics::METRICS.record_grpc_msgs(batch_upd_cnt);
     if dropped == 0 {
         st.advance_watermark(max_slot);
@@ -1058,7 +1184,7 @@ async fn simulate_v0_rpc(
         cu_limit,
         false,
         min_context_slot,
-        3,
+        10,
         retry_delay_ms,
     )
     .await
@@ -1697,16 +1823,37 @@ async fn submit_jito_eu_fanout(
     (true, any_ok, first_err)
 }
 
+struct ActiveCountGuard(Arc<AtomicUsize>);
+
+impl ActiveCountGuard {
+    #[inline]
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveCountGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[inline]
-fn pick_blockrazor_tip_override(
+fn pick_blockrazor_tip_override_prioritized(
     br_client: Option<&BlockrazorClient>,
     br_tips: &[Pubkey],
     br_cursor: &AtomicUsize,
     last_br_ms: &AtomicU64,
+    shred_br_active: Option<&AtomicUsize>,
     br_min_interval_ms: u64,
     min_tip_lamports: u64,
 ) -> Option<(Pubkey, u64)> {
     br_client?;
+    if shred_br_active.is_some_and(|a| a.load(Ordering::Acquire) > 0) {
+        return None;
+    }
     if br_tips.is_empty()
         || now_unix_ms().saturating_sub(last_br_ms.load(Ordering::Relaxed)) < br_min_interval_ms
     {
@@ -1714,6 +1861,19 @@ fn pick_blockrazor_tip_override(
     }
     let idx = br_cursor.fetch_add(1, Ordering::Relaxed) % br_tips.len();
     Some((br_tips[idx], min_tip_lamports))
+}
+
+#[inline]
+fn try_claim_blockrazor_for_geyser(
+    last_br_ms: &AtomicU64,
+    shred_br_active: &AtomicUsize,
+    br_min_interval_ms: u64,
+    yield_ms: u64,
+) -> bool {
+    if shred_br_active.load(Ordering::Acquire) > 0 {
+        return false;
+    }
+    try_claim_jito_interval(last_br_ms, br_min_interval_ms.saturating_add(yield_ms))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1724,6 +1884,7 @@ async fn submit_blockrazor_and_record(
     infl_cl: &AtomicUsize,
     ofa_sent_cl: &AtomicU64,
     ofa_err_cl: &AtomicU64,
+    br_sent_src_cl: Option<&AtomicU64>,
     sim_cl: reqwest::Client,
     rpc_cl: String,
     signed: &SignedV0Payload,
@@ -1739,6 +1900,9 @@ async fn submit_blockrazor_and_record(
         Ok(br_sig) => {
             let br_rtt_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
             ofa_sent_cl.fetch_add(1, Ordering::Relaxed);
+            if let Some(src_cnt) = br_sent_src_cl {
+                src_cnt.fetch_add(1, Ordering::Relaxed);
+            }
             arb_metrics::METRICS.record_tx_submitted(arb_metrics::RelayType::Blockrazor);
             infl_cl.fetch_add(1, Ordering::Relaxed);
             record_dispatch_and_maybe_queue_reconcile(
@@ -2584,6 +2748,13 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     let shred_decode_ok_total = Arc::new(AtomicU64::new(0));
     let shred_gate_skip_total = Arc::new(AtomicU64::new(0));
     let shred_preblock_cands_total = Arc::new(AtomicU64::new(0));
+    let br_sent_shred_total = Arc::new(AtomicU64::new(0));
+    let br_sent_geyser_total = Arc::new(AtomicU64::new(0));
+    let geyser_presim_ok_total = Arc::new(AtomicU64::new(0));
+    let geyser_presim_rejected_total = Arc::new(AtomicU64::new(0));
+    let geyser_br_yielded_total = Arc::new(AtomicU64::new(0));
+    let geyser_tx_batches_total = Arc::new(AtomicU64::new(0));
+    let geyser_tx_multi_acct_total = Arc::new(AtomicU64::new(0));
     let ofa_sent_total = Arc::new(AtomicU64::new(0));
     let ofa_err_total = Arc::new(AtomicU64::new(0));
     let curated_promotable = Arc::new(AtomicU64::new(0));
@@ -3109,7 +3280,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             config.execution.simulate_before_send
         };
     const MAX_CONCURRENT_HTTP_SUBMITS: usize = 8;
+    const MAX_CONCURRENT_GEYSER_PRESIMS: usize = 8;
     const BLOCKRAZOR_MIN_TIP_LAMPORTS: u64 = 100_000;
+    const GEYSER_BR_PRIORITY_YIELD_MS: u64 = 80;
     let br_min_interval_ms = arb_config::BLOCKRAZOR_MIN_SEND_INTERVAL_MS;
     let mut br_client_opt: Option<BlockrazorClient> = None;
     let mut br_tip_pubkeys: Vec<Pubkey> = Vec::new();
@@ -3173,7 +3346,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     let br_tip_pubkeys: Arc<Vec<Pubkey>> = Arc::new(br_tip_pubkeys);
     let br_tip_cursor = Arc::new(AtomicUsize::new(0));
     let last_br_dispatch_ms = Arc::new(AtomicU64::new(0));
+    let shred_br_priority_active = Arc::new(AtomicUsize::new(0));
     let http_submits_inflight = Arc::new(AtomicUsize::new(0));
+    let geyser_presim_inflight = Arc::new(AtomicUsize::new(0));
     struct SubmitInflightGuard(Arc<AtomicUsize>);
     impl Drop for SubmitInflightGuard {
         fn drop(&mut self) {
@@ -3203,6 +3378,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let risk_ing = Arc::clone(&risk_mgr);
         let inflight_ing = Arc::clone(&inflight_txs);
         let http_submits_ing = Arc::clone(&http_submits_inflight);
+        let geyser_presim_inflight_ing = Arc::clone(&geyser_presim_inflight);
         let tip_floor_ing = Arc::clone(&jito_tip_floor_lamports);
         let tip_cursor_ing = Arc::clone(&jito_tip_cursor);
         let tip_pks_ing = jito_tip_pubkeys.clone();
@@ -3213,12 +3389,17 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let br_tips_ing = Arc::clone(&br_tip_pubkeys);
         let br_cursor_ing = Arc::clone(&br_tip_cursor);
         let last_br_ing = Arc::clone(&last_br_dispatch_ms);
+        let shred_br_prio_ing = Arc::clone(&shred_br_priority_active);
+        let br_sent_shred_ing = Arc::clone(&br_sent_shred_total);
+        let br_sent_geyser_ing = Arc::clone(&br_sent_geyser_total);
         let atas_ing = Arc::clone(&known_open_atas);
         let last_disp_ing = Arc::clone(&last_dispatch_ms);
         let wal_lamports_ing = Arc::clone(&wallet_lamports);
         let sim_http_ing = sim_http_client.clone();
         let rpc_url_ing = rpc_url.clone();
         let geyser_upd_ing = Arc::clone(&geyser_updates_total);
+        let geyser_tx_batches_ing = Arc::clone(&geyser_tx_batches_total);
+        let geyser_tx_multi_ing = Arc::clone(&geyser_tx_multi_acct_total);
         let mint_eval_ing = Arc::clone(&mint_evals_total);
         let shadow_sim_ing = Arc::clone(&shadow_sims_total);
         let onchain_sim_pass_ing = Arc::clone(&onchain_sim_pass_total);
@@ -3227,6 +3408,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let simgate_pass_ing = Arc::clone(&simgate_pass_total);
         let simgate_abort_ing = Arc::clone(&simgate_abort_total);
         let simgate_stale_ing = Arc::clone(&simgate_stale_abort_total);
+        let geyser_presim_ok_ing = Arc::clone(&geyser_presim_ok_total);
+        let geyser_presim_rej_ing = Arc::clone(&geyser_presim_rejected_total);
+        let geyser_br_yield_ing = Arc::clone(&geyser_br_yielded_total);
         let shred_dec_ing = Arc::clone(&shred_decode_ok_total);
         let shred_gate_ing = Arc::clone(&shred_gate_skip_total);
         let shred_cands_ing = Arc::clone(&shred_preblock_cands_total);
@@ -3265,14 +3449,17 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 brain_rt.block_on(async move {
                     enum BrainWake {
                         Geyser(ExactAccountUpdate),
+                        GeyserFlush,
                         Shred(PreBlockShredSwap),
                     }
                     let mut touched_mints: Vec<Pubkey> = Vec::with_capacity(32);
+                    let mut geyser_coalescer = GeyserTxCoalescer::new();
                     let mut last_eval_slot_by_mint: HashMap<Pubkey, (u64, u64)> = HashMap::new();
                     let mut seen_shred_sigs: std::collections::VecDeque<[u8; 64]> =
                         std::collections::VecDeque::with_capacity(4_096);
                     let mut seen_shred_sig_set: HashSet<[u8; 64]> = HashSet::with_capacity(4_096);
                     loop {
+                        let flush_deadline = geyser_coalescer.next_flush_deadline();
                         let wake = tokio::select! {
                             biased;
                             _ = s_rx.changed() => {
@@ -3292,22 +3479,60 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 let Some(item) = maybe_first else { break; };
                                 BrainWake::Geyser(item)
                             }
+                            _ = async {
+                                if let Some(dl) = flush_deadline {
+                                    tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                                }
+                            }, if flush_deadline.is_some() => {
+                                BrainWake::GeyserFlush
+                            }
                         };
 
                         let (snap, batch_slot, batch_max_wv) = match wake {
                             BrainWake::Geyser(first) => {
                                 touched_mints.clear();
                                 let snap = uni_ing.load();
-                                let (bs, bw) = drain_geyser_updates_into_store(
+                                let Some((bs, bw)) = drain_and_commit_geyser_updates(
                                     Some(first),
                                     &mut exact_meta_rx,
+                                    &mut geyser_coalescer,
                                     &drops_ing,
                                     &store_ing,
                                     &snap,
                                     &geyser_upd_ing,
+                                    &geyser_tx_batches_ing,
+                                    &geyser_tx_multi_ing,
                                     &mut touched_mints,
-                                )
-                                .unwrap_or((0, 0));
+                                    false,
+                                ) else {
+                                    continue;
+                                };
+                                if touched_mints.is_empty() {
+                                    continue;
+                                }
+                                (snap, bs, bw)
+                            }
+                            BrainWake::GeyserFlush => {
+                                touched_mints.clear();
+                                let snap = uni_ing.load();
+                                let Some((bs, bw)) = drain_and_commit_geyser_updates(
+                                    None,
+                                    &mut exact_meta_rx,
+                                    &mut geyser_coalescer,
+                                    &drops_ing,
+                                    &store_ing,
+                                    &snap,
+                                    &geyser_upd_ing,
+                                    &geyser_tx_batches_ing,
+                                    &geyser_tx_multi_ing,
+                                    &mut touched_mints,
+                                    false,
+                                ) else {
+                                    continue;
+                                };
+                                if touched_mints.is_empty() {
+                                    continue;
+                                }
                                 (snap, bs, bw)
                             }
                             BrainWake::Shred(PreBlockShredSwap {
@@ -3319,16 +3544,20 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             }) => {
                                 touched_mints.clear();
                                 let snap = uni_ing.load();
-                                // Drain queued Geyser updates BEFORE Shred evaluation so heavy
-                                // Shred bursts never starve `AccountStore` or freeze `watermark_slot`.
-                                let drained_meta = drain_geyser_updates_into_store(
+                                // Drain ONLY completed coalesced Geyser transactions BEFORE Shred evaluation
+                                // so `AccountStore` advances cleanly without partial-transaction state tearing.
+                                let drained_meta = drain_and_commit_geyser_updates(
                                     None,
                                     &mut exact_meta_rx,
+                                    &mut geyser_coalescer,
                                     &drops_ing,
                                     &store_ing,
                                     &snap,
                                     &geyser_upd_ing,
+                                    &geyser_tx_batches_ing,
+                                    &geyser_tx_multi_ing,
                                     &mut touched_mints,
+                                    false,
                                 );
                                 if let Some((ref ofa_client, ofa_mode)) = ofa_ing {
                                     let gate_ok = if dry_run {
@@ -3338,12 +3567,19 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             .lock()
                                             .map(|rm| rm.can_trade().0)
                                             .unwrap_or(false);
-                                        let prev_ms = last_disp_ing.load(Ordering::Relaxed);
+                                        let now_ms = now_unix_ms();
+                                        let br_ready = br_cl_ing.is_some()
+                                            && !br_tips_ing.is_empty()
+                                            && now_ms.saturating_sub(
+                                                last_br_ing.load(Ordering::Relaxed),
+                                            ) >= br_min_interval_ms;
+                                        let ofa_ready = now_ms.saturating_sub(
+                                            last_disp_ing.load(Ordering::Relaxed),
+                                        ) >= effective_rate_limit_ms;
                                         risk_ok
                                             && http_submits_ing.load(Ordering::Relaxed)
                                                 < MAX_CONCURRENT_HTTP_SUBMITS
-                                            && now_unix_ms().saturating_sub(prev_ms)
-                                                >= effective_rate_limit_ms
+                                            && (br_ready || ofa_ready)
                                     };
                                     if !gate_ok {
                                         shred_gate_ing.fetch_add(1, Ordering::Relaxed);
@@ -3410,12 +3646,24 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             } else {
                                                 None
                                             };
+                                            let _shred_prio_guard = if !dry_run
+                                                && shredstream_live_send
+                                                && br_cl_ing.is_some()
+                                                && !br_tips_ing.is_empty()
+                                            {
+                                                Some(ActiveCountGuard::new(Arc::clone(
+                                                    &shred_br_prio_ing,
+                                                )))
+                                            } else {
+                                                None
+                                            };
                                             let br_override = if !dry_run && shredstream_live_send {
-                                                pick_blockrazor_tip_override(
+                                                pick_blockrazor_tip_override_prioritized(
                                                     br_cl_ing.as_ref(),
                                                     &br_tips_ing,
                                                     &br_cursor_ing,
                                                     &last_br_ing,
+                                                    None,
                                                     br_min_interval_ms,
                                                     BLOCKRAZOR_MIN_TIP_LAMPORTS,
                                                 )
@@ -3519,6 +3767,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             let jito_pool_cl = Arc::clone(&jito_pool_ing);
                                                             let jito_tips_cl = Arc::clone(&jito_tip_strs_ing);
                                                             let br_cl_opt = br_cl_ing.clone();
+                                                            let br_sent_shred_cl = Arc::clone(&br_sent_shred_ing);
                                                             let sim_cl = sim_http_ing.clone();
                                                             let rpc_cl = rpc_url_ing.clone();
                                                             let chan_name = cl.channel_name();
@@ -3533,6 +3782,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                             &infl_cl,
                                                                             &ofa_s_cl,
                                                                             &ofa_e_cl,
+                                                                            Some(&br_sent_shred_cl),
                                                                             sim_cl,
                                                                             rpc_cl,
                                                                             &signed,
@@ -3714,11 +3964,24 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     }
                                     if http_submits_ing.load(Ordering::Relaxed)
                                         >= MAX_CONCURRENT_HTTP_SUBMITS
+                                        || geyser_presim_inflight_ing.load(Ordering::Relaxed)
+                                            >= MAX_CONCURRENT_GEYSER_PRESIMS
                                     {
                                         continue;
                                     }
-                                    let prev_ms = last_disp_ing.load(Ordering::Relaxed);
-                                    if now_unix_ms().saturating_sub(prev_ms) < effective_rate_limit_ms {
+                                    let now_ms = now_unix_ms();
+                                    let br_ready_for_geyser =
+                                        shred_br_prio_ing.load(Ordering::Acquire) == 0
+                                            && br_cl_ing.is_some()
+                                            && !br_tips_ing.is_empty()
+                                            && now_ms.saturating_sub(
+                                                last_br_ing.load(Ordering::Relaxed),
+                                            ) >= br_min_interval_ms
+                                                .saturating_add(GEYSER_BR_PRIORITY_YIELD_MS);
+                                    let ofa_ready = now_ms
+                                        .saturating_sub(last_disp_ing.load(Ordering::Relaxed))
+                                        >= effective_rate_limit_ms;
+                                    if !br_ready_for_geyser && !ofa_ready {
                                         continue;
                                     }
                                 }
@@ -3751,12 +4014,13 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     None
                                 };
                                 let br_override = if !dry_run {
-                                    pick_blockrazor_tip_override(
+                                    pick_blockrazor_tip_override_prioritized(
                                         br_cl_ing.as_ref(),
                                         &br_tips_ing,
                                         &br_cursor_ing,
                                         &last_br_ing,
-                                        br_min_interval_ms,
+                                        Some(&shred_br_prio_ing),
+                                        br_min_interval_ms.saturating_add(GEYSER_BR_PRIORITY_YIELD_MS),
                                         BLOCKRAZOR_MIN_TIP_LAMPORTS,
                                     )
                                 } else {
@@ -3979,18 +4243,13 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             ));
                                             continue;
                                         }
-                                        if !simulate_before_send {
-                                            let claimed = if used_blockrazor {
-                                                try_claim_jito_interval(
-                                                    &last_br_ing,
-                                                    br_min_interval_ms,
-                                                )
-                                            } else {
-                                                try_claim_jito_interval(
-                                                    &last_disp_ing,
-                                                    effective_rate_limit_ms,
-                                                )
-                                            };
+                                        let geyser_requires_presim =
+                                            simulate_before_send || used_blockrazor;
+                                        if !geyser_requires_presim {
+                                            let claimed = try_claim_jito_interval(
+                                                &last_disp_ing,
+                                                effective_rate_limit_ms,
+                                            );
                                             if !claimed {
                                                 continue;
                                             }
@@ -3999,12 +4258,20 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         let tel_cl = tel_ing.clone();
                                         let rec_cl = rec_ing.clone();
                                         let infl_cl = Arc::clone(&inflight_ing);
-                                        let http_guard = {
-                                            http_submits_ing.fetch_add(1, Ordering::AcqRel);
-                                            SubmitInflightGuard(Arc::clone(&http_submits_ing))
+                                        let presim_guard = {
+                                            geyser_presim_inflight_ing
+                                                .fetch_add(1, Ordering::AcqRel);
+                                            SubmitInflightGuard(Arc::clone(
+                                                &geyser_presim_inflight_ing,
+                                            ))
                                         };
                                         let last_d_cl = Arc::clone(&last_disp_ing);
                                         let last_br_cl = Arc::clone(&last_br_ing);
+                                        let shred_br_prio_cl = Arc::clone(&shred_br_prio_ing);
+                                        let br_sent_geyser_cl = Arc::clone(&br_sent_geyser_ing);
+                                        let geyser_presim_ok_cl = Arc::clone(&geyser_presim_ok_ing);
+                                        let geyser_presim_rej_cl = Arc::clone(&geyser_presim_rej_ing);
+                                        let geyser_br_yield_cl = Arc::clone(&geyser_br_yield_ing);
                                         let br_cl_opt = br_cl_ing.clone();
                                         let sim_cl = sim_http_ing.clone();
                                         let rpc_cl = rpc_url_ing.clone();
@@ -4030,8 +4297,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         );
                                         arb_metrics::record_latency(solve_us as f64 / 1_000.0);
                                         io_handle.spawn(async move {
-                                            let _http_guard = http_guard;
-                                            if simulate_before_send {
+                                            let _presim_guard = presim_guard;
+                                            if geyser_requires_presim {
+                                                let sim_t0 = Instant::now();
                                                 match simulate_v0_rpc(
                                                     &sim_cl,
                                                     &rpc_cl,
@@ -4042,18 +4310,46 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 )
                                                 .await
                                                 {
-                                                    Ok(_) => {}
+                                                    Ok(units) => {
+                                                        let sim_us = u64::try_from(
+                                                            sim_t0.elapsed().as_micros(),
+                                                        )
+                                                        .unwrap_or(u64::MAX);
+                                                        geyser_presim_ok_cl
+                                                            .fetch_add(1, Ordering::Relaxed);
+                                                        info!(
+                                                            slot = detect_slot,
+                                                            route = %route_lbl,
+                                                            units_consumed = units,
+                                                            cu_limit,
+                                                            tip_lamports,
+                                                            expected_net_raw = exp_net_raw,
+                                                            used_blockrazor,
+                                                            solve_us,
+                                                            sim_us,
+                                                            sig = %signed.signature_b58,
+                                                            "[GEYSER PRE-SIM OK] Local processed simulateTransaction passed"
+                                                        );
+                                                    }
                                                     Err(SimGateFailure::StaleRpcMinContextSlot {
                                                         detect_slot,
                                                         rpc_context_slot,
                                                     }) => {
+                                                        let sim_us = u64::try_from(
+                                                            sim_t0.elapsed().as_micros(),
+                                                        )
+                                                        .unwrap_or(u64::MAX);
                                                         sg_stale_cl.fetch_add(1, Ordering::Relaxed);
                                                         sg_abort_cl.fetch_add(1, Ordering::Relaxed);
+                                                        geyser_presim_rej_cl
+                                                            .fetch_add(1, Ordering::Relaxed);
                                                         tel_cl.record_solve_us(solve_us);
                                                         warn!(
                                                             slot = detect_slot,
                                                             rpc_context_slot = ?rpc_context_slot,
                                                             retry_ms = simgate_retry_ms,
+                                                            used_blockrazor,
+                                                            sim_us,
                                                             route = %route_lbl,
                                                             borrow_raw,
                                                             expected_net_raw = exp_net_raw,
@@ -4065,10 +4361,18 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         return;
                                                     }
                                                     Err(SimGateFailure::Other(e)) => {
+                                                        let sim_us = u64::try_from(
+                                                            sim_t0.elapsed().as_micros(),
+                                                        )
+                                                        .unwrap_or(u64::MAX);
                                                         sg_abort_cl.fetch_add(1, Ordering::Relaxed);
+                                                        geyser_presim_rej_cl
+                                                            .fetch_add(1, Ordering::Relaxed);
                                                         tel_cl.record_solve_us(solve_us);
                                                         warn!(
                                                             slot = detect_slot,
+                                                            used_blockrazor,
+                                                            sim_us,
                                                             route = %route_lbl,
                                                             borrow_raw,
                                                             expected_net_raw = exp_net_raw,
@@ -4081,13 +4385,24 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         return;
                                                     }
                                                 }
-                                            }
-                                            if simulate_before_send {
                                                 let claimed = if used_blockrazor {
-                                                    try_claim_jito_interval(
+                                                    if !try_claim_blockrazor_for_geyser(
                                                         &last_br_cl,
+                                                        &shred_br_prio_cl,
                                                         br_min_interval_ms,
-                                                    )
+                                                        GEYSER_BR_PRIORITY_YIELD_MS,
+                                                    ) {
+                                                        geyser_br_yield_cl
+                                                            .fetch_add(1, Ordering::Relaxed);
+                                                        debug!(
+                                                            slot = detect_slot,
+                                                            sig = %signed.signature_b58,
+                                                            "[BLOCKRAZOR YIELD] Geyser yielded 334ms BlockRazor token to ShredStream"
+                                                        );
+                                                        false
+                                                    } else {
+                                                        true
+                                                    }
                                                 } else {
                                                     try_claim_jito_interval(
                                                         &last_d_cl,
@@ -4108,6 +4423,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         &infl_cl,
                                                         &ofa_sent_cl,
                                                         &ofa_err_cl,
+                                                        Some(&br_sent_geyser_cl),
                                                         sim_cl,
                                                         rpc_cl,
                                                         &signed,
@@ -5139,7 +5455,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 };
                 let mode_lbl = if dry_run { "STAGE-1-SHADOW" } else { "STAGE-2-LIVE" };
                 info!(
-                    "[STREAM PULSE] mode={} geyser_updates={} mint_evals={} cands={} simgate_pass={} simgate_abort={} simgate_stale_abort={} ofa_sent={} ofa_err={} landed={} reverted={} expired={} net_pnl_lamports={} alt_rent_lamports={} wallet_lamports={} shadow_sims={} onchain_sim_pass={} onchain_sim_fail={} alt_misses={} warm_alts={} shred_txs={} shred_pool={} shred_dec={} shred_gate_skip={} shred_cands={} promotable={}/{} ready_pools={}/{} routes={} clock_ok={} bh_ok={}",
+                    "[STREAM PULSE] mode={} geyser_updates={} mint_evals={} cands={} simgate_pass={} simgate_abort={} simgate_stale_abort={} br_sent_shred={} br_sent_geyser={} geyser_presim_ok={} geyser_presim_rejected={} geyser_br_yielded={} geyser_tx_batches={} geyser_tx_multi={} ofa_sent={} ofa_err={} landed={} reverted={} expired={} net_pnl_lamports={} alt_rent_lamports={} wallet_lamports={} shadow_sims={} onchain_sim_pass={} onchain_sim_fail={} alt_misses={} warm_alts={} shred_txs={} shred_pool={} shred_dec={} shred_gate_skip={} shred_cands={} promotable={}/{} ready_pools={}/{} routes={} clock_ok={} bh_ok={}",
                     mode_lbl,
                     geyser_updates_total.load(Ordering::Relaxed),
                     mint_evals_total.load(Ordering::Relaxed),
@@ -5147,6 +5463,13 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     simgate_pass_total.load(Ordering::Relaxed),
                     simgate_abort_total.load(Ordering::Relaxed),
                     simgate_stale_abort_total.load(Ordering::Relaxed),
+                    br_sent_shred_total.load(Ordering::Relaxed),
+                    br_sent_geyser_total.load(Ordering::Relaxed),
+                    geyser_presim_ok_total.load(Ordering::Relaxed),
+                    geyser_presim_rejected_total.load(Ordering::Relaxed),
+                    geyser_br_yielded_total.load(Ordering::Relaxed),
+                    geyser_tx_batches_total.load(Ordering::Relaxed),
+                    geyser_tx_multi_acct_total.load(Ordering::Relaxed),
                     ofa_sent_total.load(Ordering::Relaxed),
                     ofa_err_total.load(Ordering::Relaxed),
                     snap.reconciled_landed,
@@ -5723,5 +6046,74 @@ mod tests {
         assert_eq!(loss_raw, -100_000);
         assert_eq!(loss_rent, 0);
         assert_eq!(loss_raw + loss_rent as i64, -100_000);
+    }
+
+    #[test]
+    fn geyser_tx_coalescer_groups_same_txn_sig_and_prevents_tearing() {
+        let mut coalescer = GeyserTxCoalescer::new();
+        let t0 = Instant::now();
+        let sig_a = [0xAA; 8];
+        let sig_b = [0xBB; 8];
+
+        let upd = |pk: &str, slot: u64, wv: u64, sig: Option<[u8; 8]>| ExactAccountUpdate {
+            pubkey: pk.to_string(),
+            slot,
+            write_version: wv,
+            txn_sig: sig,
+            data: vec![wv as u8],
+        };
+
+        // Interleaved arrivals within the quiet window (`t0` and `t0 + 200 us`).
+        coalescer.push(upd("PoolA", 500, 10, Some(sig_a)), t0);
+        coalescer.push(upd("PoolB", 500, 11, Some(sig_b)), t0 + Duration::from_micros(100));
+        coalescer.push(upd("VaultA", 500, 12, Some(sig_a)), t0 + Duration::from_micros(200));
+        coalescer.push(upd("VaultB", 500, 13, Some(sig_b)), t0 + Duration::from_micros(200));
+        coalescer.push(upd("BinArrayA", 500, 14, Some(sig_a)), t0 + Duration::from_micros(200));
+
+        // Before quiet window expires, nothing is flushed (no torn partial tx commit).
+        let (early, early_tx, early_multi) =
+            coalescer.drain_ready(t0 + Duration::from_micros(200), false);
+        assert!(early.is_empty());
+        assert_eq!(early_tx, 0);
+        assert_eq!(early_multi, 0);
+        assert!(coalescer.next_flush_deadline().is_some());
+
+        // Past quiet window (`t0 + 1100 us`), both full transactions flush in `(slot, min_wv)` order.
+        let (ready, tx_batches, multi_batches) =
+            coalescer.drain_ready(t0 + Duration::from_micros(1_100), false);
+        assert_eq!(tx_batches, 2);
+        assert_eq!(multi_batches, 2);
+        let keys: Vec<&str> = ready.iter().map(|u| u.pubkey.as_str()).collect();
+        assert_eq!(keys, vec!["PoolA", "VaultA", "BinArrayA", "PoolB", "VaultB"]);
+
+        // Advancing slot immediately flushes the prior slot tx at `0 us` quiet wait.
+        let t1 = t0 + Duration::from_millis(5);
+        coalescer.push(upd("PriorPool", 500, 20, Some(sig_a)), t1);
+        coalescer.push(upd("NextPool", 501, 21, Some(sig_b)), t1);
+        let (slot_flush, batches, _) = coalescer.drain_ready(t1, false);
+        assert_eq!(batches, 1);
+        assert_eq!(slot_flush.len(), 1);
+        assert_eq!(slot_flush[0].pubkey, "PriorPool");
+    }
+
+    #[test]
+    fn blockrazor_rate_limiter_prioritizes_shred_over_geyser() {
+        let now = now_unix_ms();
+        let last_br = AtomicU64::new(now.saturating_sub(340));
+        let shred_active = AtomicUsize::new(0);
+
+        // At +340ms (>= 334ms, < 414ms), Geyser yields to ShredStream while Shred claims.
+        assert!(!try_claim_blockrazor_for_geyser(&last_br, &shred_active, 334, 80));
+        assert!(try_claim_jito_interval(&last_br, 334));
+
+        // Even well past +414ms, active ShredStream solve/claim blocks Geyser.
+        last_br.store(now_unix_ms().saturating_sub(1_000), Ordering::Relaxed);
+        shred_active.store(1, Ordering::Release);
+        assert!(!try_claim_blockrazor_for_geyser(&last_br, &shred_active, 334, 80));
+
+        // Once ShredStream is idle and elapsed >= 414ms, Geyser claims cleanly.
+        shred_active.store(0, Ordering::Release);
+        assert!(try_claim_blockrazor_for_geyser(&last_br, &shred_active, 334, 80));
+        assert!(!try_claim_jito_interval(&last_br, 334));
     }
 }
