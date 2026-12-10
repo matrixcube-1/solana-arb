@@ -28,6 +28,7 @@ pub struct DecodedClientSwap {
     pub pool_id: u16,
     pub non_hub_mint: Pubkey,
     pub amount_in_raw: u64,
+    pub min_out_raw: u64,
     pub client_a_to_b: bool,
 }
 
@@ -144,7 +145,7 @@ fn decode_tx_v1_simd0385(
         if a_is_hub && b_is_hub {
             continue;
         }
-        if let Some((amount_in_raw, client_a_to_b)) = decode_dex_ix_payload(
+        if let Some((amount_in_raw, min_out_raw, client_a_to_b)) = decode_dex_ix_payload(
             meta.dex,
             &prog_pk,
             wix.acct_indices,
@@ -164,6 +165,7 @@ fn decode_tx_v1_simd0385(
                 pool_id,
                 non_hub_mint,
                 amount_in_raw,
+                min_out_raw,
                 client_a_to_b,
             });
         }
@@ -339,7 +341,7 @@ fn decode_as_message(
             continue;
         }
 
-        if let Some((amount_in_raw, client_a_to_b)) = decode_dex_ix_payload(
+        if let Some((amount_in_raw, min_out_raw, client_a_to_b)) = decode_dex_ix_payload(
             meta.dex,
             &prog_pk,
             wix.acct_indices,
@@ -363,6 +365,7 @@ fn decode_as_message(
                 pool_id,
                 non_hub_mint,
                 amount_in_raw,
+                min_out_raw,
                 client_a_to_b,
             });
         }
@@ -530,7 +533,7 @@ fn decode_dex_ix_payload<F>(
     key_at: &F,
     meta: &CuratedPoolMeta,
     data: &[u8],
-) -> Option<(u64, bool)>
+) -> Option<(u64, u64, bool)>
 where
     F: Fn(usize) -> Option<Pubkey>,
 {
@@ -546,6 +549,7 @@ where
             // proven from `(user_source, user_dest, user_owner)`!
             if data.len() >= 17 && (data[0] == 9 || data[0] == 16) {
                 let amt = u64::from_le_bytes(data[1..9].try_into().ok()?);
+                let min_out = u64::from_le_bytes(data[9..17].try_into().ok()?);
                 let a_to_b = match (data[0], acct_indices.len()) {
                     (16, n) if n >= 8 => {
                         infer_direction_from_user_atas(acct_indices, 5, 6, 7, key_at, meta)?
@@ -558,7 +562,7 @@ where
                     }
                     _ => return None,
                 };
-                return Some((amt, a_to_b));
+                return Some((amt, min_out, a_to_b));
             }
             None
         }
@@ -566,6 +570,7 @@ where
             // `swap_base_input`: `acct[10] = input_token_mint`, `acct[6] = input_vault`, `acct[7] = output_vault`.
             if data.len() >= 24 && data[..8] == raydium_cpmm::SWAP_BASE_INPUT_DISC {
                 let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
+                let min_out = u64::from_le_bytes(data[16..24].try_into().ok()?);
                 let by_mint = acct_indices
                     .get(10)
                     .and_then(|&i| key_at(usize::from(i)))
@@ -581,21 +586,29 @@ where
                 let a_to_b = by_mint.or_else(|| {
                     infer_direction_from_directional_vaults(acct_indices, 6, 7, key_at, meta)
                 })?;
-                return Some((amt, a_to_b));
+                return Some((amt, min_out, a_to_b));
             }
             None
         }
         ExecutableDex::PumpSwap => {
-            // `acct[3] = base_mint`, `acct[4] = quote_mint`, `acct[7] = pool_base_vault`, `acct[8] = pool_quote_vault`.
-            if data.len() >= 24 && data[..8] == ps_cpi::BUY_EXACT_QUOTE_IN_DISC {
+            // V1 & V2 share `acct[3] = base_mint`, `acct[4] = quote_mint`,
+            // `acct[7] = pool_base_vault`, `acct[8] = pool_quote_vault`.
+            if data.len() >= 24
+                && (data[..8] == ps_cpi::BUY_EXACT_QUOTE_IN_DISC
+                    || data[..8] == ps_cpi::BUY_EXACT_QUOTE_IN_V2_DISC)
+            {
                 let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
+                let min_out = u64::from_le_bytes(data[16..24].try_into().ok()?);
                 let base_is_a = infer_pumpswap_base_is_a(acct_indices, key_at, meta)?;
-                return Some((amt, !base_is_a)); // quote -> base
+                return Some((amt, min_out, !base_is_a)); // quote -> base
             }
-            if data.len() >= 24 && data[..8] == ps_cpi::SELL_DISC {
+            if data.len() >= 24
+                && (data[..8] == ps_cpi::SELL_DISC || data[..8] == ps_cpi::SELL_V2_DISC)
+            {
                 let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
+                let min_out = u64::from_le_bytes(data[16..24].try_into().ok()?);
                 let base_is_a = infer_pumpswap_base_is_a(acct_indices, key_at, meta)?;
-                return Some((amt, base_is_a)); // base -> quote
+                return Some((amt, min_out, base_is_a)); // base -> quote
             }
             None
         }
@@ -605,10 +618,11 @@ where
             let is_v2 = data.len() >= 43 && data[..8] == ORCA_SWAP_V2_DISC;
             if is_v1 || is_v2 {
                 let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
+                let min_out = u64::from_le_bytes(data[16..24].try_into().ok()?);
                 let is_exact_in = data[40] != 0;
                 let a_to_b = data[41] != 0;
                 if is_exact_in {
-                    return Some((amt, a_to_b));
+                    return Some((amt, min_out, a_to_b));
                 }
             }
             None
@@ -619,11 +633,12 @@ where
                 && (data[..8] == raydium_clmm::SWAP_V2_DISC || data[..8] == ANCHOR_SWAP_V1_DISC)
             {
                 let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
+                let min_out = u64::from_le_bytes(data[16..24].try_into().ok()?);
                 let is_base_in = data[40] != 0;
                 if is_base_in {
                     let a_to_b =
                         infer_direction_from_directional_vaults(acct_indices, 5, 6, key_at, meta)?;
-                    return Some((amt, a_to_b));
+                    return Some((amt, min_out, a_to_b));
                 }
             }
             None
@@ -635,12 +650,13 @@ where
                 && (data[..8] == meteora_dlmm::SWAP2_DISC || data[..8] == ANCHOR_SWAP_V1_DISC)
             {
                 let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
+                let min_out = u64::from_le_bytes(data[16..24].try_into().ok()?);
                 if acct_indices.len() < 11 {
                     return None;
                 }
                 let a_to_b =
                     infer_direction_from_user_atas(acct_indices, 4, 5, 10, key_at, meta)?;
-                return Some((amt, a_to_b));
+                return Some((amt, min_out, a_to_b));
             }
             None
         }
@@ -675,16 +691,34 @@ pub fn simulate_virtual_post_client_swap(
     amount_in: u64,
     client_a_to_b: bool,
 ) -> Option<PoolStateEnum> {
+    simulate_virtual_post_client_swap_with_min_out(pre_state, amount_in, 0, client_a_to_b)
+}
+
+/// Same as [`simulate_virtual_post_client_swap`], rejecting reverting victim swaps whose
+/// simulated `amount_out < min_out_raw` (`min_out_raw > 0`) so impossible client slippage
+/// constraints never create phantom Shred spreads.
+pub fn simulate_virtual_post_client_swap_with_min_out(
+    pre_state: &PoolStateEnum,
+    amount_in: u64,
+    min_out_raw: u64,
+    client_a_to_b: bool,
+) -> Option<PoolStateEnum> {
     match pre_state {
         PoolStateEnum::PumpSwap(ps) => {
-            let (next, _) = ps
+            let (next, q) = ps
                 .apply_virtual_swap_exact_in(amount_in, client_a_to_b)
                 .ok()?;
+            if min_out_raw > 0 && q.amount_out < min_out_raw {
+                return None;
+            }
             Some(PoolStateEnum::PumpSwap(next))
         }
         PoolStateEnum::Core(ep) => match ep.as_ref() {
             ExactPool::RaydiumV4(v4) => {
                 let q = v4.quote_exact_in(amount_in, client_a_to_b).ok()?;
+                if min_out_raw > 0 && q.amount_out < min_out_raw {
+                    return None;
+                }
                 let mut next = *v4;
                 if client_a_to_b {
                     next.coin_vault_amount = next.coin_vault_amount.checked_add(amount_in)?;
@@ -697,6 +731,9 @@ pub fn simulate_virtual_post_client_swap(
             }
             ExactPool::RaydiumCpmm(cp) => {
                 let q = cp.quote_exact_in(amount_in, client_a_to_b).ok()?;
+                if min_out_raw > 0 && q.amount_out < min_out_raw {
+                    return None;
+                }
                 let (r0, r1) = cp.swap_reserves().ok()?;
                 let (rin, rout) = if client_a_to_b { (r0, r1) } else { (r1, r0) };
                 let creator_on_input = match cp.creator_fee_on {
@@ -780,21 +817,30 @@ pub fn simulate_virtual_post_client_swap(
                 Some(PoolStateEnum::Core(Arc::new(ExactPool::RaydiumCpmm(next))))
             }
             ExactPool::RaydiumClmm(cl) => {
-                let (next, _) = cl
+                let (next, q) = cl
                     .apply_virtual_swap_exact_in(amount_in, client_a_to_b, 3)
                     .ok()?;
+                if min_out_raw > 0 && q.amount_out < min_out_raw {
+                    return None;
+                }
                 Some(PoolStateEnum::Core(Arc::new(ExactPool::RaydiumClmm(next))))
             }
             ExactPool::Whirlpool(wp) => {
-                let (next, _) = wp
+                let (next, q) = wp
                     .apply_virtual_swap_exact_in(amount_in, client_a_to_b, 3)
                     .ok()?;
+                if min_out_raw > 0 && q.amount_out < min_out_raw {
+                    return None;
+                }
                 Some(PoolStateEnum::Core(Arc::new(ExactPool::Whirlpool(next))))
             }
             ExactPool::MeteoraDlmm(dl) => {
-                let (next, _) = dl
+                let (next, q) = dl
                     .apply_virtual_swap_exact_in(amount_in, client_a_to_b, 3)
                     .ok()?;
+                if min_out_raw > 0 && q.amount_out < min_out_raw {
+                    return None;
+                }
                 Some(PoolStateEnum::Core(Arc::new(ExactPool::MeteoraDlmm(next))))
             }
         },
@@ -1006,6 +1052,7 @@ mod tests {
         assert_eq!(dec.pool_id, 0);
         assert_eq!(dec.non_hub_mint, memecoin);
         assert_eq!(dec.amount_in_raw, 500_000_000);
+        assert_eq!(dec.min_out_raw, 1_000);
         assert!(dec.client_a_to_b);
 
         // 2 non-hub swap instructions (multi-leg / competitor atomic arb) -> fail-closed None
@@ -1034,6 +1081,103 @@ mod tests {
             decode_client_swap_bytes_with_alts(&v1_two, &uni, &wsol, &Pubkey::new_unique(), &[])
                 .is_none(),
             "multi-leg client swaps must return None"
+        );
+    }
+
+    #[test]
+    fn decodes_pumpswap_v2_and_rejects_reverting_victim_min_out() {
+        let wsol = Pubkey::new_unique();
+        let memecoin = Pubkey::new_unique();
+        let pool_pk = Pubkey::new_unique();
+        let va = Pubkey::new_unique();
+        let vb = Pubkey::new_unique();
+        let pump_prog = Pubkey::from_str_const(ps_cpi::PUMPSWAP_PROGRAM);
+        let spl_prog = Pubkey::new_unique();
+
+        let meta = CuratedPoolMeta {
+            pool_pk,
+            pool_b58: pool_pk.to_string(),
+            dex: ExecutableDex::PumpSwap,
+            program_id: pump_prog,
+            token_a_mint: memecoin,
+            token_b_mint: wsol,
+            token_a_program: spl_prog,
+            token_b_program: spl_prog,
+            decimals_a: 6,
+            decimals_b: 9,
+            vault_a: Some(va),
+            vault_b: Some(vb),
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2_500,
+            empirical_leg_cu_p99: 60_000,
+            mev_score_scaled: 1,
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            1,
+            vec![meta],
+            wsol,
+            Pubkey::new_unique(),
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+
+        let build_ps_v1_tx = |data: &[u8]| -> Vec<u8> {
+            // [0]=payer, [1]=pump_prog, [2]=pool, [3]=base_mint, [4]=quote_mint, [5]=va, [6]=vb
+            let accts: [u8; 9] = [2, 0, 0, 3, 4, 0, 0, 5, 6];
+            let mut v1 = Vec::new();
+            v1.push(0x81);
+            v1.extend_from_slice(&[1u8, 0u8, 4u8]);
+            v1.extend_from_slice(&0u32.to_le_bytes());
+            v1.extend_from_slice(&[0u8; 32]);
+            v1.push(1u8);
+            v1.push(7u8);
+            v1.extend_from_slice(Pubkey::new_unique().as_ref());
+            v1.extend_from_slice(pump_prog.as_ref());
+            v1.extend_from_slice(pool_pk.as_ref());
+            v1.extend_from_slice(memecoin.as_ref());
+            v1.extend_from_slice(wsol.as_ref());
+            v1.extend_from_slice(va.as_ref());
+            v1.extend_from_slice(vb.as_ref());
+            v1.push(1u8);
+            v1.push(accts.len() as u8);
+            v1.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            v1.extend_from_slice(&accts);
+            v1.extend_from_slice(data);
+            v1.extend_from_slice(&[0u8; 64]);
+            v1
+        };
+
+        let buy_v2_tx = build_ps_v1_tx(&ps_cpi::buy_exact_quote_in_v2_data(400_000_000, 77_777));
+        let dec_buy = decode_client_swap_bytes_with_alts(&buy_v2_tx, &uni, &wsol, &Pubkey::new_unique(), &[])
+            .expect("buy_exact_quote_in_v2 must decode");
+        assert!(!dec_buy.client_a_to_b);
+        assert_eq!(dec_buy.amount_in_raw, 400_000_000);
+        assert_eq!(dec_buy.min_out_raw, 77_777);
+
+        let sell_v2_tx = build_ps_v1_tx(&ps_cpi::sell_v2_data(900_000_000, 123_456));
+        let dec_sell = decode_client_swap_bytes_with_alts(&sell_v2_tx, &uni, &wsol, &Pubkey::new_unique(), &[])
+            .expect("sell_v2 must decode");
+        assert!(dec_sell.client_a_to_b);
+        assert_eq!(dec_sell.amount_in_raw, 900_000_000);
+        assert_eq!(dec_sell.min_out_raw, 123_456);
+
+        let cp = PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(arb_quote_exact::cp::V4Pool {
+            status: 6,
+            swap_fee_numerator: 25,
+            swap_fee_denominator: 10_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            pool_open_time: 0,
+            coin_vault_amount: 1_000_000_000,
+            pc_vault_amount: 1_000_000_000,
+            now: None,
+        })));
+        assert!(simulate_virtual_post_client_swap_with_min_out(&cp, 10_000_000, 1, true).is_some());
+        assert!(
+            simulate_virtual_post_client_swap_with_min_out(&cp, 10_000_000, 50_000_000, true)
+                .is_none(),
+            "victim swap exceeding simulated output must be rejected"
         );
     }
 }

@@ -210,6 +210,22 @@ mod tests {
             .unwrap();
         assert!(tips_url.contains("tx_broadcast_mode=tips_rebate"));
         assert!(tips_url.contains("delay_ms=50"));
+        assert!(tips_url.contains("api_key=550e8400-e29b-41d4-a716-446655440000"));
+
+        // Ensure an endpoint that already carries `api_key=...` does not get a duplicate query parameter.
+        let authed_existing_key = OfaDualModeHttpTransport::new(
+            OfaProviderFlavor::KolibrioFrankfurt,
+            "https://fra-sol-rpc.kolibr.io/?api_key=already-in-url",
+            Some("550e8400-e29b-41d4-a716-446655440000".into()),
+            atomic,
+            200,
+        )
+        .unwrap();
+        let (existing_url, _) = authed_existing_key
+            .prepare_wire_request(&signed, &atomic)
+            .unwrap();
+        assert_eq!(existing_url.matches("api_key=").count(), 1);
+        assert!(existing_url.contains("api_key=already-in-url"));
 
         // 4. Oversize V0 (> 1,232 B) fails closed.
         let mut oversize = signed.clone();

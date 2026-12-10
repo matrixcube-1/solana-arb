@@ -649,7 +649,7 @@ impl OfaDualModeHttpTransport {
         let (target_url, body) = match self.flavor {
             OfaProviderFlavor::KolibrioFrankfurt => {
                 let encoded_tx = encode_kolibrio_wire_tx(payload, self.kolibrio_encoding)?;
-                let (url, rpc_body) = build_kolibrio_ofa_url_and_body(
+                let (mut url, rpc_body) = build_kolibrio_ofa_url_and_body(
                     &self.endpoint_url,
                     req_id,
                     &encoded_tx,
@@ -662,6 +662,28 @@ impl OfaDualModeHttpTransport {
                         "Kolibrio OFA endpoint must use http(s):// scheme (got {})",
                         arb_config::redact_url(&url)
                     );
+                }
+                if !url_contains_api_key_query(&url) {
+                    if let Some(raw_auth) = self.auth_header.as_deref().map(str::trim) {
+                        if !raw_auth.is_empty()
+                            && !raw_auth.contains(':')
+                            && !raw_auth.to_ascii_lowercase().starts_with("bearer ")
+                        {
+                            let sep = if url.contains('?') { '&' } else { '?' };
+                            if let Some(frag_idx) = url.find('#') {
+                                let suffix = url[frag_idx..].to_string();
+                                url.truncate(frag_idx);
+                                url.push(sep);
+                                url.push_str("api_key=");
+                                url.push_str(raw_auth);
+                                url.push_str(&suffix);
+                            } else {
+                                url.push(sep);
+                                url.push_str("api_key=");
+                                url.push_str(raw_auth);
+                            }
+                        }
+                    }
                 }
                 if let Some(bm) = extract_kolibrio_broadcast_mode_from_url(&url) {
                     if bm.requires_auth() && !self.dry_run {

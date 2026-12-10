@@ -24,16 +24,17 @@ pub enum JitoSubmitError {
     BadStatus(u16),
 }
 
-/// Submit a signed transaction bundle to Jito Block Engine.
+/// Submit a signed transaction bundle to Jito Block Engine with optional `x-jito-auth` UUID.
 ///
 /// `base64_tx`: base64-encoded signed VersionedTransaction
 /// `tip_account_idx`: rotates through tip accounts via modulo
-pub async fn submit_bundle(
+pub async fn submit_bundle_with_auth(
     client: &Client,
     jito_url: &str,
     tip_accounts: &[String],
     base64_tx: &str,
     tip_account_idx: usize,
+    auth_uuid: Option<&str>,
 ) -> Result<String, JitoSubmitError> {
     if tip_accounts.is_empty() {
         return Err(JitoSubmitError::NoTipAccounts);
@@ -45,11 +46,13 @@ pub async fn submit_bundle(
     // — the encoding object lives INSIDE params, not at the root.
     let payload = build_bundle_payload(base64_tx);
 
-    let resp = client
-        .post(format!("{}/api/v1/bundles", jito_url))
-        .json(&payload)
-        .send()
-        .await?;
+    let mut req = client
+        .post(format!("{}/api/v1/bundles", jito_url.trim_end_matches('/')))
+        .json(&payload);
+    if let Some(uuid) = auth_uuid.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("x-jito-auth", uuid);
+    }
+    let resp = req.send().await?;
     let status = resp.status();
     if !status.is_success() {
         return Err(JitoSubmitError::BadStatus(status.as_u16()));
@@ -66,6 +69,17 @@ pub async fn submit_bundle(
             .unwrap_or("Unknown Jito error");
         Err(JitoSubmitError::Rejected(error.to_string()))
     }
+}
+
+/// Submit a signed transaction bundle to Jito Block Engine (unauthenticated).
+pub async fn submit_bundle(
+    client: &Client,
+    jito_url: &str,
+    tip_accounts: &[String],
+    base64_tx: &str,
+    tip_account_idx: usize,
+) -> Result<String, JitoSubmitError> {
+    submit_bundle_with_auth(client, jito_url, tip_accounts, base64_tx, tip_account_idx, None).await
 }
 
 /// I5: Send single transaction via Jito (simpler than bundle, MEV protection).
@@ -176,6 +190,68 @@ pub async fn get_inflight_bundle_status(
     parse_inflight_bundle_status(&json_resp)
 }
 
+/// Parse a `getBundleStatuses` JSON-RPC response into a compact status string.
+pub fn parse_bundle_status(resp: &serde_json::Value) -> Result<String, JitoSubmitError> {
+    if let Some(err) = resp.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("Unknown Jito error");
+        return Err(JitoSubmitError::Rejected(msg.to_string()));
+    }
+    let Some(entry) = resp
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+    else {
+        return Ok("Empty".to_string());
+    };
+    if entry.is_null() {
+        return Ok("Null".to_string());
+    }
+    let conf = entry
+        .get("confirmation_status")
+        .and_then(|s| s.as_str())
+        .unwrap_or("Unknown");
+    let err_part = match entry.get("err") {
+        Some(v) if !v.is_null() => format!(" err={v}"),
+        _ => String::new(),
+    };
+    if let Some(slot) = entry.get("slot").and_then(|s| s.as_u64()) {
+        Ok(format!("{conf}(slot={slot}{err_part})"))
+    } else {
+        Ok(format!("{conf}{err_part}"))
+    }
+}
+
+/// Query Jito `getBundleStatuses` for finalized/confirmed slot outcome.
+pub async fn get_bundle_status(
+    client: &Client,
+    jito_url: &str,
+    bundle_id: &str,
+    auth_uuid: Option<&str>,
+) -> Result<String, JitoSubmitError> {
+    let url = format!("{}/api/v1/bundles", jito_url.trim_end_matches('/'));
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getBundleStatuses",
+        "params": [[bundle_id]]
+    });
+    let mut req = client.post(&url).json(&payload);
+    if let Some(uuid) = auth_uuid.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("x-jito-auth", uuid);
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(JitoSubmitError::BadStatus(status.as_u16()));
+    }
+    let json_resp = resp.json::<serde_json::Value>().await?;
+    parse_bundle_status(&json_resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +340,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parse_inflight_bundle_status(&pending).unwrap(), "Pending");
+    }
+
+    #[test]
+    fn test_parse_bundle_status_variants() {
+        let confirmed: serde_json::Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","result":{"context":{"slot":100},"value":[{"bundle_id":"abc","slot":479521790,"confirmation_status":"confirmed","err":{"Ok":null}}]},"id":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_bundle_status(&confirmed).unwrap(),
+            "confirmed(slot=479521790 err={\"Ok\":null})"
+        );
+
+        let missing: serde_json::Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","result":{"context":{"slot":100},"value":[]},"id":1}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_bundle_status(&missing).unwrap(), "Empty");
     }
 }

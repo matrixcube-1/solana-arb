@@ -333,6 +333,7 @@ mod tests {
                 pool_id: 0,
                 non_hub_mint: meme,
                 amount_in_raw: 250_000_000,
+                min_out_raw: 1,
                 client_a_to_b: false,
             })
         );
@@ -342,6 +343,7 @@ mod tests {
                 pool_id: 0,
                 non_hub_mint: meme,
                 amount_in_raw: 250_000_000,
+                min_out_raw: 1,
                 client_a_to_b: true,
             })
         );
@@ -384,6 +386,7 @@ mod tests {
                 pool_id: 0,
                 non_hub_mint: meme,
                 amount_in_raw: 777_000_000,
+                min_out_raw: 1,
                 client_a_to_b: false,
             })
         );
@@ -553,6 +556,7 @@ mod tests {
             pool_id: 0,
             non_hub_mint: meme,
             amount_in_raw: 123_456_789,
+            min_out_raw: 1,
             client_a_to_b: false,
         });
         assert_eq!(
@@ -825,8 +829,8 @@ mod tests {
         let usdc_routes = p1.ne(&p2).then(|| p2); // keep compiler happy
         let _ = usdc_routes;
         let route = &v4.routes_by_mint[&meme][0];
-        // 130_000 base + 32_000 (meme ATA) + (66_000 + 25_000) + 6_000 (T22) + (95_000 + 25_000) + 6_000 (T22) = 385_000
-        assert_eq!(calibrate_route_cu_limit(&v4, route), 385_000);
+        // 78_000 base + 22_000 (meme ATA) + (66_000 + 12_000) + 6_000 (T22) + (72_000 + 12_000) + 6_000 (T22) = 274_000
+        assert_eq!(calibrate_route_cu_limit(&v4, route), 274_000);
 
         // `allow_usdc_borrow = false` rejects USDC routes cleanly
         let v_a = V4Pool {
@@ -2292,5 +2296,203 @@ mod tests {
         .expect("finds profitable 3-hop concentrated opp across best bridge");
         assert_eq!(opp.legs.len(), 3);
         assert_eq!(opp.legs[2].pool_id, 6);
+    }
+
+    #[test]
+    fn builds_wsol_usdc_two_hop_and_reverse_three_hop_routes() {
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+        let meme = Pubkey::new_unique();
+        let spl = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let ps_prog = Pubkey::from_str_const(arb_executor::dex_cpi::pumpswap::PUMPSWAP_PROGRAM);
+        let mk = |a: Pubkey, b: Pubkey| CuratedPoolMeta {
+            pool_pk: Pubkey::new_unique(),
+            pool_b58: String::new(),
+            dex: ExecutableDex::PumpSwap,
+            program_id: ps_prog,
+            token_a_mint: a,
+            token_b_mint: b,
+            token_a_program: spl,
+            token_b_program: spl,
+            decimals_a: 6,
+            decimals_b: 9,
+            vault_a: Some(Pubkey::new_unique()),
+            vault_b: Some(Pubkey::new_unique()),
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2_500,
+            empirical_leg_cu_p99: 60_000,
+            mev_score_scaled: 1,
+        };
+        let b1 = mk(wsol, usdc);
+        let b2 = mk(usdc, wsol);
+        let p_usdc = mk(usdc, meme);
+        let p_wsol = mk(meme, wsol);
+        let b1_pk = b1.pool_pk;
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            1,
+            vec![b1, b2, p_usdc, p_wsol],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let direct_routes = uni
+            .routes_by_mint
+            .get(&wsol)
+            .expect("WSOL<->USDC 2-hop routes must be indexed under wsol_mint");
+        assert_eq!(direct_routes.len(), 2);
+        assert!(uni.mints_for_account(&b1_pk).contains(&wsol));
+
+        let meme_routes = uni.routes_by_mint.get(&meme).expect("meme routes");
+        let has_reverse_3hop = meme_routes.iter().any(|r| {
+            r.borrow_mint == wsol
+                && r.legs.len() == 3
+                && r.legs[0].input_mint == wsol
+                && r.legs[0].output_mint == usdc
+                && r.legs[1].input_mint == usdc
+                && r.legs[1].output_mint == meme
+                && r.legs[2].input_mint == meme
+                && r.legs[2].output_mint == wsol
+        });
+        assert!(has_reverse_3hop, "must build WSOL->USDC->Mint->WSOL reverse 3-hop");
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn compile_v0_keeps_jito_tip_and_jitodontfront_static_even_if_present_in_alt() {
+        use arb_network::ShredDirtySet;
+        use arb_quote_exact::store::AccountStore;
+        use solana_sdk::signer::Signer;
+        let wsol = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+        let usdc = Pubkey::new_unique();
+        let meme = Pubkey::new_unique();
+        let spl = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let v4_prog = Pubkey::from_str_const(arb_executor::dex_cpi::raydium_v4::V4_PROGRAM);
+        let p0 = CuratedPoolMeta {
+            pool_pk: Pubkey::new_unique(),
+            pool_b58: String::new(),
+            dex: ExecutableDex::RaydiumV4,
+            program_id: v4_prog,
+            token_a_mint: wsol,
+            token_b_mint: meme,
+            token_a_program: spl,
+            token_b_program: spl,
+            decimals_a: 9,
+            decimals_b: 6,
+            vault_a: Some(Pubkey::new_unique()),
+            vault_b: Some(Pubkey::new_unique()),
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2_500,
+            empirical_leg_cu_p99: 36_000,
+            mev_score_scaled: 1,
+        };
+        let p1 = CuratedPoolMeta {
+            pool_pk: Pubkey::new_unique(),
+            vault_a: Some(Pubkey::new_unique()),
+            vault_b: Some(Pubkey::new_unique()),
+            ..p0.clone()
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            1,
+            vec![p0, p1],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let mut store = AccountStore::new();
+        let va0 = uni.pools[0].vault_a.unwrap();
+        let vb0 = uni.pools[0].vault_b.unwrap();
+        let va1 = uni.pools[1].vault_a.unwrap();
+        let vb1 = uni.pools[1].vault_b.unwrap();
+        let mut raw_v4 = vec![0u8; 752];
+        raw_v4[0..8].copy_from_slice(&6u64.to_le_bytes());
+        raw_v4[176..184].copy_from_slice(&25u64.to_le_bytes());
+        raw_v4[184..192].copy_from_slice(&10_000u64.to_le_bytes());
+        raw_v4[336..368].copy_from_slice(va0.as_ref());
+        raw_v4[368..400].copy_from_slice(vb0.as_ref());
+        raw_v4[400..432].copy_from_slice(wsol.as_ref());
+        raw_v4[432..464].copy_from_slice(meme.as_ref());
+        let mut raw_v4_1 = raw_v4.clone();
+        raw_v4_1[336..368].copy_from_slice(va1.as_ref());
+        raw_v4_1[368..400].copy_from_slice(vb1.as_ref());
+        for (pk, bytes) in [
+            (uni.pools[0].pool_pk, raw_v4),
+            (uni.pools[1].pool_pk, raw_v4_1),
+        ] {
+            store.upsert(pk.to_bytes(), 10, &bytes);
+        }
+        let mk_tok = |amt: u64| {
+            let mut b = vec![0u8; 165];
+            b[64..72].copy_from_slice(&amt.to_le_bytes());
+            b
+        };
+        store.upsert(va0.to_bytes(), 10, &mk_tok(100_000_000_000));
+        store.upsert(vb0.to_bytes(), 10, &mk_tok(100_000_000_000));
+        store.upsert(va1.to_bytes(), 10, &mk_tok(100_000_000_000));
+        store.upsert(vb1.to_bytes(), 10, &mk_tok(250_000_000_000));
+
+        let tip_pk = Pubkey::new_unique();
+        let jdf_pk = Pubkey::from_str_const("jitodontfront111111111111111111111111111111");
+        let warm = arb_executor::WarmAltSnapshot::default().merge_extended_table(
+            AddressLookupTableAccount {
+                key: Pubkey::new_unique(),
+                addresses: vec![va0, tip_pk, jdf_pk],
+            },
+            0,
+        );
+        let payer = solana_sdk::signature::Keypair::new();
+        let mk_kamino = |mint: Pubkey| arb_executor::KaminoFlashAccounts {
+            user_authority: payer.pubkey().to_string(),
+            lending_market_authority: Pubkey::new_unique().to_string(),
+            lending_market: Pubkey::new_unique().to_string(),
+            reserve: Pubkey::new_unique().to_string(),
+            reserve_liquidity_mint: mint.to_string(),
+            reserve_source_liquidity: Pubkey::new_unique().to_string(),
+            user_destination_liquidity: Pubkey::new_unique().to_string(),
+            reserve_liquidity_fee_receiver: Pubkey::new_unique().to_string(),
+        };
+        let reserves = arb_executor::KaminoReservePair {
+            wsol: mk_kamino(wsol),
+            usdc: mk_kamino(usdc),
+        };
+        let cfg = SolverConfigInt {
+            relay_tip_share_bps: 5_000,
+            relay_tip_min_protocol_lamports: 1_000,
+            relay_tip_max_lamports: 10_000_000,
+            ..SolverConfigInt::default()
+        };
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
+            rev_recv_address: payer.pubkey(),
+            priority_micro_lamports: 0,
+        });
+        let signed = solve_and_build_v0_with_relay(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            solana_sdk::hash::Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            Some(tip_pk),
+            true,
+        )
+        .expect("compiled V0 tx");
+        let vtx: solana_sdk::transaction::VersionedTransaction =
+            bincode::deserialize(&signed.raw_tx_bytes).unwrap();
+        let solana_sdk::message::VersionedMessage::V0(v0_msg) = vtx.message else {
+            panic!("expected V0");
+        };
+        assert!(v0_msg.account_keys.contains(&tip_pk));
+        assert!(v0_msg.account_keys.contains(&jdf_pk));
     }
 }

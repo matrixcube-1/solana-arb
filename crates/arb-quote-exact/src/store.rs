@@ -238,6 +238,14 @@ impl AccountStore {
         self.accounts.get(pk).map(|e| e.last_write_slot)
     }
 
+    /// Last `(last_write_slot, last_txn_sig)` at which `pk` was written to this store.
+    #[inline]
+    pub fn last_write_meta(&self, pk: &Pubkey) -> Option<(u64, Option<[u8; 8]>)> {
+        self.accounts
+            .get(pk)
+            .map(|e| (e.last_write_slot, e.last_txn_sig))
+    }
+
     /// [AUDIT-4 P0.2] Declare which accounts the live stream actually
     /// subscribes when running in `pool_accounts` allowlist mode. `None`
     /// (default) restores owner-mode promotion. `dynamic` MUST be the

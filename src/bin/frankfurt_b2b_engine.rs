@@ -137,7 +137,7 @@ fn print_usage() {
 }
 
 const DEFAULT_ALT_PERSIST_PATH: &str = "/var/lib/solana-arb/alt_tables.txt";
-const MAX_MANAGED_ALTS: usize = 2;
+const MAX_MANAGED_ALTS: usize = 8;
 const ATA_RENT_LAMPORTS: u64 = 2_039_280;
 const SPL_TOKEN_PROGRAM_STR: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const TOKEN_2022_PROGRAM_STR: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
@@ -511,7 +511,7 @@ fn build_solver_config_int(config: &AppConfig) -> SolverConfigInt {
         kamino_fee_ppm,
         allow_usdc_borrow: config.b2b.allow_usdc_borrow,
         inter_leg_safety_ppm,
-        adaptive_inter_leg_safety_max_ppm: if inter_leg_safety_ppm == 0 { 1_200 } else { 0 },
+        adaptive_inter_leg_safety_max_ppm: 1_200u64.max(inter_leg_safety_ppm),
         inter_leg_atomic_guard,
         max_cu_limit: config.execution.compute_unit_limit,
         max_priority_fee_lamports: config.fees.max_priority_fee_lamports,
@@ -1395,16 +1395,34 @@ fn build_jito_eu_endpoints(primary: &str) -> Vec<(String, AtomicU64)> {
     urls.into_iter().map(|u| (u, AtomicU64::new(0))).collect()
 }
 
+fn jito_auth_uuid_from_env() -> Option<&'static str> {
+    static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            std::env::var("JITO_AUTH_UUID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .as_deref()
+}
+
 fn claim_jito_endpoints(
     pool: &[(String, AtomicU64)],
     min_interval_ms: u64,
     max_targets: usize,
 ) -> Vec<String> {
+    static JITO_RR_CURSOR: AtomicUsize = AtomicUsize::new(0);
+    if pool.is_empty() || max_targets == 0 {
+        return Vec::new();
+    }
+    let start = JITO_RR_CURSOR.fetch_add(1, Ordering::Relaxed) % pool.len();
     let mut chosen = Vec::with_capacity(max_targets.min(pool.len()));
-    for (url, last_ms) in pool {
+    for offset in 0..pool.len() {
         if chosen.len() >= max_targets {
             break;
         }
+        let (url, last_ms) = &pool[(start + offset) % pool.len()];
         if try_claim_jito_interval(last_ms, min_interval_ms) {
             chosen.push(url.clone());
         }
@@ -1432,17 +1450,40 @@ async fn submit_jito_eu_fanout(
     if targets.is_empty() {
         return (false, false, None);
     }
+    let auth_uuid = jito_auth_uuid_from_env();
     let mut results: Vec<(String, Result<String, arb_network::JitoSubmitError>)> =
         Vec::with_capacity(targets.len());
     match targets.as_slice() {
         [ep0] => {
-            let r0 = arb_network::submit_bundle(j_cl, ep0, tip_strs, base64_tx, 0).await;
+            let r0 = arb_network::submit_bundle_with_auth(
+                j_cl,
+                ep0,
+                tip_strs,
+                base64_tx,
+                0,
+                auth_uuid,
+            )
+            .await;
             results.push((ep0.clone(), r0));
         }
         [ep0, ep1, ..] => {
             let (r0, r1) = tokio::join!(
-                arb_network::submit_bundle(j_cl, ep0, tip_strs, base64_tx, 0),
-                arb_network::submit_bundle(j_cl, ep1, tip_strs, base64_tx, 0),
+                arb_network::submit_bundle_with_auth(
+                    j_cl,
+                    ep0,
+                    tip_strs,
+                    base64_tx,
+                    0,
+                    auth_uuid,
+                ),
+                arb_network::submit_bundle_with_auth(
+                    j_cl,
+                    ep1,
+                    tip_strs,
+                    base64_tx,
+                    0,
+                    auth_uuid,
+                ),
             );
             results.push((ep0.clone(), r0));
             results.push((ep1.clone(), r1));
@@ -1467,6 +1508,13 @@ async fn submit_jito_eu_fanout(
                         st_res =
                             arb_network::get_inflight_bundle_status(&cl_st, &ep, &bundle_id).await;
                     }
+                    let final_st = match st_res.as_deref() {
+                        Ok(s) if s == "Invalid" || s.starts_with("Landed") => Some(
+                            arb_network::get_bundle_status(&cl_st, &ep, &bundle_id, auth_uuid)
+                                .await,
+                        ),
+                        _ => None,
+                    };
                     match st_res {
                         Ok(status) => info!(
                             source,
@@ -1474,6 +1522,7 @@ async fn submit_jito_eu_fanout(
                             endpoint = %ep,
                             bundle_id = %bundle_id,
                             %status,
+                            final_status = ?final_st,
                             tip_lamports,
                             sig = %sig_st,
                             "[JITO BUNDLE STATUS] Post-send inflight bundle status"
@@ -2289,17 +2338,19 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 .await;
         }));
 
-        // Passive read-only 3rd-party V0 ALT cache hydrator (max 256 tables, batched via RPC).
-        let (client_alt_req_tx, mut client_alt_req_rx) = mpsc::channel::<Pubkey>(256);
+        // Passive read-only 3rd-party V0 ALT cache hydrator (bounded FIFO/LRU up to 4,096 tables).
+        let (client_alt_req_tx, mut client_alt_req_rx) = mpsc::channel::<Pubkey>(512);
         {
             let rpc_calt = Arc::clone(&rpc_client);
             let cache_calt = Arc::clone(&client_alt_cache);
             let mut s_rx = shutdown_rx.clone();
             bg_tasks.push(tokio::spawn(async move {
-                const MAX_CLIENT_ALTS: usize = 256;
-                let mut queued: Vec<Pubkey> = Vec::with_capacity(32);
+                const MAX_CLIENT_ALTS: usize = 4_096;
+                let mut queued: Vec<Pubkey> = Vec::with_capacity(64);
                 let mut seen_attempted: FxHashSet<Pubkey> = FxHashSet::default();
-                let mut ticker = tokio::time::interval(Duration::from_millis(250));
+                let mut evict_order: std::collections::VecDeque<Pubkey> =
+                    std::collections::VecDeque::with_capacity(MAX_CLIENT_ALTS);
+                let mut ticker = tokio::time::interval(Duration::from_millis(200));
                 loop {
                     tokio::select! {
                         biased;
@@ -2308,10 +2359,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                         }
                         maybe_pk = client_alt_req_rx.recv() => {
                             let Some(pk) = maybe_pk else { break; };
-                            if seen_attempted.len() > 2_048 {
-                                seen_attempted.clear();
+                            if seen_attempted.len() > MAX_CLIENT_ALTS.saturating_mul(2) {
+                                let guard = cache_calt.read();
+                                seen_attempted.retain(|k| guard.contains_key(k));
                             }
-                            if seen_attempted.insert(pk) && !queued.contains(&pk) && queued.len() < 32 {
+                            if seen_attempted.insert(pk) && !queued.contains(&pk) && queued.len() < 64 {
                                 queued.push(pk);
                             }
                         }
@@ -2333,10 +2385,18 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 }
                                 if !parsed.is_empty() {
                                     let mut guard = cache_calt.write();
-                                    if guard.len().saturating_add(parsed.len()) > MAX_CLIENT_ALTS {
-                                        guard.clear();
-                                    }
                                     for (pk, acc) in parsed {
+                                        if !guard.contains_key(&pk) {
+                                            while guard.len() >= MAX_CLIENT_ALTS {
+                                                if let Some(oldest) = evict_order.pop_front() {
+                                                    guard.remove(&oldest);
+                                                    seen_attempted.remove(&oldest);
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                            evict_order.push_back(pk);
+                                        }
                                         guard.insert(pk, acc);
                                     }
                                 }
@@ -2514,7 +2574,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let fb_rpc_hydr = fallback_rpc_client.clone();
         let http_hydr = curator_http_client.clone();
         let max_pools = config.b2b.max_curated_pools;
-        let refresh_secs = config.b2b.curator_refresh_secs.max(400);
+        let refresh_secs = config.b2b.curator_refresh_secs.max(90);
         let dexes_cur = enabled_dexes.clone();
         let static_watch_keys: Vec<String> = boot_static_keys.iter().cloned().collect();
         let mut s_rx = shutdown_rx.clone();
@@ -2532,8 +2592,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 min_max_single_swap_usd_1h: 0.0,
                 max_base_fee_ppm: 25_000,
                 max_dlmm_avg_total_fee_ppm_1h: 50_000,
-                max_curated_pools: max_pools.clamp(2, 2_500),
-                max_pools_per_mint: 8,
+                max_curated_pools: max_pools.clamp(2, 4_000),
+                max_pools_per_mint: 12,
                 prewarm_array_radius: array_radius,
                 counterparty_pool_mode: true,
                 enabled_dexes: dexes_cur.clone(),
@@ -2867,10 +2927,6 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 if *s_rx.borrow() { break; }
                                 continue;
                             }
-                            maybe_first = exact_meta_rx.recv() => {
-                                let Some(item) = maybe_first else { break; };
-                                BrainWake::Geyser(item)
-                            }
                             maybe_shred = preblock_rx.recv(), if !preblock_rx_closed => {
                                 match maybe_shred {
                                     Some(item) => BrainWake::Shred(item),
@@ -2879,6 +2935,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         continue;
                                     }
                                 }
+                            }
+                            maybe_first = exact_meta_rx.recv() => {
+                                let Some(item) = maybe_first else { break; };
+                                BrainWake::Geyser(item)
                             }
                         };
 
@@ -2909,25 +2969,35 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         shred_gate_ing.fetch_add(1, Ordering::Relaxed);
                                     } else {
                                         let snap = uni_ing.load();
+                                        let shred_sig_opt = extract_first_tx_sig(&raw_tx);
+                                        let shred_sig8: Option<[u8; 8]> =
+                                            shred_sig_opt.and_then(|s| s[..8].try_into().ok());
                                         let (cur_slot, already_applied_in_store) = {
                                             let st = store_ing.read();
                                             let cs = st.watermark_slot().max(st.max_slot());
                                             let applied = shred_slot <= cs
-                                                && writable_watched
-                                                    .iter()
-                                                    .any(|k| st.last_write_slot(k).is_some_and(|s| s >= shred_slot));
+                                                && writable_watched.iter().any(|k| {
+                                                    st.last_write_meta(k).is_some_and(
+                                                        |(s, prev_sig)| {
+                                                            s > shred_slot
+                                                                || (s == shred_slot
+                                                                    && shred_sig8.is_some()
+                                                                    && prev_sig == shred_sig8)
+                                                        },
+                                                    )
+                                                });
                                             (cs, applied)
                                         };
                                         if shred_slot < cur_slot || already_applied_in_store {
                                             shred_gate_ing.fetch_add(1, Ordering::Relaxed);
-                                        } else if extract_first_tx_sig(&raw_tx)
+                                        } else if shred_sig_opt
                                             .is_some_and(|s| seen_shred_sig_set.contains(&s))
                                         {
                                             shred_gate_ing.fetch_add(1, Ordering::Relaxed);
                                         } else if let Some(bh_bytes) = global_confirmed_blockhash_cache()
                                             .load_fresh_with_ttl(cur_slot, 90, 45_000)
                                         {
-                                            if let Some(shred_sig) = extract_first_tx_sig(&raw_tx) {
+                                            if let Some(shred_sig) = shred_sig_opt {
                                                 if seen_shred_sigs.len() >= 4_096 {
                                                     if let Some(old) = seen_shred_sigs.pop_front() {
                                                         seen_shred_sig_set.remove(&old);
@@ -3105,6 +3175,14 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                             jito_err = ?jito_err_opt,
                                                                             sig = %signed.signature_b58,
                                                                             "[SHRED JITO] Direct fan-out failed while Kolibrio accepted"
+                                                                        );
+                                                                    }
+                                                                    if !kol_ok {
+                                                                        warn!(
+                                                                            shred_slot,
+                                                                            kol_res = ?kol_res,
+                                                                            sig = %signed.signature_b58,
+                                                                            "[SHRED OFA] Kolibrio rejected while Jito accepted"
                                                                         );
                                                                     }
                                                                     ofa_s_cl.fetch_add(1, Ordering::Relaxed);
@@ -3652,6 +3730,14 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         jito_err = ?jito_err_opt,
                                                         sig = %signed.signature_b58,
                                                         "[JITO] Direct fan-out failed while Kolibrio accepted"
+                                                    );
+                                                }
+                                                if !kol_ok {
+                                                    warn!(
+                                                        slot = detect_slot,
+                                                        kol_res = ?kol_res,
+                                                        sig = %signed.signature_b58,
+                                                        "[OFA] Kolibrio rejected while Jito accepted"
                                                     );
                                                 }
                                                 ofa_sent_cl.fetch_add(1, Ordering::Relaxed);
@@ -4885,7 +4971,9 @@ mod tests {
         assert!(!s_cfg.allow_usdc_borrow);
         assert_eq!(s_cfg.max_cu_limit, 600_000);
         assert_eq!(s_cfg.max_priority_fee_lamports, 50_000);
-        assert_eq!(s_cfg.max_borrow_wsol_raw, 10_000_000_000);
+        assert_eq!(s_cfg.max_borrow_wsol_raw, 50_000_000_000);
+        assert_eq!(s_cfg.inter_leg_safety_ppm, 0);
+        assert_eq!(s_cfg.adaptive_inter_leg_safety_max_ppm, 1_200);
         assert_eq!(
             transport_kolibrio_delay_zero_check(&cfg.b2b.ofa, cfg.execution.dry_run),
             Some(0)

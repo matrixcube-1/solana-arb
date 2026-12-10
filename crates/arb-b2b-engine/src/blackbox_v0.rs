@@ -14,7 +14,7 @@
 //! 6. **Lock-free memory reads** (`ArcSwap` + `ShredDirtySet`).
 
 use crate::client_tx_decoder::{
-    decode_client_swap_bytes_with_alts, simulate_virtual_post_client_swap,
+    decode_client_swap_bytes_with_alts, simulate_virtual_post_client_swap_with_min_out,
 };
 use crate::exact_int_solver::{
     compute_min_gross_req_and_cu, leg_spot_ceiling_ratio, mul_ceil_ratio,
@@ -392,9 +392,10 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
                     eff_lag,
                     array_radius,
                 );
-                let post = simulate_virtual_post_client_swap(
+                let post = simulate_virtual_post_client_swap_with_min_out(
                     &pre,
                     decoded.amount_in_raw,
+                    decoded.min_out_raw,
                     decoded.client_a_to_b,
                 )?;
                 hydrated_cache.insert(decoded.pool_id, post.clone());
@@ -564,7 +565,7 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
     let mut seen_three_hop_pairs: smallvec::SmallVec<[(u16, bool, u16, bool); 16]> =
         smallvec::SmallVec::new();
     let mut three_hop_evaluated: usize = 0;
-    const MAX_THREE_HOP_EVALS_PER_MINT: usize = 6;
+    const MAX_THREE_HOP_EVALS_PER_MINT: usize = 12;
 
     for (r_idx, spot_opt) in candidates {
         let route = &routes[r_idx];
@@ -1188,14 +1189,41 @@ fn compile_v0_message_with_cache(
     if exact_ixs_account_locks(&payer_pk, &ixs) > MAX_TX_ACCOUNT_LOCKS {
         return None;
     }
-    let msg = v0::Message::try_compile(&payer_pk, &ixs, &active_alts, recent_blockhash).ok()?;
+    let needs_alt_filter = active_alts.iter().any(|alt| {
+        alt.addresses.iter().any(|pk| {
+            relay_tip_account == Some(*pk)
+                || (jitodontfront && *pk == JITODONTFRONT_PK)
+        })
+    });
+    let filtered_alts_owned: Vec<AddressLookupTableAccount>;
+    let alts_for_compile: &[AddressLookupTableAccount] = if needs_alt_filter {
+        filtered_alts_owned = active_alts
+            .iter()
+            .map(|alt| AddressLookupTableAccount {
+                key: alt.key,
+                addresses: alt
+                    .addresses
+                    .iter()
+                    .copied()
+                    .filter(|pk| {
+                        relay_tip_account != Some(*pk)
+                            && !(jitodontfront && *pk == JITODONTFRONT_PK)
+                    })
+                    .collect(),
+            })
+            .collect();
+        &filtered_alts_owned
+    } else {
+        active_alts
+    };
+    let msg = v0::Message::try_compile(&payer_pk, &ixs, alts_for_compile, recent_blockhash).ok()?;
     let wire_len = exact_v0_message_size(&msg);
 
     if wire_len > MAX_TX_SIZE {
         // Queue only shared protocol/pool/vault/array pubkeys (never ephemeral partner revshare/tip
         // recipients, jitodontfront marker, or payer-specific ATAs) for background `ExtendLookupTable`.
         if let Some(tx_miss) = alt_miss_tx {
-            let warm_set: rustc_hash::FxHashSet<Pubkey> = active_alts
+            let warm_set: rustc_hash::FxHashSet<Pubkey> = alts_for_compile
                 .iter()
                 .flat_map(|a| a.addresses.iter().copied())
                 .collect();

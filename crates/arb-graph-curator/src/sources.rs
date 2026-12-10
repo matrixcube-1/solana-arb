@@ -353,9 +353,12 @@ impl PinaxTokenApiSource {
 
     async fn fetch_recent_swaps_window(&self, now_unix: u64) -> Result<Vec<PinaxSvmSwapRow>> {
         let start_1h = now_unix.saturating_sub(3_600);
-        // Pinax Token API caps `limit <= 10` on public/starter keys; clamp strictly to 1..=10
-        // and fan out across all 6 executable DEX program IDs concurrently.
-        let limit = self.limit_per_page.clamp(1, 10);
+        // Pinax Token API caps `limit <= 10` on starter keys; allow explicit override via
+        // `PINAX_LIMIT_PER_PAGE` (up to `50`) for paid/dedicated keys.
+        let env_limit = std::env::var("PINAX_LIMIT_PER_PAGE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let limit = env_limit.unwrap_or(self.limit_per_page).clamp(1, 50);
         let bearer = match self.resolve_bearer_token(now_unix).await {
             Ok(b) => b,
             Err(e) => {
@@ -468,7 +471,7 @@ impl PinaxTokenApiSource {
         let mut fallback_logged = false;
         for (idx, chunk) in keys.chunks(100).enumerate() {
             if idx > 0 {
-                let pace_ms = if active_endpoint == rpc_url { 120 } else { 250 };
+                let pace_ms = if active_endpoint == rpc_url { 20 } else { 250 };
                 tokio::time::sleep(Duration::from_millis(pace_ms)).await;
             }
             let str_keys: Vec<String> = chunk.iter().map(ToString::to_string).collect();
@@ -1600,7 +1603,7 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
                 .then_with(|| b.2.total_cmp(&a.2))
                 .then_with(|| b.1.cmp(&a.1))
         });
-        let expand_mints: Vec<String> = ranked_mints.into_iter().take(96).map(|x| x.0).collect();
+        let expand_mints: Vec<String> = ranked_mints.into_iter().take(160).map(|x| x.0).collect();
         expand_dexscreener_token_pairs(&self.client, &expand_mints, &mut stats_by_pool).await;
 
         // Always include canonical Mainnet WSOL/USDC bridge pools so 3-hop cycles resolve!

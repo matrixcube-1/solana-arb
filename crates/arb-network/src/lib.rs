@@ -28,7 +28,8 @@ pub use grpc_stream::{
 };
 pub use http_client::{build_router_client, fetch_router_quote};
 pub use jito_submitter::{
-    get_inflight_bundle_status, parse_inflight_bundle_status, send_transaction, submit_bundle,
+    get_bundle_status, get_inflight_bundle_status, parse_bundle_status,
+    parse_inflight_bundle_status, send_transaction, submit_bundle, submit_bundle_with_auth,
     JitoSubmitError,
 };
 pub use mint_decimals::{

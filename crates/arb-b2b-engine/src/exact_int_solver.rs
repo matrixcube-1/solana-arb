@@ -203,10 +203,10 @@ impl Default for SolverConfigInt {
     }
 }
 
-/// Calibrate cold-wallet-safe `SetComputeUnitLimit` (`135_000 ..= max_cu_limit`) with venue
-/// default per-leg CU + `+25_000` multi-bin/tick headroom, Kamino+ComputeBudget overhead
-/// (`130_000 CU` covering cold WSOL ATA creation + close), idempotent ATA overhead
-/// (`32_000 CU` per unique non-borrow ATA), and Token-2022 extension overhead (`6_000 CU`).
+/// Calibrate cold-wallet-safe `SetComputeUnitLimit` (`135_000 ..= max_cu_limit`) with tight
+/// per-leg CU (`min(default_leg_cu_p99, 72_000) + 12_000`), Kamino+ComputeBudget overhead
+/// (`78_000 CU`), idempotent ATA overhead (`22_000 CU` per unique non-borrow ATA), and
+/// Token-2022 extension overhead (`6_000 CU`).
 pub fn calibrate_route_cu_limit_with_cap(
     universe: &PoolUniverse,
     route: &PrecomputedRoute,
@@ -214,12 +214,12 @@ pub fn calibrate_route_cu_limit_with_cap(
 ) -> u32 {
     const TOKEN_2022_BYTES: [u8; 32] =
         solana_sdk::pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb").to_bytes();
-    let mut total: u32 = 130_000;
+    let mut total: u32 = 78_000;
     let mut non_borrow_atas: SmallVec<[Pubkey; 4]> = SmallVec::new();
     for leg in &route.legs {
         if leg.output_mint != route.borrow_mint && !non_borrow_atas.contains(&leg.output_mint) {
             non_borrow_atas.push(leg.output_mint);
-            total = total.saturating_add(32_000);
+            total = total.saturating_add(22_000);
         }
         let leg_cu = universe
             .pools
@@ -230,9 +230,9 @@ pub fn calibrate_route_cu_limit_with_cap(
                 {
                     total = total.saturating_add(6_000);
                 }
-                m.dex.default_leg_cu_p99().saturating_add(25_000)
+                m.dex.default_leg_cu_p99().min(72_000).saturating_add(12_000)
             })
-            .unwrap_or(93_000);
+            .unwrap_or(72_000);
         total = total.saturating_add(leg_cu);
     }
     let ceil = max_cu_limit.max(135_000);
