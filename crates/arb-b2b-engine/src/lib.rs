@@ -15,10 +15,11 @@ pub use blackbox_v0::{
     encode_unsigned_sim_v0_base64, solve_and_build_v0, solve_and_build_v0_with_relay,
     solve_and_build_v0_with_relay_and_client_alts,
     solve_and_build_v0_with_tiered_relay_and_client_alts,
+    solve_and_build_v0_with_tiered_relay_and_jito_fallback,
 };
 pub use client_tx_decoder::{
     decode_client_swap_bytes, decode_client_swap_bytes_with_alts, extract_v0_alt_table_keys,
-    simulate_virtual_post_client_swap, DecodedClientSwap,
+    for_each_v0_alt_resolved_key, simulate_virtual_post_client_swap, DecodedClientSwap,
 };
 pub use exact_int_solver::{
     calibrate_route_cu_limit, closed_form_cpmm_two_hop_seed_u64, kamino_fee_ceil_raw,
@@ -2565,6 +2566,47 @@ mod tests {
         )
         .expect("tiered relay fallback must succeed");
         assert!(!used_hi_low_cap);
+
+        let (fb_primary, fb_hi, jito_fb_opt) =
+            solve_and_build_v0_with_tiered_relay_and_jito_fallback(
+                &EvalTrigger::MintUpdated { mint: meme, policy },
+                &uni,
+                &store,
+                &ShredDirtySet::new(),
+                &warm,
+                &[],
+                solana_sdk::hash::Hash::new_unique(),
+                &reserves,
+                &payer,
+                &wsol,
+                &usdc,
+                &cfg,
+                2,
+                2,
+                None,
+                Some(tip_pk),
+                Some((br_tip, 1_000)),
+                true,
+            )
+            .expect("tiered relay with jito fallback must succeed");
+        assert!(fb_hi);
+        let jito_fb = jito_fb_opt.expect("jito fallback payload must be built when tip_pk differs");
+        assert_ne!(fb_primary.signature_b58, jito_fb.signature_b58);
+        let fb_prim_vtx: solana_sdk::transaction::VersionedTransaction =
+            bincode::deserialize(&fb_primary.raw_tx_bytes).unwrap();
+        let fb_jito_vtx: solana_sdk::transaction::VersionedTransaction =
+            bincode::deserialize(&jito_fb.raw_tx_bytes).unwrap();
+        let solana_sdk::message::VersionedMessage::V0(fb_prim_msg) = fb_prim_vtx.message else {
+            panic!("expected V0");
+        };
+        let solana_sdk::message::VersionedMessage::V0(fb_jito_msg) = fb_jito_vtx.message else {
+            panic!("expected V0");
+        };
+        assert!(fb_prim_msg.account_keys.contains(&br_tip));
+        assert!(!fb_prim_msg.account_keys.contains(&tip_pk));
+        assert!(fb_jito_msg.account_keys.contains(&tip_pk));
+        assert!(!fb_jito_msg.account_keys.contains(&br_tip));
+        assert!(fb_jito_msg.account_keys.contains(&jdf_pk));
     }
 
     #[test]

@@ -897,133 +897,148 @@ pub fn simulate_virtual_post_client_swap_with_constraints(
     }
 }
 
-/// Extract V0 `address_table_lookups` table Pubkeys from a serialized `VersionedTransaction`
-/// or `VersionedMessage` (zero allocations beyond the returned `SmallVec`, zero floats).
-pub fn extract_v0_alt_table_keys(raw_bytes: &[u8]) -> SmallVec<[Pubkey; 4]> {
-    let mut out: SmallVec<[Pubkey; 4]> = SmallVec::new();
+fn find_v0_alt_lookups_slice(raw_bytes: &[u8]) -> Option<(&[u8], usize, usize)> {
     if raw_bytes.first() == Some(&0x81) {
-        return out;
+        return None;
     }
     let msg: &[u8] = if raw_bytes.first() == Some(&0x80) {
         raw_bytes
     } else {
         let mut c = 0usize;
-        let Some(num_sigs) = read_compact_u16(raw_bytes, &mut c) else {
-            return out;
-        };
+        let num_sigs = read_compact_u16(raw_bytes, &mut c)?;
         if num_sigs == 0 || num_sigs > 16 {
-            return out;
+            return None;
         }
-        let Some(msg_start) = num_sigs.checked_mul(64).and_then(|n| c.checked_add(n)) else {
-            return out;
-        };
-        let Some(slice) = raw_bytes.get(msg_start..) else {
-            return out;
-        };
+        let msg_start = num_sigs.checked_mul(64).and_then(|n| c.checked_add(n))?;
+        let slice = raw_bytes.get(msg_start..)?;
         if slice.first() != Some(&0x80) {
-            return out;
+            return None;
         }
         slice
     };
 
     let mut c = 1usize; // skip 0x80 V0 version prefix
-    if msg.get(c..c + 3).is_none() {
-        return out;
-    }
+    msg.get(c..c + 3)?;
     c += 3;
-    let Some(num_static) = read_compact_u16(msg, &mut c) else {
-        return out;
-    };
+    let num_static = read_compact_u16(msg, &mut c)?;
     if num_static == 0 || num_static > 128 {
-        return out;
+        return None;
     }
-    let Some(after_keys_bh) = num_static
+    let after_keys_bh = num_static
         .checked_mul(32)
         .and_then(|n| n.checked_add(32))
-        .and_then(|n| c.checked_add(n))
-    else {
-        return out;
-    };
+        .and_then(|n| c.checked_add(n))?;
     if after_keys_bh > msg.len() {
-        return out;
+        return None;
     }
     c = after_keys_bh;
 
-    let Some(num_ixs) = read_compact_u16(msg, &mut c) else {
-        return out;
-    };
+    let num_ixs = read_compact_u16(msg, &mut c)?;
     if num_ixs > 64 {
-        return out;
+        return None;
     }
     for _ in 0..num_ixs {
         if c >= msg.len() {
-            return out;
+            return None;
         }
         c += 1; // prog_idx
-        let Some(acct_len) = read_compact_u16(msg, &mut c) else {
-            return out;
-        };
-        let Some(next_c) = c.checked_add(acct_len) else {
-            return out;
-        };
+        let acct_len = read_compact_u16(msg, &mut c)?;
+        let next_c = c.checked_add(acct_len)?;
         if next_c > msg.len() {
-            return out;
+            return None;
         }
         c = next_c;
-        let Some(data_len) = read_compact_u16(msg, &mut c) else {
-            return out;
-        };
-        let Some(next_c) = c.checked_add(data_len) else {
-            return out;
-        };
+        let data_len = read_compact_u16(msg, &mut c)?;
+        let next_c = c.checked_add(data_len)?;
         if next_c > msg.len() {
-            return out;
+            return None;
         }
         c = next_c;
     }
 
-    let Some(num_lookups) = read_compact_u16(msg, &mut c) else {
+    let num_lookups = read_compact_u16(msg, &mut c)?;
+    if num_lookups > 16 {
+        return None;
+    }
+    Some((msg, c, num_lookups))
+}
+
+#[inline]
+fn next_v0_alt_lookup<'a>(
+    msg: &'a [u8],
+    c: &mut usize,
+) -> Option<(Pubkey, &'a [u8], &'a [u8])> {
+    let tbl_end = c.checked_add(32)?;
+    let tbl_bytes = msg.get(*c..tbl_end)?;
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(tbl_bytes);
+    let pk = Pubkey::from(arr);
+    *c = tbl_end;
+
+    let w_len = read_compact_u16(msg, c)?;
+    let w_end = c.checked_add(w_len)?;
+    let w_idxs = msg.get(*c..w_end)?;
+    *c = w_end;
+
+    let r_len = read_compact_u16(msg, c)?;
+    let r_end = c.checked_add(r_len)?;
+    let r_idxs = msg.get(*c..r_end)?;
+    *c = r_end;
+
+    Some((pk, w_idxs, r_idxs))
+}
+
+/// Extract V0 `address_table_lookups` table Pubkeys from a serialized `VersionedTransaction`
+/// or `VersionedMessage` (zero allocations beyond the returned `SmallVec`, zero floats).
+pub fn extract_v0_alt_table_keys(raw_bytes: &[u8]) -> SmallVec<[Pubkey; 4]> {
+    let mut out: SmallVec<[Pubkey; 4]> = SmallVec::new();
+    let Some((msg, mut c, num_lookups)) = find_v0_alt_lookups_slice(raw_bytes) else {
         return out;
     };
-    if num_lookups > 16 {
-        return out;
-    }
     for _ in 0..num_lookups {
-        let Some(tbl_end) = c.checked_add(32) else {
+        let Some((pk, _, _)) = next_v0_alt_lookup(msg, &mut c) else {
             break;
         };
-        let Some(tbl_bytes) = msg.get(c..tbl_end) else {
-            break;
-        };
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(tbl_bytes);
-        let pk = Pubkey::from(arr);
         if !out.contains(&pk) {
             out.push(pk);
         }
-        c = tbl_end;
-        let Some(w_len) = read_compact_u16(msg, &mut c) else {
-            break;
-        };
-        let Some(w_end) = c.checked_add(w_len) else {
-            break;
-        };
-        if w_end > msg.len() {
-            break;
-        }
-        c = w_end;
-        let Some(r_len) = read_compact_u16(msg, &mut c) else {
-            break;
-        };
-        let Some(r_end) = c.checked_add(r_len) else {
-            break;
-        };
-        if r_end > msg.len() {
-            break;
-        }
-        c = r_end;
     }
     out
+}
+
+/// Zero-alloc visitor for V0 `address_table_lookups` resolved through `alts`:
+/// invokes `on_key(pubkey_bytes, is_writable)` for every lookup account present in `alts`.
+pub fn for_each_v0_alt_resolved_key<F>(
+    raw_bytes: &[u8],
+    alts: &[AddressLookupTableAccount],
+    mut on_key: F,
+) where
+    F: FnMut([u8; 32], bool),
+{
+    if alts.is_empty() {
+        return;
+    }
+    let Some((msg, mut c, num_lookups)) = find_v0_alt_lookups_slice(raw_bytes) else {
+        return;
+    };
+    for _ in 0..num_lookups {
+        let Some((tbl_pk, w_idxs, r_idxs)) = next_v0_alt_lookup(msg, &mut c) else {
+            break;
+        };
+        let Some(alt_acc) = alts.iter().find(|a| a.key == tbl_pk) else {
+            continue;
+        };
+        for &idx in w_idxs {
+            if let Some(pk) = alt_acc.addresses.get(usize::from(idx)) {
+                on_key(pk.to_bytes(), true);
+            }
+        }
+        for &idx in r_idxs {
+            if let Some(pk) = alt_acc.addresses.get(usize::from(idx)) {
+                on_key(pk.to_bytes(), false);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1498,6 +1513,47 @@ mod tests {
             )
             .is_none(),
             "already-crossed Whirlpool sqrt_price_limit must fail closed"
+        );
+    }
+
+    #[test]
+    fn v0_alt_resolved_key_visitor_emits_writable_and_readonly_keys() {
+        use solana_sdk::hash::Hash;
+        use solana_sdk::instruction::{AccountMeta, Instruction};
+        use solana_sdk::message::{v0::Message as V0Message, VersionedMessage};
+        use solana_sdk::signer::keypair::keypair_from_seed;
+        use solana_sdk::signer::Signer;
+        use solana_sdk::transaction::VersionedTransaction;
+
+        let payer = keypair_from_seed(&[7u8; 32]).unwrap();
+        let prog = Pubkey::new_unique();
+        let writable_k = Pubkey::new_unique();
+        let readonly_k = Pubkey::new_unique();
+        let alt_key = Pubkey::new_unique();
+        let alt = AddressLookupTableAccount {
+            key: alt_key,
+            addresses: vec![writable_k, readonly_k],
+        };
+        let ix = Instruction {
+            program_id: prog,
+            accounts: vec![
+                AccountMeta::new(writable_k, false),
+                AccountMeta::new_readonly(readonly_k, false),
+            ],
+            data: vec![1, 2, 3],
+        };
+        let v0_msg = V0Message::try_compile(&payer.pubkey(), &[ix], &[alt.clone()], Hash::new_unique())
+            .unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V0(v0_msg), &[&payer]).unwrap();
+        let raw = bincode::serialize(&tx).unwrap();
+
+        assert_eq!(extract_v0_alt_table_keys(&raw).as_slice(), &[alt_key]);
+
+        let mut visited: Vec<([u8; 32], bool)> = Vec::new();
+        for_each_v0_alt_resolved_key(&raw, &[alt], |k, is_w| visited.push((k, is_w)));
+        assert_eq!(
+            visited,
+            vec![(writable_k.to_bytes(), true), (readonly_k.to_bytes(), false)]
         );
     }
 }

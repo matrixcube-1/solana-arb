@@ -1439,6 +1439,98 @@ pub fn solve_and_build_v0_with_tiered_relay_and_client_alts(
     high_tip_override: Option<(Pubkey, u64)>,
     jitodontfront: bool,
 ) -> Option<(SignedV0Payload, bool)> {
+    solve_and_build_v0_tiered_inner(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        warm_alts,
+        client_decode_alts,
+        recent_blockhash,
+        kamino_reserves,
+        payer,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        default_tip_account,
+        high_tip_override,
+        jitodontfront,
+        false,
+    )
+    .map(|(primary, used_hi, _)| (primary, used_hi))
+}
+
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn solve_and_build_v0_with_tiered_relay_and_jito_fallback(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    client_decode_alts: &[AddressLookupTableAccount],
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    default_tip_account: Option<Pubkey>,
+    high_tip_override: Option<(Pubkey, u64)>,
+    jitodontfront: bool,
+) -> Option<(SignedV0Payload, bool, Option<SignedV0Payload>)> {
+    solve_and_build_v0_tiered_inner(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        warm_alts,
+        client_decode_alts,
+        recent_blockhash,
+        kamino_reserves,
+        payer,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        default_tip_account,
+        high_tip_override,
+        jitodontfront,
+        true,
+    )
+}
+
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+fn solve_and_build_v0_tiered_inner(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    client_decode_alts: &[AddressLookupTableAccount],
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    default_tip_account: Option<Pubkey>,
+    high_tip_override: Option<(Pubkey, u64)>,
+    jitodontfront: bool,
+    build_jito_fallback: bool,
+) -> Option<(SignedV0Payload, bool, Option<SignedV0Payload>)> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use solana_sdk::{
         message::VersionedMessage, signature::Signer, transaction::VersionedTransaction,
@@ -1497,39 +1589,49 @@ pub fn solve_and_build_v0_with_tiered_relay_and_client_alts(
         warm_alts.active_lookup_accounts_at_slot(opp.detect_slot)
     };
 
-    let msg = compile_v0_message_with_cache(
-        &opp,
-        policy,
-        payer.pubkey(),
-        universe,
-        exact_store,
-        &active_alts,
-        kamino_reserves,
-        wsol_mint,
-        recent_blockhash,
-        max_slot_lag,
-        array_radius,
-        alt_miss_tx,
-        Some(&hydrated_cache),
-        chosen_tip_account,
-        use_jdf,
-    )?;
-
-    let vtx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[payer]).ok()?;
-    let raw_tx_bytes = bincode::serialize(&vtx).ok()?;
-    if raw_tx_bytes.len() > MAX_TX_SIZE {
-        return None;
-    }
-    let sig_b58 = vtx.signatures.first()?.to_string();
-    let base64_tx = B64.encode(&raw_tx_bytes);
-
-    Some((
-        SignedV0Payload {
+    let compile_signed = |tip_acct: Option<Pubkey>, jdf: bool| -> Option<SignedV0Payload> {
+        let msg = compile_v0_message_with_cache(
+            &opp,
+            policy,
+            payer.pubkey(),
+            universe,
+            exact_store,
+            &active_alts,
+            kamino_reserves,
+            wsol_mint,
+            recent_blockhash,
+            max_slot_lag,
+            array_radius,
+            alt_miss_tx,
+            Some(&hydrated_cache),
+            tip_acct,
+            jdf,
+        )?;
+        let vtx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[payer]).ok()?;
+        let raw_tx_bytes = bincode::serialize(&vtx).ok()?;
+        if raw_tx_bytes.len() > MAX_TX_SIZE {
+            return None;
+        }
+        let sig_b58 = vtx.signatures.first()?.to_string();
+        let base64_tx = B64.encode(&raw_tx_bytes);
+        Some(SignedV0Payload {
             raw_tx_bytes,
             base64_tx,
             signature_b58: sig_b58,
-            opportunity: opp,
-        },
-        used_high_tip,
-    ))
+            opportunity: opp.clone(),
+        })
+    };
+
+    let primary = compile_signed(chosen_tip_account, use_jdf)?;
+    let jito_fallback = if build_jito_fallback
+        && used_high_tip
+        && default_tip_account.is_some()
+        && default_tip_account != chosen_tip_account
+    {
+        compile_signed(default_tip_account, jitodontfront)
+    } else {
+        None
+    };
+
+    Some((primary, used_high_tip, jito_fallback))
 }

@@ -22,11 +22,12 @@
 
 use anyhow::{bail, Context, Result};
 use arb_b2b_engine::{
-    decode_client_swap_bytes_with_alts, extract_v0_alt_table_keys, new_shared_pool_universe,
-    solve_and_build_v0_with_relay, solve_and_build_v0_with_tiered_relay_and_client_alts,
-    B2bBidPolicy, EvalTrigger, ExecutableDex, OfaSubmissionConfig, PoolUniverse,
-    SharedPoolUniverse, SignedV0Payload, SolverConfigInt, DEFAULT_CALIBRATED_REBATE_BPS,
-    KAMINO_DEFAULT_FEE_PPM, SYSVAR_CLOCK_B58,
+    decode_client_swap_bytes_with_alts, extract_v0_alt_table_keys, for_each_v0_alt_resolved_key,
+    new_shared_pool_universe, solve_and_build_v0_with_relay,
+    solve_and_build_v0_with_tiered_relay_and_client_alts,
+    solve_and_build_v0_with_tiered_relay_and_jito_fallback, B2bBidPolicy, EvalTrigger,
+    ExecutableDex, OfaSubmissionConfig, PoolUniverse, SharedPoolUniverse, SignedV0Payload,
+    SolverConfigInt, DEFAULT_CALIBRATED_REBATE_BPS, KAMINO_DEFAULT_FEE_PPM, SYSVAR_CLOCK_B58,
 };
 use arb_config::{AppConfig, B2bOfaConfig, B2bWsPartnerConfig, SOL_MINT, USDC_MINT};
 use arb_executor::{
@@ -1144,10 +1145,38 @@ async fn simulate_v0_rpc_opts(
                 ))
             })?;
         if let Some(sim_err) = val.get("err").filter(|e| !e.is_null()) {
-            return Err(SimGateFailure::Other(anyhow::anyhow!(
-                "simulateTransaction runtime err: {}",
-                sim_err
-            )));
+            let log_snippet = val
+                .get("logs")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    let matched: Vec<&str> = arr
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .filter(|s| {
+                            s.contains("AnchorError")
+                                || s.contains("Error Code:")
+                                || s.contains("custom program error")
+                                || s.contains("failed:")
+                        })
+                        .take(2)
+                        .collect();
+                    let joined = matched.join(" | ");
+                    if joined.len() > 220 {
+                        format!("{}...", &joined[..220])
+                    } else {
+                        joined
+                    }
+                })
+                .unwrap_or_default();
+            let detail = if log_snippet.is_empty() {
+                format!("simulateTransaction runtime err: {}", sim_err)
+            } else {
+                format!(
+                    "simulateTransaction runtime err: {} | logs: {}",
+                    sim_err, log_snippet
+                )
+            };
+            return Err(SimGateFailure::Other(anyhow::anyhow!("{}", detail)));
         }
         let units = val
             .get("unitsConsumed")
@@ -1177,6 +1206,7 @@ async fn simulate_v0_rpc(
     min_context_slot: Option<u64>,
     retry_delay_ms: u64,
 ) -> std::result::Result<u64, SimGateFailure> {
+    let max_retries = if retry_delay_ms == 0 { 0 } else { 10 };
     simulate_v0_rpc_opts(
         http_client,
         rpc_url,
@@ -1184,7 +1214,7 @@ async fn simulate_v0_rpc(
         cu_limit,
         false,
         min_context_slot,
-        10,
+        max_retries,
         retry_delay_ms,
     )
     .await
@@ -2205,7 +2235,7 @@ fn run_check_only(config_path: &str) -> Result<()> {
             arb_config::redact_url(config.erpc.shredstream_endpoint.trim())
         },
         config.execution.shredstream_preblock_live_send,
-        config.execution.simgate_min_slot_retry_ms.clamp(5, 50)
+        config.execution.simgate_min_slot_retry_ms.min(50)
     );
     println!(
         " Solana JSON-RPC  : {}",
@@ -2699,7 +2729,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     }
 
     let array_radius = config.execution.exact_array_radius.clamp(2, 6);
-    let simgate_retry_ms = config.execution.simgate_min_slot_retry_ms.clamp(5, 50);
+    let simgate_retry_ms = config.execution.simgate_min_slot_retry_ms.min(50);
     let shredstream_live_send = config.execution.shredstream_preblock_live_send;
     let shred_endpoint = config.erpc.shredstream_endpoint.trim().to_string();
     let shred_x_token = {
@@ -2753,8 +2783,13 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     let geyser_presim_ok_total = Arc::new(AtomicU64::new(0));
     let geyser_presim_rejected_total = Arc::new(AtomicU64::new(0));
     let geyser_br_yielded_total = Arc::new(AtomicU64::new(0));
+    let geyser_stale_jito_fallback_total = Arc::new(AtomicU64::new(0));
+    let geyser_slow_jito_fallback_total = Arc::new(AtomicU64::new(0));
     let geyser_tx_batches_total = Arc::new(AtomicU64::new(0));
     let geyser_tx_multi_acct_total = Arc::new(AtomicU64::new(0));
+    let client_alt_hits_total = Arc::new(AtomicU64::new(0));
+    let client_alt_misses_total = Arc::new(AtomicU64::new(0));
+    let shred_v0_pool_hits_total = Arc::new(AtomicU64::new(0));
     let ofa_sent_total = Arc::new(AtomicU64::new(0));
     let ofa_err_total = Arc::new(AtomicU64::new(0));
     let curated_promotable = Arc::new(AtomicU64::new(0));
@@ -2773,19 +2808,80 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 .await;
         }));
 
-        // Passive read-only 3rd-party V0 ALT cache hydrator (bounded FIFO/LRU up to 4,096 tables).
-        let (client_alt_req_tx, mut client_alt_req_rx) = mpsc::channel::<Pubkey>(512);
+        // Global RAM 3rd-party V0 ALT cache hydrator (bounded FIFO up to 32,768 tables).
+        let (client_alt_req_tx, mut client_alt_req_rx) = mpsc::channel::<Pubkey>(8_192);
         {
             let rpc_calt = Arc::clone(&rpc_client);
             let cache_calt = Arc::clone(&client_alt_cache);
             let mut s_rx = shutdown_rx.clone();
             bg_tasks.push(tokio::spawn(async move {
-                const MAX_CLIENT_ALTS: usize = 4_096;
-                let mut queued: Vec<Pubkey> = Vec::with_capacity(64);
+                const MAX_CLIENT_ALTS: usize = 32_768;
+                const MAX_QUEUED_ALTS: usize = 4_096;
+                const RPC_ALT_BATCH_SIZE: usize = 100;
+                let mut queued: std::collections::VecDeque<Pubkey> =
+                    std::collections::VecDeque::with_capacity(MAX_QUEUED_ALTS);
                 let mut seen_attempted: FxHashSet<Pubkey> = FxHashSet::default();
                 let mut evict_order: std::collections::VecDeque<Pubkey> =
                     std::collections::VecDeque::with_capacity(MAX_CLIENT_ALTS);
-                let mut ticker = tokio::time::interval(Duration::from_millis(200));
+                let mut ticker = tokio::time::interval(Duration::from_millis(25));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                async fn flush_alt_batch(
+                    rpc_calt: &NonblockingRpcClient,
+                    cache_calt: &PlRwLock<FxHashMap<Pubkey, AddressLookupTableAccount>>,
+                    queued: &mut std::collections::VecDeque<Pubkey>,
+                    seen_attempted: &mut FxHashSet<Pubkey>,
+                    evict_order: &mut std::collections::VecDeque<Pubkey>,
+                    max_alts: usize,
+                    batch_limit: usize,
+                ) {
+                    if queued.is_empty() {
+                        return;
+                    }
+                    let take_n = queued.len().min(batch_limit);
+                    let batch: Vec<Pubkey> = queued.drain(..take_n).collect();
+                    if let Ok(accts) = rpc_calt.get_multiple_accounts(&batch).await {
+                        let mut parsed: Vec<(Pubkey, AddressLookupTableAccount)> = Vec::new();
+                        for (pk, acct_opt) in batch.iter().zip(accts.into_iter()) {
+                            if let Some(acct) = acct_opt {
+                                if let Ok(rec) =
+                                    parse_onchain_alt_account_readonly(&pk.to_string(), &acct.data)
+                                {
+                                    if let Some(alt_acc) = build_alt_account_from_record(&rec) {
+                                        parsed.push((*pk, alt_acc));
+                                    }
+                                }
+                            }
+                        }
+                        if !parsed.is_empty() {
+                            let mut guard = cache_calt.write();
+                            for (pk, acc) in parsed {
+                                if !guard.contains_key(&pk) {
+                                    while guard.len() >= max_alts {
+                                        if let Some(oldest) = evict_order.pop_front() {
+                                            guard.remove(&oldest);
+                                            seen_attempted.remove(&oldest);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    evict_order.push_back(pk);
+                                }
+                                guard.insert(pk, acc);
+                            }
+                        } else {
+                            // Clear from `seen_attempted` on empty/failed lookup so transient issues never ban ALTs.
+                            for pk in &batch {
+                                seen_attempted.remove(pk);
+                            }
+                        }
+                    } else {
+                        for pk in &batch {
+                            seen_attempted.remove(pk);
+                        }
+                    }
+                }
+
                 loop {
                     tokio::select! {
                         biased;
@@ -2796,51 +2892,36 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             let Some(pk) = maybe_pk else { break; };
                             if seen_attempted.len() > MAX_CLIENT_ALTS.saturating_mul(2) {
                                 let guard = cache_calt.read();
-                                seen_attempted.retain(|k| guard.contains_key(k));
+                                seen_attempted.retain(|k| guard.contains_key(k) || queued.contains(k));
                             }
-                            if seen_attempted.insert(pk) && !queued.contains(&pk) && queued.len() < 64 {
-                                queued.push(pk);
+                            if !seen_attempted.contains(&pk) && queued.len() < MAX_QUEUED_ALTS {
+                                seen_attempted.insert(pk);
+                                queued.push_back(pk);
+                            }
+                            while queued.len() >= RPC_ALT_BATCH_SIZE {
+                                flush_alt_batch(
+                                    &rpc_calt,
+                                    &cache_calt,
+                                    &mut queued,
+                                    &mut seen_attempted,
+                                    &mut evict_order,
+                                    MAX_CLIENT_ALTS,
+                                    RPC_ALT_BATCH_SIZE,
+                                )
+                                .await;
                             }
                         }
                         _ = ticker.tick() => {
-                            if queued.is_empty() {
-                                continue;
-                            }
-                            let batch = std::mem::take(&mut queued);
-                            if let Ok(accts) = rpc_calt.get_multiple_accounts(&batch).await {
-                                let mut parsed: Vec<(Pubkey, AddressLookupTableAccount)> = Vec::new();
-                                for (pk, acct_opt) in batch.iter().zip(accts.into_iter()) {
-                                    if let Some(acct) = acct_opt {
-                                        if let Ok(rec) = parse_onchain_alt_account_readonly(&pk.to_string(), &acct.data) {
-                                            if let Some(alt_acc) = build_alt_account_from_record(&rec) {
-                                                parsed.push((*pk, alt_acc));
-                                            }
-                                        }
-                                    }
-                                }
-                                if !parsed.is_empty() {
-                                    let mut guard = cache_calt.write();
-                                    for (pk, acc) in parsed {
-                                        if !guard.contains_key(&pk) {
-                                            while guard.len() >= MAX_CLIENT_ALTS {
-                                                if let Some(oldest) = evict_order.pop_front() {
-                                                    guard.remove(&oldest);
-                                                    seen_attempted.remove(&oldest);
-                                                } else {
-                                                    break;
-                                                }
-                                            }
-                                            evict_order.push_back(pk);
-                                        }
-                                        guard.insert(pk, acc);
-                                    }
-                                } else {
-                                    // Clear from `seen_attempted` on RPC failure so transient timeouts never ban ALTs permanently.
-                                    for pk in &batch {
-                                        seen_attempted.remove(pk);
-                                    }
-                                }
-                            }
+                            flush_alt_batch(
+                                &rpc_calt,
+                                &cache_calt,
+                                &mut queued,
+                                &mut seen_attempted,
+                                &mut evict_order,
+                                MAX_CLIENT_ALTS,
+                                RPC_ALT_BATCH_SIZE,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -2864,6 +2945,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let dirty_shred = Arc::clone(&dirty_set);
         let watched_txs_shred = Arc::clone(&shred_watched_txs_total);
         let touches_pool_shred = Arc::clone(&shred_touches_pool_total);
+        let client_alt_hits_shred = Arc::clone(&client_alt_hits_total);
+        let client_alt_misses_shred = Arc::clone(&client_alt_misses_total);
+        let shred_v0_pool_hits_shred = Arc::clone(&shred_v0_pool_hits_total);
         let calt_shred = Arc::clone(&client_alt_cache);
         let calt_req_shred = client_alt_req_tx.clone();
         let preblock_tx_cl = preblock_tx.clone();
@@ -2889,12 +2973,22 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             let mut matched_client_alts: Vec<AddressLookupTableAccount> = Vec::new();
                             if !v0_alts.is_empty() {
                                 let calt_ro = calt_shred.read();
+                                let mut hits = 0u64;
+                                let mut misses = 0u64;
                                 for tbl_pk in &v0_alts {
                                     if let Some(acc) = calt_ro.get(tbl_pk) {
+                                        hits += 1;
                                         matched_client_alts.push(acc.clone());
                                     } else {
+                                        misses += 1;
                                         let _ = calt_req_shred.try_send(*tbl_pk);
                                     }
+                                }
+                                if hits > 0 {
+                                    client_alt_hits_shred.fetch_add(hits, Ordering::Relaxed);
+                                }
+                                if misses > 0 {
+                                    client_alt_misses_shred.fetch_add(misses, Ordering::Relaxed);
                                 }
                             }
                             if !touches_static_watched && matched_client_alts.is_empty() {
@@ -2902,12 +2996,38 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             }
                             let mut writable_watched: Vec<[u8; 32]> = Vec::with_capacity(6);
                             if touches_static_watched {
-                                watched_txs_shred.fetch_add(1, Ordering::Relaxed);
                                 tx_slice.for_each_writable_key(|k| {
                                     if watch_ro.contains(&k) {
                                         writable_watched.push(k);
                                     }
                                 });
+                            }
+                            let mut touches_alt_pool = false;
+                            if !matched_client_alts.is_empty() {
+                                for_each_v0_alt_resolved_key(
+                                    tx_slice.raw_tx,
+                                    &matched_client_alts,
+                                    |k, is_writable| {
+                                        if is_writable
+                                            && watch_ro.contains(&k)
+                                            && !writable_watched.contains(&k)
+                                        {
+                                            writable_watched.push(k);
+                                        }
+                                        if snap
+                                            .pool_index_by_pk
+                                            .contains_key(&Pubkey::new_from_array(k))
+                                        {
+                                            touches_alt_pool = true;
+                                        }
+                                    },
+                                );
+                            }
+                            if touches_alt_pool {
+                                shred_v0_pool_hits_shred.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if touches_static_watched || !writable_watched.is_empty() || touches_alt_pool {
+                                watched_txs_shred.fetch_add(1, Ordering::Relaxed);
                             }
                             let touches_static_pool = touches_static_watched
                                 && !writable_watched.is_empty()
@@ -2915,10 +3035,15 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 && tx_slice.touches_any(|k| {
                                     snap.pool_index_by_pk.contains_key(&Pubkey::new_from_array(*k))
                                 });
-                            let can_predecode_cleanly = (touches_static_pool
+                            let touches_any_dex_prog = !enabled_dex_progs.is_empty()
+                                && (tx_slice.touches_any(|k| enabled_dex_progs.contains(k))
+                                    || touches_alt_pool);
+                            let touches_any_pool = touches_static_pool
+                                || (touches_alt_pool && touches_any_dex_prog);
+                            let can_predecode_cleanly = (touches_any_pool
                                 && (v0_alts.is_empty()
                                     || matched_client_alts.len() == v0_alts.len()))
-                                || (!touches_static_pool && !matched_client_alts.is_empty());
+                                || (!touches_any_pool && !matched_client_alts.is_empty());
                             let pre_decoded = if can_predecode_cleanly {
                                 decode_client_swap_bytes_with_alts(
                                     tx_slice.raw_tx,
@@ -2931,9 +3056,6 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 None
                             };
                             if let Some(ref dec) = pre_decoded {
-                                if !touches_static_watched {
-                                    watched_txs_shred.fetch_add(1, Ordering::Relaxed);
-                                }
                                 if let Some(meta) = snap.pools.get(usize::from(dec.pool_id)) {
                                     let p_bytes = meta.pool_pk.to_bytes();
                                     if !writable_watched.contains(&p_bytes) {
@@ -2958,7 +3080,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             let should_dispatch_preblock = if can_predecode_cleanly {
                                 pre_decoded.is_some()
                             } else {
-                                touches_static_pool
+                                touches_any_pool
                             };
                             if should_dispatch_preblock {
                                 touches_pool_shred.fetch_add(1, Ordering::Relaxed);
@@ -3283,6 +3405,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     const MAX_CONCURRENT_GEYSER_PRESIMS: usize = 8;
     const BLOCKRAZOR_MIN_TIP_LAMPORTS: u64 = 100_000;
     const GEYSER_BR_PRIORITY_YIELD_MS: u64 = 80;
+    const GEYSER_BR_MAX_PRESIM_US: u64 = 3_500;
     let br_min_interval_ms = arb_config::BLOCKRAZOR_MIN_SEND_INTERVAL_MS;
     let mut br_client_opt: Option<BlockrazorClient> = None;
     let mut br_tip_pubkeys: Vec<Pubkey> = Vec::new();
@@ -3411,6 +3534,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let geyser_presim_ok_ing = Arc::clone(&geyser_presim_ok_total);
         let geyser_presim_rej_ing = Arc::clone(&geyser_presim_rejected_total);
         let geyser_br_yield_ing = Arc::clone(&geyser_br_yielded_total);
+        let geyser_stale_jito_ing = Arc::clone(&geyser_stale_jito_fallback_total);
+        let geyser_slow_jito_ing = Arc::clone(&geyser_slow_jito_fallback_total);
         let shred_dec_ing = Arc::clone(&shred_decode_ok_total);
         let shred_gate_ing = Arc::clone(&shred_gate_skip_total);
         let shred_cands_ing = Arc::clone(&shred_preblock_cands_total);
@@ -4026,10 +4151,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 } else {
                                     None
                                 };
-                                let solved_pair = {
+                                let solved_triple = {
                                     let st_ro = store_ing.read();
                                     let alt_guard = alts_ing.load();
-                                    solve_and_build_v0_with_tiered_relay_and_client_alts(
+                                    solve_and_build_v0_with_tiered_relay_and_jito_fallback(
                                         &trigger,
                                         &snap,
                                         &st_ro,
@@ -4050,7 +4175,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         jitodontfront_enabled,
                                     )
                                 };
-                                if let Some((signed, used_blockrazor)) = solved_pair {
+                                if let Some((signed, used_blockrazor, jito_fallback_opt)) = solved_triple {
                                     if signed.raw_tx_bytes.len() > MAX_TX_SIZE {
                                         warn!(
                                             "[OFA] Dropping oversized V0 payload ({} B > {} B)",
@@ -4272,6 +4397,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         let geyser_presim_ok_cl = Arc::clone(&geyser_presim_ok_ing);
                                         let geyser_presim_rej_cl = Arc::clone(&geyser_presim_rej_ing);
                                         let geyser_br_yield_cl = Arc::clone(&geyser_br_yield_ing);
+                                        let geyser_stale_jito_cl =
+                                            Arc::clone(&geyser_stale_jito_ing);
+                                        let geyser_slow_jito_cl =
+                                            Arc::clone(&geyser_slow_jito_ing);
                                         let br_cl_opt = br_cl_ing.clone();
                                         let sim_cl = sim_http_ing.clone();
                                         let rpc_cl = rpc_url_ing.clone();
@@ -4288,9 +4417,6 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         let detect_slot = signed.opportunity.detect_slot;
                                         let borrow_raw = signed.opportunity.flash_borrow_raw;
                                         let exp_net_raw = signed.opportunity.net_profit_raw;
-                                        let tip_lamports = signed.opportunity.relay_tip_lamports;
-                                        let cu_limit = signed.opportunity.calibrated_cu_limit;
-                                        let wire_bytes = signed.raw_tx_bytes.len();
                                         live_cands_ing.fetch_add(1, Ordering::Relaxed);
                                         arb_metrics::record_cycle(
                                             signed.opportunity.legs.len() as u8,
@@ -4298,12 +4424,18 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         arb_metrics::record_latency(solve_us as f64 / 1_000.0);
                                         io_handle.spawn(async move {
                                             let _presim_guard = presim_guard;
+                                            let mut send_via_blockrazor = used_blockrazor;
+                                            let mut active_signed = signed;
+                                            let mut jito_fallback_opt = jito_fallback_opt;
                                             if geyser_requires_presim {
+                                                let cu_limit =
+                                                    active_signed.opportunity.calibrated_cu_limit;
+                                                let wire_bytes = active_signed.raw_tx_bytes.len();
                                                 let sim_t0 = Instant::now();
                                                 match simulate_v0_rpc(
                                                     &sim_cl,
                                                     &rpc_cl,
-                                                    &signed.base64_tx,
+                                                    &active_signed.base64_tx,
                                                     cu_limit,
                                                     Some(detect_slot),
                                                     simgate_retry_ms,
@@ -4317,19 +4449,53 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         .unwrap_or(u64::MAX);
                                                         geyser_presim_ok_cl
                                                             .fetch_add(1, Ordering::Relaxed);
-                                                        info!(
-                                                            slot = detect_slot,
-                                                            route = %route_lbl,
-                                                            units_consumed = units,
-                                                            cu_limit,
-                                                            tip_lamports,
-                                                            expected_net_raw = exp_net_raw,
-                                                            used_blockrazor,
-                                                            solve_us,
-                                                            sim_us,
-                                                            sig = %signed.signature_b58,
-                                                            "[GEYSER PRE-SIM OK] Local processed simulateTransaction passed"
-                                                        );
+                                                        if send_via_blockrazor
+                                                            && sim_us > GEYSER_BR_MAX_PRESIM_US
+                                                        {
+                                                            if let Some(jito_tx) =
+                                                                jito_fallback_opt.take()
+                                                            {
+                                                                geyser_slow_jito_cl.fetch_add(
+                                                                    1,
+                                                                    Ordering::Relaxed,
+                                                                );
+                                                                info!(
+                                                                    slot = detect_slot,
+                                                                    route = %route_lbl,
+                                                                    units_consumed = units,
+                                                                    cu_limit,
+                                                                    sim_us,
+                                                                    solve_us,
+                                                                    tip_lamports = jito_tx.opportunity.relay_tip_lamports,
+                                                                    sig = %jito_tx.signature_b58,
+                                                                    "[GEYSER PRE-SIM SLOW -> JITO FALLBACK] Pre-sim > 3.5ms; preserving BlockRazor token and routing to Kolibrio/Jito"
+                                                                );
+                                                                active_signed = jito_tx;
+                                                                send_via_blockrazor = false;
+                                                            } else {
+                                                                debug!(
+                                                                    slot = detect_slot,
+                                                                    sim_us,
+                                                                    sig = %active_signed.signature_b58,
+                                                                    "[GEYSER PRE-SIM SLOW] Dropping >3.5ms BlockRazor candidate (no Jito fallback compiled)"
+                                                                );
+                                                                return;
+                                                            }
+                                                        } else {
+                                                            info!(
+                                                                slot = detect_slot,
+                                                                route = %route_lbl,
+                                                                units_consumed = units,
+                                                                cu_limit,
+                                                                tip_lamports = active_signed.opportunity.relay_tip_lamports,
+                                                                expected_net_raw = exp_net_raw,
+                                                                used_blockrazor = send_via_blockrazor,
+                                                                solve_us,
+                                                                sim_us,
+                                                                sig = %active_signed.signature_b58,
+                                                                "[GEYSER PRE-SIM OK] Local processed simulateTransaction passed"
+                                                            );
+                                                        }
                                                     }
                                                     Err(SimGateFailure::StaleRpcMinContextSlot {
                                                         detect_slot,
@@ -4340,25 +4506,68 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         )
                                                         .unwrap_or(u64::MAX);
                                                         sg_stale_cl.fetch_add(1, Ordering::Relaxed);
-                                                        sg_abort_cl.fetch_add(1, Ordering::Relaxed);
-                                                        geyser_presim_rej_cl
-                                                            .fetch_add(1, Ordering::Relaxed);
-                                                        tel_cl.record_solve_us(solve_us);
-                                                        warn!(
-                                                            slot = detect_slot,
-                                                            rpc_context_slot = ?rpc_context_slot,
-                                                            retry_ms = simgate_retry_ms,
-                                                            used_blockrazor,
-                                                            sim_us,
-                                                            route = %route_lbl,
-                                                            borrow_raw,
-                                                            expected_net_raw = exp_net_raw,
-                                                            wire_bytes,
-                                                            solve_us,
-                                                            sig = %signed.signature_b58,
-                                                            "[OFA SIM-GATE STALE-RPC ABORT] RPC behind detect_slot after minContextSlot retry (fail-closed 0-revert)"
-                                                        );
-                                                        return;
+                                                        if send_via_blockrazor {
+                                                            if let Some(jito_tx) =
+                                                                jito_fallback_opt.take()
+                                                            {
+                                                                geyser_stale_jito_cl.fetch_add(
+                                                                    1,
+                                                                    Ordering::Relaxed,
+                                                                );
+                                                                info!(
+                                                                    slot = detect_slot,
+                                                                    rpc_context_slot = ?rpc_context_slot,
+                                                                    retry_ms = simgate_retry_ms,
+                                                                    sim_us,
+                                                                    route = %route_lbl,
+                                                                    borrow_raw,
+                                                                    expected_net_raw = exp_net_raw,
+                                                                    solve_us,
+                                                                    tip_lamports = jito_tx.opportunity.relay_tip_lamports,
+                                                                    sig = %jito_tx.signature_b58,
+                                                                    "[GEYSER STALE-RPC -> JITO FALLBACK] -32016 at 0-retry; preserving BlockRazor token and routing 0-revert fallback to Kolibrio/Jito"
+                                                                );
+                                                                active_signed = jito_tx;
+                                                                send_via_blockrazor = false;
+                                                            } else {
+                                                                sg_abort_cl
+                                                                    .fetch_add(1, Ordering::Relaxed);
+                                                                geyser_presim_rej_cl
+                                                                    .fetch_add(1, Ordering::Relaxed);
+                                                                tel_cl.record_solve_us(solve_us);
+                                                                warn!(
+                                                                    slot = detect_slot,
+                                                                    rpc_context_slot = ?rpc_context_slot,
+                                                                    retry_ms = simgate_retry_ms,
+                                                                    used_blockrazor = send_via_blockrazor,
+                                                                    sim_us,
+                                                                    route = %route_lbl,
+                                                                    borrow_raw,
+                                                                    expected_net_raw = exp_net_raw,
+                                                                    wire_bytes,
+                                                                    solve_us,
+                                                                    sig = %active_signed.signature_b58,
+                                                                    "[OFA SIM-GATE STALE-RPC ABORT] RPC behind detect_slot after minContextSlot retry (no Jito fallback)"
+                                                                );
+                                                                return;
+                                                            }
+                                                        } else {
+                                                            geyser_stale_jito_cl
+                                                                .fetch_add(1, Ordering::Relaxed);
+                                                            info!(
+                                                                slot = detect_slot,
+                                                                rpc_context_slot = ?rpc_context_slot,
+                                                                retry_ms = simgate_retry_ms,
+                                                                sim_us,
+                                                                route = %route_lbl,
+                                                                borrow_raw,
+                                                                expected_net_raw = exp_net_raw,
+                                                                solve_us,
+                                                                tip_lamports = active_signed.opportunity.relay_tip_lamports,
+                                                                sig = %active_signed.signature_b58,
+                                                                "[GEYSER STALE-RPC -> JITO FALLBACK] -32016 at 0-retry; routing 0-revert fallback to Kolibrio/Jito"
+                                                            );
+                                                        }
                                                     }
                                                     Err(SimGateFailure::Other(e)) => {
                                                         let sim_us = u64::try_from(
@@ -4371,21 +4580,21 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         tel_cl.record_solve_us(solve_us);
                                                         warn!(
                                                             slot = detect_slot,
-                                                            used_blockrazor,
+                                                            used_blockrazor = send_via_blockrazor,
                                                             sim_us,
                                                             route = %route_lbl,
                                                             borrow_raw,
                                                             expected_net_raw = exp_net_raw,
                                                             wire_bytes,
                                                             solve_us,
-                                                            sig = %signed.signature_b58,
+                                                            sig = %active_signed.signature_b58,
                                                             "[OFA SIM-GATE ABORT] Pre-send simulation failed: {}",
                                                             arb_config::redact_url(&e.to_string())
                                                         );
                                                         return;
                                                     }
                                                 }
-                                                let claimed = if used_blockrazor {
+                                                let claimed = if send_via_blockrazor {
                                                     if !try_claim_blockrazor_for_geyser(
                                                         &last_br_cl,
                                                         &shred_br_prio_cl,
@@ -4396,10 +4605,25 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             .fetch_add(1, Ordering::Relaxed);
                                                         debug!(
                                                             slot = detect_slot,
-                                                            sig = %signed.signature_b58,
+                                                            sig = %active_signed.signature_b58,
                                                             "[BLOCKRAZOR YIELD] Geyser yielded 334ms BlockRazor token to ShredStream"
                                                         );
-                                                        false
+                                                        if let Some(jito_tx) =
+                                                            jito_fallback_opt.take()
+                                                        {
+                                                            if try_claim_jito_interval(
+                                                                &last_d_cl,
+                                                                effective_rate_limit_ms,
+                                                            ) {
+                                                                active_signed = jito_tx;
+                                                                send_via_blockrazor = false;
+                                                                true
+                                                            } else {
+                                                                false
+                                                            }
+                                                        } else {
+                                                            false
+                                                        }
                                                     } else {
                                                         true
                                                     }
@@ -4414,7 +4638,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 }
                                             }
                                             sg_pass_cl.fetch_add(1, Ordering::Relaxed);
-                                            if used_blockrazor {
+                                            if send_via_blockrazor {
                                                 if let Some(ref br_cl) = br_cl_opt {
                                                     submit_blockrazor_and_record(
                                                         br_cl,
@@ -4426,7 +4650,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         Some(&br_sent_geyser_cl),
                                                         sim_cl,
                                                         rpc_cl,
-                                                        &signed,
+                                                        &active_signed,
                                                         "GEYSER",
                                                         route_lbl,
                                                         detect_slot,
@@ -4438,6 +4662,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 }
                                                 return;
                                             }
+                                            let tip_lamports =
+                                                active_signed.opportunity.relay_tip_lamports;
+                                            let cu_limit =
+                                                active_signed.opportunity.calibrated_cu_limit;
+                                            let wire_bytes = active_signed.raw_tx_bytes.len();
                                             let max_targets = if simulate_before_send || tip_lamports >= 100_000 {
                                                 2
                                             } else {
@@ -4448,25 +4677,25 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             {
                                                 if let Some(ref j_cl) = jito_http_opt {
                                                     tokio::join!(
-                                                        client_cl.submit_signed_v0(&signed),
+                                                        client_cl.submit_signed_v0(&active_signed),
                                                         submit_jito_eu_fanout(
                                                             j_cl,
                                                             &jito_pool_cl,
                                                             &jito_tips_cl,
-                                                            &signed.base64_tx,
+                                                            &active_signed.base64_tx,
                                                             jito_min_interval_ms,
                                                             max_targets,
                                                             "GEYSER",
                                                             detect_slot,
                                                             tip_lamports,
-                                                            &signed.signature_b58,
+                                                            &active_signed.signature_b58,
                                                         ),
                                                     )
                                                 } else {
-                                                    (client_cl.submit_signed_v0(&signed).await, (false, false, None))
+                                                    (client_cl.submit_signed_v0(&active_signed).await, (false, false, None))
                                                 }
                                             } else {
-                                                (client_cl.submit_signed_v0(&signed).await, (false, false, None))
+                                                (client_cl.submit_signed_v0(&active_signed).await, (false, false, None))
                                             };
                                             let (send_jito, jito_ok, jito_err_opt) = jito_fanout;
                                             let kol_ok =
@@ -4476,7 +4705,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     warn!(
                                                         slot = detect_slot,
                                                         jito_err = ?jito_err_opt,
-                                                        sig = %signed.signature_b58,
+                                                        sig = %active_signed.signature_b58,
                                                         "[JITO] Direct fan-out failed while Kolibrio accepted"
                                                     );
                                                 }
@@ -4484,7 +4713,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     warn!(
                                                         slot = detect_slot,
                                                         kol_res = ?kol_res,
-                                                        sig = %signed.signature_b58,
+                                                        sig = %active_signed.signature_b58,
                                                         "[OFA] Kolibrio rejected while Jito accepted"
                                                     );
                                                 }
@@ -4502,7 +4731,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     &tel_cl,
                                                     Some(&rec_cl),
                                                     used_chan,
-                                                    &signed,
+                                                    &active_signed,
                                                     solve_us,
                                                     wsol_mint,
                                                     out_atas,
@@ -4529,14 +4758,14 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     kol_ok,
                                                     jito_ok,
                                                     provider_id = ?provider_id,
-                                                    sig = %signed.signature_b58,
+                                                    sig = %active_signed.signature_b58,
                                                     "[OFA SENT] Signed V0 accepted by relay(s)"
                                                 );
                                                 tokio::spawn(simulate_v0_post_send_diag(
                                                     sim_cl,
                                                     rpc_cl,
-                                                    signed.base64_tx.clone(),
-                                                    signed.signature_b58.clone(),
+                                                    active_signed.base64_tx.clone(),
+                                                    active_signed.signature_b58.clone(),
                                                     "GEYSER",
                                                     route_lbl.clone(),
                                                     detect_slot,
@@ -4547,12 +4776,12 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             } else if let Err(e) = kol_res {
                                                 ofa_err_cl.fetch_add(1, Ordering::Relaxed);
                                                 tel_cl.record_solve_us(solve_us);
-                                                    warn!(
+                                                warn!(
                                                     slot = detect_slot,
                                                     route = %route_lbl,
                                                     solve_us,
                                                     jito_err = ?jito_err_opt,
-                                                    sig = %signed.signature_b58,
+                                                    sig = %active_signed.signature_b58,
                                                     "[OFA ERROR] Submit error: {}",
                                                     arb_config::redact_url(&e.to_string())
                                                 );
@@ -4564,7 +4793,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     route = %route_lbl,
                                                     solve_us,
                                                     jito_err = ?jito_err_opt,
-                                                    sig = %signed.signature_b58,
+                                                    sig = %active_signed.signature_b58,
                                                     "[OFA REJECTED] Endpoint did not accept submission (accepted=false)"
                                                 );
                                             }
@@ -5454,8 +5683,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     (clock_ts.is_some(), ready, uni_snap.pools.len())
                 };
                 let mode_lbl = if dry_run { "STAGE-1-SHADOW" } else { "STAGE-2-LIVE" };
+                let client_alts_cached =
+                    u64::try_from(client_alt_cache.read().len()).unwrap_or(u64::MAX);
                 info!(
-                    "[STREAM PULSE] mode={} geyser_updates={} mint_evals={} cands={} simgate_pass={} simgate_abort={} simgate_stale_abort={} br_sent_shred={} br_sent_geyser={} geyser_presim_ok={} geyser_presim_rejected={} geyser_br_yielded={} geyser_tx_batches={} geyser_tx_multi={} ofa_sent={} ofa_err={} landed={} reverted={} expired={} net_pnl_lamports={} alt_rent_lamports={} wallet_lamports={} shadow_sims={} onchain_sim_pass={} onchain_sim_fail={} alt_misses={} warm_alts={} shred_txs={} shred_pool={} shred_dec={} shred_gate_skip={} shred_cands={} promotable={}/{} ready_pools={}/{} routes={} clock_ok={} bh_ok={}",
+                    "[STREAM PULSE] mode={} geyser_updates={} mint_evals={} cands={} simgate_pass={} simgate_abort={} simgate_stale_abort={} br_sent_shred={} br_sent_geyser={} geyser_presim_ok={} geyser_presim_rejected={} geyser_br_yielded={} geyser_stale_jito={} geyser_slow_jito={} geyser_tx_batches={} geyser_tx_multi={} ofa_sent={} ofa_err={} landed={} reverted={} expired={} net_pnl_lamports={} alt_rent_lamports={} wallet_lamports={} shadow_sims={} onchain_sim_pass={} onchain_sim_fail={} alt_misses={} warm_alts={} client_alts={} shred_alt_hits={} shred_alt_misses={} shred_v0_pool_hits={} shred_txs={} shred_pool={} shred_dec={} shred_gate_skip={} shred_cands={} promotable={}/{} ready_pools={}/{} routes={} clock_ok={} bh_ok={}",
                     mode_lbl,
                     geyser_updates_total.load(Ordering::Relaxed),
                     mint_evals_total.load(Ordering::Relaxed),
@@ -5468,6 +5699,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     geyser_presim_ok_total.load(Ordering::Relaxed),
                     geyser_presim_rejected_total.load(Ordering::Relaxed),
                     geyser_br_yielded_total.load(Ordering::Relaxed),
+                    geyser_stale_jito_fallback_total.load(Ordering::Relaxed),
+                    geyser_slow_jito_fallback_total.load(Ordering::Relaxed),
                     geyser_tx_batches_total.load(Ordering::Relaxed),
                     geyser_tx_multi_acct_total.load(Ordering::Relaxed),
                     ofa_sent_total.load(Ordering::Relaxed),
@@ -5483,6 +5716,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     onchain_sim_fail_total.load(Ordering::Relaxed),
                     alt_misses_total.load(Ordering::Relaxed),
                     snap.warm_alts,
+                    client_alts_cached,
+                    client_alt_hits_total.load(Ordering::Relaxed),
+                    client_alt_misses_total.load(Ordering::Relaxed),
+                    shred_v0_pool_hits_total.load(Ordering::Relaxed),
                     shred_watched_txs_total.load(Ordering::Relaxed),
                     shred_touches_pool_total.load(Ordering::Relaxed),
                     shred_decode_ok_total.load(Ordering::Relaxed),
