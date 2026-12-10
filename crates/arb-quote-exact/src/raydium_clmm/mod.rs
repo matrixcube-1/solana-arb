@@ -309,8 +309,24 @@ impl ClmmPool {
         zero_for_one: bool,
         max_arrays: usize,
     ) -> Result<(Self, Quote), QuoteError> {
-        let (q, end_sqrt_price, end_tick, end_liquidity) =
-            self.swap_internal_with_end_state(amount_in, zero_for_one, 0, max_arrays)?;
+        self.apply_virtual_swap_exact_in_with_limit(amount_in, zero_for_one, 0, max_arrays)
+    }
+
+    /// Apply a client swap with an explicit `sqrt_price_limit_x64` (`0` = unlimited) to a cloned
+    /// [`ClmmPool`] (`0-ULP`), rejecting already-crossed price limits via `InsufficientLiquidity`.
+    pub fn apply_virtual_swap_exact_in_with_limit(
+        &self,
+        amount_in: u64,
+        zero_for_one: bool,
+        sqrt_price_limit_x64: u128,
+        max_arrays: usize,
+    ) -> Result<(Self, Quote), QuoteError> {
+        let (q, end_sqrt_price, end_tick, end_liquidity) = self.swap_internal_with_end_state(
+            amount_in,
+            zero_for_one,
+            sqrt_price_limit_x64,
+            max_arrays,
+        )?;
         let mut next = self.clone();
         next.sqrt_price_x64 = end_sqrt_price;
         next.tick_current = end_tick;

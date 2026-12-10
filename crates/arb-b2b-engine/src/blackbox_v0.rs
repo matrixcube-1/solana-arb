@@ -14,7 +14,7 @@
 //! 6. **Lock-free memory reads** (`ArcSwap` + `ShredDirtySet`).
 
 use crate::client_tx_decoder::{
-    decode_client_swap_bytes_with_alts, simulate_virtual_post_client_swap_with_min_out,
+    decode_client_swap_bytes_with_alts, simulate_virtual_post_client_swap_with_constraints,
 };
 use crate::exact_int_solver::{
     compute_min_gross_req_and_cu, leg_spot_ceiling_ratio, mul_ceil_ratio,
@@ -392,10 +392,11 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
                     eff_lag,
                     array_radius,
                 );
-                let post = simulate_virtual_post_client_swap_with_min_out(
+                let post = simulate_virtual_post_client_swap_with_constraints(
                     &pre,
                     decoded.amount_in_raw,
                     decoded.min_out_raw,
+                    decoded.sqrt_price_limit_x64,
                     decoded.client_a_to_b,
                 )?;
                 hydrated_cache.insert(decoded.pool_id, post.clone());

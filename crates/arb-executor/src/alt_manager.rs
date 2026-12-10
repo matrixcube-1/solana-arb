@@ -93,6 +93,9 @@ pub const ALT_MAX_ADDRESSES: usize = 256;
 
 /// Max addresses you can add per `ExtendLookupTable` instruction.
 pub const EXTEND_BATCH_LIMIT: usize = 30;
+/// Safe per-TX extend batch size so `[set_compute_unit_price, extend_lookup_table]` fits under the
+/// `1,232`-byte Solana packet MTU (`24` x 32 B + headers ~= `1,062` B <= `1,232` B).
+pub const EXTEND_WIRE_SAFE_BATCH: usize = 24;
 
 /// Agave `DEFAULT_TX_ACCOUNT_LOCKS` — a transaction whose total account
 /// key list (static + ALT-loaded) exceeds 64 is rejected cluster-side
@@ -969,7 +972,7 @@ pub mod real {
             .await
             .map_err(|e| AltError::Rpc(format!("get_latest_blockhash (extend): {}", e)))?;
 
-        for (batch_idx, batch) in new_addresses.chunks(EXTEND_BATCH_LIMIT).enumerate() {
+        for (batch_idx, batch) in new_addresses.chunks(EXTEND_WIRE_SAFE_BATCH).enumerate() {
             let ix = extend_ix(
                 &table_pk,
                 &authority.pubkey(),
@@ -1261,8 +1264,40 @@ mod tests {
     fn test_constants_reflect_solana_limits() {
         assert_eq!(ALT_MAX_ADDRESSES, 256);
         assert_eq!(EXTEND_BATCH_LIMIT, 30);
+        assert_eq!(EXTEND_WIRE_SAFE_BATCH, 24);
         assert_eq!(MAX_TX_SIZE, 1232);
         assert_eq!(MAX_TX_ACCOUNT_LOCKS, 64);
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_extend_wire_safe_batch_fits_within_mtu() {
+        use solana_sdk::compute_budget::ComputeBudgetInstruction;
+        use solana_sdk::hash::Hash;
+        use solana_sdk::signature::{keypair_from_seed, Signer};
+        use solana_sdk::transaction::Transaction;
+
+        let auth = keypair_from_seed(&[0x42u8; 32]).unwrap();
+        let table_pk = solana_sdk::pubkey::Pubkey::new_unique();
+        let addrs: Vec<solana_sdk::pubkey::Pubkey> = (0..EXTEND_WIRE_SAFE_BATCH)
+            .map(|_| solana_sdk::pubkey::Pubkey::new_unique())
+            .collect();
+        let ix = real::extend_ix(&table_pk, &auth.pubkey(), &auth.pubkey(), addrs).unwrap();
+        let prio_ix = ComputeBudgetInstruction::set_compute_unit_price(25_000);
+        let tx = Transaction::new_signed_with_payer(
+            &[prio_ix, ix],
+            Some(&auth.pubkey()),
+            &[&auth],
+            Hash::new_unique(),
+        );
+        let raw = bincode::serialize(&tx).unwrap();
+        assert!(
+            raw.len() <= MAX_TX_SIZE,
+            "extend TX with {} addrs exceeded MTU: {} > {}",
+            EXTEND_WIRE_SAFE_BATCH,
+            raw.len(),
+            MAX_TX_SIZE
+        );
     }
 
     // ─── Account-lock gate (agave DEFAULT_TX_ACCOUNT_LOCKS) ────────

@@ -259,8 +259,20 @@ impl WhirlpoolPool {
         a_to_b: bool,
         max_arrays: usize,
     ) -> Result<(Self, Quote), QuoteError> {
+        self.apply_virtual_swap_exact_in_with_limit(amount_in, a_to_b, 0, max_arrays)
+    }
+
+    /// Apply a client swap with an explicit `sqrt_price_limit` (`0` = unlimited) to a cloned
+    /// [`WhirlpoolPool`] (`0-ULP`), failing closed when an already-crossed limit violates bounds.
+    pub fn apply_virtual_swap_exact_in_with_limit(
+        &self,
+        amount_in: u64,
+        a_to_b: bool,
+        sqrt_price_limit: u128,
+        max_arrays: usize,
+    ) -> Result<(Self, Quote), QuoteError> {
         let (q, end_sqrt_price, end_tick, end_liquidity) =
-            self.swap_internal_with_end_state(amount_in, a_to_b, 0, max_arrays)?;
+            self.swap_internal_with_end_state(amount_in, a_to_b, sqrt_price_limit, max_arrays)?;
         let mut next = self.clone();
         next.sqrt_price = end_sqrt_price;
         next.tick_current_index = end_tick;
@@ -283,6 +295,16 @@ impl WhirlpoolPool {
         }
         if max_arrays == 0 {
             return Err(QuoteError::InsufficientLiquidity);
+        }
+        if sqrt_price_limit != 0 {
+            let ok = if a_to_b {
+                sqrt_price_limit < self.sqrt_price && sqrt_price_limit >= owc::MIN_SQRT_PRICE
+            } else {
+                sqrt_price_limit > self.sqrt_price && sqrt_price_limit <= owc::MAX_SQRT_PRICE
+            };
+            if !ok {
+                return Err(QuoteError::InsufficientLiquidity);
+            }
         }
         let (seq, capped_by_budget) = self.sequence_bounded(a_to_b, max_arrays);
         if seq[0].is_none() {

@@ -29,7 +29,29 @@ pub struct DecodedClientSwap {
     pub non_hub_mint: Pubkey,
     pub amount_in_raw: u64,
     pub min_out_raw: u64,
+    pub sqrt_price_limit_x64: u128,
     pub client_a_to_b: bool,
+}
+
+#[inline]
+fn is_benign_aux_program(pk: &Pubkey) -> bool {
+    const SYSTEM_PROGRAM: Pubkey = solana_sdk::pubkey!("11111111111111111111111111111111");
+    const COMPUTE_BUDGET: Pubkey =
+        solana_sdk::pubkey!("ComputeBudget111111111111111111111111111111");
+    const SPL_TOKEN: Pubkey = solana_sdk::pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+    const TOKEN_2022: Pubkey = solana_sdk::pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+    const ATA_PROGRAM: Pubkey =
+        solana_sdk::pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+    const MEMO_V2: Pubkey = solana_sdk::pubkey!("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+    const MEMO_V1: Pubkey = solana_sdk::pubkey!("Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo");
+
+    *pk == SYSTEM_PROGRAM
+        || *pk == COMPUTE_BUDGET
+        || *pk == SPL_TOKEN
+        || *pk == TOKEN_2022
+        || *pk == ATA_PROGRAM
+        || *pk == MEMO_V2
+        || *pk == MEMO_V1
 }
 
 /// Decode a pre-block client transaction (full signed `VersionedTransaction` OR unsigned
@@ -154,55 +176,69 @@ where
             }
         }
         let Some(pool_id) = matched_pool_id else {
+            if !is_benign_aux_program(&prog_pk) {
+                return None;
+            }
             continue;
         };
         let meta = universe.pools.get(usize::from(pool_id))?;
         let a_is_hub = &meta.token_a_mint == wsol_mint || &meta.token_a_mint == usdc_mint;
         let b_is_hub = &meta.token_b_mint == wsol_mint || &meta.token_b_mint == usdc_mint;
 
-        if let Some((amount_in_raw, min_out_raw, client_a_to_b)) = decode_dex_ix_payload(
-            meta.dex,
-            &prog_pk,
-            wix.acct_indices,
-            resolve_key_at,
-            meta,
-            wix.ix_data,
-        ) {
-            if amount_in_raw == 0 {
-                continue;
-            }
-            if a_is_hub && b_is_hub {
-                hub_count += 1;
-                if hub_count == 1 {
-                    hub_matched = Some(DecodedClientSwap {
-                        pool_id,
-                        non_hub_mint: *wsol_mint,
-                        amount_in_raw,
-                        min_out_raw,
-                        client_a_to_b,
-                    });
-                } else {
-                    hub_matched = None;
-                }
-                continue;
-            }
-            if matched.is_some() {
-                // Multi-leg / competitor atomic arb TX: fail closed instead of half-simulating leg 1!
+        let Some((amount_in_raw, min_out_raw, sqrt_price_limit_x64, client_a_to_b)) =
+            decode_dex_ix_payload(
+                meta.dex,
+                &prog_pk,
+                wix.acct_indices,
+                resolve_key_at,
+                meta,
+                wix.ix_data,
+            )
+        else {
+            if !is_benign_aux_program(&prog_pk) {
                 return None;
             }
-            let non_hub_mint = if !a_is_hub {
-                meta.token_a_mint
-            } else {
-                meta.token_b_mint
-            };
-            matched = Some(DecodedClientSwap {
-                pool_id,
-                non_hub_mint,
-                amount_in_raw,
-                min_out_raw,
-                client_a_to_b,
-            });
+            continue;
+        };
+        if amount_in_raw == 0 {
+            continue;
         }
+        if a_is_hub && b_is_hub {
+            hub_count += 1;
+            if hub_count == 1 {
+                hub_matched = Some(DecodedClientSwap {
+                    pool_id,
+                    non_hub_mint: *wsol_mint,
+                    amount_in_raw,
+                    min_out_raw,
+                    sqrt_price_limit_x64,
+                    client_a_to_b,
+                });
+            } else {
+                hub_matched = None;
+            }
+            continue;
+        }
+        if matched.is_some() {
+            // Multi-leg / competitor atomic arb TX: fail closed instead of half-simulating leg 1!
+            return None;
+        }
+        let non_hub_mint = if !a_is_hub {
+            meta.token_a_mint
+        } else {
+            meta.token_b_mint
+        };
+        matched = Some(DecodedClientSwap {
+            pool_id,
+            non_hub_mint,
+            amount_in_raw,
+            min_out_raw,
+            sqrt_price_limit_x64,
+            client_a_to_b,
+        });
+    }
+    if matched.is_some() && hub_count > 0 {
+        return None;
     }
     matched.or(if hub_count == 1 { hub_matched } else { None })
 }
@@ -513,7 +549,7 @@ fn decode_dex_ix_payload<F>(
     key_at: &F,
     meta: &CuratedPoolMeta,
     data: &[u8],
-) -> Option<(u64, u64, bool)>
+) -> Option<(u64, u64, u128, bool)>
 where
     F: Fn(usize) -> Option<Pubkey>,
 {
@@ -542,7 +578,7 @@ where
                     }
                     _ => return None,
                 };
-                return Some((amt, min_out, a_to_b));
+                return Some((amt, min_out, 0, a_to_b));
             }
             None
         }
@@ -566,7 +602,7 @@ where
                 let a_to_b = by_mint.or_else(|| {
                     infer_direction_from_directional_vaults(acct_indices, 6, 7, key_at, meta)
                 })?;
-                return Some((amt, min_out, a_to_b));
+                return Some((amt, min_out, 0, a_to_b));
             }
             None
         }
@@ -580,7 +616,7 @@ where
                 let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
                 let min_out = u64::from_le_bytes(data[16..24].try_into().ok()?);
                 let base_is_a = infer_pumpswap_base_is_a(acct_indices, key_at, meta)?;
-                return Some((amt, min_out, !base_is_a)); // quote -> base
+                return Some((amt, min_out, 0, !base_is_a)); // quote -> base
             }
             if data.len() >= 24
                 && (data[..8] == ps_cpi::SELL_DISC || data[..8] == ps_cpi::SELL_V2_DISC)
@@ -588,37 +624,41 @@ where
                 let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
                 let min_out = u64::from_le_bytes(data[16..24].try_into().ok()?);
                 let base_is_a = infer_pumpswap_base_is_a(acct_indices, key_at, meta)?;
-                return Some((amt, min_out, base_is_a)); // base -> quote
+                return Some((amt, min_out, 0, base_is_a)); // base -> quote
             }
             None
         }
         ExecutableDex::OrcaWhirlpool => {
-            // Whirlpool `swap` (42 B) & `swap_v2` (43 B): `amount_specified_is_input @ 40`, `a_to_b @ 41`.
+            // Whirlpool `swap` (42 B) & `swap_v2` (43 B): `sqrt_price_limit @ 24..40`,
+            // `amount_specified_is_input @ 40`, `a_to_b @ 41`.
             let is_v1 = data.len() >= 42 && data[..8] == orca_whirlpool::SWAP_DISC;
             let is_v2 = data.len() >= 43 && data[..8] == ORCA_SWAP_V2_DISC;
             if is_v1 || is_v2 {
                 let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
                 let min_out = u64::from_le_bytes(data[16..24].try_into().ok()?);
+                let sqrt_price_limit = u128::from_le_bytes(data[24..40].try_into().ok()?);
                 let is_exact_in = data[40] != 0;
                 let a_to_b = data[41] != 0;
                 if is_exact_in {
-                    return Some((amt, min_out, a_to_b));
+                    return Some((amt, min_out, sqrt_price_limit, a_to_b));
                 }
             }
             None
         }
         ExecutableDex::RaydiumClmm => {
-            // CLMM `swap` / `swap_v2`: `acct[5] = input_vault`, `acct[6] = output_vault`, `is_base_input @ 40`.
+            // CLMM `swap` / `swap_v2`: `acct[5] = input_vault`, `acct[6] = output_vault`,
+            // `sqrt_price_limit_x64 @ 24..40`, `is_base_input @ 40`.
             if data.len() >= 41
                 && (data[..8] == raydium_clmm::SWAP_V2_DISC || data[..8] == ANCHOR_SWAP_V1_DISC)
             {
                 let amt = u64::from_le_bytes(data[8..16].try_into().ok()?);
                 let min_out = u64::from_le_bytes(data[16..24].try_into().ok()?);
+                let sqrt_price_limit = u128::from_le_bytes(data[24..40].try_into().ok()?);
                 let is_base_in = data[40] != 0;
                 if is_base_in {
                     let a_to_b =
                         infer_direction_from_directional_vaults(acct_indices, 5, 6, key_at, meta)?;
-                    return Some((amt, min_out, a_to_b));
+                    return Some((amt, min_out, sqrt_price_limit, a_to_b));
                 }
             }
             None
@@ -636,7 +676,7 @@ where
                 }
                 let a_to_b =
                     infer_direction_from_user_atas(acct_indices, 4, 5, 10, key_at, meta)?;
-                return Some((amt, min_out, a_to_b));
+                return Some((amt, min_out, 0, a_to_b));
             }
             None
         }
@@ -681,6 +721,25 @@ pub fn simulate_virtual_post_client_swap_with_min_out(
     pre_state: &PoolStateEnum,
     amount_in: u64,
     min_out_raw: u64,
+    client_a_to_b: bool,
+) -> Option<PoolStateEnum> {
+    simulate_virtual_post_client_swap_with_constraints(
+        pre_state,
+        amount_in,
+        min_out_raw,
+        0,
+        client_a_to_b,
+    )
+}
+
+/// Same as [`simulate_virtual_post_client_swap_with_min_out`], while also enforcing concentrated
+/// AMM `sqrt_price_limit_x64` (`OrcaWhirlpool` & `RaydiumClmm`) so partial fills and crossed
+/// `SqrtPriceOutOfBounds` limits match on-chain execution (`0-ULP`).
+pub fn simulate_virtual_post_client_swap_with_constraints(
+    pre_state: &PoolStateEnum,
+    amount_in: u64,
+    min_out_raw: u64,
+    sqrt_price_limit_x64: u128,
     client_a_to_b: bool,
 ) -> Option<PoolStateEnum> {
     match pre_state {
@@ -798,7 +857,12 @@ pub fn simulate_virtual_post_client_swap_with_min_out(
             }
             ExactPool::RaydiumClmm(cl) => {
                 let (next, q) = cl
-                    .apply_virtual_swap_exact_in(amount_in, client_a_to_b, 3)
+                    .apply_virtual_swap_exact_in_with_limit(
+                        amount_in,
+                        client_a_to_b,
+                        sqrt_price_limit_x64,
+                        3,
+                    )
                     .ok()?;
                 if min_out_raw > 0 && q.amount_out < min_out_raw {
                     return None;
@@ -807,7 +871,12 @@ pub fn simulate_virtual_post_client_swap_with_min_out(
             }
             ExactPool::Whirlpool(wp) => {
                 let (next, q) = wp
-                    .apply_virtual_swap_exact_in(amount_in, client_a_to_b, 3)
+                    .apply_virtual_swap_exact_in_with_limit(
+                        amount_in,
+                        client_a_to_b,
+                        sqrt_price_limit_x64,
+                        3,
+                    )
                     .ok()?;
                 if min_out_raw > 0 && q.amount_out < min_out_raw {
                     return None;
@@ -1231,5 +1300,204 @@ mod tests {
         assert_eq!(dec.amount_in_raw, 250_000_000);
         assert_eq!(dec.min_out_raw, 5_000);
         assert!(dec.client_a_to_b);
+    }
+
+    #[test]
+    fn enforces_whirlpool_sqrt_price_limit_and_fails_closed_on_guards() {
+        use arb_quote_exact::whirlpool::{off, WhirlpoolPool, WHIRLPOOL_LEN};
+
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+        let wp_pool_pk = Pubkey::new_unique();
+        let cpmm_pool_pk = Pubkey::new_unique();
+        let whirl_prog = Pubkey::from_str_const(orca_whirlpool::WHIRLPOOL_PROGRAM);
+        let cpmm_prog = Pubkey::from_str_const(raydium_cpmm::CPMM_PROGRAM);
+        let cb_prog = solana_sdk::pubkey!("ComputeBudget111111111111111111111111111111");
+        let guard_prog = Pubkey::new_unique();
+        let spl_prog = Pubkey::new_unique();
+
+        let meta_wp = CuratedPoolMeta {
+            pool_pk: wp_pool_pk,
+            pool_b58: wp_pool_pk.to_string(),
+            dex: ExecutableDex::OrcaWhirlpool,
+            program_id: whirl_prog,
+            token_a_mint: wsol,
+            token_b_mint: usdc,
+            token_a_program: spl_prog,
+            token_b_program: spl_prog,
+            decimals_a: 9,
+            decimals_b: 6,
+            vault_a: Some(Pubkey::new_unique()),
+            vault_b: Some(Pubkey::new_unique()),
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 400,
+            empirical_leg_cu_p99: 60_000,
+            mev_score_scaled: 1,
+        };
+        let cpmm_va = Pubkey::new_unique();
+        let cpmm_vb = Pubkey::new_unique();
+        let meta_cp = CuratedPoolMeta {
+            pool_pk: cpmm_pool_pk,
+            pool_b58: cpmm_pool_pk.to_string(),
+            dex: ExecutableDex::RaydiumCpmm,
+            program_id: cpmm_prog,
+            token_a_mint: wsol,
+            token_b_mint: usdc,
+            token_a_program: spl_prog,
+            token_b_program: spl_prog,
+            decimals_a: 9,
+            decimals_b: 6,
+            vault_a: Some(cpmm_va),
+            vault_b: Some(cpmm_vb),
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2_500,
+            empirical_leg_cu_p99: 45_000,
+            mev_score_scaled: 1,
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            1,
+            vec![meta_wp, meta_cp],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+
+        // 1. Decode ComputeBudget + Whirlpool swap_v2 and preserve exact `sqrt_price_limit_x64`.
+        let tight_limit: u128 = 18_446_744_073_709_551_616u128 + 10_000_000_000_000u128;
+        let wp_data = orca_whirlpool::swap_v2_data(60_000_000_000, 1, tight_limit, true, false);
+        let accts: [u8; 5] = [0, 0, 0, 0, 2]; // pool at index 4 -> wp_pool_pk
+        let cb_data = [2u8, 0, 0, 0, 0];
+
+        let build_msg = |extra_prog: Option<Pubkey>, include_cpmm: bool| -> Vec<u8> {
+            let mut n_ixs = 2u8;
+            if extra_prog.is_some() {
+                n_ixs += 1;
+            }
+            if include_cpmm {
+                n_ixs += 1;
+            }
+            let mut m = Vec::new();
+            m.push(0x80); // V0
+            m.extend_from_slice(&[1, 0, 5]); // header
+            m.push(9); // static keys = 9
+            m.extend_from_slice(Pubkey::new_unique().as_ref()); // 0
+            m.extend_from_slice(whirl_prog.as_ref()); // 1
+            m.extend_from_slice(wp_pool_pk.as_ref()); // 2
+            m.extend_from_slice(cb_prog.as_ref()); // 3
+            m.extend_from_slice(extra_prog.unwrap_or(cpmm_prog).as_ref()); // 4
+            m.extend_from_slice(cpmm_pool_pk.as_ref()); // 5
+            m.extend_from_slice(cpmm_va.as_ref()); // 6
+            m.extend_from_slice(cpmm_vb.as_ref()); // 7
+            m.extend_from_slice(wsol.as_ref()); // 8
+            m.extend_from_slice(&[0u8; 32]); // recent_blockhash
+            m.push(n_ixs);
+            // ComputeBudget ix
+            m.push(3);
+            m.push(0);
+            m.push(cb_data.len() as u8);
+            m.extend_from_slice(&cb_data);
+            // Whirlpool swap_v2
+            m.push(1);
+            m.push(accts.len() as u8);
+            m.extend_from_slice(&accts);
+            m.push(wp_data.len() as u8);
+            m.extend_from_slice(&wp_data);
+            if extra_prog.is_some() {
+                // Unknown competitor guard / flashloan ix
+                m.push(4);
+                m.push(1);
+                m.push(0);
+                m.push(4);
+                m.extend_from_slice(&[1, 2, 3, 4]);
+            }
+            if include_cpmm {
+                let mut cpmm_data = raydium_cpmm::SWAP_BASE_INPUT_DISC.to_vec();
+                cpmm_data.extend_from_slice(&100_000_000u64.to_le_bytes());
+                cpmm_data.extend_from_slice(&1u64.to_le_bytes());
+                let cpmm_accts: [u8; 11] = [0, 0, 0, 5, 0, 0, 6, 7, 0, 0, 8];
+                m.push(4);
+                m.push(cpmm_accts.len() as u8);
+                m.extend_from_slice(&cpmm_accts);
+                m.push(cpmm_data.len() as u8);
+                m.extend_from_slice(&cpmm_data);
+            }
+            m.push(0); // 0 ALT lookups
+            m
+        };
+
+        let ok_msg = build_msg(None, false);
+        let dec = decode_client_swap_bytes_with_alts(&ok_msg, &uni, &wsol, &usdc, &[])
+            .expect("ComputeBudget + Whirlpool swap_v2 must decode");
+        assert_eq!(dec.sqrt_price_limit_x64, tight_limit);
+        assert!(!dec.client_a_to_b);
+
+        let guard_msg = build_msg(Some(guard_prog), false);
+        assert!(
+            decode_client_swap_bytes_with_alts(&guard_msg, &uni, &wsol, &usdc, &[]).is_none(),
+            "TX with unknown guard/flashloan program must fail closed"
+        );
+
+        let multi_msg = build_msg(None, true);
+        assert!(
+            decode_client_swap_bytes_with_alts(&multi_msg, &uni, &wsol, &usdc, &[]).is_none(),
+            "TX with 2 swaps must fail closed"
+        );
+
+        // 2. Virtual Whirlpool simulation with tight vs crossed `sqrt_price_limit`.
+        let liq = 5_000_000_000_000u128;
+        let sqrt_p = 18_446_744_073_709_551_616u128;
+        let mut pool_raw = vec![0u8; WHIRLPOOL_LEN];
+        pool_raw[..8].copy_from_slice(&[63, 149, 209, 12, 225, 128, 99, 9]);
+        pool_raw[off::TICK_SPACING..off::TICK_SPACING + 2].copy_from_slice(&10u16.to_le_bytes());
+        pool_raw[off::FEE_TIER_INDEX_SEED..off::FEE_TIER_INDEX_SEED + 2]
+            .copy_from_slice(&10u16.to_le_bytes());
+        pool_raw[off::FEE_RATE..off::FEE_RATE + 2].copy_from_slice(&400u16.to_le_bytes());
+        pool_raw[off::LIQUIDITY..off::LIQUIDITY + 16].copy_from_slice(&liq.to_le_bytes());
+        pool_raw[off::SQRT_PRICE..off::SQRT_PRICE + 16].copy_from_slice(&sqrt_p.to_le_bytes());
+        pool_raw[off::TICK_CURRENT..off::TICK_CURRENT + 4].copy_from_slice(&0i32.to_le_bytes());
+        let mk_ta = |start: i32| -> Vec<u8> {
+            let mut ta = vec![0u8; 9988];
+            ta[..8].copy_from_slice(&[69, 97, 189, 190, 110, 7, 66, 187]);
+            ta[8..12].copy_from_slice(&start.to_le_bytes());
+            ta
+        };
+        let ta_neg = mk_ta(-880);
+        let ta_cur = mk_ta(0);
+        let ta_pos = mk_ta(880);
+        let pre_wp = PoolStateEnum::Core(Arc::new(ExactPool::Whirlpool(
+            WhirlpoolPool::from_accounts(&pool_raw, &[&ta_neg, &ta_cur, &ta_pos], &[]).unwrap(),
+        )));
+
+        let post_tight = simulate_virtual_post_client_swap_with_constraints(
+            &pre_wp,
+            60_000_000_000,
+            1,
+            tight_limit,
+            false,
+        )
+        .expect("valid forward tight sqrt_price_limit must partially fill");
+        let PoolStateEnum::Core(ep_tight) = post_tight else {
+            unreachable!()
+        };
+        let ExactPool::Whirlpool(wp_tight) = ep_tight.as_ref() else {
+            unreachable!()
+        };
+        assert_eq!(wp_tight.sqrt_price, tight_limit);
+
+        let crossed_limit = 18_446_744_073_709_551_616u128 - 10_000u128;
+        assert!(
+            simulate_virtual_post_client_swap_with_constraints(
+                &pre_wp,
+                60_000_000_000,
+                1,
+                crossed_limit,
+                false,
+            )
+            .is_none(),
+            "already-crossed Whirlpool sqrt_price_limit must fail closed"
+        );
     }
 }

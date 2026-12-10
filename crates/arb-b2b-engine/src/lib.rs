@@ -334,6 +334,7 @@ mod tests {
                 non_hub_mint: meme,
                 amount_in_raw: 250_000_000,
                 min_out_raw: 1,
+                sqrt_price_limit_x64: 0,
                 client_a_to_b: false,
             })
         );
@@ -344,6 +345,7 @@ mod tests {
                 non_hub_mint: meme,
                 amount_in_raw: 250_000_000,
                 min_out_raw: 1,
+                sqrt_price_limit_x64: 0,
                 client_a_to_b: true,
             })
         );
@@ -387,6 +389,7 @@ mod tests {
                 non_hub_mint: meme,
                 amount_in_raw: 777_000_000,
                 min_out_raw: 1,
+                sqrt_price_limit_x64: 0,
                 client_a_to_b: false,
             })
         );
@@ -557,6 +560,7 @@ mod tests {
             non_hub_mint: meme,
             amount_in_raw: 123_456_789,
             min_out_raw: 1,
+            sqrt_price_limit_x64: 0,
             client_a_to_b: false,
         });
         assert_eq!(
