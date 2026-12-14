@@ -14,6 +14,7 @@ jobs:
         uses: google/clusterfuzzlite/actions/build_fuzzers@v1
         with:
           language: rust
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           sanitizer: address
       - name: Run Fuzzers
         uses: google/clusterfuzzlite/actions/run_fuzzers@v1
@@ -27,4 +28,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cflite-pr-crashes
-          path: ${{ steps.build.outputs.crashes-dir }}
+          path: ./out/artifacts
