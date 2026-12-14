@@ -89,12 +89,13 @@ fn flaw_f4_breakeven_not_failure() {
 fn flaw_f5_rate_limit_variable_exists_in_main() {
     let content = std::fs::read_to_string("src/hot_loop.rs").unwrap();
     assert!(content.contains("last_bundle_sent_ms"), "F5: Rate limit variable must exist");
-    // M2 fix made the limit configurable (`bundle_rate_limit_ms`,
-    // default 200 ms) — the hardcoded `< 1000` check no longer exists.
-    // Assert the gate expression that replaced it.
+    // The limit is configurable (`bundle_rate_limit_ms`) and split per channel: dry-run uses
+    // `bundle_rate_limit_ms`, live skips only when both BlockRazor and Jito are inside cooldown.
     assert!(
-        content.contains("bundle_rate_limit_ms") && content.contains("< rate_limit_ms"),
-        "F5: configurable rate-limit gate must exist (bundle_rate_limit_ms + < rate_limit_ms)"
+        content.contains("bundle_rate_limit_ms")
+            && content.contains("now_ms - last_bundle_sent_ms < dry_rl")
+            && content.contains("!br_rate_ok && !jito_rate_ok"),
+        "F5: configurable dual-channel rate-limit gate must exist"
     );
 }
 

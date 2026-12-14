@@ -3125,6 +3125,7 @@ mod solana_e2e {
         let mut lat_inj = FrankfurtLatencyInjector::new(0x2026_1127_B34C_1000);
         let cpmm_pool_pk = pda::from_b58(&fixtures.cpmm_usdc_ray.pool).unwrap();
         let cpmm_vb_pk = pda::from_b58(&fixtures.cpmm_usdc_ray.vault_b).unwrap();
+        let cpmm_va_pk = pda::from_b58(&fixtures.cpmm_usdc_ray.vault_a).unwrap();
         let cpmm_vb_template = fixtures.cpmm_usdc_ray.data(&fixtures.cpmm_usdc_ray.vault_b).to_vec();
 
         let mut parse_ms = Vec::with_capacity(BENCH_TICKS);
@@ -3186,6 +3187,12 @@ mod solana_e2e {
                 fixtures.cpmm_usdc_ray.data(&fixtures.cpmm_usdc_ray.pool),
             );
             store.upsert(cpmm_vb_pk, tick_slot, &patched_vb);
+            // A swap rewrites both vaults in the slot; the exact store rejects a stale sibling vault.
+            store.upsert(
+                cpmm_va_pk,
+                tick_slot,
+                fixtures.cpmm_usdc_ray.data(&fixtures.cpmm_usdc_ray.vault_a),
+            );
             store.advance_watermark(tick_slot);
             let d_snapshot = t1.elapsed().as_secs_f64() * 1000.0;
 

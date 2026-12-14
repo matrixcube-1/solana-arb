@@ -40,7 +40,7 @@ use arb_ofa_b2b::{
 use arb_quote_exact::cp::{CpmmPool, V4Pool};
 use arb_quote_exact::dlmm::{Bin, DlmmPool};
 use arb_quote_exact::pumpswap::{
-    self, PumpSwapPool, PUMPSWAP_DEFAULT_PROTOCOL_FEE_RECIPIENT_STR,
+    self, PumpSwapPool,
 };
 use arb_quote_exact::raydium_clmm::{ClmmPool, TickLite};
 use arb_quote_exact::store::{AccountStore, StreamScope, Venue};
@@ -562,7 +562,13 @@ fn mc_layer1_amm_formulas_rounding_and_conservation() {
             // Check FeeConfig helper selects expected flat vs tier
             let parsed_fc = pumpswap::parse_fee_config_tiers(&fcfg_bytes).unwrap();
             let mc = (eff_q_r as u128 * supply as u128) / base_r as u128;
-            let (exp_lp, _, _) = parsed_fc.select_fees(Some(mc), creator != [0u8; 32]);
+            // Tiers apply only to canonical pump pools (`pool_creator` == pump `pool-authority` PDA).
+            let base_mint: [u8; 32] =
+                pool_raw[pumpswap::OFF_BASE_MINT..pumpswap::OFF_BASE_MINT + 32].try_into().unwrap();
+            let pool_creator: [u8; 32] =
+                pool_raw[pumpswap::OFF_POOL_CREATOR..pumpswap::OFF_POOL_CREATOR + 32].try_into().unwrap();
+            let is_pump_pool = pumpswap::is_canonical_pump_pool(&base_mint, &pool_creator);
+            let (exp_lp, _, _) = parsed_fc.select_fees(Some(mc), is_pump_pool);
             assert_eq!(ps.lp_fee_bps, exp_lp);
             // Round-trip conservation
             if let Ok(back) = post.quote_exact_in(r1.amount_out, !a_to_b) {
@@ -1188,8 +1194,17 @@ fn mc_layer4_v0_compiler_wire_size_64_locks_kamino_and_alt_warmup() {
             store.upsert(p2.to_bytes(), cur_slot, &ps_raw);
             store.upsert(m2.vault_a.unwrap().to_bytes(), cur_slot, &make_token_acct_bytes(usdc, p2, 85_000_000_000));
             store.upsert(m2.vault_b.unwrap().to_bytes(), cur_slot, &make_token_acct_bytes(wsol, p2, 110_000_000_000));
-            store.upsert(gcfg_pk.to_bytes(), cur_slot, &make_pumpswap_gcfg_raw(20, 5, 5, custom_recipient.to_bytes()));
+            // V2 CPI reads the last `buyback_fee_recipients` entry of `GlobalConfig` (`@643..899`).
+            let mut gcfg_raw = make_pumpswap_gcfg_raw(20, 5, 5, custom_recipient.to_bytes());
+            let bb = pumpswap::GLOBAL_CFG_OFF_BUYBACK_FEE_RECIPIENTS;
+            gcfg_raw.resize(bb + 8 * 32, 0);
+            gcfg_raw[bb..bb + 32].copy_from_slice(custom_recipient.as_ref());
+            store.upsert(gcfg_pk.to_bytes(), cur_slot, &gcfg_raw);
             store.upsert(fcfg_pk.to_bytes(), cur_slot, &[0u8; 69]);
+            // Slot-guarded PumpSwap hydration requires the base mint (supply `@36`).
+            let mut usdc_mint_raw = [0u8; 82];
+            usdc_mint_raw[36..44].copy_from_slice(&10_000_000_000_000_000u64.to_le_bytes());
+            store.upsert(usdc.to_bytes(), cur_slot, &usdc_mint_raw);
             all_keys_for_alt.extend([p2, m2.vault_a.unwrap(), m2.vault_b.unwrap(), gcfg_pk, fcfg_pk]);
         } else {
             store.upsert(m1.vault_b.unwrap().to_bytes(), cur_slot, &make_token_acct_bytes(wsol, p1, 110_000_000_000));
@@ -1243,7 +1258,7 @@ fn mc_layer4_v0_compiler_wire_size_64_locks_kamino_and_alt_warmup() {
             2,
             None,
         )
-        .expect("Valid arbitrage cycle must build V0 tx");
+        .unwrap_or_else(|| panic!("Valid arbitrage cycle must build V0 tx trial={trial} 3hop={is_3hop}"));
 
         // Verify exact wire byte parity against bincode::deserialize -> VersionedMessage::V0
         let vtx: VersionedTransaction = bincode::deserialize(&payload.raw_tx_bytes).unwrap();
@@ -1300,12 +1315,20 @@ fn mc_layer4_v0_compiler_wire_size_64_locks_kamino_and_alt_warmup() {
             let ps_ix = v0_msg.instructions.iter().find(|ci| {
                 resolve_msg_key(v0_msg, &warm_snap, cur_slot, ci.program_id_index) == Some(ps_prog)
             }).unwrap();
-            let recip_key = resolve_msg_key(v0_msg, &warm_snap, cur_slot, ps_ix.accounts[9]).unwrap();
+            // `sell_v2` / `buy_exact_quote_in_v2`: account 14 is the buyback recipient's quote-mint ATA.
+            let recip_ata = resolve_msg_key(v0_msg, &warm_snap, cur_slot, ps_ix.accounts[14]).unwrap();
+            let expect_ata =
+                arb_executor::dex_cpi::pumpswap::real::derive_ata(&custom_recipient, &spl_prog, &wsol);
+            let default_recipient =
+                Pubkey::from_str(arb_executor::dex_cpi::pumpswap::PUMPSWAP_DEFAULT_BUYBACK_FEE_RECIPIENT).unwrap();
             assert_eq!(
-                recip_key, custom_recipient,
-                "PumpSwap CPI must use GlobalConfig protocol_fee_recipient instead of hardcoded default!"
+                recip_ata, expect_ata,
+                "PumpSwap V2 CPI must use the GlobalConfig buyback_fee_recipient instead of the hardcoded default"
             );
-            assert_ne!(recip_key.to_string(), PUMPSWAP_DEFAULT_PROTOCOL_FEE_RECIPIENT_STR);
+            assert_ne!(
+                recip_ata,
+                arb_executor::dex_cpi::pumpswap::real::derive_ata(&default_recipient, &spl_prog, &wsol)
+            );
             three_hop_ps_ok += 1;
         } else {
             two_hop_ok += 1;
