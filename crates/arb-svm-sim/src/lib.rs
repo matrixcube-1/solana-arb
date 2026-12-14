@@ -88,6 +88,8 @@ fn serialize_alt_account_bytes(addresses: &[Pubkey]) -> Vec<u8> {
 pub struct InRamSvmSimulator {
     svm: Mutex<LiteSVM>,
     loaded_programs: Mutex<FxHashSet<Pubkey>>,
+    stateless_zero_data_pks: Mutex<FxHashSet<Pubkey>>,
+    verified_absent_pks: Mutex<FxHashSet<Pubkey>>,
 }
 
 impl Default for InRamSvmSimulator {
@@ -103,10 +105,35 @@ impl InRamSvmSimulator {
         let svm = LiteSVM::new()
             .with_sigverify(false)
             .with_blockhash_check(false);
+        let mut stateless = FxHashSet::default();
+        let jdf = solana_sdk::pubkey!("jitodontfront111111111111111111111111111111");
+        let v4_auth = solana_sdk::pubkey!("5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1");
+        let pumpswap_pid = solana_sdk::pubkey!("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA");
+        let dlmm_pid = solana_sdk::pubkey!("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo");
+        let cpmm_pid = solana_sdk::pubkey!("CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C");
+        stateless.insert(jdf);
+        stateless.insert(v4_auth);
+        stateless.insert(Pubkey::find_program_address(&[b"__event_authority"], &pumpswap_pid).0);
+        stateless.insert(Pubkey::find_program_address(&[b"__event_authority"], &dlmm_pid).0);
+        stateless.insert(
+            Pubkey::find_program_address(&[b"vault_and_lp_mint_auth_seed"], &cpmm_pid).0,
+        );
         Self {
             svm: Mutex::new(svm),
             loaded_programs: Mutex::new(FxHashSet::default()),
+            stateless_zero_data_pks: Mutex::new(stateless),
+            verified_absent_pks: Mutex::new(FxHashSet::default()),
         }
+    }
+
+    pub fn register_stateless_pda(&self, pk: Pubkey) {
+        self.stateless_zero_data_pks.lock().insert(pk);
+    }
+
+    pub fn sync_verified_absent_set(&self, absent: &FxHashSet<Pubkey>) {
+        let mut guard = self.verified_absent_pks.lock();
+        guard.clear();
+        guard.extend(absent.iter().copied());
     }
 
     /// Deploy an sBPF program ELF into the in-RAM SVM cache.
@@ -207,6 +234,23 @@ impl InRamSvmSimulator {
         alt_tables: &[AddressLookupTableAccount],
         cu_limit: u64,
     ) -> InRamSvmOutcome {
+        self.simulate_v0_bytes_from_store_with_payer_lamports(
+            raw_tx_bytes,
+            store,
+            alt_tables,
+            cu_limit,
+            500_000_000,
+        )
+    }
+
+    pub fn simulate_v0_bytes_from_store_with_payer_lamports(
+        &self,
+        raw_tx_bytes: &[u8],
+        store: &AccountStore,
+        alt_tables: &[AddressLookupTableAccount],
+        cu_limit: u64,
+        payer_lamports_hint: u64,
+    ) -> InRamSvmOutcome {
         let t0 = std::time::Instant::now();
         let Ok(tx) = bincode::deserialize::<VersionedTransaction>(raw_tx_bytes) else {
             return InRamSvmOutcome::IncompleteState {
@@ -214,7 +258,13 @@ impl InRamSvmSimulator {
                 sim_us: t0.elapsed().as_micros() as u64,
             };
         };
-        self.simulate_v0_from_store(&tx, store, alt_tables, cu_limit)
+        self.simulate_v0_from_store_with_payer_lamports(
+            &tx,
+            store,
+            alt_tables,
+            cu_limit,
+            payer_lamports_hint,
+        )
     }
 
     /// Pre-simulate a `VersionedTransaction` completely in RAM using accounts from
@@ -225,6 +275,17 @@ impl InRamSvmSimulator {
         store: &AccountStore,
         alt_tables: &[AddressLookupTableAccount],
         cu_limit: u64,
+    ) -> InRamSvmOutcome {
+        self.simulate_v0_from_store_with_payer_lamports(tx, store, alt_tables, cu_limit, 500_000_000)
+    }
+
+    pub fn simulate_v0_from_store_with_payer_lamports(
+        &self,
+        tx: &VersionedTransaction,
+        store: &AccountStore,
+        alt_tables: &[AddressLookupTableAccount],
+        cu_limit: u64,
+        payer_lamports_hint: u64,
     ) -> InRamSvmOutcome {
         let t0 = std::time::Instant::now();
         let el_us = || t0.elapsed().as_micros() as u64;
@@ -289,6 +350,9 @@ impl InRamSvmSimulator {
         }
 
         let loaded_progs = self.loaded_programs.lock().clone();
+        let stateless_pks = self.stateless_zero_data_pks.lock().clone();
+        let verified_absent = self.verified_absent_pks.lock().clone();
+        let fee_payer_pk = static_keys.first().copied();
 
         // Collect transient destinations so missing tip accounts / newly-created ATAs do not
         // spuriously force IncompleteState fallbacks.
@@ -331,6 +395,25 @@ impl InRamSvmSimulator {
         let mut seen: FxHashSet<Pubkey> = FxHashSet::default();
         seen.reserve(all_keys.len());
         let mut clock_override: Option<Clock> = None;
+        if let Some((_owner, _lamports, data)) = store.get_account_for_svm(&CLOCK_SYSVAR_ID.to_bytes()) {
+            if data.len() >= 40 {
+                if let (Ok(s), Ok(ets), Ok(ep), Ok(le), Ok(uts)) = (
+                    data[0..8].try_into().map(u64::from_le_bytes),
+                    data[8..16].try_into().map(i64::from_le_bytes),
+                    data[16..24].try_into().map(u64::from_le_bytes),
+                    data[24..32].try_into().map(u64::from_le_bytes),
+                    data[32..40].try_into().map(i64::from_le_bytes),
+                ) {
+                    clock_override = Some(Clock {
+                        slot: s,
+                        epoch_start_timestamp: ets,
+                        epoch: ep,
+                        leader_schedule_epoch: le,
+                        unix_timestamp: uts,
+                    });
+                }
+            }
+        }
 
         for &pk in &all_keys {
             if !seen.insert(pk) {
@@ -388,6 +471,19 @@ impl InRamSvmSimulator {
                 continue;
             }
 
+            if fee_payer_pk == Some(pk) && payer_lamports_hint > 0 {
+                updates.push((
+                    pk,
+                    Account {
+                        lamports: payer_lamports_hint,
+                        data: Vec::new(),
+                        owner: system_program::ID,
+                        executable: false,
+                        rent_epoch: 0,
+                    },
+                ));
+                continue;
+            }
             if transfer_dests.contains(&pk) {
                 updates.push((
                     pk,
@@ -401,7 +497,11 @@ impl InRamSvmSimulator {
                 ));
                 continue;
             }
-            if ata_targets.contains(&pk) || pk.to_string().starts_with("jitodontfront") {
+            if ata_targets.contains(&pk)
+                || stateless_pks.contains(&pk)
+                || verified_absent.contains(&pk)
+                || pk.to_string().starts_with("jitodontfront")
+            {
                 updates.push((pk, Account::default()));
                 continue;
             }
@@ -650,5 +750,51 @@ mod tests {
             }
             other => panic!("expected IncompleteState, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn v36_stateless_pda_verified_absent_and_sysvar_clock_injection() {
+        let sim = InRamSvmSimulator::new_empty();
+        let payer = deterministic_kp(7);
+        let stateless_pda = Pubkey::new_unique();
+        let absent_pk = Pubkey::new_unique();
+        sim.register_stateless_pda(stateless_pda);
+        let mut absent_set = FxHashSet::default();
+        absent_set.insert(absent_pk);
+        sim.sync_verified_absent_set(&absent_set);
+
+        let mut store = AccountStore::new();
+        let mut clock_bytes = vec![0u8; 40];
+        clock_bytes[0..8].copy_from_slice(&500_000_000u64.to_le_bytes());
+        clock_bytes[32..40].copy_from_slice(&1_797_167_000i64.to_le_bytes());
+        store.upsert_with_full_meta(
+            CLOCK_SYSVAR_ID.to_bytes(),
+            500_000_000,
+            1,
+            None,
+            solana_sdk::sysvar::ID.to_bytes(),
+            1,
+            &clock_bytes,
+        );
+
+        // Simple memo-like system transfer referencing payer (via payer_lamports_hint) + stateless + absent accounts
+        let dest = Pubkey::new_unique();
+        let ix = solana_sdk::system_instruction::transfer(&payer.pubkey(), &dest, 10_000);
+        let msg = V0Message::try_compile(&payer.pubkey(), &[ix], &[], Hash::new_unique())
+            .expect("v0 compile");
+        let tx =
+            VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&payer]).expect("sign");
+
+        let out = sim.simulate_v0_from_store_with_payer_lamports(
+            &tx,
+            &store,
+            &[],
+            200_000,
+            500_000_000,
+        );
+        assert!(
+            matches!(out, InRamSvmOutcome::Ok { .. }),
+            "expected Ok with payer_lamports_hint + SysvarClock, got {out:?}"
+        );
     }
 }

@@ -5,6 +5,7 @@
 //! (Agave 4.2 SIMD-0385 Transaction V1 `0x81`, V0 `0x80`, and Legacy) — the pre-block feed
 //! (~300–500 ms before Geyser confirms the same slot state).
 
+#[cfg(not(feature = "grpc"))]
 use tokio::sync::{mpsc, watch};
 
 /// Raw shred entry batch: `slot` + still-serialized `entries` payload.

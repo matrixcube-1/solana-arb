@@ -225,58 +225,76 @@ pub fn resolve_initialized_array_starts_with_ext(
     tick_spacing: i32,
     zero_for_one: bool,
 ) -> Vec<i32> {
-    if tick_spacing <= 0 {
+    resolve_initialized_array_starts_with_ext_max(
+        pool_data,
+        bitmap_ext_data,
+        tick_current,
+        tick_spacing,
+        zero_for_one,
+        3,
+    )
+}
+
+pub fn resolve_initialized_array_starts_with_ext_max(
+    pool_data: &[u8],
+    ext: Option<&[u8]>,
+    tick_current: i32,
+    tick_spacing: i32,
+    zero_for_one: bool,
+    max_count: usize,
+) -> Vec<i32> {
+    let cap = max_count.clamp(1, 8);
+    if tick_spacing <= 0 || pool_data.len() < off::TICK_ARRAY_BITMAP + 128 {
         return Vec::new();
     }
     let stride = TICKS_PER_ARRAY * tick_spacing;
-    let Some(bm_bytes) = pool_data.get(off::TICK_ARRAY_BITMAP..off::TICK_ARRAY_BITMAP + 128) else {
+    if stride <= 0 {
         return Vec::new();
-    };
-
-    let mut bitmap = [0u64; 16];
-    for (i, word) in bitmap.iter_mut().enumerate() {
-        *word = read_u64_le(bm_bytes, i * 8).unwrap_or(0);
     }
-
-    let ext = bitmap_ext_data.filter(|d| d.len() >= EXT_BITMAP_ACCOUNT_LEN);
-
-    let is_slot_set = |slot: i32| -> bool {
-        if (-TICK_ARRAY_BITMAP_SIZE..TICK_ARRAY_BITMAP_SIZE).contains(&slot) {
-            let bit_pos = (slot + TICK_ARRAY_BITMAP_SIZE) as usize;
-            return ((bitmap[bit_pos / 64] >> (bit_pos % 64)) & 1) != 0;
-        }
-        let Some(ext_bytes) = ext else {
-            return false;
-        };
-        if slot >= TICK_ARRAY_BITMAP_SIZE {
-            let rel = slot - TICK_ARRAY_BITMAP_SIZE;
-            let seg = rel / TICK_ARRAY_BITMAP_SIZE;
-            if !(0..EXT_SEGMENTS).contains(&seg) {
-                return false;
-            }
-            let bit = (rel % TICK_ARRAY_BITMAP_SIZE) as usize;
-            let byte_off = EXT_POSITIVE_BITMAP_OFF + (seg as usize) * 64 + (bit / 64) * 8;
-            read_u64_le(ext_bytes, byte_off)
-                .map(|w| ((w >> (bit % 64)) & 1) != 0)
-                .unwrap_or(false)
+    let mut default_bm = [0u64; 16];
+    for (i, slot) in default_bm.iter_mut().enumerate() {
+        let byte_off = off::TICK_ARRAY_BITMAP + i * 8;
+        *slot = read_u64_le(pool_data, byte_off).unwrap_or(0);
+    }
+    let ext_valid = ext.filter(|b| b.len() >= EXT_BITMAP_ACCOUNT_LEN);
+    let is_slot_set = |slot_idx: i32| -> bool {
+        if (-TICK_ARRAY_BITMAP_SIZE..TICK_ARRAY_BITMAP_SIZE).contains(&slot_idx) {
+            let bit_pos = (slot_idx + TICK_ARRAY_BITMAP_SIZE) as usize;
+            ((default_bm[bit_pos / 64] >> (bit_pos % 64)) & 1) != 0
         } else {
-            let seg = (-slot - 1) / TICK_ARRAY_BITMAP_SIZE - 1;
-            if !(0..EXT_SEGMENTS).contains(&seg) {
+            let Some(ext_bytes) = ext_valid else {
+                return false;
+            };
+            if !(MIN_EXT_SLOT_INCL..=MAX_EXT_SLOT_INCL).contains(&slot_idx) {
                 return false;
             }
-            let bit_i = slot + (seg + 2) * TICK_ARRAY_BITMAP_SIZE;
-            if !(0..TICK_ARRAY_BITMAP_SIZE).contains(&bit_i) {
-                return false;
+            if slot_idx >= TICK_ARRAY_BITMAP_SIZE {
+                let rel = (slot_idx - TICK_ARRAY_BITMAP_SIZE) as usize;
+                let seg = rel / 512;
+                let bit = rel % 512;
+                if seg >= 14 {
+                    return false;
+                }
+                let byte_off = EXT_POSITIVE_BITMAP_OFF + seg * 64 + (bit / 64) * 8;
+                read_u64_le(ext_bytes, byte_off)
+                    .map(|w| ((w >> (bit % 64)) & 1) != 0)
+                    .unwrap_or(false)
+            } else {
+                let dist = (-TICK_ARRAY_BITMAP_SIZE - 1 - slot_idx) as usize;
+                let seg = dist / 512;
+                let rem = dist % 512;
+                if seg >= 14 {
+                    return false;
+                }
+                let bit = 511 - rem;
+                let byte_off = EXT_NEGATIVE_BITMAP_OFF + seg * 64 + (bit / 64) * 8;
+                read_u64_le(ext_bytes, byte_off)
+                    .map(|w| ((w >> (bit % 64)) & 1) != 0)
+                    .unwrap_or(false)
             }
-            let bit = bit_i as usize;
-            let byte_off = EXT_NEGATIVE_BITMAP_OFF + (seg as usize) * 64 + (bit / 64) * 8;
-            read_u64_le(ext_bytes, byte_off)
-                .map(|w| ((w >> (bit % 64)) & 1) != 0)
-                .unwrap_or(false)
         }
     };
-
-    let (min_slot, max_slot) = if ext.is_some() {
+    let (min_slot, max_slot) = if ext_valid.is_some() {
         (MIN_EXT_SLOT_INCL, MAX_EXT_SLOT_INCL)
     } else {
         (-TICK_ARRAY_BITMAP_SIZE, TICK_ARRAY_BITMAP_SIZE - 1)
@@ -284,12 +302,11 @@ pub fn resolve_initialized_array_starts_with_ext(
     let max_tick_slot = (443_636i32.div_euclid(stride) + 1).max(0);
     let min_search = min_slot.max(-max_tick_slot);
     let max_search = max_slot.min(max_tick_slot);
-
     let start_slot = tick_current.div_euclid(stride);
-    let mut resolved = Vec::with_capacity(3);
+    let mut resolved = Vec::with_capacity(cap);
     if zero_for_one {
         let mut s = start_slot.min(max_search);
-        while s >= min_search && resolved.len() < 3 {
+        while s >= min_search && resolved.len() < cap {
             if is_slot_set(s) {
                 resolved.push(s * stride);
             }
@@ -297,7 +314,7 @@ pub fn resolve_initialized_array_starts_with_ext(
         }
     } else {
         let mut s = start_slot.max(min_search);
-        while s <= max_search && resolved.len() < 3 {
+        while s <= max_search && resolved.len() < cap {
             if is_slot_set(s) {
                 resolved.push(s * stride);
             }
@@ -568,12 +585,13 @@ pub mod real {
             (pk_at(pool_data, off::VAULT_1)?, pk_at(pool_data, off::VAULT_0)?)
         };
 
-        let mut starts = resolve_initialized_array_starts_with_ext(
+        let mut starts = resolve_initialized_array_starts_with_ext_max(
             pool_data,
             bitmap_ext_data,
             tick_current,
             tick_spacing,
             zero_for_one,
+            6,
         );
         if starts.is_empty()
             && bitmap_ext.is_some()
@@ -722,12 +740,13 @@ pub mod real {
             (pk_at(pool_data, off::VAULT_1)?, pk_at(pool_data, off::VAULT_0)?)
         };
 
-        let mut starts = resolve_initialized_array_starts_with_ext(
+        let mut starts = resolve_initialized_array_starts_with_ext_max(
             pool_data,
             bitmap_ext_data,
             tick_current,
             tick_spacing,
             zero_for_one,
+            6,
         );
         if starts.is_empty()
             && bitmap_ext.is_some()
@@ -917,5 +936,66 @@ mod tests {
             true,
         );
         assert_eq!(neg, vec![-513 * stride, -1024 * stride, -1025 * stride]);
+    }
+
+    #[test]
+    fn v36_resolve_up_to_six_tick_arrays_across_default_and_ext() {
+        let spacing = 1i32;
+        let stride = TICKS_PER_ARRAY * spacing;
+        let mut pool_data = vec![0u8; 1544];
+        let mut ext_data = vec![0u8; EXT_BITMAP_ACCOUNT_LEN];
+
+        let set_default_bit = |data: &mut [u8], slot: i32| {
+            let bit_pos = (slot + TICK_ARRAY_BITMAP_SIZE) as usize;
+            let byte_off = off::TICK_ARRAY_BITMAP + (bit_pos / 64) * 8;
+            let mut w = read_u64_le(data, byte_off).unwrap();
+            w |= 1u64 << (bit_pos % 64);
+            data[byte_off..byte_off + 8].copy_from_slice(&w.to_le_bytes());
+        };
+        let set_ext_bit = |data: &mut [u8], slot: i32| {
+            let rel = (slot - TICK_ARRAY_BITMAP_SIZE) as usize;
+            let seg = rel / 512;
+            let bit = rel % 512;
+            let byte_off = EXT_POSITIVE_BITMAP_OFF + seg * 64 + (bit / 64) * 8;
+            let mut w = read_u64_le(data, byte_off).unwrap();
+            w |= 1u64 << (bit % 64);
+            data[byte_off..byte_off + 8].copy_from_slice(&w.to_le_bytes());
+        };
+
+        for s in [509, 510, 511] {
+            set_default_bit(&mut pool_data, s);
+        }
+        for s in [512, 513, 514, 515] {
+            set_ext_bit(&mut ext_data, s);
+        }
+
+        let six = resolve_initialized_array_starts_with_ext_max(
+            &pool_data,
+            Some(&ext_data),
+            509 * stride,
+            spacing,
+            false,
+            6,
+        );
+        assert_eq!(
+            six,
+            vec![
+                509 * stride,
+                510 * stride,
+                511 * stride,
+                512 * stride,
+                513 * stride,
+                514 * stride,
+            ]
+        );
+        // Legacy wrapper remains strictly capped at 3.
+        let three = resolve_initialized_array_starts_with_ext(
+            &pool_data,
+            Some(&ext_data),
+            509 * stride,
+            spacing,
+            false,
+        );
+        assert_eq!(three, vec![509 * stride, 510 * stride, 511 * stride]);
     }
 }

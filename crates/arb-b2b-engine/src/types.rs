@@ -161,6 +161,9 @@ pub struct PoolUniverse {
     pub calibrated_rebate_bps: [u16; 4],
 }
 
+/// Upper bound on precomputed cycles per mint (2-hop pairs first, then 3-hop).
+pub const MAX_ROUTES_PER_MINT: usize = 256;
+
 impl PoolUniverse {
     /// Build a fully indexed `PoolUniverse` (including 2-hop & 3-hop `WSOL`/`USDC` routes
     /// per Long-Tail mint) from a curated list of pools.
@@ -239,7 +242,6 @@ impl PoolUniverse {
             })
             .collect();
 
-        const MAX_ROUTES_PER_MINT: usize = 160;
         const MAX_THREE_HOP_FWD_WSOL: usize = 40;
         const MAX_THREE_HOP_REV_WSOL: usize = 40;
         let mut routes_by_mint: FxHashMap<Pubkey, Arc<[PrecomputedRoute]>> = FxHashMap::default();
@@ -513,6 +515,62 @@ impl PoolUniverse {
             }
             if !wsol_usdc_routes.is_empty() {
                 routes_by_mint.insert(wsol_mint, wsol_usdc_routes.into());
+            }
+
+            let mut usdc_wsol_routes: Vec<PrecomputedRoute> = Vec::new();
+            'usdc_wsol_loop: for &p_buy in &bridge_hub_pools {
+                let mb = &pools[usize::from(p_buy)];
+                let buy_a_to_b = if mb.token_a_mint == usdc_mint && mb.token_b_mint == wsol_mint {
+                    true
+                } else if mb.token_b_mint == usdc_mint && mb.token_a_mint == wsol_mint {
+                    false
+                } else {
+                    continue;
+                };
+                for &p_sell in &bridge_hub_pools {
+                    if p_sell == p_buy {
+                        continue;
+                    }
+                    if usdc_wsol_routes.len() >= MAX_ROUTES_PER_MINT {
+                        break 'usdc_wsol_loop;
+                    }
+                    let ms = &pools[usize::from(p_sell)];
+                    let sell_a_to_b =
+                        if ms.token_a_mint == wsol_mint && ms.token_b_mint == usdc_mint {
+                            true
+                        } else if ms.token_b_mint == wsol_mint && ms.token_a_mint == usdc_mint {
+                            false
+                        } else {
+                            continue;
+                        };
+                    let complexity = if mb.dex.is_constant_product() && ms.dex.is_constant_product()
+                    {
+                        RouteComplexityClass::TwoHopCpmmOnly
+                    } else {
+                        RouteComplexityClass::TwoHopConcentrated
+                    };
+                    let mut legs = SmallVec::new();
+                    legs.push(PrecomputedLeg {
+                        pool_id: p_buy,
+                        a_to_b: buy_a_to_b,
+                        input_mint: usdc_mint,
+                        output_mint: wsol_mint,
+                    });
+                    legs.push(PrecomputedLeg {
+                        pool_id: p_sell,
+                        a_to_b: sell_a_to_b,
+                        input_mint: wsol_mint,
+                        output_mint: usdc_mint,
+                    });
+                    usdc_wsol_routes.push(PrecomputedRoute {
+                        borrow_mint: usdc_mint,
+                        complexity,
+                        legs,
+                    });
+                }
+            }
+            if !usdc_wsol_routes.is_empty() {
+                routes_by_mint.insert(usdc_mint, usdc_wsol_routes.into());
             }
         }
 

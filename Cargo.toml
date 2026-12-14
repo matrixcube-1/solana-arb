@@ -76,7 +76,7 @@ solana = ["arb-executor/solana", "arb-b2b-engine/solana", "arb-ofa-b2b/solana", 
 [dependencies]
 arb-config = { path = "crates/arb-config" }
 arb-math = { path = "crates/arb-math" }
-arb-network = { path = "crates/arb-network", features = ["grpc"] }
+arb-network = { path = "crates/arb-network", features = ["grpc", "swqos"] }
 arb-graph = { path = "crates/arb-graph" }
 arb-tropical = { path = "crates/arb-tropical" }
 arb-solver = { path = "crates/arb-solver" }

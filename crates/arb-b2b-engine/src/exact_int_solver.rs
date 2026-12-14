@@ -58,7 +58,13 @@ pub fn quote_pool_state_exact(
     a_to_b: bool,
 ) -> Result<Quote, QuoteError> {
     match state {
-        PoolStateEnum::Core(ep) => ep.quote_exact_in_bounded(amount_in, a_to_b, MAX_TX_ARRAYS),
+        PoolStateEnum::Core(ep) => {
+            let max_arr = match ep.as_ref() {
+                ExactPool::RaydiumClmm(_) | ExactPool::MeteoraDlmm(_) => 6,
+                _ => MAX_TX_ARRAYS,
+            };
+            ep.quote_exact_in_bounded(amount_in, a_to_b, max_arr)
+        }
         PoolStateEnum::PumpSwap(ps) => ps.quote_exact_in(amount_in, a_to_b),
         PoolStateEnum::Unready => Err(QuoteError::MissingArrays),
     }
@@ -178,6 +184,8 @@ pub struct SolverConfigInt {
     pub relay_tip_min_protocol_lamports: u64,
     /// Persistent on-chain WSOL ATA balance (`0` disables own-inventory fast-path and forces Kamino).
     pub own_wsol_balance_raw: u64,
+    /// Optional Jito tip-share ceiling in bps (`0` = disabled) on Mega-Whale borrows (`>= 100 SOL` or `>= 25,000 USDC`).
+    pub whale_relay_tip_share_cap_bps: u16,
 }
 
 impl Default for SolverConfigInt {
@@ -202,6 +210,7 @@ impl Default for SolverConfigInt {
             relay_tip_max_lamports: 0,
             relay_tip_min_protocol_lamports: 0,
             own_wsol_balance_raw: 0,
+            whale_relay_tip_share_cap_bps: 0,
         }
     }
 }
@@ -1706,6 +1715,12 @@ fn optimize_route_exact_int_impl<'a>(
         route.complexity
     };
 
+    if eff_cfg.whale_relay_tip_share_cap_bps > 0
+        && ((is_wsol && best_q >= 100_000_000_000) || (!is_wsol && best_q >= 25_000_000_000))
+    {
+        eff_cfg.relay_tip_share_bps =
+            eff_cfg.relay_tip_share_bps.min(eff_cfg.whale_relay_tip_share_cap_bps);
+    }
     let mut eff_safety_ppm = eff_cfg.inter_leg_safety_ppm;
     let mut eff_out = best_out;
     let mut eff_gross_profit_raw = init_gross_profit_raw;
@@ -1736,8 +1751,13 @@ fn optimize_route_exact_int_impl<'a>(
     {
         let gross_ppm =
             ((init_gross_profit_raw as u128).saturating_mul(PPM_DENOM)) / (best_q.max(1) as u128);
-        let cand_ppm =
-            ((gross_ppm / 8).min(eff_cfg.adaptive_inter_leg_safety_max_ppm as u128)) as u64;
+        // Zero-dust guard on tight-spread institutional / pegged pools (< 10 bps = 1,000 ppm):
+        // forward 100% of leg-1 output into leg-2 so 2,000,000 USDC cycles never strand $100+ in intermediate ATAs.
+        let cand_ppm = if gross_ppm < 1_000 {
+            0
+        } else {
+            ((gross_ppm / 8).min(eff_cfg.adaptive_inter_leg_safety_max_ppm as u128)) as u64
+        };
         if cand_ppm > eff_cfg.inter_leg_safety_ppm {
             let mut safe_cfg = eff_cfg;
             safe_cfg.inter_leg_safety_ppm = cand_ppm;

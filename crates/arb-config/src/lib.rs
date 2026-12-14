@@ -40,6 +40,8 @@ pub struct AppConfig {
     /// BlockRazor transaction submission backend — preferred when `enabled`.
     #[serde(default)]
     pub blockrazor: BlockrazorConfig,
+    #[serde(default)]
+    pub erpc_swqos: ErpcSwqosConfig,
     /// OKX Pallas self-hosted aggregator (`okx/dex-solana-binary`) — optional.
     #[serde(default)]
     pub pallas: PallasConfig,
@@ -834,6 +836,101 @@ pub struct ErpcConfig {
     /// Edge credits on purely cosmetic `[SLOT] leader=...` logging).
     #[serde(default)]
     pub poll_slot_leaders: bool,
+    /// Poll ERPC `getLeaderSlots` (420 tokens / call, 100 slots) for measured leader latency.
+    #[serde(default)]
+    pub leader_slots_enabled: bool,
+    #[serde(default = "default_leader_slots_refresh_secs")]
+    pub leader_slots_refresh_secs: u64,
+    /// ERPC observation region whose `pingToLeaders` entry is used (same metro as the server).
+    #[serde(default = "default_erpc_region")]
+    pub leader_slots_region: String,
+}
+
+fn default_leader_slots_refresh_secs() -> u64 {
+    20
+}
+fn default_erpc_region() -> String {
+    "frankfurt".to_string()
+}
+
+/// ERPC SWQoS Premium regions (one region and one public key per contract).
+pub const ERPC_SWQOS_REGIONS: [&str; 6] =
+    ["frankfurt", "amsterdam", "london", "ny", "tokyo", "singapore"];
+/// Contract allowance: 50 transactions per second per key.
+pub const ERPC_SWQOS_MAX_RPS: u32 = 50;
+
+/// ERPC SWQoS Premium — pre-signed transactions over one persistent staked QUIC connection.
+/// The identity keypair only authenticates the connection; it never signs a transaction.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErpcSwqosConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Path to the QUIC identity keypair JSON registered in the ERPC dashboard.
+    #[serde(default)]
+    pub identity_path: String,
+    /// Environment variable holding the identity keypair JSON (used when `identity_path` is empty).
+    #[serde(default)]
+    pub identity_env: String,
+    #[serde(default = "default_erpc_region")]
+    pub region: String,
+    /// Optional `ip:port` override of the region's default QUIC entry.
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default = "default_erpc_swqos_max_rps")]
+    pub max_rps: u32,
+    /// Also mirror ShredStream pre-block transactions (not pre-simulated, no revert protection).
+    #[serde(default)]
+    pub send_on_shred: bool,
+}
+
+fn default_erpc_swqos_max_rps() -> u32 {
+    ERPC_SWQOS_MAX_RPS
+}
+
+impl Default for ErpcSwqosConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            identity_path: String::new(),
+            identity_env: String::new(),
+            region: default_erpc_region(),
+            endpoint: String::new(),
+            max_rps: default_erpc_swqos_max_rps(),
+            send_on_shred: false,
+        }
+    }
+}
+
+impl ErpcSwqosConfig {
+    /// Spacing between two sends, never faster than the contracted 50 RPS.
+    pub fn min_send_interval_us(&self) -> u64 {
+        let rps = if self.max_rps == 0 {
+            ERPC_SWQOS_MAX_RPS
+        } else {
+            self.max_rps.min(ERPC_SWQOS_MAX_RPS)
+        };
+        1_000_000u64.div_ceil(u64::from(rps))
+    }
+
+    /// Fail-closed validation of an enabled section (a disabled one is always valid).
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.identity_path.trim().is_empty() && self.identity_env.trim().is_empty() {
+            anyhow::bail!("erpc_swqos.enabled requires identity_path or identity_env");
+        }
+        let region = self.region.trim().to_ascii_lowercase();
+        if !ERPC_SWQOS_REGIONS.contains(&region.as_str()) {
+            anyhow::bail!("erpc_swqos.region '{}' is not an ERPC SWQoS region", self.region);
+        }
+        let endpoint = self.endpoint.trim();
+        if !endpoint.is_empty() && endpoint.parse::<std::net::SocketAddr>().is_err() {
+            anyhow::bail!("erpc_swqos.endpoint must be an ip:port socket address");
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for ErpcConfig {
@@ -899,6 +996,9 @@ pub struct BlockrazorConfig {
     /// revertProtection=true guarantees the TX does not fail on-chain.
     #[serde(default)]
     pub revert_protection: bool,
+    /// Contracted `sendTransaction` rate (`0` = 3 TPS starter plan; raise to 25 on the pro plan).
+    #[serde(default)]
+    pub max_tps: u32,
 }
 
 impl fmt::Debug for BlockrazorConfig {
@@ -916,6 +1016,7 @@ impl fmt::Debug for BlockrazorConfig {
             .field("mode", &self.mode)
             .field("safe_window", &self.safe_window)
             .field("revert_protection", &self.revert_protection)
+            .field("max_tps", &self.max_tps)
             .finish()
     }
 }
@@ -928,6 +1029,15 @@ fn default_br_safe_window() -> u32 {
 }
 
 impl BlockrazorConfig {
+    /// Minimum spacing between two `sendTransaction` calls for the contracted TPS
+    /// (`ceil(1000 / max_tps)`, `max_tps` clamped to `1..=100`, `0` = 3 TPS).
+    pub fn min_send_interval_ms(&self) -> u64 {
+        if self.max_tps == 0 {
+            return BLOCKRAZOR_MIN_SEND_INTERVAL_MS;
+        }
+        1_000u64.div_ceil(u64::from(self.max_tps.clamp(1, 100)))
+    }
+
     /// Resolved API key: literal `api_key` first, then `api_key_env`.
     pub fn resolve_api_key(&self) -> String {
         if !self.api_key.is_empty() {
@@ -1422,6 +1532,16 @@ pub struct B2bEngineConfig {
     pub revshare_default_recipient: String,
     #[serde(default)]
     pub allow_usdc_borrow: bool,
+    /// Flash-loan / inventory ceiling per cycle in SOL (`0` = derive from `brain.budget_sol`).
+    #[serde(default)]
+    pub max_borrow_wsol: f64,
+    /// Flash-loan ceiling per cycle in USDC (`0` = legacy `budget_sol * sol_usd_price`).
+    /// The live Kamino vault (99.5% of available liquidity) always clamps it further.
+    #[serde(default)]
+    pub max_borrow_usdc: f64,
+    /// Minimum net profit kept on USDC-borrowed cycles, in USDC (`0` = solver default `0.003`).
+    #[serde(default)]
+    pub min_net_profit_usdc: f64,
     #[serde(default)]
     pub ws_partners: Vec<B2bWsPartnerConfig>,
     #[serde(default)]
@@ -1441,6 +1561,9 @@ impl Default for B2bEngineConfig {
             max_curated_pools: default_curator_max_pools(),
             revshare_default_recipient: String::new(),
             allow_usdc_borrow: false,
+            max_borrow_wsol: 0.0,
+            max_borrow_usdc: 0.0,
+            min_net_profit_usdc: 0.0,
             ws_partners: Vec::new(),
             ofa: B2bOfaConfig::default(),
             monitor: B2bMonitorConfig::default(),
@@ -1502,6 +1625,9 @@ impl fmt::Debug for B2bEngineConfig {
             .field("max_curated_pools", &self.max_curated_pools)
             .field("revshare_default_recipient", &self.revshare_default_recipient)
             .field("allow_usdc_borrow", &self.allow_usdc_borrow)
+            .field("max_borrow_wsol", &self.max_borrow_wsol)
+            .field("max_borrow_usdc", &self.max_borrow_usdc)
+            .field("min_net_profit_usdc", &self.min_net_profit_usdc)
             .field("ws_partners", &self.ws_partners)
             .field("ofa", &self.ofa)
             .field("monitor", &self.monitor)
@@ -1896,6 +2022,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v37_blockrazor_send_interval_follows_max_tps() {
+        let with_tps = |max_tps: u32| BlockrazorConfig {
+            max_tps,
+            ..BlockrazorConfig::default()
+        };
+        // Unset (0) keeps the 3 TPS starter plan: 1000 / 3 rounded up.
+        assert_eq!(with_tps(0).min_send_interval_ms(), 334);
+        assert_eq!(with_tps(3).min_send_interval_ms(), BLOCKRAZOR_MIN_SEND_INTERVAL_MS);
+        assert_eq!(with_tps(25).min_send_interval_ms(), 40);
+        assert_eq!(with_tps(7).min_send_interval_ms(), 143);
+        // Absurd values are clamped to 100 TPS.
+        assert_eq!(with_tps(5_000).min_send_interval_ms(), 10);
+        let parsed: BlockrazorConfig = toml::from_str("enabled = true\nmax_tps = 25").unwrap();
+        assert_eq!(parsed.min_send_interval_ms(), 40);
+    }
+
+    #[test]
+    fn v37_b2b_borrow_caps_and_usdc_floor_parse_from_toml_and_default_to_zero() {
+        let legacy: B2bEngineConfig = toml::from_str("enabled = true").unwrap();
+        assert_eq!(legacy.max_borrow_wsol, 0.0);
+        assert_eq!(legacy.max_borrow_usdc, 0.0);
+        assert_eq!(legacy.min_net_profit_usdc, 0.0);
+        let cfg: B2bEngineConfig = toml::from_str(
+            "max_borrow_wsol = 3000.0\nmax_borrow_usdc = 500000.0\nmin_net_profit_usdc = 0.25",
+        )
+        .unwrap();
+        assert_eq!(cfg.max_borrow_wsol, 3_000.0);
+        assert_eq!(cfg.max_borrow_usdc, 500_000.0);
+        assert_eq!(cfg.min_net_profit_usdc, 0.25);
+    }
+
+    #[test]
+    fn v37_erpc_swqos_config_defaults_and_fail_closed_validation() {
+        let d = ErpcSwqosConfig::default();
+        assert!(!d.enabled);
+        assert_eq!(d.region, "frankfurt");
+        assert_eq!(d.max_rps, 50);
+        assert!(!d.send_on_shred);
+        assert_eq!(d.min_send_interval_us(), 20_000);
+        // Disabled sections never fail validation.
+        assert!(d.validate().is_ok());
+
+        let enabled = |f: &dyn Fn(&mut ErpcSwqosConfig)| {
+            let mut c = ErpcSwqosConfig {
+                enabled: true,
+                identity_path: "/etc/solana-arb/erpc-swqos-identity.json".into(),
+                ..ErpcSwqosConfig::default()
+            };
+            f(&mut c);
+            c
+        };
+        assert!(enabled(&|_| {}).validate().is_ok());
+        // No QUIC identity => refuse to start the rail.
+        assert!(enabled(&|c| c.identity_path.clear()).validate().is_err());
+        assert!(enabled(&|c| {
+            c.identity_path.clear();
+            c.identity_env = "ERPC_SWQOS_IDENTITY".into();
+        })
+        .validate()
+        .is_ok());
+        assert!(enabled(&|c| c.region = "mars".into()).validate().is_err());
+        assert!(enabled(&|c| c.endpoint = "not-a-socket".into()).validate().is_err());
+        assert!(enabled(&|c| c.endpoint = "64.130.57.62:11809".into()).validate().is_ok());
+        // The contract allows 50 RPS per key: never pace faster than that.
+        assert_eq!(enabled(&|c| c.max_rps = 500).min_send_interval_us(), 20_000);
+        assert_eq!(enabled(&|c| c.max_rps = 10).min_send_interval_us(), 100_000);
+        assert_eq!(enabled(&|c| c.max_rps = 0).min_send_interval_us(), 20_000);
+
+        let parsed: ErpcConfig =
+            toml::from_str("enabled = true\nleader_slots_enabled = true").unwrap();
+        assert!(parsed.leader_slots_enabled);
+        assert_eq!(parsed.leader_slots_refresh_secs, 20);
+        assert_eq!(parsed.leader_slots_region, "frankfurt");
+    }
+
+    #[test]
     fn test_erpc_resolve_api_key_prefers_literal() {
         std::env::set_var("ERPC_TEST_KEY_LITERAL_1", "env-val");
         let c = ErpcConfig {
@@ -2065,6 +2267,9 @@ mod tests {
             vault_rpc_poller: false,
             max_rpc_credits: 0,
             poll_slot_leaders: false,
+            leader_slots_enabled: false,
+            leader_slots_refresh_secs: 20,
+            leader_slots_region: "frankfurt".into(),
         };
         let erpc_dbg = format!("{:?}", erpc);
         assert!(!erpc_dbg.contains("SUPER_SECRET"));
@@ -2078,6 +2283,7 @@ mod tests {
             mode: "fast".into(),
             safe_window: 3,
             revert_protection: false,
+            max_tps: 0,
         };
         let br_dbg = format!("{:?}", br);
         assert!(!br_dbg.contains("SUPER_SECRET_7"));

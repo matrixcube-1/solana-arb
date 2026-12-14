@@ -258,6 +258,7 @@ mod tests {
             mode: mode.into(),
             safe_window: 3,
             revert_protection: false,
+            max_tps: 0,
         }
     }
 

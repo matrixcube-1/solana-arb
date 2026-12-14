@@ -45,6 +45,13 @@ pub struct CuratorFilterConfig {
     pub reject_freeze_authority: bool,
     #[serde(default)]
     pub enabled_dexes: Vec<ExecutableDex>,
+    /// Max WSOL/USDC hub bridge pools kept (deepest first) for 3-hop and hub-to-hub cycles.
+    #[serde(default = "default_max_hub_bridge_pools")]
+    pub max_hub_bridge_pools: usize,
+}
+
+fn default_max_hub_bridge_pools() -> usize {
+    12
 }
 
 impl Default for CuratorFilterConfig {
@@ -67,6 +74,7 @@ impl Default for CuratorFilterConfig {
             prewarm_array_radius: 4,
             reject_freeze_authority: false,
             enabled_dexes: Vec::new(),
+            max_hub_bridge_pools: default_max_hub_bridge_pools(),
         }
     }
 }
@@ -523,7 +531,9 @@ impl GraphCurator {
 
         let cap = self.cfg.max_curated_pools.max(2);
         let mut final_pools: Vec<CuratedPoolMeta> = Vec::with_capacity(cap);
-        for (_depth, bp) in hub_bridge_candidates.into_iter().take(4) {
+        for (_depth, bp) in hub_bridge_candidates
+            .into_iter()
+            .take(self.cfg.max_hub_bridge_pools) {
             if final_pools.len() < cap {
                 rep.prewarmed_alt_arrays += bp.prewarmed_arrays.len();
                 final_pools.push(bp);

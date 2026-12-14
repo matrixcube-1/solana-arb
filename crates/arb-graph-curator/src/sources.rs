@@ -262,6 +262,7 @@ pub struct PinaxTokenApiSource {
     pub max_pages: usize,
     pub limit_per_page: usize,
     pub fallback_sol_usd: f64,
+    pub expand_mints_max: usize,
     cached_jwt: RwLock<Option<(String, u64)>>,
     prefetched_accounts: std::sync::Mutex<Vec<(String, String, Vec<u8>, u64)>>,
 }
@@ -283,6 +284,7 @@ impl PinaxTokenApiSource {
             max_pages: 10,
             limit_per_page: 10,
             fallback_sol_usd: 155.0,
+            expand_mints_max: DEFAULT_STAGE1C_EXPAND_MINTS,
             cached_jwt: RwLock::new(None),
             prefetched_accounts: std::sync::Mutex::new(Vec::new()),
         })
@@ -1049,6 +1051,28 @@ async fn fetch_pumpswap_dexscreener_hints(
     by_pk.into_values().collect()
 }
 
+/// Stage 1C long-tail expansion width (mints queried on DexScreener `/token-pairs`).
+/// Paced at 4 requests / 850 ms by `expand_dexscreener_token_pairs`.
+pub const DEFAULT_STAGE1C_EXPAND_MINTS: usize = 600;
+
+fn rank_expand_mints(
+    mut ranked_mints: Vec<(String, u32, f64)>,
+    pumpswap_priority_mints: &FxHashSet<String>,
+    max: usize,
+) -> Vec<String> {
+    ranked_mints.sort_by(|a, b| {
+        let a_ps = pumpswap_priority_mints.contains(&a.0);
+        let b_ps = pumpswap_priority_mints.contains(&b.0);
+        let a_need = (1..=3).contains(&a.1) && a.2 >= 1_000.0;
+        let b_need = (1..=3).contains(&b.1) && b.2 >= 1_000.0;
+        b_ps.cmp(&a_ps)
+            .then_with(|| b_need.cmp(&a_need))
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| b.1.cmp(&a.1))
+    });
+    ranked_mints.into_iter().take(max).map(|x| x.0).collect()
+}
+
 async fn expand_dexscreener_token_pairs(
     client: &reqwest::Client,
     mints: &[String],
@@ -1589,21 +1613,12 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
 
         // Stage 1C: Expand top candidate Long-Tail mints via DexScreener `/token-pairs/v1/solana/{mint}`
         // so single/dual-pool mints across PumpSwap, Meteora DLMM, Raydium & Orca get counterparties & 1h txns.
-        let mut ranked_mints: Vec<(String, u32, f64)> = candidate_mint_stats
+        let ranked_mints: Vec<(String, u32, f64)> = candidate_mint_stats
             .into_iter()
             .map(|(m, (cnt, vol))| (m, cnt, vol))
             .collect();
-        ranked_mints.sort_by(|a, b| {
-            let a_ps = pumpswap_priority_mints.contains(&a.0);
-            let b_ps = pumpswap_priority_mints.contains(&b.0);
-            let a_need = (1..=3).contains(&a.1) && a.2 >= 1_000.0;
-            let b_need = (1..=3).contains(&b.1) && b.2 >= 1_000.0;
-            b_ps.cmp(&a_ps)
-                .then_with(|| b_need.cmp(&a_need))
-                .then_with(|| b.2.total_cmp(&a.2))
-                .then_with(|| b.1.cmp(&a.1))
-        });
-        let expand_mints: Vec<String> = ranked_mints.into_iter().take(160).map(|x| x.0).collect();
+        let expand_mints =
+            rank_expand_mints(ranked_mints, &pumpswap_priority_mints, self.expand_mints_max);
         expand_dexscreener_token_pairs(&self.client, &expand_mints, &mut stats_by_pool).await;
 
         // Always include canonical Mainnet WSOL/USDC bridge pools so 3-hop cycles resolve!
@@ -1925,5 +1940,28 @@ impl PoolDiscoverySource for StaticDiscoverySource {
 
     async fn fetch_candidate_pools(&self) -> Result<Vec<RawDiscoveredPool>> {
         Ok(self.pools.clone())
+    }
+}
+
+#[cfg(test)]
+mod v37_expand_tests {
+    use super::*;
+
+    #[test]
+    fn v37_rank_expand_mints_caps_at_max_and_puts_pumpswap_priority_first() {
+        let mut stats: Vec<(String, u32, f64)> =
+            (0..700).map(|i| (format!("mint{i:04}"), 2, 1_000.0 + f64::from(i))).collect();
+        stats.push(("ps_priority".to_string(), 9, 1.0));
+        let mut prio: FxHashSet<String> = FxHashSet::default();
+        prio.insert("ps_priority".to_string());
+
+        let out = rank_expand_mints(stats.clone(), &prio, DEFAULT_STAGE1C_EXPAND_MINTS);
+        assert_eq!(DEFAULT_STAGE1C_EXPAND_MINTS, 600);
+        assert_eq!(out.len(), 600);
+        assert_eq!(out[0], "ps_priority");
+        // Highest-volume "needy" mint (1..=3 pools, vol >= 1000) follows.
+        assert_eq!(out[1], "mint0699");
+
+        assert_eq!(rank_expand_mints(stats, &prio, 160).len(), 160);
     }
 }

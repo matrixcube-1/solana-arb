@@ -72,6 +72,42 @@ mod tests {
     }
 
     #[test]
+    fn v37_curator_keeps_up_to_twelve_wsol_usdc_bridge_pools() {
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+        let spl_prog: Pubkey = SPL_TOKEN_PROGRAM_STR.parse().unwrap();
+        let bridges = |n: usize| -> Vec<RawDiscoveredPool> {
+            (0..n)
+                .map(|i| {
+                    let mut p = sample_valid_pool(ExecutableDex::RaydiumCpmm, wsol, usdc, spl_prog);
+                    p.quote_reserve_usd = 10_000.0 + i as f64 * 1_000.0;
+                    p
+                })
+                .collect()
+        };
+        let run = |cfg: CuratorFilterConfig| -> Vec<Pubkey> {
+            let shared = new_shared_pool_universe();
+            let mut curator = GraphCurator::new(cfg, wsol, usdc);
+            curator.curate_raw_pools(
+                bridges(14),
+                490_000_000,
+                arb_b2b_engine::DEFAULT_CALIBRATED_REBATE_BPS,
+                &shared,
+            );
+            let snap = shared.load();
+            snap.pools.iter().map(|m| m.pool_pk).collect()
+        };
+
+        assert_eq!(CuratorFilterConfig::default().max_hub_bridge_pools, 12);
+        assert_eq!(run(CuratorFilterConfig::default()).len(), 12);
+        let legacy = CuratorFilterConfig {
+            max_hub_bridge_pools: 4,
+            ..Default::default()
+        };
+        assert_eq!(run(legacy).len(), 4);
+    }
+
+    #[test]
     fn registry_holds_all_37_substreams_svm_dexes_and_75pct_discount_math() {
         assert_eq!(THE_GRAPH_SVM_37_DEXES.len(), 37);
         assert_eq!(

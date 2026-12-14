@@ -8,16 +8,18 @@ pub mod types;
 pub use blackbox_v0::{
     compute_dual_rail_fee_split, hydrate_pool_state_ro, read_passive_sysvar_clock_ts,
     solve_best_opportunity_int, solve_best_opportunity_int_with_alts,
-    verify_onchain_mint_orientation, BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS,
+    verify_onchain_mint_orientation, BLOCKRAZOR_CANNIBAL_GUARD_MAX_PRIO_LAMPORTS,
+    BLOCKRAZOR_GEYSER_MAX_PRIORITY_FEE_LAMPORTS, BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS,
     BLOCKRAZOR_MIN_MEV_BUDGET_LAMPORTS, BLOCKRAZOR_MIN_PRIORITY_FEE_LAMPORTS,
     BLOCKRAZOR_MIN_TIP_LAMPORTS, JITO_MAX_PRIORITY_FEE_LAMPORTS, JITO_MIN_TIP_LAMPORTS,
-    SYSVAR_CLOCK_B58,
+    MAX_THREE_HOP_EVALS_PER_MINT, SYSVAR_CLOCK_B58,
 };
 #[cfg(feature = "solana")]
 pub use blackbox_v0::{
     compile_v0_message_for_opportunity, compile_v0_message_for_opportunity_with_relay,
     encode_unsigned_sim_v0_base64, solve_and_build_v0,
-    solve_and_build_v0_dual_jito_and_blockrazor, solve_and_build_v0_with_relay,
+    solve_and_build_v0_dual_jito_and_blockrazor,
+    solve_and_build_v0_dual_jito_and_blockrazor_with_policy, solve_and_build_v0_with_relay,
     solve_and_build_v0_with_relay_and_client_alts,
     solve_and_build_v0_with_tiered_relay_and_client_alts,
     solve_and_build_v0_with_tiered_relay_and_jito_fallback, DualSignedV0Payloads,
@@ -36,7 +38,7 @@ pub use types::{
     new_shared_pool_universe, ArbOpportunity, B2bBidPolicy, CuratedPoolMeta, EvalTrigger,
     ExecutableDex, OfaSubmissionConfig, PoolStateEnum, PoolUniverse, PrecomputedLeg,
     PrecomputedRoute, ResolvedLegInt, RouteComplexityClass, SharedPoolUniverse, SignedV0Payload,
-    DEFAULT_CALIBRATED_REBATE_BPS,
+    DEFAULT_CALIBRATED_REBATE_BPS, MAX_ROUTES_PER_MINT,
 };
 
 #[cfg(test)]
@@ -2655,14 +2657,15 @@ mod tests {
         );
         assert!(jito_prio <= JITO_MAX_PRIORITY_FEE_LAMPORTS);
         assert!(
-            (BLOCKRAZOR_MIN_PRIORITY_FEE_LAMPORTS..=BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS)
+            (BLOCKRAZOR_MIN_PRIORITY_FEE_LAMPORTS.saturating_sub(2)
+                ..=BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS)
                 .contains(&br_prio),
-            "tx_br prio must sit in 15_000..=20_000 L, got {br_prio}"
+            "tx_br prio must sit in ~15_000..=350_000 L, got {br_prio}"
         );
-        assert!(dual_br.opportunity.relay_tip_lamports >= BLOCKRAZOR_MIN_TIP_LAMPORTS);
-        assert_eq!(
-            jito_prio + dual_jito.opportunity.relay_tip_lamports,
+        assert_eq!(dual_br.opportunity.relay_tip_lamports, BLOCKRAZOR_MIN_TIP_LAMPORTS);
+        assert!(
             br_prio + dual_br.opportunity.relay_tip_lamports
+                <= jito_prio + dual_jito.opportunity.relay_tip_lamports
         );
 
         let dj_vtx: solana_sdk::transaction::VersionedTransaction =
@@ -2845,11 +2848,11 @@ mod tests {
             (BLOCKRAZOR_MIN_PRIORITY_FEE_LAMPORTS..=BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS).contains(&bp),
             "expected BR prio in 15_000..=20_000 L, got {bp}"
         );
-        assert!(bt >= BLOCKRAZOR_MIN_TIP_LAMPORTS);
-        assert_eq!(bp + bt, 115_000);
+        assert_eq!(bt, BLOCKRAZOR_MIN_TIP_LAMPORTS);
+        assert!((114_995..=115_000).contains(&(bp + bt)));
         assert_ne!(jm, bm);
 
-        // 4. High tip (327_573 L like shred candidate 3kuTAon...) -> BR prio strictly capped <= 20_000 L.
+        // 4. High tip (327_573 L like shred candidate 3kuTAon...) -> BR tip fixed at 100k L, surplus to CU price.
         let (j_hi, b_hi) = compute_dual_rail_fee_split(cu_limit, orig_micro, 327_573);
         let (jm_hi, jt_hi) = j_hi.unwrap();
         let (bm_hi, bt_hi) = b_hi.unwrap();
@@ -2857,14 +2860,15 @@ mod tests {
         let bp_hi = priority_fee_lamports_int(cu_limit, bm_hi);
         assert!(jp_hi <= JITO_MAX_PRIORITY_FEE_LAMPORTS);
         assert_eq!(jp_hi + jt_hi, 327_573 + orig_prio);
+        assert_eq!(bt_hi, BLOCKRAZOR_MIN_TIP_LAMPORTS);
         assert!(
-            (19_999..=BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS).contains(&bp_hi),
-            "expected high-tip BR prio near 20_000 L ceiling, got {bp_hi}"
+            (228_500..=229_273).contains(&bp_hi),
+            "expected full surplus routed to PrioGraph CU price (~229k L), got {bp_hi}"
         );
-        assert_eq!(bp_hi + bt_hi, 327_573 + orig_prio);
-        assert!(bt_hi >= 309_000);
+        assert!(bp_hi + bt_hi <= 327_573 + orig_prio);
     }
 
+    #[cfg(feature = "solana")]
     #[test]
     fn own_wsol_fast_path_omits_kamino_cuts_cu_below_150k_and_falls_back_when_insufficient() {
         use arb_network::ShredDirtySet;
@@ -2998,5 +3002,245 @@ mod tests {
         let VersionedMessage::V0(fb_msg) = fb_vtx.message else { panic!("V0") };
         assert!(fb_msg.account_keys.contains(&kamino_prog));
         assert!(fb_msg.account_keys.contains(&kamino_resv));
+    }
+
+    #[test]
+    fn v36_symmetric_usdc_wsol_bridge_routes_and_fee_split_invariants() {
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+        let token_prog = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let mk_bridge = |dex: ExecutableDex, a: Pubkey, b: Pubkey| {
+            let pk = Pubkey::new_unique();
+            CuratedPoolMeta {
+                pool_pk: pk,
+                pool_b58: pk.to_string(),
+                dex,
+                program_id: Pubkey::new_unique(),
+                token_a_mint: a,
+                token_b_mint: b,
+                token_a_program: token_prog,
+                token_b_program: token_prog,
+                decimals_a: if a == wsol { 9 } else { 6 },
+                decimals_b: if b == wsol { 9 } else { 6 },
+                vault_a: Some(Pubkey::new_unique()),
+                vault_b: Some(Pubkey::new_unique()),
+                amm_config: None,
+                prewarmed_arrays: vec![],
+                base_fee_ppm: 500,
+                empirical_leg_cu_p99: 45_000,
+                mev_score_scaled: 1_000_000,
+            }
+        };
+        let pools = vec![
+            mk_bridge(ExecutableDex::RaydiumCpmm, wsol, usdc),
+            mk_bridge(ExecutableDex::RaydiumClmm, usdc, wsol),
+        ];
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            500_000_000,
+            pools,
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let wsol_routes = uni.routes_by_mint.get(&wsol).expect("WSOL->USDC->WSOL routes");
+        let usdc_routes = uni.routes_by_mint.get(&usdc).expect("USDC->WSOL->USDC routes");
+        assert_eq!(wsol_routes.len(), 2);
+        assert_eq!(usdc_routes.len(), 2);
+        assert!(usdc_routes.iter().all(|r| r.borrow_mint == usdc && r.legs.len() == 2));
+
+        // Dual-rail fee split v3.6 bounds:
+        let (jito, br) = compute_dual_rail_fee_split(300_000, 0, 600_000);
+        let (_, jito_tip) = jito.expect("jito split");
+        assert!(jito_tip >= 598_500);
+        let (br_cu_micro, br_tip) = br.expect("br split");
+        assert_eq!(br_tip, BLOCKRAZOR_MIN_TIP_LAMPORTS);
+        let br_prio = priority_fee_lamports_int(300_000, br_cu_micro);
+        assert!(br_prio <= BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS);
+        assert!(br_prio >= BLOCKRAZOR_CANNIBAL_GUARD_MAX_PRIO_LAMPORTS);
+    }
+    #[test]
+    fn v37_route_cap_256_keeps_every_two_hop_pair_of_a_16_pool_mint() {
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+        let token_prog = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let build = |n: usize| {
+            let mint = Pubkey::new_unique();
+            let pools: Vec<CuratedPoolMeta> = (0..n)
+                .map(|_| {
+                    let pk = Pubkey::new_unique();
+                    CuratedPoolMeta {
+                        pool_pk: pk,
+                        pool_b58: pk.to_string(),
+                        dex: ExecutableDex::RaydiumCpmm,
+                        program_id: Pubkey::new_unique(),
+                        token_a_mint: wsol,
+                        token_b_mint: mint,
+                        token_a_program: token_prog,
+                        token_b_program: token_prog,
+                        decimals_a: 9,
+                        decimals_b: 6,
+                        vault_a: Some(Pubkey::new_unique()),
+                        vault_b: Some(Pubkey::new_unique()),
+                        amm_config: None,
+                        prewarmed_arrays: vec![],
+                        base_fee_ppm: 2_500,
+                        empirical_leg_cu_p99: 45_000,
+                        mev_score_scaled: 1_000_000,
+                    }
+                })
+                .collect();
+            let uni = PoolUniverse::from_curated_pools(
+                1,
+                500_000_000,
+                pools,
+                wsol,
+                usdc,
+                DEFAULT_CALIBRATED_REBATE_BPS,
+            );
+            uni.routes_by_mint.get(&mint).expect("routes").len()
+        };
+        assert_eq!(MAX_ROUTES_PER_MINT, 256);
+        // 16 pools/mint (curator `max_pools_per_mint`) => 16 * 15 ordered buy/sell pairs.
+        assert_eq!(build(16), 240);
+        // Beyond the cap the route table stays bounded.
+        assert_eq!(build(18), MAX_ROUTES_PER_MINT);
+        assert_eq!(MAX_THREE_HOP_EVALS_PER_MINT, 24);
+    }
+    #[test]
+    fn v37_usdc_flashloan_net_covers_all_fees_at_100k_300k_500k_2m() {
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+        let tok = Pubkey::new_unique();
+        let mk_meta = |ma: Pubkey, mb: Pubkey| {
+            let pk = Pubkey::new_unique();
+            CuratedPoolMeta {
+                pool_pk: pk,
+                pool_b58: pk.to_string(),
+                dex: ExecutableDex::RaydiumV4,
+                program_id: ExecutableDex::RaydiumV4.program_id_str().parse().unwrap(),
+                token_a_mint: ma,
+                token_b_mint: mb,
+                token_a_program: tok,
+                token_b_program: tok,
+                decimals_a: 9,
+                decimals_b: 6,
+                vault_a: Some(Pubkey::new_unique()),
+                vault_b: Some(Pubkey::new_unique()),
+                amm_config: None,
+                prewarmed_arrays: Vec::new(),
+                base_fee_ppm: 2_500,
+                empirical_leg_cu_p99: 45_000,
+                mev_score_scaled: 1,
+            }
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            500_000_000,
+            vec![mk_meta(wsol, usdc), mk_meta(wsol, usdc)],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        // Deep WSOL/USDC pools (coin = WSOL 9 dec, pc = USDC 6 dec): pool 0 prices SOL at $150,
+        // pool 1 at $156 (+4%), so the unconstrained optimum sits far above 2M USDC.
+        let v4 = |coin: u64, pc: u64| {
+            PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+                status: 6,
+                swap_fee_numerator: 25,
+                swap_fee_denominator: 10_000,
+                need_take_pnl_coin: 0,
+                need_take_pnl_pc: 0,
+                pool_open_time: 0,
+                coin_vault_amount: coin,
+                pc_vault_amount: pc,
+                now: None,
+            })))
+        };
+        let cheap = v4(10_000_000 * 1_000_000_000, 1_500_000_000 * 1_000_000);
+        let rich = v4(10_000_000 * 1_000_000_000, 1_560_000_000 * 1_000_000);
+        let get_state = |pid: u16| if pid == 0 { cheap.clone() } else { rich.clone() };
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::BackrunOnlySignal {
+            rev_recv_address: Pubkey::new_unique(),
+        });
+        let routes = uni.routes_by_mint.get(&usdc).expect("USDC->WSOL->USDC routes");
+
+        let solve = |cfg: &SolverConfigInt| {
+            routes
+                .iter()
+                .filter_map(|r| {
+                    optimize_route_exact_int(&uni, r, 500_000_001, &wsol, cfg, &policy, get_state)
+                })
+                .max_by_key(|o| o.net_profit_raw)
+        };
+
+        let mut prev_net = 0u64;
+        for cap_usdc in [100_000u64, 300_000, 500_000, 2_000_000] {
+            let cap_raw = cap_usdc * 1_000_000;
+            let cfg = SolverConfigInt {
+                max_borrow_usdc_raw: cap_raw,
+                min_net_profit_usdc_raw: 1_000_000, // 1 USDC net floor
+                allow_usdc_borrow: true,
+                ..SolverConfigInt::default()
+            };
+            let opp = solve(&cfg).unwrap_or_else(|| panic!("no cycle at cap {cap_usdc} USDC"));
+            assert_eq!(opp.borrow_mint, usdc);
+            assert!(!opp.use_own_wsol);
+            assert!(opp.flash_borrow_raw <= cap_raw, "borrow above cap at {cap_usdc}");
+            assert_eq!(opp.flash_borrow_raw, cap_raw, "cap {cap_usdc} must bind");
+            // Kamino flash fee: 10 ppm (0.001%), rounded up => 1 / 3 / 5 / 20 USDC at the cap.
+            assert_eq!(
+                opp.kamino_fee_raw,
+                kamino_fee_ceil_raw(opp.flash_borrow_raw, KAMINO_DEFAULT_FEE_PPM).unwrap()
+            );
+            assert_eq!(opp.kamino_fee_raw, cap_usdc * 10);
+            // Gross is what is left after repaying principal + Kamino fee.
+            assert_eq!(
+                opp.gross_profit_raw,
+                opp.expected_out_raw - opp.flash_borrow_raw - opp.kamino_fee_raw
+            );
+            // Net is what is left after every remaining cost and never undercuts the floor.
+            assert!(opp.net_profit_raw <= opp.gross_profit_raw);
+            assert!(opp.net_profit_raw >= cfg.min_net_profit_usdc_raw);
+            assert!(opp.net_profit_raw > prev_net, "net must grow with the cap");
+            prev_net = opp.net_profit_raw;
+
+            // Relay tipping active (85% share, 55% whale cap, 1 SOL ceiling): the tip is paid
+            // out of the surplus above the floor, never out of principal, fee or floor.
+            let tipped_cfg = SolverConfigInt {
+                relay_tip_share_bps: 8_500,
+                whale_relay_tip_share_cap_bps: 5_500,
+                relay_tip_max_lamports: 1_000_000_000,
+                relay_tip_min_protocol_lamports: 1_000,
+                ..cfg
+            };
+            let tipped = solve(&tipped_cfg).expect("tipped cycle");
+            assert!(tipped.relay_tip_lamports >= 1_000);
+            assert!(tipped.relay_tip_lamports <= tipped_cfg.relay_tip_max_lamports);
+            let tip_in_usdc_raw = u128::from(tipped.relay_tip_lamports)
+                * u128::from(tipped_cfg.usdc_to_lamports_den)
+                / u128::from(tipped_cfg.usdc_to_lamports_num);
+            assert!(tipped.net_profit_raw >= tipped_cfg.min_net_profit_usdc_raw);
+            assert!(
+                u128::from(tipped.net_profit_raw) + tip_in_usdc_raw
+                    <= u128::from(tipped.gross_profit_raw)
+            );
+            assert!(tipped.net_profit_raw < opp.net_profit_raw);
+            // The legacy 0.05 SOL ceiling binds on these sizes, a 1 SOL ceiling bids more.
+            let legacy_cap_cfg = SolverConfigInt {
+                relay_tip_max_lamports: 50_000_000,
+                ..tipped_cfg
+            };
+            let legacy = solve(&legacy_cap_cfg).expect("legacy-capped cycle");
+            assert_eq!(legacy.relay_tip_lamports, 50_000_000);
+            assert!(tipped.relay_tip_lamports > legacy.relay_tip_lamports);
+
+            // A floor above the achievable net rejects the cycle (fees-included threshold).
+            let strict = SolverConfigInt {
+                min_net_profit_usdc_raw: opp.gross_profit_raw + 1,
+                ..cfg
+            };
+            assert!(solve(&strict).is_none());
+        }
     }
 }

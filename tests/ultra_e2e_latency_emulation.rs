@@ -2328,6 +2328,7 @@ mod solana_e2e {
                 mode: "fast".to_string(),
                 safe_window: 3,
                 revert_protection: false,
+                max_tps: 0,
             },
         )
         .expect("BlockrazorClient::new");
@@ -2815,6 +2816,7 @@ mod solana_e2e {
                 mode: "fast".to_string(),
                 safe_window: 3,
                 revert_protection: false,
+                max_tps: 0,
             },
         )
         .unwrap();

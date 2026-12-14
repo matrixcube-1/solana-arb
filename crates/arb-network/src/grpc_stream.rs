@@ -145,7 +145,7 @@ pub struct ExactFeedControl {
 pub const MAX_VAULT_WATCH_ACCOUNTS: usize = 8_192;
 
 /// Expanded watch capacity for curated Long-Tail + pre-warmed array sets (`2,500` pools + arrays).
-pub const MAX_CURATOR_WATCH_ACCOUNTS: usize = 65_536;
+pub const MAX_CURATOR_WATCH_ACCOUNTS: usize = 262_144;
 
 /// Hard cap on cached Orca Whirlpool `pool -> tick_spacing` entries (`SYN-H05`).
 pub const MAX_ORCA_TICK_SPACING_CACHE: usize = 16_384;
@@ -756,6 +756,13 @@ async fn connect_and_stream(
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 }
                             }
+                        }
+                        if exact_control
+                            .as_ref()
+                            .and_then(|c| c.exact_meta_tx.as_ref())
+                            .is_some()
+                        {
+                            continue;
                         }
                         if route == WatchRoute::Vault {
                             // `SysvarClock` (`40 B`) rides `watch` purely to keep

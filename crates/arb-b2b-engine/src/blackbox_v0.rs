@@ -51,7 +51,12 @@ pub const JITO_MAX_PRIORITY_FEE_LAMPORTS: u64 = 1_500;
 pub const BLOCKRAZOR_MIN_TIP_LAMPORTS: u64 = 100_000;
 pub const BLOCKRAZOR_MIN_MEV_BUDGET_LAMPORTS: u64 = 115_000;
 pub const BLOCKRAZOR_MIN_PRIORITY_FEE_LAMPORTS: u64 = 15_000;
-pub const BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS: u64 = 20_000;
+pub const BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS: u64 = 350_000;
+pub const BLOCKRAZOR_GEYSER_MAX_PRIORITY_FEE_LAMPORTS: u64 = 35_000;
+pub const BLOCKRAZOR_CANNIBAL_GUARD_MAX_PRIO_LAMPORTS: u64 = 65_000;
+pub const WHALE_CONCENTRATED_MAX_ARRAYS: usize = 6;
+/// Exact 3-hop route evaluations allowed per mint per solve.
+pub const MAX_THREE_HOP_EVALS_PER_MINT: usize = 24;
 
 #[cfg(feature = "solana")]
 #[derive(Debug, Clone)]
@@ -95,18 +100,14 @@ pub fn compute_dual_rail_fee_split(
     let jito_split = (jito_tip >= JITO_MIN_TIP_LAMPORTS).then_some((jito_cu_price_micro, jito_tip));
 
     let br_split = if total_mev_budget >= BLOCKRAZOR_MIN_MEV_BUDGET_LAMPORTS {
-        let target_br_prio = total_mev_budget
-            .saturating_sub(BLOCKRAZOR_MIN_TIP_LAMPORTS)
-            .clamp(
-                BLOCKRAZOR_MIN_PRIORITY_FEE_LAMPORTS,
-                BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS,
-            );
+        let max_affordable_prio = total_mev_budget.saturating_sub(BLOCKRAZOR_MIN_TIP_LAMPORTS);
+        let target_br_prio = max_affordable_prio.min(BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS);
         let br_cu_price_micro = floor_cu_price_for_lamport_budget(eff_cu, target_br_prio);
         let actual_br_prio = priority_fee_lamports_int(eff_cu, br_cu_price_micro);
-        let br_tip = total_mev_budget.saturating_sub(actual_br_prio);
-        (actual_br_prio <= BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS
-            && br_tip >= BLOCKRAZOR_MIN_TIP_LAMPORTS)
-            .then_some((br_cu_price_micro, br_tip))
+        (br_cu_price_micro > 0
+            && actual_br_prio <= BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS
+            && actual_br_prio.saturating_add(BLOCKRAZOR_MIN_TIP_LAMPORTS) <= total_mev_budget)
+            .then_some((br_cu_price_micro, BLOCKRAZOR_MIN_TIP_LAMPORTS))
     } else {
         None
     };
@@ -223,11 +224,11 @@ pub fn hydrate_pool_state_ro(
             .build_at_slot_bounded_ro(
                 Venue::RaydiumClmm,
                 &pk_bytes,
-                array_radius,
+                array_radius.max(6),
                 now_ts,
                 now_slot,
                 max_lag,
-                3,
+                WHALE_CONCENTRATED_MAX_ARRAYS,
             )
             .map(|p| PoolStateEnum::Core(Arc::new(p)))
             .unwrap_or(PoolStateEnum::Unready),
@@ -251,11 +252,11 @@ pub fn hydrate_pool_state_ro(
                 .build_at_slot_bounded_ro(
                     Venue::MeteoraDlmm,
                     &pk_bytes,
-                    array_radius,
+                    array_radius.max(6),
                     live_ts,
                     now_slot,
                     max_lag,
-                    3,
+                    WHALE_CONCENTRATED_MAX_ARRAYS,
                 )
                 .map(|p| PoolStateEnum::Core(Arc::new(p.with_verified_zero_fee_2022(true))))
                 .unwrap_or(PoolStateEnum::Unready)
@@ -474,7 +475,22 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
             }
         };
 
-    let routes = universe.routes_by_mint.get(&target_mint)?;
+    let primary_routes = universe.routes_by_mint.get(&target_mint);
+    let extra_usdc_bridge = if target_mint == *wsol_mint && live_cfg.allow_usdc_borrow {
+        universe.routes_by_mint.get(usdc_mint)
+    } else {
+        None
+    };
+    let merged_bridge_routes: Vec<crate::types::PrecomputedRoute>;
+    let routes: &[crate::types::PrecomputedRoute] = match (primary_routes, extra_usdc_bridge) {
+        (Some(p), None) => p.as_ref(),
+        (None, Some(u)) => u.as_ref(),
+        (Some(p), Some(u)) => {
+            merged_bridge_routes = p.iter().chain(u.iter()).cloned().collect();
+            merged_bridge_routes.as_slice()
+        }
+        (None, None) => return None,
+    };
     let mut leg_spot_cache: rustc_hash::FxHashMap<(u16, bool), Option<(u128, u128)>> =
         rustc_hash::FxHashMap::default();
     let mut candidates: smallvec::SmallVec<[(usize, Option<(u128, u128)>); 64]> =
@@ -636,7 +652,6 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
     let mut seen_three_hop_pairs: smallvec::SmallVec<[(bool, u16, bool, u16, bool); 16]> =
         smallvec::SmallVec::new();
     let mut three_hop_evaluated: usize = 0;
-    const MAX_THREE_HOP_EVALS_PER_MINT: usize = 12;
 
     for (r_idx, spot_opt) in candidates {
         let route = &routes[r_idx];
@@ -998,11 +1013,12 @@ fn compile_v0_message_with_cache(
                 let clmm_ext = cached_bitmap_ext_pda(ExecutableDex::RaydiumClmm, &meta.pool_pk)
                     .filter(|pk| {
                         exact_store
-                            .get_at_slot(&pk.to_bytes(), opp.detect_slot, eff_lag)
-                            .is_some()
+                            .get_at_slot(&pk.to_bytes(), opp.detect_slot, u64::MAX)
+                            .is_some_and(|d| d.len() >= 16)
                     });
                 let clmm_ext_data = clmm_ext
-                    .and_then(|pk| exact_store.get_at_slot(&pk.to_bytes(), opp.detect_slot, eff_lag));
+                    .and_then(|pk| exact_store.get_at_slot(&pk.to_bytes(), opp.detect_slot, u64::MAX))
+                    .filter(|d| d.len() >= 16);
                 if uses_t22 {
                     dex_cpi::raydium_clmm::real::swap_v2_ix_with_ext_data(
                         &meta.pool_pk,
@@ -1148,7 +1164,7 @@ fn compile_v0_message_with_cache(
                     let ExactPool::MeteoraDlmm(_) = ep.as_ref() else {
                         return None;
                     };
-                    ep.dlmm_resolve_swap_bin_arrays(leg.amount_in_raw, leg.a_to_b, 1)?
+                    ep.dlmm_resolve_swap_bin_arrays(leg.amount_in_raw, leg.a_to_b, 2)?
                         .ok()?
                         .1
                 } else {
@@ -1168,15 +1184,15 @@ fn compile_v0_message_with_cache(
                     let ExactPool::MeteoraDlmm(_) = ep.as_ref() else {
                         return None;
                     };
-                    ep.dlmm_resolve_swap_bin_arrays(leg.amount_in_raw, leg.a_to_b, 1)?
+                    ep.dlmm_resolve_swap_bin_arrays(leg.amount_in_raw, leg.a_to_b, 2)?
                         .ok()?
                         .1
                 };
                 let dlmm_ext = cached_bitmap_ext_pda(ExecutableDex::MeteoraDlmm, &meta.pool_pk)
                     .filter(|pk| {
                         exact_store
-                            .get_at_slot(&pk.to_bytes(), opp.detect_slot, eff_lag)
-                            .is_some()
+                            .get_at_slot(&pk.to_bytes(), opp.detect_slot, u64::MAX)
+                            .is_some_and(|d| d.len() >= 16)
                     });
                 if !dlmm_bin_arrays.is_empty() {
                     dex_cpi::meteora_dlmm::real::swap2_ix_with_bin_arrays(
@@ -1748,6 +1764,52 @@ pub fn solve_and_build_v0_dual_jito_and_blockrazor(
     br_tip_account: Option<Pubkey>,
     jitodontfront: bool,
 ) -> Option<DualSignedV0Payloads> {
+    solve_and_build_v0_dual_jito_and_blockrazor_with_policy(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        warm_alts,
+        client_decode_alts,
+        recent_blockhash,
+        kamino_reserves,
+        payer,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        jito_tip_account,
+        br_tip_account,
+        jitodontfront,
+        None,
+    )
+}
+
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn solve_and_build_v0_dual_jito_and_blockrazor_with_policy(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    client_decode_alts: &[AddressLookupTableAccount],
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    jito_tip_account: Option<Pubkey>,
+    br_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
+    br_policy_override: Option<Option<(u64, u64)>>,
+) -> Option<DualSignedV0Payloads> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use solana_sdk::{
         message::VersionedMessage, signature::Signer, transaction::VersionedTransaction,
@@ -1812,39 +1874,42 @@ pub fn solve_and_build_v0_dual_jito_and_blockrazor(
         warm_alts.active_lookup_accounts_at_slot(opp.detect_slot)
     };
 
-    let compile_variant =
-        |variant_opp: ArbOpportunity, tip_acct: Pubkey, jdf: bool| -> Option<SignedV0Payload> {
-            let msg = compile_v0_message_with_cache(
-                &variant_opp,
-                policy,
-                payer.pubkey(),
-                universe,
-                exact_store,
-                &active_alts,
-                kamino_reserves,
-                wsol_mint,
-                recent_blockhash,
-                max_slot_lag,
-                array_radius,
-                alt_miss_tx,
-                Some(&hydrated_cache),
-                Some(tip_acct),
-                jdf,
-            )?;
-            let vtx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[payer]).ok()?;
-            let raw_tx_bytes = bincode::serialize(&vtx).ok()?;
-            if raw_tx_bytes.len() > MAX_TX_SIZE {
-                return None;
-            }
-            let sig_b58 = vtx.signatures.first()?.to_string();
-            let base64_tx = B64.encode(&raw_tx_bytes);
-            Some(SignedV0Payload {
-                raw_tx_bytes,
-                base64_tx,
-                signature_b58: sig_b58,
-                opportunity: variant_opp,
-            })
-        };
+    let compile_variant = |variant_opp: ArbOpportunity,
+                           tip_acct: Pubkey,
+                           jdf: bool,
+                           cache: &rustc_hash::FxHashMap<u16, PoolStateEnum>|
+     -> Option<SignedV0Payload> {
+        let msg = compile_v0_message_with_cache(
+            &variant_opp,
+            policy,
+            payer.pubkey(),
+            universe,
+            exact_store,
+            &active_alts,
+            kamino_reserves,
+            wsol_mint,
+            recent_blockhash,
+            max_slot_lag,
+            array_radius,
+            alt_miss_tx,
+            Some(cache),
+            Some(tip_acct),
+            jdf,
+        )?;
+        let vtx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[payer]).ok()?;
+        let raw_tx_bytes = bincode::serialize(&vtx).ok()?;
+        if raw_tx_bytes.len() > MAX_TX_SIZE {
+            return None;
+        }
+        let sig_b58 = vtx.signatures.first()?.to_string();
+        let base64_tx = B64.encode(&raw_tx_bytes);
+        Some(SignedV0Payload {
+            raw_tx_bytes,
+            base64_tx,
+            signature_b58: sig_b58,
+            opportunity: variant_opp,
+        })
+    };
 
     let tx_jito = match (jito_tip_account, jito_split) {
         (Some(jito_pk), Some((cu_price_micro, tip_lamports))) => {
@@ -1853,19 +1918,117 @@ pub fn solve_and_build_v0_dual_jito_and_blockrazor(
             jito_opp.relay_tip_lamports = tip_lamports;
             jito_opp.base_tx_fee_lamports = BASE_SIGNATURE_FEE_LAMPORTS
                 .saturating_add(priority_fee_lamports_int(jito_opp.calibrated_cu_limit, cu_price_micro));
-            compile_variant(jito_opp, jito_pk, jitodontfront)
+            compile_variant(jito_opp, jito_pk, jitodontfront, &hydrated_cache)
         }
         _ => None,
     };
 
-    let tx_br = match (br_tip_account, br_split) {
-        (Some(br_pk), Some((cu_price_micro, tip_lamports))) => {
-            let mut br_opp = opp;
-            br_opp.priority_micro_lamports = cu_price_micro;
-            br_opp.relay_tip_lamports = tip_lamports;
-            br_opp.base_tx_fee_lamports = BASE_SIGNATURE_FEE_LAMPORTS
-                .saturating_add(priority_fee_lamports_int(br_opp.calibrated_cu_limit, cu_price_micro));
-            compile_variant(br_opp, br_pk, false)
+    let is_shred = matches!(trigger, EvalTrigger::PreBlockClientSwap { .. });
+    let resolved_br_policy: Option<(u64, u64)> = match br_policy_override {
+        Some(explicit) => explicit,
+        None => Some(if is_shred {
+            (2, BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS)
+        } else {
+            (3, BLOCKRAZOR_GEYSER_MAX_PRIORITY_FEE_LAMPORTS)
+        }),
+    };
+
+    let tx_br = match (br_tip_account, br_split, resolved_br_policy) {
+        (Some(br_pk), Some((_raw_cu_micro, br_fixed_tip)), Some((k_ev_raw, mode_cap))) => {
+            let k_ev = k_ev_raw.max(1);
+            let mut fx_cfg = *solver_cfg;
+            if &opp.borrow_mint != wsol_mint {
+                let eff_lag = AccountStore::effective_max_lag(max_slot_lag);
+                let now_ts_opt =
+                    read_passive_sysvar_clock_ts_at_slot(exact_store, opp.detect_slot, eff_lag);
+                if let Some((num, den)) = derive_live_usdc_to_lamports_ratio(
+                    universe,
+                    exact_store,
+                    now_ts_opt,
+                    opp.detect_slot,
+                    eff_lag,
+                    array_radius,
+                    wsol_mint,
+                    usdc_mint,
+                    &mut hydrated_cache,
+                ) {
+                    fx_cfg.usdc_to_lamports_num = num;
+                    fx_cfg.usdc_to_lamports_den = den;
+                }
+            }
+            let eff_cu = opp.calibrated_cu_limit.max(1);
+            let orig_prio = priority_fee_lamports_int(eff_cu, opp.priority_micro_lamports);
+            let total_mev_budget = opp.relay_tip_lamports.saturating_add(orig_prio);
+            let orig_retained_l = net_profit_in_lamports_int(&opp, wsol_mint, &fx_cfg)
+                .min(u128::from(u64::MAX)) as u64;
+            let surplus_after_br_tip =
+                orig_retained_l.saturating_add(total_mev_budget.saturating_sub(br_fixed_tip));
+            let min_rev_penalty = BASE_SIGNATURE_FEE_LAMPORTS.saturating_mul(k_ev);
+            let max_budget_prio = total_mev_budget.saturating_sub(br_fixed_tip);
+            let ev_prio_cap = if surplus_after_br_tip > min_rev_penalty {
+                (surplus_after_br_tip - min_rev_penalty) / (k_ev + 1)
+            } else {
+                0
+            };
+            let final_prio_budget = ev_prio_cap.min(mode_cap).min(max_budget_prio);
+            if final_prio_budget < BLOCKRAZOR_MIN_PRIORITY_FEE_LAMPORTS {
+                None
+            } else {
+                let final_micro = floor_cu_price_for_lamport_budget(eff_cu, final_prio_budget);
+                let actual_prio = priority_fee_lamports_int(eff_cu, final_micro);
+                let new_base_tx_fee = BASE_SIGNATURE_FEE_LAMPORTS.saturating_add(actual_prio);
+                if final_micro == 0 {
+                    None
+                } else if &opp.borrow_mint == wsol_mint {
+                    let saved_mev =
+                        total_mev_budget.saturating_sub(br_fixed_tip.saturating_add(actual_prio));
+                    let mut br_opp = opp;
+                    br_opp.priority_micro_lamports = final_micro;
+                    br_opp.relay_tip_lamports = br_fixed_tip;
+                    br_opp.base_tx_fee_lamports = new_base_tx_fee;
+                    br_opp.net_profit_raw = br_opp.net_profit_raw.saturating_add(saved_mev);
+                    compile_variant(br_opp, br_pk, false, &hydrated_cache)
+                } else {
+                    let den = u128::from(fx_cfg.usdc_to_lamports_den.max(1));
+                    let num = u128::from(fx_cfg.usdc_to_lamports_num.max(1));
+                    let tx_fee_usdc = (u128::from(new_base_tx_fee) * den).div_ceil(num) as u64;
+                    let tip_usdc = (u128::from(br_fixed_tip) * den).div_ceil(num) as u64;
+                    let rebate_usdc = if opp.partner_rebate_lamports == 0 {
+                        0
+                    } else {
+                        (u128::from(opp.partner_rebate_lamports) * den).div_ceil(num) as u64
+                    };
+                    let min_net_usdc = fx_cfg.min_net_profit_usdc_raw.max(1);
+                    let cost_before_net = opp
+                        .flash_borrow_raw
+                        .checked_add(opp.kamino_fee_raw)
+                        .and_then(|v| v.checked_add(tx_fee_usdc))
+                        .and_then(|v| v.checked_add(rebate_usdc))
+                        .and_then(|v| v.checked_add(tip_usdc));
+                    match cost_before_net {
+                        Some(costs)
+                            if costs.saturating_add(min_net_usdc) <= opp.expected_out_raw =>
+                        {
+                            let mut br_opp = opp;
+                            br_opp.priority_micro_lamports = final_micro;
+                            br_opp.relay_tip_lamports = br_fixed_tip;
+                            br_opp.base_tx_fee_lamports = new_base_tx_fee;
+                            br_opp.net_profit_raw = br_opp.expected_out_raw - costs;
+                            if let Some(last_leg) = br_opp.legs.last_mut() {
+                                let req_floor = costs.saturating_add(min_net_usdc);
+                                if req_floor <= last_leg.expected_out_raw {
+                                    last_leg.min_out_raw = last_leg
+                                        .min_out_raw
+                                        .max(req_floor)
+                                        .min(last_leg.expected_out_raw);
+                                }
+                            }
+                            compile_variant(br_opp, br_pk, false, &hydrated_cache)
+                        }
+                        _ => None,
+                    }
+                }
+            }
         }
         _ => None,
     };

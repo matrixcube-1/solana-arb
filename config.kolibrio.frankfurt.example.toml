@@ -91,7 +91,7 @@ jito_tip_sol = 0.00004
 default_pool_fee_rate = 0.003
 kamino_flash_fee_bps = 0.1
 tip_profit_share_pct = 85.0
-max_tip_lamports = 50000000
+max_tip_lamports = 500000000
 priority_fee_profit_share_pct = 5.0
 max_priority_fee_lamports = 50000
 min_profit_margin_lamports = 25000
@@ -194,6 +194,10 @@ rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
 vault_rpc_poller = false
 max_rpc_credits = 400000
 poll_slot_leaders = false
+# getLeaderSlots: measured Frankfurt -> leader latency (420 tokens per call).
+leader_slots_enabled = true
+leader_slots_refresh_secs = 20
+leader_slots_region = "frankfurt"
 
 [blockrazor]
 # Disabled by default: Kolibrio OFA (`[b2b.ofa]`) is the primary Frankfurt execution channel.
@@ -203,6 +207,19 @@ api_key_env = "BLOCKRAZOR_API_KEY"
 mode = "fast"
 safe_window = 3
 revert_protection = true
+# Contracted sendTransaction rate: 3 on the starter plan, 25 on the pro plan.
+max_tps = 3
+
+[erpc_swqos]
+# ERPC SWQoS Premium: the signed tx_br is mirrored over one persistent staked QUIC connection
+# (50 RPS). Requires [blockrazor] enabled. The identity keypair only authenticates QUIC, it
+# never signs a transaction; register its public key in the ERPC dashboard. Never commit it.
+enabled = false
+identity_path = "/etc/solana-arb/erpc-swqos-identity.json"
+region = "frankfurt"
+max_rps = 50
+# Also mirror ShredStream pre-block transactions (not pre-simulated: a revert costs the fee).
+send_on_shred = false
 
 [b2b]
 enabled = true
@@ -211,10 +228,17 @@ pinax_endpoint = "https://api.pinax.network"
 pinax_jwt = ""
 pinax_jwt_env = "THEGRAPH_TOKEN_API_JWT"
 curator_refresh_secs = 180
-max_curated_pools = 2500
+max_curated_pools = 8000
 # Empty defaults to the solver wallet pubkey (`payer.pubkey()`).
 revshare_default_recipient = ""
-allow_usdc_borrow = false
+allow_usdc_borrow = true
+# Per-cycle ceilings (maxima, the solver sizes each cycle itself). `0` = derive from brain.budget_sol.
+# The live Kamino vault (99.5% of available liquidity) always clamps them further.
+# USDC ladder: 100000 -> 300000 -> 500000 -> 2000000 (Kamino fee 0.001%: 1 / 3 / 5 / 20 USDC).
+max_borrow_wsol = 2000.0
+max_borrow_usdc = 500000.0
+# Minimum net kept on a USDC cycle after Kamino fee, signature fee, priority fee and tip.
+min_net_profit_usdc = 0.05
 
 [b2b.ofa]
 # Primary Day-1 Frankfurt Outbound OFA Target: Official Kolibrio Solana Orderflow Service (`docs.kolibrio.xyz`).

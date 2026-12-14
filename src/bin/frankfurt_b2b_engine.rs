@@ -23,7 +23,10 @@
 use anyhow::{bail, Context, Result};
 use arb_b2b_engine::{
     decode_client_swap_bytes_with_alts, extract_v0_alt_table_keys, for_each_v0_alt_resolved_key,
-    new_shared_pool_universe, solve_and_build_v0_dual_jito_and_blockrazor,
+    new_shared_pool_universe,
+    solve_and_build_v0_dual_jito_and_blockrazor_with_policy,
+    BLOCKRAZOR_CANNIBAL_GUARD_MAX_PRIO_LAMPORTS, BLOCKRAZOR_GEYSER_MAX_PRIORITY_FEE_LAMPORTS,
+    BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS,
     solve_and_build_v0_with_relay, B2bBidPolicy, EvalTrigger, ExecutableDex, OfaSubmissionConfig,
     PoolUniverse, SharedPoolUniverse, SignedV0Payload, SolverConfigInt,
     DEFAULT_CALIBRATED_REBATE_BPS, KAMINO_DEFAULT_FEE_PPM, SYSVAR_CLOCK_B58,
@@ -44,7 +47,8 @@ use arb_monitor::{
 };
 use arb_network::{
     for_each_shred_tx, global_confirmed_blockhash_cache, run_leader_schedule_poller,
-    run_shredstream_with_shutdown, run_yellowstone_stream_with_control, BlockrazorClient,
+    run_erpc_leader_slots_poller, run_shredstream_with_shutdown,
+    run_yellowstone_stream_with_control, BlockrazorClient, ErpcSwqosRail,
     ExactAccountUpdate, ExactFeedControl, LeaderScheduleTracker, PoolUpdate, ShredBatch,
     ShredDirtySet, VaultFeed, DEFAULT_JITO_VALIDATORS_URL,
 };
@@ -408,14 +412,37 @@ fn build_ofa_transport(
     if flavor == OfaProviderFlavor::KolibrioFrankfurt {
         let trimmed_mode = ofa_cfg.broadcast_mode.trim();
         let atomic_broadcast_mode = if trimmed_mode.is_empty() {
-            None
+            if !dry_run {
+                Some(KolibrioBroadcastMode::Jito)
+            } else {
+                None
+            }
         } else {
-            Some(
-                KolibrioBroadcastMode::from_query_str(trimmed_mode).ok_or_else(|| {
-                    anyhow::anyhow!("unknown b2b.ofa.broadcast_mode '{}'", ofa_cfg.broadcast_mode)
-                })?,
-            )
+            let parsed = KolibrioBroadcastMode::from_query_str(trimmed_mode).ok_or_else(|| {
+                anyhow::anyhow!("unknown b2b.ofa.broadcast_mode '{}'", ofa_cfg.broadcast_mode)
+            })?;
+            if !dry_run && parsed == KolibrioBroadcastMode::Public {
+                warn!(
+                    "[OFA SAFETY] Overriding b2b.ofa.broadcast_mode='public' -> 'jito' in Stage-2 Live to prevent public revert leaks"
+                );
+                Some(KolibrioBroadcastMode::Jito)
+            } else {
+                Some(parsed)
+            }
         };
+        OFA_LIVE_BUNDLE_SAFE.store(
+            ofa_cfg.enabled
+                && matches!(
+                    atomic_broadcast_mode,
+                    Some(
+                        KolibrioBroadcastMode::Jito
+                            | KolibrioBroadcastMode::BackrunOnly
+                            | KolibrioBroadcastMode::Subsidy
+                            | KolibrioBroadcastMode::TipsRebate
+                    )
+                ),
+            Ordering::Release,
+        );
         transport = transport.with_kolibrio_options(KolibrioQueryOptions {
             atomic_broadcast_mode,
             frontrun_protection: ofa_cfg.frontrun_protection.or(Some(true)),
@@ -462,8 +489,10 @@ fn build_solver_config_int(config: &AppConfig) -> SolverConfigInt {
     } else {
         KAMINO_DEFAULT_FEE_PPM
     };
-    let max_borrow_wsol_raw = if config.brain.budget_sol > 0.0 && config.brain.budget_sol.is_finite()
-    {
+    let dedicated = |v: f64| v.is_finite() && v > 0.0;
+    let max_borrow_wsol_raw = if dedicated(config.b2b.max_borrow_wsol) {
+        (config.b2b.max_borrow_wsol * 1_000_000_000.0).round() as u64
+    } else if config.brain.budget_sol > 0.0 && config.brain.budget_sol.is_finite() {
         ((config.brain.budget_sol * 1_000_000_000.0).round() as u64).max(100_000_000)
     } else {
         defaults.max_borrow_wsol_raw
@@ -508,9 +537,29 @@ fn build_solver_config_int(config: &AppConfig) -> SolverConfigInt {
         } else {
             (0, 0, 0)
         };
+    let sol_usd = if config.scanner.sol_usd_price > 0.0 && config.scanner.sol_usd_price.is_finite() {
+        config.scanner.sol_usd_price
+    } else {
+        150.0
+    };
+    let max_borrow_usdc_raw = if dedicated(config.b2b.max_borrow_usdc) {
+        (config.b2b.max_borrow_usdc * 1_000_000.0).round() as u64
+    } else if config.brain.budget_sol > 0.0 && config.brain.budget_sol.is_finite() {
+        ((config.brain.budget_sol * sol_usd * 1_000_000.0).round() as u64)
+            .max(defaults.max_borrow_usdc_raw)
+    } else {
+        defaults.max_borrow_usdc_raw
+    };
+    let min_net_profit_usdc_raw = if dedicated(config.b2b.min_net_profit_usdc) {
+        ((config.b2b.min_net_profit_usdc * 1_000_000.0).round() as u64).max(1)
+    } else {
+        defaults.min_net_profit_usdc_raw
+    };
     SolverConfigInt {
         max_borrow_wsol_raw,
+        max_borrow_usdc_raw,
         min_net_profit_wsol_raw: min_net_wsol,
+        min_net_profit_usdc_raw,
         kamino_fee_ppm,
         allow_usdc_borrow: config.b2b.allow_usdc_borrow,
         inter_leg_safety_ppm,
@@ -521,6 +570,7 @@ fn build_solver_config_int(config: &AppConfig) -> SolverConfigInt {
         relay_tip_share_bps,
         relay_tip_max_lamports,
         relay_tip_min_protocol_lamports,
+        whale_relay_tip_share_cap_bps: 5_500,
         ..defaults
     }
 }
@@ -745,6 +795,7 @@ fn drain_and_commit_geyser_updates(
         st.reset_watermark();
     }
     for upd in ready {
+        observe_slot_first_seen(upd.slot);
         batch_upd_cnt += 1;
         max_slot = max_slot.max(upd.slot);
         max_wv = max_wv.max(upd.write_version);
@@ -763,8 +814,11 @@ fn drain_and_commit_geyser_updates(
             upd.owner,
             upd.lamports,
             &upd.data,
-            65_536,
+            262_144,
         );
+        if let Some(pk_b) = arb_quote_exact::pda::from_b58(&upd.pubkey) {
+            clear_intra_slot_shred_lock_for_account(snap, &pk_b);
+        }
         push_touched_mints(snap, &upd.pubkey, touched_mints);
     }
     geyser_upd_ing.fetch_add(batch_upd_cnt, Ordering::Relaxed);
@@ -831,7 +885,7 @@ async fn hydrate_missing_accounts_into_store(
     let mut fallback_logged = false;
     for pass in 0..2u32 {
         if pass > 0 {
-            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let missing: Vec<Pubkey> = {
             let st = exact_store.read();
@@ -931,109 +985,98 @@ async fn hydrate_missing_accounts_into_store(
             chunks.push(cur_chunk);
         }
 
-        for (idx, chunk) in chunks.into_iter().enumerate() {
-            if idx > 0 {
-                let pace_ms = if active_url == rpc_url { 20 } else { 250 };
-                tokio::time::sleep(Duration::from_millis(pace_ms)).await;
-            }
-            let str_keys: Vec<String> = chunk.iter().map(ToString::to_string).collect();
-            let body = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "getMultipleAccounts",
-                "params": [
-                    str_keys,
-                    { "encoding": "base64", "commitment": "processed" }
-                ]
-            });
-            let resp = match send_rpc_json_with_fallback(http_client, active_url, &body).await {
-                Ok(v) => v,
-                Err(primary_err) => {
-                    if let Some(fb) = fallback_rpc_url {
-                        if active_url != fb {
-                            if !fallback_logged {
+        let _ = (&mut active_url, &mut fallback_logged);
+        for wave in chunks.chunks(16) {
+            let mut join_set = tokio::task::JoinSet::new();
+            for chunk in wave.iter().cloned() {
+                let cl = http_client.clone();
+                let prim = rpc_url.to_string();
+                let fb_opt = fallback_rpc_url.map(str::to_string);
+                join_set.spawn(async move {
+                    let str_keys: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+                    let body = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "getMultipleAccounts",
+                        "params": [
+                            str_keys,
+                            { "encoding": "base64", "commitment": "processed" }
+                        ]
+                    });
+                    let resp = match send_rpc_json_with_fallback(&cl, &prim, &body).await {
+                        Ok(v) => v,
+                        Err(primary_err) => {
+                            if let Some(ref fb) = fb_opt {
+                                match send_rpc_json_with_fallback(&cl, fb, &body).await {
+                                    Ok(v) => v,
+                                    Err(fb_err) => {
+                                        warn!(
+                                            "[CURATOR] Parallel getMultipleAccounts failed ({} keys): {}",
+                                            chunk.len(),
+                                            arb_config::redact_url(&fb_err)
+                                        );
+                                        return None;
+                                    }
+                                }
+                            } else {
                                 warn!(
-                                    "[CURATOR] Primary RPC hydration failed ({}) — falling back to secondary RPC",
+                                    "[CURATOR] Parallel getMultipleAccounts failed ({} keys): {}",
+                                    chunk.len(),
                                     arb_config::redact_url(&primary_err)
                                 );
-                                fallback_logged = true;
+                                return None;
                             }
-                            active_url = fb;
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                            match send_rpc_json_with_fallback(http_client, active_url, &body).await {
-                                Ok(v) => v,
-                                Err(fb_err) => {
-                                    warn!(
-                                        "[CURATOR] Fallback getMultipleAccounts hydration failed ({} keys): {}",
-                                        chunk.len(),
-                                        arb_config::redact_url(&fb_err)
-                                    );
-                                    continue;
-                                }
-                            }
-                        } else {
-                            warn!(
-                                "[CURATOR] Stage-2 getMultipleAccounts hydration failed ({} keys): {}",
-                                chunk.len(),
-                                arb_config::redact_url(&primary_err)
-                            );
+                        }
+                    };
+                    let result = resp.get("result")?;
+                    let rpc_slot = result
+                        .get("context")
+                        .and_then(|c| c.get("slot"))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let vals = result.get("value").and_then(serde_json::Value::as_array)?;
+                    let mut decoded_batch: Vec<([u8; 32], Option<([u8; 32], u64, Vec<u8>)>)> =
+                        Vec::with_capacity(chunk.len());
+                    for (pk, entry) in chunk.iter().zip(vals.iter()) {
+                        if entry.is_null() {
+                            decoded_batch.push((pk.to_bytes(), None));
                             continue;
                         }
-                    } else {
-                        warn!(
-                            "[CURATOR] Stage-2 getMultipleAccounts hydration failed ({} keys): {}",
-                            chunk.len(),
-                            arb_config::redact_url(&primary_err)
-                        );
-                        continue;
+                        let owner_bytes = entry
+                            .get("owner")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|s| Pubkey::from_str(s).ok())
+                            .map(|p| p.to_bytes())
+                            .unwrap_or([0u8; 32]);
+                        let lamports = entry
+                            .get("lamports")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        let b64_str = entry
+                            .get("data")
+                            .and_then(serde_json::Value::as_array)
+                            .and_then(|a| a.first())
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default();
+                        decoded_batch.push((
+                            pk.to_bytes(),
+                            B64.decode(b64_str)
+                                .ok()
+                                .map(|raw| (owner_bytes, lamports, raw)),
+                        ));
                     }
-                }
-            };
-            let Some(result) = resp.get("result") else {
-                continue;
-            };
-            let rpc_slot = result
-                .get("context")
-                .and_then(|c| c.get("slot"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            let Some(vals) = result.get("value").and_then(serde_json::Value::as_array) else {
-                continue;
-            };
-            // Decode Base64 payloads + owner/lamports outside `exact_store.write()` so hot-path readers never wait on HTTP parsing.
-            let mut decoded_batch: Vec<([u8; 32], Option<([u8; 32], u64, Vec<u8>)>)> =
-                Vec::with_capacity(chunk.len());
-            for (pk, entry) in chunk.iter().zip(vals.iter()) {
-                if entry.is_null() {
-                    decoded_batch.push((pk.to_bytes(), None));
-                    continue;
-                }
-                let owner_bytes = entry
-                    .get("owner")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|s| Pubkey::from_str(s).ok())
-                    .map(|p| p.to_bytes())
-                    .unwrap_or([0u8; 32]);
-                let lamports = entry
-                    .get("lamports")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                let b64_str = entry
-                    .get("data")
-                    .and_then(serde_json::Value::as_array)
-                    .and_then(|a| a.first())
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                decoded_batch.push((
-                    pk.to_bytes(),
-                    B64.decode(b64_str)
-                        .ok()
-                        .map(|raw| (owner_bytes, lamports, raw)),
-                ));
+                    Some((rpc_slot, decoded_batch))
+                });
             }
-            {
+            while let Some(joined) = join_set.join_next().await {
+                let Ok(Some((rpc_slot, decoded_batch))) = joined else {
+                    continue;
+                };
                 let mut st = exact_store.write();
+                let mut abs_guard = global_rpc_confirmed_absent_pks().write();
+                let mut abs_changed = false;
                 for (pk_bytes, acct_opt) in decoded_batch {
+                    let pk_obj = Pubkey::new_from_array(pk_bytes);
                     if let Some((owner_bytes, lamports, raw)) = acct_opt {
                         st.upsert_from_rpc_with_meta(
                             pk_bytes,
@@ -1042,11 +1085,25 @@ async fn hydrate_missing_accounts_into_store(
                             lamports,
                             &raw,
                         );
+                        if let Some(uni) = universe_opt {
+                            clear_intra_slot_shred_lock_for_account(uni, &pk_bytes);
+                        } else {
+                            clear_intra_slot_shred_lock_raw(&pk_bytes);
+                        }
+                        if abs_guard.remove(&pk_obj) {
+                            abs_changed = true;
+                        }
                         hydrated += 1;
                     } else {
                         st.mark_absent(pk_bytes);
+                        if abs_guard.len() < 262_144 && abs_guard.insert(pk_obj) {
+                            abs_changed = true;
+                        }
                         marked_absent += 1;
                     }
+                }
+                if abs_changed {
+                    RPC_CONFIRMED_ABSENT_GEN.fetch_add(1, Ordering::Release);
                 }
             }
         }
@@ -1704,23 +1761,473 @@ fn extract_first_tx_sig(raw_tx: &[u8]) -> Option<[u8; 64]> {
     raw_tx[1..65].try_into().ok()
 }
 
+static OFA_LIVE_BUNDLE_SAFE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static RPC_CONFIRMED_ABSENT_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn global_rpc_confirmed_absent_pks() -> &'static PlRwLock<FxHashSet<Pubkey>> {
+    static SET: std::sync::OnceLock<PlRwLock<FxHashSet<Pubkey>>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| PlRwLock::new(FxHashSet::default()))
+}
+
+/// Clamp `max_borrow_wsol_raw` & `max_borrow_usdc_raw` in `O(1)` (`~15 ns`, `0` RPC) to `99.5%`
+/// of the live free liquidity sitting in Kamino's on-chain SPL supply vaults (`AccountStore`).
+/// Borrow ceiling after the live Kamino vault: 99.5% of the available liquidity, never
+/// below `own_inventory_raw` (funds already held, which need no loan).
+#[inline]
+fn clamp_borrow_cap_to_vault(
+    configured_cap: u64,
+    vault_available: u64,
+    own_inventory_raw: u64,
+) -> u64 {
+    let safe_cap = ((u128::from(vault_available) * 995) / 1_000) as u64;
+    configured_cap.min(safe_cap.max(own_inventory_raw))
+}
+
+/// Interval at which a `tx_br` may be built: the faster of BlockRazor and the QUIC rail.
+#[inline]
+fn tx_br_gate_interval_ms(br_interval_ms: u64, swqos_interval_ms: Option<u64>) -> u64 {
+    swqos_interval_ms.map_or(br_interval_ms, |q| q.min(br_interval_ms))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TxBrPlan {
+    blockrazor: bool,
+    swqos: bool,
+}
+
+/// Per-provider pacing of one signed `tx_br` across BlockRazor HTTP and ERPC SWQoS QUIC.
+/// Both rails carry the same signed bytes, so the transaction can execute at most once.
+struct TxBrRails {
+    br_interval_ms: u64,
+    swqos_interval_ms: Option<u64>,
+    last_br_http_ms: AtomicU64,
+    last_swqos_ms: AtomicU64,
+}
+
+impl TxBrRails {
+    fn new(br_interval_ms: u64, swqos_interval_ms: Option<u64>) -> Self {
+        Self {
+            br_interval_ms,
+            swqos_interval_ms,
+            last_br_http_ms: AtomicU64::new(0),
+            last_swqos_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// `mirror_allowed`: the transaction may also go over QUIC (it has no revert protection).
+    fn claim(&self, mirror_allowed: bool) -> TxBrPlan {
+        let Some(swqos_interval_ms) = self.swqos_interval_ms else {
+            // No QUIC rail: the upstream gate already paces at the BlockRazor interval.
+            return TxBrPlan {
+                blockrazor: true,
+                swqos: false,
+            };
+        };
+        TxBrPlan {
+            blockrazor: try_claim_jito_interval(&self.last_br_http_ms, self.br_interval_ms),
+            swqos: mirror_allowed
+                && try_claim_jito_interval(&self.last_swqos_ms, swqos_interval_ms),
+        }
+    }
+}
+
+#[inline]
+fn clamp_eval_cfg_to_live_kamino_vaults(
+    eval_cfg: &mut SolverConfigInt,
+    store: &AccountStore,
+    kamino: &arb_executor::KaminoReservePair,
+) {
+    if let Some(wsol_v) = arb_quote_exact::pda::from_b58(&kamino.wsol.reserve_source_liquidity) {
+        if let Some(raw) = store.get(&wsol_v) {
+            if let Some(avail) = arb_quote_exact::spl_token_amount(raw) {
+                // Fail-closed when Kamino WSOL vault is drained while still preserving the
+                // Own-WSOL inventory fast-path (`own_wsol_balance_raw`).
+                eval_cfg.max_borrow_wsol_raw = clamp_borrow_cap_to_vault(
+                    eval_cfg.max_borrow_wsol_raw,
+                    avail,
+                    eval_cfg.own_wsol_balance_raw,
+                );
+            }
+        }
+    }
+    if let Some(usdc_v) = arb_quote_exact::pda::from_b58(&kamino.usdc.reserve_source_liquidity) {
+        if let Some(raw) = store.get(&usdc_v) {
+            if let Some(avail) = arb_quote_exact::spl_token_amount(raw) {
+                // Fail-closed when Kamino USDC vault is drained.
+                eval_cfg.max_borrow_usdc_raw =
+                    clamp_borrow_cap_to_vault(eval_cfg.max_borrow_usdc_raw, avail, 0);
+            }
+        }
+    }
+}
+
+fn intra_slot_shred_locks() -> &'static PlRwLock<(u64, FxHashSet<[u8; 32]>)> {
+    static LOCKS: std::sync::OnceLock<PlRwLock<(u64, FxHashSet<[u8; 32]>)>> =
+        std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| PlRwLock::new((0, FxHashSet::default())))
+}
+
+#[inline]
+fn has_intra_slot_shred_lock(slot: u64, keys: &[[u8; 32]]) -> bool {
+    if keys.is_empty() {
+        return false;
+    }
+    let guard = intra_slot_shred_locks().read();
+    guard.0 == slot && keys.iter().any(|k| guard.1.contains(k))
+}
+
+#[inline]
+fn record_intra_slot_shred_locks(slot: u64, keys: &[[u8; 32]]) {
+    if keys.is_empty() {
+        return;
+    }
+    let mut guard = intra_slot_shred_locks().write();
+    if guard.0 != slot {
+        guard.0 = slot;
+        guard.1.clear();
+    }
+    for k in keys {
+        guard.1.insert(*k);
+    }
+}
+
+#[inline]
+fn clear_intra_slot_shred_lock_raw(key: &[u8; 32]) {
+    intra_slot_shred_locks().write().1.remove(key);
+}
+
+#[inline]
+fn clear_intra_slot_shred_lock_for_account(uni: &PoolUniverse, key: &[u8; 32]) {
+    let mut guard = intra_slot_shred_locks().write();
+    if guard.1.is_empty() {
+        return;
+    }
+    guard.1.remove(key);
+    let pk = Pubkey::new_from_array(*key);
+    if let Some(&pid) = uni.pool_index_by_pk.get(&pk) {
+        if let Some(meta) = uni.pools.get(usize::from(pid)) {
+            if let Some(va) = meta.vault_a {
+                guard.1.remove(&va.to_bytes());
+            }
+            if let Some(vb) = meta.vault_b {
+                guard.1.remove(&vb.to_bytes());
+            }
+        }
+        return;
+    }
+    for meta in &uni.pools {
+        let hit_a = meta.vault_a.is_some_and(|v| v == pk);
+        let hit_b = meta.vault_b.is_some_and(|v| v == pk);
+        if hit_a || hit_b {
+            guard.1.remove(&meta.pool_pk.to_bytes());
+            if let Some(va) = meta.vault_a {
+                guard.1.remove(&va.to_bytes());
+            }
+            if let Some(vb) = meta.vault_b {
+                guard.1.remove(&vb.to_bytes());
+            }
+        }
+    }
+}
+
+fn traded_pool_and_vault_keys(uni: &PoolUniverse, signed: &SignedV0Payload) -> Vec<[u8; 32]> {
+    let mut out = Vec::with_capacity(signed.opportunity.legs.len() * 3);
+    for leg in &signed.opportunity.legs {
+        if let Some(meta) = uni.pools.get(usize::from(leg.pool_id)) {
+            out.push(meta.pool_pk.to_bytes());
+            if let Some(va) = meta.vault_a {
+                out.push(va.to_bytes());
+            }
+            if let Some(vb) = meta.vault_b {
+                out.push(vb.to_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn build_strict_pool_and_vault_watch_set(uni: &PoolUniverse) -> FxHashSet<[u8; 32]> {
+    let mut set = FxHashSet::default();
+    set.reserve(uni.pools.len().saturating_mul(3));
+    for meta in &uni.pools {
+        set.insert(meta.pool_pk.to_bytes());
+        if let Some(va) = meta.vault_a {
+            set.insert(va.to_bytes());
+        }
+        if let Some(vb) = meta.vault_b {
+            set.insert(vb.to_bytes());
+        }
+    }
+    set
+}
+
+fn extend_universe_svm_extra_keys(
+    uni: &PoolUniverse,
+    store: &AccountStore,
+    sub_keys: &mut Vec<Pubkey>,
+) {
+    let whirlpool_pid: Pubkey = arb_quote_exact::pda::WHIRLPOOL.parse().expect("whirlpool pid");
+    let dlmm_pid: Pubkey = arb_quote_exact::pda::METEORA_DLMM.parse().expect("dlmm pid");
+    let clmm_pid: Pubkey = arb_quote_exact::pda::RAYDIUM_CLMM.parse().expect("clmm pid");
+    let mut sub_seen: FxHashSet<Pubkey> = sub_keys.iter().copied().collect();
+    for meta in &uni.pools {
+        for m in [meta.token_a_mint, meta.token_b_mint] {
+            if sub_seen.insert(m) {
+                sub_keys.push(m);
+            }
+        }
+        if let Some(raw) = store.get_at_slot(&meta.pool_pk.to_bytes(), u64::MAX, u64::MAX) {
+            let cfg_off_opt = match meta.dex {
+                ExecutableDex::RaydiumClmm if raw.len() >= 41 => Some(9usize),
+                ExecutableDex::RaydiumCpmm if raw.len() >= 40 => Some(8usize),
+                _ => None,
+            };
+            if let Some(off) = cfg_off_opt {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&raw[off..off + 32]);
+                let cfg_pk = Pubkey::new_from_array(arr);
+                if cfg_pk != Pubkey::default() && sub_seen.insert(cfg_pk) {
+                    sub_keys.push(cfg_pk);
+                }
+            }
+        }
+        let extra_pda = match meta.dex {
+            ExecutableDex::MeteoraDlmm => Some(
+                Pubkey::find_program_address(&[b"bitmap", meta.pool_pk.as_ref()], &dlmm_pid).0,
+            ),
+            ExecutableDex::RaydiumClmm => Some(
+                Pubkey::find_program_address(
+                    &[b"pool_tick_array_bitmap_extension", meta.pool_pk.as_ref()],
+                    &clmm_pid,
+                )
+                .0,
+            ),
+            ExecutableDex::OrcaWhirlpool => Some(
+                Pubkey::find_program_address(&[b"oracle", meta.pool_pk.as_ref()], &whirlpool_pid).0,
+            ),
+            _ => None,
+        };
+        if let Some(epk) = extra_pda {
+            if sub_seen.insert(epk) {
+                sub_keys.push(epk);
+            }
+        }
+    }
+}
+
+fn derive_pumpswap_fee_accounts(
+    uni_opt: Option<&PoolUniverse>,
+    store: &AccountStore,
+    payer_pk: &Pubkey,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+) -> Vec<Pubkey> {
+    let spl_token_pid: Pubkey = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".parse().unwrap();
+    let ata_pid: Pubkey = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL".parse().unwrap();
+    let ps_pid: Pubkey = PUMPSWAP_PROGRAM_STR.parse().expect("pumpswap pid");
+
+    let mut out = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut push_unique = |pk: Pubkey| {
+        if pk != Pubkey::default() && seen.insert(pk) {
+            out.push(pk);
+        }
+    };
+
+    if let Ok(gcfg) = Pubkey::from_str(PUMPSWAP_GLOBAL_CONFIG_STR) {
+        push_unique(gcfg);
+    }
+    if let Ok(fcfg) = Pubkey::from_str(PUMPSWAP_FEE_CONFIG_STR) {
+        push_unique(fcfg);
+    }
+    push_unique(Pubkey::find_program_address(&[b"global_volume_accumulator"], &ps_pid).0);
+    push_unique(
+        Pubkey::find_program_address(&[b"user_volume_accumulator", payer_pk.as_ref()], &ps_pid).0,
+    );
+
+    let mut quote_pairs: Vec<(Pubkey, Pubkey)> = vec![
+        (spl_token_pid, *wsol_mint),
+        (spl_token_pid, *usdc_mint),
+    ];
+    if let Some(uni) = uni_opt {
+        for meta in &uni.pools {
+            if meta.dex == ExecutableDex::PumpSwap {
+                let qp = (meta.token_b_program, meta.token_b_mint);
+                if !quote_pairs.contains(&qp) {
+                    quote_pairs.push(qp);
+                }
+            }
+        }
+    }
+
+    let mut push_wallet_and_atas = |wallet: Pubkey| {
+        push_unique(wallet);
+        for &(q_prog, q_mint) in &quote_pairs {
+            let (ata, _) = Pubkey::find_program_address(
+                &[wallet.as_ref(), q_prog.as_ref(), q_mint.as_ref()],
+                &ata_pid,
+            );
+            push_unique(ata);
+        }
+    };
+
+    for def_str in [
+        arb_quote_exact::pumpswap::PUMPSWAP_DEFAULT_PROTOCOL_FEE_RECIPIENT_STR,
+        arb_quote_exact::pumpswap::PUMPSWAP_DEFAULT_BUYBACK_FEE_RECIPIENT_STR,
+    ] {
+        if let Ok(pk) = Pubkey::from_str(def_str) {
+            push_wallet_and_atas(pk);
+        }
+    }
+    if let Ok(gcfg_pk) = Pubkey::from_str(PUMPSWAP_GLOBAL_CONFIG_STR) {
+        if let Some(raw) = store.get_at_slot(&gcfg_pk.to_bytes(), u64::MAX, u64::MAX) {
+            if let Ok(proto_recs) = arb_quote_exact::pumpswap::parse_protocol_fee_recipients(raw) {
+                for b in proto_recs {
+                    push_wallet_and_atas(Pubkey::new_from_array(b));
+                }
+            }
+            if let Ok(buyback_recs) = arb_quote_exact::pumpswap::parse_buyback_fee_recipients(raw) {
+                for b in buyback_recs {
+                    push_wallet_and_atas(Pubkey::new_from_array(b));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn v0_tx_needs_alt_extension_refresh(raw_tx: &[u8], target_alt: &Pubkey, cur_len: usize) -> bool {
+    let mut c = 0usize;
+    let Some(num_sigs) = arb_network::read_compact_u16(raw_tx, &mut c) else {
+        return false;
+    };
+    let Some(msg_start) = c.checked_add(num_sigs.saturating_mul(64)) else {
+        return false;
+    };
+    let Some(msg) = raw_tx.get(msg_start..) else {
+        return false;
+    };
+    if msg.first() != Some(&0x80) || msg.len() < 5 {
+        return false;
+    }
+    let mut mc = 4usize;
+    let Some(n_keys) = arb_network::read_compact_u16(msg, &mut mc) else {
+        return false;
+    };
+    mc = match mc.checked_add(n_keys * 32 + 32) {
+        Some(v) if v <= msg.len() => v,
+        _ => return false,
+    };
+    let Some(n_ixs) = arb_network::read_compact_u16(msg, &mut mc) else {
+        return false;
+    };
+    for _ in 0..n_ixs {
+        mc += 1;
+        let Some(al) = arb_network::read_compact_u16(msg, &mut mc) else {
+            return false;
+        };
+        mc += al;
+        let Some(dl) = arb_network::read_compact_u16(msg, &mut mc) else {
+            return false;
+        };
+        mc += dl;
+        if mc > msg.len() {
+            return false;
+        }
+    }
+    let Some(n_lookups) = arb_network::read_compact_u16(msg, &mut mc) else {
+        return false;
+    };
+    let target_bytes = target_alt.as_ref();
+    for _ in 0..n_lookups {
+        let Some(k_slice) = msg.get(mc..mc + 32) else {
+            return false;
+        };
+        mc += 32;
+        let Some(wl) = arb_network::read_compact_u16(msg, &mut mc) else {
+            return false;
+        };
+        let Some(w_idxs) = msg.get(mc..mc + wl) else {
+            return false;
+        };
+        mc += wl;
+        let Some(rl) = arb_network::read_compact_u16(msg, &mut mc) else {
+            return false;
+        };
+        let Some(r_idxs) = msg.get(mc..mc + rl) else {
+            return false;
+        };
+        mc += rl;
+        if k_slice == target_bytes {
+            if w_idxs
+                .iter()
+                .chain(r_idxs.iter())
+                .any(|&idx| usize::from(idx) >= cur_len)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn slot_seen_ring() -> &'static [(AtomicU64, AtomicU64); 64] {
+    static RING: std::sync::OnceLock<[(AtomicU64, AtomicU64); 64]> = std::sync::OnceLock::new();
+    RING.get_or_init(|| std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0))))
+}
+
+#[inline]
+fn observe_slot_first_seen(slot: u64) {
+    if slot == 0 {
+        return;
+    }
+    let bucket = &slot_seen_ring()[(slot as usize) & 63];
+    if bucket.0.load(Ordering::Relaxed) != slot {
+        bucket.1.store(now_unix_ms(), Ordering::Relaxed);
+        bucket.0.store(slot, Ordering::Release);
+    }
+}
+
+#[inline]
+fn global_slot_elapsed_ms(slot: u64) -> u64 {
+    let bucket = &slot_seen_ring()[(slot as usize) & 63];
+    if bucket.0.load(Ordering::Acquire) == slot {
+        now_unix_ms().saturating_sub(bucket.1.load(Ordering::Relaxed))
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn any_jito_endpoint_available(pool: &[(String, AtomicU64)], min_interval_ms: u64) -> bool {
+    let now = now_unix_ms();
+    pool.iter()
+        .any(|(_, last_ms)| now.saturating_sub(last_ms.load(Ordering::Relaxed)) >= min_interval_ms)
+}
+
 fn build_jito_eu_endpoints(primary: &str) -> Vec<(String, AtomicU64)> {
     let trimmed = primary.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let mut urls: Vec<String> = vec![trimmed.to_string()];
+    let mut urls: Vec<String> = Vec::with_capacity(5);
     if trimmed.contains("block-engine.jito.wtf") {
         for regional in [
+            "https://frankfurt.mainnet.block-engine.jito.wtf",
             "https://amsterdam.mainnet.block-engine.jito.wtf",
             "https://london.mainnet.block-engine.jito.wtf",
             "https://dublin.mainnet.block-engine.jito.wtf",
-            "https://frankfurt.mainnet.block-engine.jito.wtf",
         ] {
             if !urls.iter().any(|u| u.eq_ignore_ascii_case(regional)) {
                 urls.push(regional.to_string());
             }
         }
+    }
+    if !urls.iter().any(|u| u.eq_ignore_ascii_case(trimmed))
+        && !trimmed.eq_ignore_ascii_case("https://mainnet.block-engine.jito.wtf")
+    {
+        urls.insert(0, trimmed.to_string());
     }
     urls.into_iter().map(|u| (u, AtomicU64::new(0))).collect()
 }
@@ -1741,18 +2248,21 @@ fn claim_jito_endpoints(
     pool: &[(String, AtomicU64)],
     min_interval_ms: u64,
     max_targets: usize,
+    reserve_frankfurt_for_vip: bool,
 ) -> Vec<String> {
-    static JITO_RR_CURSOR: AtomicUsize = AtomicUsize::new(0);
     if pool.is_empty() || max_targets == 0 {
         return Vec::new();
     }
-    let start = JITO_RR_CURSOR.fetch_add(1, Ordering::Relaxed) % pool.len();
     let mut chosen = Vec::with_capacity(max_targets.min(pool.len()));
-    for offset in 0..pool.len() {
+    let start_idx = if reserve_frankfurt_for_vip && pool.len() > 1 {
+        1
+    } else {
+        0
+    };
+    for (url, last_ms) in pool.iter().skip(start_idx) {
         if chosen.len() >= max_targets {
             break;
         }
-        let (url, last_ms) = &pool[(start + offset) % pool.len()];
         if try_claim_jito_interval(last_ms, min_interval_ms) {
             chosen.push(url.clone());
         }
@@ -1776,7 +2286,8 @@ async fn submit_jito_eu_fanout(
     if pool.is_empty() || tip_strs.is_empty() || tip_lamports < 1_000 {
         return (false, false, None);
     }
-    let targets = claim_jito_endpoints(pool, min_interval_ms, max_targets);
+    let reserve_vip = source == "SHRED" && tip_lamports < 75_000;
+    let targets = claim_jito_endpoints(pool, min_interval_ms, max_targets, reserve_vip);
     if targets.is_empty() {
         return (false, false, None);
     }
@@ -1880,6 +2391,14 @@ async fn submit_jito_eu_fanout(
                 });
             }
             Err(e) => {
+                if e.to_string().contains("429") {
+                    let extra_backoff = 1_250u64.saturating_sub(min_interval_ms);
+                    for (u, ts) in pool {
+                        if u == &ep {
+                            ts.store(now_unix_ms().saturating_add(extra_backoff), Ordering::Release);
+                        }
+                    }
+                }
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -1988,8 +2507,12 @@ async fn submit_jito_and_kolibrio_and_record(
     let cu_limit = signed.opportunity.calibrated_cu_limit;
     let wire_bytes = signed.raw_tx_bytes.len();
     let max_targets = if tip_lamports >= 500_000 { 2 } else { 1 };
+    let slot_elapsed_ms = global_slot_elapsed_ms(detect_slot);
     let allow_jito_leader = if jito_direct_enabled && tip_lamports >= 1_000 {
-        if leader_tracker_opt.and_then(|t| t.is_jito_leader_window(detect_slot, 2)) == Some(false) {
+        if leader_tracker_opt
+            .and_then(|t| t.is_jito_arrival_slot(detect_slot, slot_elapsed_ms, 400))
+            == Some(false)
+        {
             jito_leader_skips_cl.fetch_add(1, Ordering::Relaxed);
             false
         } else {
@@ -1998,32 +2521,38 @@ async fn submit_jito_and_kolibrio_and_record(
     } else {
         false
     };
-    let (kol_res, jito_fanout) = if allow_jito_leader {
+    let kol_is_bundle_safe = OFA_LIVE_BUNDLE_SAFE.load(Ordering::Acquire);
+    let (kol_res_opt, jito_fanout) = if allow_jito_leader {
         if let Some(j_cl) = jito_http_opt {
-            tokio::join!(
-                ofa_cl.submit_signed_v0(signed),
-                submit_jito_eu_fanout(
-                    j_cl,
-                    jito_pool,
-                    jito_tip_strs,
-                    &signed.base64_tx,
-                    jito_min_interval_ms,
-                    max_targets,
-                    source,
-                    detect_slot,
-                    tip_lamports,
-                    &signed.signature_b58,
-                ),
+            let jf = submit_jito_eu_fanout(
+                j_cl,
+                jito_pool,
+                jito_tip_strs,
+                &signed.base64_tx,
+                jito_min_interval_ms,
+                max_targets,
+                source,
+                detect_slot,
+                tip_lamports,
+                &signed.signature_b58,
             )
+            .await;
+            if !jf.1 && kol_is_bundle_safe {
+                (Some(ofa_cl.submit_signed_v0(signed).await), jf)
+            } else {
+                (None, jf)
+            }
+        } else if kol_is_bundle_safe {
+            (Some(ofa_cl.submit_signed_v0(signed).await), (false, false, None))
         } else {
-            (ofa_cl.submit_signed_v0(signed).await, (false, false, None))
+            return;
         }
     } else {
-        (ofa_cl.submit_signed_v0(signed).await, (false, false, None))
+        return;
     };
 
     let (send_jito, jito_ok, jito_err_opt) = jito_fanout;
-    let kol_ok = matches!(&kol_res, Ok(r) if r.accepted);
+    let kol_ok = matches!(&kol_res_opt, Some(Ok(r)) if r.accepted);
     if kol_ok || jito_ok {
         if send_jito && !jito_ok {
             warn!(
@@ -2034,11 +2563,11 @@ async fn submit_jito_and_kolibrio_and_record(
                 "[JITO] Direct fan-out failed while Kolibrio accepted"
             );
         }
-        if !kol_ok {
+        if kol_res_opt.is_some() && !kol_ok {
             warn!(
                 source,
                 slot = detect_slot,
-                kol_res = ?kol_res,
+                kol_res = ?kol_res_opt,
                 sig = %signed.signature_b58,
                 "[OFA] Kolibrio rejected while Jito accepted"
             );
@@ -2060,8 +2589,15 @@ async fn submit_jito_and_kolibrio_and_record(
             wsol_mint,
             out_atas,
         );
-        let ofa_rtt_us = kol_res.as_ref().ok().map(|r| r.elapsed_us).unwrap_or(0);
-        let provider_id = kol_res.as_ref().ok().and_then(|r| r.provider_id.clone());
+        let ofa_rtt_us = kol_res_opt
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(|r| r.elapsed_us)
+            .unwrap_or(0);
+        let provider_id = kol_res_opt
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|r| r.provider_id.clone());
         info!(
             source,
             slot = detect_slot,
@@ -2091,7 +2627,7 @@ async fn submit_jito_and_kolibrio_and_record(
             tip_lamports,
             signed.opportunity.net_profit_raw,
         ));
-    } else if let Err(e) = kol_res {
+    } else if let Some(Err(e)) = kol_res_opt {
         ofa_err_cl.fetch_add(1, Ordering::Relaxed);
         tel_cl.record_solve_us(solve_us);
         warn!(
@@ -2136,8 +2672,53 @@ async fn submit_blockrazor_and_record(
     detect_slot: u64,
     solve_us: u64,
     wsol_mint: Pubkey,
-    out_atas: Vec<Pubkey>,
+    mut out_atas: Vec<Pubkey>,
+    rails: &TxBrRails,
+    swqos: Option<&Arc<ErpcSwqosRail>>,
+    mirror_allowed: bool,
 ) {
+    let plan = rails.claim(mirror_allowed && swqos.is_some());
+    if let (true, Some(rail)) = (plan.swqos, swqos) {
+        let rail = Arc::clone(rail);
+        let raw = signed.raw_tx_bytes.clone();
+        let sig = signed.signature_b58.clone();
+        tokio::spawn(async move {
+            let t_q = Instant::now();
+            match rail.send(raw).await {
+                Ok(()) => info!(
+                    source,
+                    slot = detect_slot,
+                    quic_us = u64::try_from(t_q.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    sig = %sig,
+                    "[ERPC SWQOS SENT] Signed V0 handed to staked QUIC"
+                ),
+                Err(e) => {
+                    warn!(source, slot = detect_slot, sig = %sig, "[ERPC SWQOS ERROR] {e}")
+                }
+            }
+        });
+        if !plan.blockrazor {
+            infl_cl.fetch_add(1, Ordering::Relaxed);
+            record_dispatch_and_maybe_queue_reconcile(
+                tel_cl,
+                Some(rec_cl),
+                "erpc_swqos",
+                signed,
+                solve_us,
+                wsol_mint,
+                std::mem::take(&mut out_atas),
+            );
+            return;
+        }
+    } else if !plan.blockrazor {
+        debug!(
+            source,
+            slot = detect_slot,
+            sig = %signed.signature_b58,
+            "[TX_BR SKIP] BlockRazor interval closed and no QUIC mirror for this transaction"
+        );
+        return;
+    }
     let t0 = Instant::now();
     match br_cl.send_transaction(&signed.base64_tx).await {
         Ok(br_sig) => {
@@ -2187,7 +2768,21 @@ async fn submit_blockrazor_and_record(
         }
         Err(e) => {
             ofa_err_cl.fetch_add(1, Ordering::Relaxed);
-            tel_cl.record_solve_us(solve_us);
+            if plan.swqos {
+                // The same signed bytes already left over QUIC: keep them reconciled.
+                infl_cl.fetch_add(1, Ordering::Relaxed);
+                record_dispatch_and_maybe_queue_reconcile(
+                    tel_cl,
+                    Some(rec_cl),
+                    "erpc_swqos",
+                    signed,
+                    solve_us,
+                    wsol_mint,
+                    out_atas,
+                );
+            } else {
+                tel_cl.record_solve_us(solve_us);
+            }
             warn!(
                 source,
                 slot = detect_slot,
@@ -2653,15 +3248,24 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     let payer_wsol_ata_b58 = payer_wsol_ata.to_string();
     let mut init_store = AccountStore::with_max_slot_lag(max_slot_lag);
     let mut boot_static_keys: HashSet<String> = HashSet::new();
+    let wsol_mint_b58 = wsol_mint.to_string();
+    let usdc_mint_b58 = usdc_mint.to_string();
     let mut boot_keys: Vec<&str> = vec![
         SYSVAR_CLOCK_B58,
         payer_pk_b58.as_str(),
         payer_wsol_ata_b58.as_str(),
+        wsol_mint_b58.as_str(),
+        usdc_mint_b58.as_str(),
         kamino_reserves.wsol.lending_market.as_str(),
         kamino_reserves.wsol.lending_market_authority.as_str(),
         kamino_reserves.wsol.reserve.as_str(),
         kamino_reserves.wsol.reserve_source_liquidity.as_str(),
         kamino_reserves.wsol.reserve_liquidity_fee_receiver.as_str(),
+        kamino_reserves.usdc.lending_market.as_str(),
+        kamino_reserves.usdc.lending_market_authority.as_str(),
+        kamino_reserves.usdc.reserve.as_str(),
+        kamino_reserves.usdc.reserve_source_liquidity.as_str(),
+        kamino_reserves.usdc.reserve_liquidity_fee_receiver.as_str(),
     ];
     if pumpswap_enabled {
         boot_keys.push(PUMPSWAP_GLOBAL_CONFIG_STR);
@@ -2675,11 +3279,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     }
     let watch_arc: Arc<std::sync::RwLock<HashSet<String>>> =
         Arc::new(std::sync::RwLock::new(boot_static_keys.clone()));
-    let bin_watch_init: FxHashSet<[u8; 32]> = boot_static_keys
-        .iter()
-        .filter_map(|s| arb_quote_exact::pda::from_b58(s))
-        .collect();
-    let bin_watch_arc: Arc<PlRwLock<FxHashSet<[u8; 32]>>> = Arc::new(PlRwLock::new(bin_watch_init));
+    let bin_watch_arc: Arc<PlRwLock<FxHashSet<[u8; 32]>>> =
+        Arc::new(PlRwLock::new(FxHashSet::default()));
     init_store.set_stream_scope(Some(StreamScope {
         static_keys: boot_static_keys.clone(),
         dynamic: Arc::clone(&watch_arc),
@@ -2800,6 +3401,16 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
 
     let seeded_atas = seed_known_open_atas(&reconcile_http_client, &rpc_url, &payer_pk).await;
     info!("[WALLET] Seeded {} open token ATA(s) on boot", seeded_atas.len());
+    {
+        let mut st = exact_store.write();
+        let mut w_dyn = watch_arc.write().expect("watch_arc write");
+        for &ata_pk in &seeded_atas {
+            let s = ata_pk.to_string();
+            boot_static_keys.insert(s.clone());
+            w_dyn.insert(s);
+            st.track(ata_pk.to_bytes());
+        }
+    }
     let known_open_atas = Arc::new(StdRwLock::new(seeded_atas));
     let boot_hydrate_pks: Vec<Pubkey> = boot_static_keys
         .iter()
@@ -2814,6 +3425,34 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         None,
     )
     .await;
+    if pumpswap_enabled {
+        let ps_boot_pks = derive_pumpswap_fee_accounts(
+            None,
+            &exact_store.read(),
+            &payer_pk,
+            &wsol_mint,
+            &usdc_mint,
+        );
+        {
+            let mut st = exact_store.write();
+            let mut w_dyn = watch_arc.write().expect("watch_arc write");
+            for &pk in &ps_boot_pks {
+                let s = pk.to_string();
+                boot_static_keys.insert(s.clone());
+                w_dyn.insert(s);
+                st.track(pk.to_bytes());
+            }
+        }
+        let _ = hydrate_missing_accounts_into_store(
+            &reconcile_http_client,
+            &rpc_url,
+            fallback_rpc_url.as_deref(),
+            &exact_store,
+            &ps_boot_pks,
+            None,
+        )
+        .await;
+    }
     let init_own_wsol_raw: u64 = {
         let st = exact_store.read();
         st.get(&payer_wsol_ata.to_bytes())
@@ -2913,7 +3552,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let fb_url = fallback_rpc_url.clone();
         let mut s_rx = shutdown_rx.clone();
         bg_tasks.push(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(3));
+            let mut ticker = tokio::time::interval(Duration::from_millis(400));
             loop {
                 tokio::select! {
                     _ = s_rx.changed() => {
@@ -2940,14 +3579,13 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     // 3b. Dynamic Jito Tip Floor Oracle + HTTP/2 Warm Keep-Alive
     if let Some(ref j_http) = jito_http_client {
         let j_cl = j_http.clone();
-        let j_url = jito_url.clone();
         let floor_arc = Arc::clone(&jito_tip_floor_lamports);
         let max_tip_cap = config.fees.max_tip_lamports;
+        let jito_eu_warm = Arc::clone(&jito_eu_endpoints);
         let mut s_rx = shutdown_rx.clone();
         bg_tasks.push(tokio::spawn(async move {
             let mut floor_ticker = tokio::time::interval(Duration::from_secs(15));
-            let mut warm_ticker = tokio::time::interval(Duration::from_secs(30));
-            let bundles_url = format!("{}/api/v1/bundles", j_url.trim_end_matches('/'));
+            let mut warm_ticker = tokio::time::interval(Duration::from_secs(25));
             let ping_body = serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -2976,7 +3614,12 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                         }
                     }
                     _ = warm_ticker.tick() => {
-                        let _ = j_cl.post(&bundles_url).json(&ping_body).send().await;
+                        for (ep_base, last_ms) in jito_eu_warm.iter() {
+                            if try_claim_jito_interval(last_ms, 25_000) {
+                                let ep_url = format!("{}/api/v1/bundles", ep_base.trim_end_matches('/'));
+                                let _ = j_cl.post(&ep_url).json(&ping_body).send().await;
+                            }
+                        }
                     }
                 }
             }
@@ -3070,6 +3713,12 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         .then(|| Arc::new(InRamSvmSimulator::new_empty()));
     if !dry_run {
         if let Some(ref sim) = inram_svm {
+            if let Ok(lma_wsol) = Pubkey::from_str(&kamino_reserves.wsol.lending_market_authority) {
+                sim.register_stateless_pda(lma_wsol);
+            }
+            if let Ok(lma_usdc) = Pubkey::from_str(&kamino_reserves.usdc.lending_market_authority) {
+                sim.register_stateless_pda(lma_usdc);
+            }
             let sim_cl = Arc::clone(sim);
             let rpc_cl = rpc_url.clone();
             bg_tasks.push(tokio::spawn(async move {
@@ -3080,6 +3729,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     arb_quote_exact::pda::WHIRLPOOL,
                     arb_quote_exact::pda::METEORA_DLMM,
                     PUMPSWAP_PROGRAM_STR,
+                    "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
                     "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD",
                 ];
                 let pids: Vec<Pubkey> = program_strs
@@ -3109,10 +3759,44 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             Arc::clone(&leader_tracker),
             shutdown_rx.clone(),
         )));
+        if config.erpc.enabled && config.erpc.leader_slots_enabled {
+            bg_tasks.push(tokio::spawn(run_erpc_leader_slots_poller(
+                rpc_url.clone(),
+                config.erpc.leader_slots_region.clone(),
+                config.erpc.leader_slots_refresh_secs,
+                Arc::clone(&leader_tracker),
+                shutdown_rx.clone(),
+            )));
+        }
     }
 
     let client_alt_cache: Arc<PlRwLock<FxHashMap<Pubkey, AddressLookupTableAccount>>> =
         Arc::new(PlRwLock::new(FxHashMap::default()));
+    const CLIENT_ALT_CACHE_TSV_PATH: &str = "/var/lib/solana-arb/client_alts.tsv";
+    if let Ok(raw_tsv) = std::fs::read_to_string(CLIENT_ALT_CACHE_TSV_PATH) {
+        let mut guard = client_alt_cache.write();
+        for line in raw_tsv.lines() {
+            let mut parts = line.split('\t');
+            let (Some(k_s), Some(addrs_s)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let Ok(key) = Pubkey::from_str(k_s.trim()) else {
+                continue;
+            };
+            let addresses: Vec<Pubkey> = addrs_s
+                .split(',')
+                .filter_map(|s| Pubkey::from_str(s.trim()).ok())
+                .collect();
+            if !addresses.is_empty() && guard.len() < 32_768 {
+                guard.insert(key, AddressLookupTableAccount { key, addresses });
+            }
+        }
+        info!(
+            loaded_tables = guard.len(),
+            path = CLIENT_ALT_CACHE_TSV_PATH,
+            "[SHRED ALT-CACHE] Warmed persisted 3rd-party V0 ALTs from disk at boot"
+        );
+    }
 
     if !shred_endpoint.is_empty() {
         let (shred_batch_tx, mut shred_batch_rx) = mpsc::channel::<ShredBatch>(256);
@@ -3125,21 +3809,27 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         }));
 
         // Global RAM 3rd-party V0 ALT cache hydrator (bounded FIFO up to 32,768 tables).
-        let (client_alt_req_tx, mut client_alt_req_rx) = mpsc::channel::<Pubkey>(8_192);
+        let (client_alt_req_tx, mut client_alt_req_rx) = mpsc::channel::<Pubkey>(16_384);
+        let (client_alt_refresh_tx, mut client_alt_refresh_rx) = mpsc::channel::<Pubkey>(2_048);
         {
             let rpc_calt = Arc::clone(&rpc_client);
             let cache_calt = Arc::clone(&client_alt_cache);
             let mut s_rx = shutdown_rx.clone();
             bg_tasks.push(tokio::spawn(async move {
                 const MAX_CLIENT_ALTS: usize = 32_768;
-                const MAX_QUEUED_ALTS: usize = 4_096;
+                const MAX_QUEUED_ALTS: usize = 16_384;
                 const RPC_ALT_BATCH_SIZE: usize = 100;
                 let mut queued: std::collections::VecDeque<Pubkey> =
                     std::collections::VecDeque::with_capacity(MAX_QUEUED_ALTS);
                 let mut seen_attempted: FxHashSet<Pubkey> = FxHashSet::default();
+                let mut last_refresh_ms: FxHashMap<Pubkey, u64> = FxHashMap::default();
                 let mut evict_order: std::collections::VecDeque<Pubkey> =
                     std::collections::VecDeque::with_capacity(MAX_CLIENT_ALTS);
-                let mut ticker = tokio::time::interval(Duration::from_millis(25));
+                for existing_pk in cache_calt.read().keys().copied() {
+                    seen_attempted.insert(existing_pk);
+                    evict_order.push_back(existing_pk);
+                }
+                let mut ticker = tokio::time::interval(Duration::from_millis(3));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
                 async fn flush_alt_batch(
@@ -3170,20 +3860,57 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             }
                         }
                         if !parsed.is_empty() {
-                            let mut guard = cache_calt.write();
-                            for (pk, acc) in parsed {
-                                if !guard.contains_key(&pk) {
-                                    while guard.len() >= max_alts {
-                                        if let Some(oldest) = evict_order.pop_front() {
-                                            guard.remove(&oldest);
-                                            seen_attempted.remove(&oldest);
-                                        } else {
-                                            break;
+                            let mut persist_snapshot: Option<Vec<(Pubkey, Vec<Pubkey>)>> = None;
+                            {
+                                let mut guard = cache_calt.write();
+                                let prev_len = guard.len();
+                                let mut extended_existing = false;
+                                for (pk, acc) in parsed {
+                                    if let Some(prev_acc) = guard.get(&pk) {
+                                        if acc.addresses.len() > prev_acc.addresses.len() {
+                                            extended_existing = true;
                                         }
+                                    } else {
+                                        while guard.len() >= max_alts {
+                                            if let Some(oldest) = evict_order.pop_front() {
+                                                guard.remove(&oldest);
+                                                seen_attempted.remove(&oldest);
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        evict_order.push_back(pk);
                                     }
-                                    evict_order.push_back(pk);
+                                    guard.insert(pk, acc);
                                 }
-                                guard.insert(pk, acc);
+                                if extended_existing || guard.len() / 64 > prev_len / 64 {
+                                    persist_snapshot = Some(
+                                        guard
+                                            .iter()
+                                            .map(|(k, t)| (*k, t.addresses.clone()))
+                                            .collect(),
+                                    );
+                                }
+                            }
+                            if let Some(rows) = persist_snapshot {
+                                tokio::task::spawn_blocking(move || {
+                                    let mut buf = String::with_capacity(rows.len() * 128);
+                                    for (k, addrs) in rows {
+                                        buf.push_str(&k.to_string());
+                                        buf.push('\t');
+                                        for (i, a) in addrs.iter().enumerate() {
+                                            if i > 0 {
+                                                buf.push(',');
+                                            }
+                                            buf.push_str(&a.to_string());
+                                        }
+                                        buf.push('\n');
+                                    }
+                                    let tmp = format!("{CLIENT_ALT_CACHE_TSV_PATH}.tmp");
+                                    if std::fs::write(&tmp, buf).is_ok() {
+                                        let _ = std::fs::rename(&tmp, CLIENT_ALT_CACHE_TSV_PATH);
+                                    }
+                                });
                             }
                         } else {
                             // Clear from `seen_attempted` on empty/failed lookup so transient issues never ban ALTs.
@@ -3203,6 +3930,18 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                         biased;
                         _ = s_rx.changed() => {
                             if *s_rx.borrow() { break; }
+                        }
+                        maybe_ext_pk = client_alt_refresh_rx.recv() => {
+                            if let Some(pk) = maybe_ext_pk {
+                                let now = now_unix_ms();
+                                if now.saturating_sub(last_refresh_ms.get(&pk).copied().unwrap_or(0)) >= 5_000
+                                    && queued.len() < MAX_QUEUED_ALTS
+                                {
+                                    last_refresh_ms.insert(pk, now);
+                                    seen_attempted.insert(pk);
+                                    queued.push_back(pk);
+                                }
+                            }
                         }
                         maybe_pk = client_alt_req_rx.recv() => {
                             let Some(pk) = maybe_pk else { break; };
@@ -3257,6 +3996,16 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             })
             .collect();
         enabled_dex_progs.insert(arb_b2b_engine::JUPITER_V6_PROGRAM.to_bytes());
+        for router_b58 in [
+            "DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH",
+            "T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT",
+            "6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma",
+        ] {
+            if let Some(rb) = arb_quote_exact::pda::from_b58(router_b58) {
+                enabled_dex_progs.insert(rb);
+            }
+        }
+        let calt_refresh_shred = client_alt_refresh_tx.clone();
         let watch_shred = Arc::clone(&bin_watch_arc);
         let uni_shred = Arc::clone(&shared_universe);
         let dirty_shred = Arc::clone(&dirty_set);
@@ -3280,6 +4029,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     }
                     maybe_batch = shred_batch_rx.recv() => {
                         let Some(batch) = maybe_batch else { break; };
+                        observe_slot_first_seen(batch.slot);
                         let watch_ro = watch_shred.read();
                         if watch_ro.is_empty() {
                             continue;
@@ -3289,18 +4039,35 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             let touches_static_watched = tx_slice.touches_any(|k| watch_ro.contains(k));
                             let v0_alts = extract_v0_alt_table_keys(tx_slice.raw_tx);
                             let mut matched_client_alts: Vec<AddressLookupTableAccount> = Vec::new();
+                            let mut has_known_client_alt = false;
                             if !v0_alts.is_empty() {
+                                const COLD_ALT_SENTINEL: Pubkey = Pubkey::new_from_array([0xFE; 32]);
                                 let calt_ro = calt_shred.read();
                                 let mut hits = 0u64;
                                 let mut misses = 0u64;
                                 for tbl_pk in &v0_alts {
                                     if let Some(acc) = calt_ro.get(tbl_pk) {
                                         hits += 1;
+                                        has_known_client_alt = true;
+                                        if v0_tx_needs_alt_extension_refresh(
+                                            tx_slice.raw_tx,
+                                            tbl_pk,
+                                            acc.addresses.len(),
+                                        ) {
+                                            let _ = calt_refresh_shred.try_send(*tbl_pk);
+                                        }
                                         matched_client_alts.push(acc.clone());
                                     } else {
                                         misses += 1;
                                         let _ = calt_req_shred.try_send(*tbl_pk);
+                                        matched_client_alts.push(AddressLookupTableAccount {
+                                            key: *tbl_pk,
+                                            addresses: vec![COLD_ALT_SENTINEL; 256],
+                                        });
                                     }
+                                }
+                                if !has_known_client_alt && !touches_static_watched {
+                                    matched_client_alts.clear();
                                 }
                                 if hits > 0 {
                                     client_alt_hits_shred.fetch_add(hits, Ordering::Relaxed);
@@ -3395,6 +4162,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             } else if writable_watched.is_empty() {
                                 return;
                             }
+                            if touches_any_pool && can_predecode_cleanly && pre_decoded.is_none() {
+                                for k in &writable_watched {
+                                    dirty_shred.mark_write_locked(k, batch.slot);
+                                }
+                            }
                             let should_dispatch_preblock = if can_predecode_cleanly {
                                 pre_decoded.is_some()
                             } else {
@@ -3460,7 +4232,6 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let cur_prom_cnt = Arc::clone(&curated_promotable);
         let cur_tot_cnt = Arc::clone(&curated_total);
         let bin_watch_cur = Arc::clone(&bin_watch_arc);
-        let watch_cur = Arc::clone(&watch_arc);
         let pinax_url = config.b2b.pinax_endpoint.clone();
         let pinax_jwt = config.b2b.resolve_pinax_jwt();
         let rpc_for_cur = rpc_url.clone();
@@ -3469,7 +4240,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let fb_rpc_hydr = fallback_rpc_client.clone();
         let http_hydr = curator_http_client.clone();
         let max_pools = config.b2b.max_curated_pools;
-        let refresh_secs = config.b2b.curator_refresh_secs.max(90);
+        let refresh_secs = config.b2b.curator_refresh_secs.max(30);
         let dexes_cur = enabled_dexes.clone();
         let static_watch_keys: Vec<String> = boot_static_keys.iter().cloned().collect();
         let mut s_rx = shutdown_rx.clone();
@@ -3487,9 +4258,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 min_max_single_swap_usd_1h: 0.0,
                 max_base_fee_ppm: 25_000,
                 max_dlmm_avg_total_fee_ppm_1h: 50_000,
-                max_curated_pools: max_pools.clamp(2, 4_000),
-                max_pools_per_mint: 12,
-                prewarm_array_radius: array_radius,
+                max_curated_pools: max_pools.clamp(2, 32_768),
+                max_pools_per_mint: 16,
+                prewarm_array_radius: array_radius.max(6),
                 counterparty_pool_mode: true,
                 enabled_dexes: dexes_cur.clone(),
                 ..Default::default()
@@ -3536,6 +4307,23 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             Ok(rep) => {
                                 let staged_snap = staged_uni.load();
                                 let mut sub_keys = staged_snap.all_subscribed_account_pubkeys();
+                                {
+                                    let st_ro = store_cur.read();
+                                    extend_universe_svm_extra_keys(&staged_snap, &st_ro, &mut sub_keys);
+                                    if pumpswap_enabled {
+                                        for pk in derive_pumpswap_fee_accounts(
+                                            Some(&staged_snap),
+                                            &st_ro,
+                                            &payer_pk,
+                                            &wsol_mint,
+                                            &usdc_mint,
+                                        ) {
+                                            if !sub_keys.contains(&pk) {
+                                                sub_keys.push(pk);
+                                            }
+                                        }
+                                    }
+                                }
                                 for gk in &static_watch_keys {
                                     if let Ok(pk) = Pubkey::from_str(gk) {
                                         if !sub_keys.contains(&pk) {
@@ -3577,14 +4365,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     sub_keys.iter().map(ToString::to_string).collect();
                                 let _ = rep_watch_tx.send(replace_list).await;
                                 // Allow Geyser subscribe filter to apply and edge RPC slot to catch up past tracked_since
-                                tokio::time::sleep(Duration::from_millis(1_500)).await;
-                                if let Ok(w_guard) = watch_cur.read() {
-                                    let confirmed_bin: FxHashSet<[u8; 32]> = w_guard
-                                        .iter()
-                                        .filter_map(|s| arb_quote_exact::pda::from_b58(s))
-                                        .collect();
-                                    *bin_watch_cur.write() = confirmed_bin;
-                                }
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                *bin_watch_cur.write() =
+                                    build_strict_pool_and_vault_watch_set(&staged_snap);
                                 let (hydrated, absent) = hydrate_missing_accounts_into_store(
                                     &http_hydr,
                                     &rpc_for_cur,
@@ -3703,7 +4486,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     let jitodontfront_enabled = config.execution.jitodontfront_enabled;
     let effective_rate_limit_ms = config.execution.bundle_rate_limit_ms.max(25);
     let jito_floor_ms = if jito_auth_uuid_from_env().is_some() {
-        200
+        150
     } else {
         1_050
     };
@@ -3738,7 +4521,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     const MAX_CONCURRENT_GEYSER_PRESIMS: usize = 8;
     const GEYSER_BR_PRIORITY_YIELD_MS: u64 = 0;
     const GEYSER_BR_MAX_PRESIM_US: u64 = 3_500;
-    let br_min_interval_ms = arb_config::BLOCKRAZOR_MIN_SEND_INTERVAL_MS;
+    let br_http_interval_ms = config.blockrazor.min_send_interval_ms();
     let mut br_client_opt: Option<BlockrazorClient> = None;
     let mut br_tip_pubkeys: Vec<Pubkey> = Vec::new();
     if !dry_run && config.blockrazor.enabled {
@@ -3798,6 +4581,32 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             }
         }
     }
+    // Rail 3: ERPC SWQoS QUIC mirrors the signed `tx_br` (one persistent Frankfurt connection).
+    let mut swqos_rail: Option<Arc<ErpcSwqosRail>> = None;
+    if !dry_run && config.erpc_swqos.enabled {
+        if br_client_opt.is_none() {
+            warn!("[ERPC SWQOS] Disabled: it mirrors tx_br and needs [blockrazor] armed");
+        } else {
+            match ErpcSwqosRail::connect(&config.erpc_swqos).await {
+                Ok(rail) => {
+                    info!(
+                        region = %config.erpc_swqos.region,
+                        identity = %rail.identity_pubkey(),
+                        max_rps = config.erpc_swqos.max_rps.min(arb_config::ERPC_SWQOS_MAX_RPS),
+                        "[ERPC SWQOS] Armed persistent QUIC rail"
+                    );
+                    swqos_rail = Some(Arc::new(rail));
+                }
+                Err(e) => warn!("[ERPC SWQOS] Disabled at boot: {e}"),
+            }
+        }
+    }
+    let swqos_interval_ms = swqos_rail
+        .as_ref()
+        .map(|_| config.erpc_swqos.min_send_interval_us().div_ceil(1_000));
+    let swqos_on_shred = config.erpc_swqos.send_on_shred;
+    let br_min_interval_ms = tx_br_gate_interval_ms(br_http_interval_ms, swqos_interval_ms);
+    let tx_br_rails = Arc::new(TxBrRails::new(br_http_interval_ms, swqos_interval_ms));
     let br_tip_pubkeys: Arc<Vec<Pubkey>> = Arc::new(br_tip_pubkeys);
     let br_tip_cursor = Arc::new(AtomicUsize::new(0));
     let last_br_dispatch_ms = Arc::new(AtomicU64::new(0));
@@ -3811,7 +4620,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         }
     }
 
-    let (exact_meta_tx, mut exact_meta_rx) = mpsc::channel::<ExactAccountUpdate>(32_768);
+    let (exact_meta_tx, mut exact_meta_rx) = mpsc::channel::<ExactAccountUpdate>(262_144);
     let exact_drops = Arc::new(AtomicU64::new(0));
     let io_handle = tokio::runtime::Handle::current();
     let brain_rt_enabled = config.rt.enabled;
@@ -3844,6 +4653,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let br_tips_ing = Arc::clone(&br_tip_pubkeys);
         let br_cursor_ing = Arc::clone(&br_tip_cursor);
         let last_br_ing = Arc::clone(&last_br_dispatch_ms);
+        let tx_br_rails_ing = Arc::clone(&tx_br_rails);
+        let swqos_ing = swqos_rail.clone();
         let shred_br_prio_ing = Arc::clone(&shred_br_priority_active);
         let shred_q_ing = Arc::clone(&shred_preblock_queued);
         let br_sent_shred_ing = Arc::clone(&br_sent_shred_total);
@@ -4117,11 +4928,6 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 policy: B2bBidPolicy::SelfOriginatingOfa(ofa_mode),
                                             };
                                             let mut eval_cfg = solver_cfg;
-                                eval_cfg.own_wsol_balance_raw = if own_wsol_enabled {
-                                    own_wsol_bal_ing.load(Ordering::Relaxed)
-                                } else {
-                                    0
-                                };
                                             eval_cfg.own_wsol_balance_raw = if own_wsol_enabled {
                                                 own_wsol_bal_ing.load(Ordering::Relaxed)
                                             } else {
@@ -4161,10 +4967,39 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             } else {
                                                 None
                                             };
+                                            if has_intra_slot_shred_lock(shred_slot, &writable_watched) {
+                                                continue;
+                                            }
+                                            let shred_elapsed_ms = global_slot_elapsed_ms(shred_slot);
+                                            let shred_jito_confirmed = leader_tracker_ing
+                                                .as_deref()
+                                                .and_then(|t| t.is_jito_arrival_slot(shred_slot, shred_elapsed_ms, 400))
+                                                == Some(true);
+                                            let shred_jito_ready = jito_direct_enabled
+                                                && now_unix_ms().saturating_sub(last_disp_ing.load(Ordering::Relaxed))
+                                                    >= effective_rate_limit_ms
+                                                && any_jito_endpoint_available(&jito_pool_ing, jito_min_interval_ms);
+                                            let shred_br_policy: Option<(u64, u64)> = leader_tracker_ing
+                                                .as_deref()
+                                                .map_or(Some(2u64), |t| {
+                                                    t.arrival_leader_br_ev_k(shred_slot, shred_elapsed_ms, 400, true)
+                                                })
+                                                .map(|k_geo| {
+                                                    if shred_jito_confirmed && shred_jito_ready {
+                                                        (k_geo.max(5), BLOCKRAZOR_CANNIBAL_GUARD_MAX_PRIO_LAMPORTS)
+                                                    } else {
+                                                        (k_geo, BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS)
+                                                    }
+                                                });
                                             let dual_opt = {
                                                 let st_ro = store_ing.read();
+                                                clamp_eval_cfg_to_live_kamino_vaults(
+                                                    &mut eval_cfg,
+                                                    &st_ro,
+                                                    &kamino_ing,
+                                                );
                                                 let alt_guard = alts_ing.load();
-                                                solve_and_build_v0_dual_jito_and_blockrazor(
+                                                solve_and_build_v0_dual_jito_and_blockrazor_with_policy(
                                                     &trigger,
                                                     &snap,
                                                     &st_ro,
@@ -4183,9 +5018,14 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     tip_pk_opt,
                                                     br_tip_opt,
                                                     jitodontfront_enabled,
+                                                    Some(shred_br_policy),
                                                 )
                                             };
                                             if let Some(dual) = dual_opt {
+                                                if let Some(s_ref) = dual.tx_jito.as_ref().or(dual.tx_br.as_ref()) {
+                                                    let lock_keys = traded_pool_and_vault_keys(&snap, s_ref);
+                                                    record_intra_slot_shred_locks(shred_slot, &lock_keys);
+                                                }
                                                 if !decoded_ok {
                                                     shred_dec_ing.fetch_add(1, Ordering::Relaxed);
                                                 }
@@ -4363,6 +5203,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                 )
                                                             {
                                                                 let br_cl = br_cl.clone();
+                                                                let tx_br_rails_cl = Arc::clone(&tx_br_rails_ing);
+                                                                let swqos_cl = swqos_ing.clone();
                                                                 let tel_cl = tel_ing.clone();
                                                                 let rec_cl = rec_ing.clone();
                                                                 let infl_cl =
@@ -4411,6 +5253,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                         solve_us,
                                                                         wsol_mint,
                                                                         out_atas,
+                                                                        &tx_br_rails_cl,
+                                                                        swqos_cl.as_ref(),
+                                                                        swqos_on_shred,
                                                                     )
                                                                     .await;
                                                                 });
@@ -4535,10 +5380,37 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 } else {
                                     None
                                 };
+                                let geyser_elapsed_ms = global_slot_elapsed_ms(batch_slot);
+                                let geyser_jito_confirmed = leader_tracker_ing
+                                    .as_deref()
+                                    .and_then(|t| t.is_jito_arrival_slot(batch_slot, geyser_elapsed_ms, 400))
+                                    == Some(true);
+                                let geyser_jito_ready = jito_direct_enabled
+                                    && now_unix_ms().saturating_sub(last_disp_ing.load(Ordering::Relaxed))
+                                        >= effective_rate_limit_ms
+                                    && any_jito_endpoint_available(&jito_pool_ing, jito_min_interval_ms);
+                                let geyser_br_policy: Option<(u64, u64)> = leader_tracker_ing
+                                    .as_deref()
+                                    .map_or(Some(3u64), |t| {
+                                        t.arrival_leader_br_ev_k(batch_slot, geyser_elapsed_ms, 400, false)
+                                    })
+                                    .map(|k_geo| {
+                                        let eff_k = if geyser_jito_confirmed && geyser_jito_ready {
+                                            k_geo.max(4)
+                                        } else {
+                                            k_geo
+                                        };
+                                        (eff_k, BLOCKRAZOR_GEYSER_MAX_PRIORITY_FEE_LAMPORTS)
+                                    });
                                 let dual_opt = {
                                     let st_ro = store_ing.read();
+                                    clamp_eval_cfg_to_live_kamino_vaults(
+                                        &mut eval_cfg,
+                                        &st_ro,
+                                        &kamino_ing,
+                                    );
                                     let alt_guard = alts_ing.load();
-                                    solve_and_build_v0_dual_jito_and_blockrazor(
+                                    solve_and_build_v0_dual_jito_and_blockrazor_with_policy(
                                         &trigger,
                                         &snap,
                                         &st_ro,
@@ -4557,6 +5429,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         tip_pk_opt,
                                         br_tip_opt,
                                         jitodontfront_enabled,
+                                        Some(geyser_br_policy),
                                     )
                                 };
                                 if let Some(dual) = dual_opt {
@@ -4705,11 +5578,71 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     } else {
                                         let _ = simulate_before_send;
                                         let detect_slot = primary_ref.opportunity.detect_slot;
+                                        observe_slot_first_seen(detect_slot);
                                         let leg_cnt = primary_ref.opportunity.legs.len() as u8;
                                         live_cands_ing.fetch_add(1, Ordering::Relaxed);
                                         arb_metrics::record_cycle(leg_cnt);
                                         arb_metrics::record_latency(solve_us as f64 / 1_000.0);
                                         let cur_wal = wal_lamports_ing.load(Ordering::Relaxed);
+                                        static LAST_SYNCED_ABS_GEN: AtomicU64 = AtomicU64::new(0);
+                                        let mut geyser_inram_passed_units: Option<(u64, u64)> = None;
+                                        let mut geyser_inram_attempted = false;
+                                        if let Some(ref sim) = inram_svm_ing {
+                                            let cur_gen = RPC_CONFIRMED_ABSENT_GEN.load(Ordering::Acquire);
+                                            if cur_gen != LAST_SYNCED_ABS_GEN.load(Ordering::Relaxed) {
+                                                sim.sync_verified_absent_set(&global_rpc_confirmed_absent_pks().read());
+                                                LAST_SYNCED_ABS_GEN.store(cur_gen, Ordering::Relaxed);
+                                            }
+                                            if sim.loaded_program_count() > 0 {
+                                                geyser_inram_attempted = true;
+                                                let sim_target_ref = dual.tx_br.as_ref().unwrap_or(primary_ref);
+                                                let pre_out = {
+                                                    let st_guard = store_ing.read();
+                                                    let alt_tables = alts_ing
+                                                        .load()
+                                                        .active_lookup_accounts_at_slot(detect_slot);
+                                                    sim.simulate_v0_bytes_from_store_with_payer_lamports(
+                                                        &sim_target_ref.raw_tx_bytes,
+                                                        &st_guard,
+                                                        &alt_tables,
+                                                        u64::from(sim_target_ref.opportunity.calibrated_cu_limit),
+                                                        cur_wal,
+                                                    )
+                                                };
+                                                match pre_out {
+                                                    InRamSvmOutcome::Ok { units_consumed, sim_us } => {
+                                                        inram_sim_ok_ing.fetch_add(1, Ordering::Relaxed);
+                                                        geyser_inram_passed_units = Some((units_consumed, sim_us));
+                                                    }
+                                                    InRamSvmOutcome::RuntimeError { err, sim_us } => {
+                                                        inram_sim_rej_ing.fetch_add(1, Ordering::Relaxed);
+                                                        simgate_abort_ing.fetch_add(1, Ordering::Relaxed);
+                                                        geyser_presim_rej_ing.fetch_add(1, Ordering::Relaxed);
+                                                        tel_ing.record_solve_us(solve_us);
+                                                        warn!(
+                                                            slot = detect_slot,
+                                                            sim_us,
+                                                            %route,
+                                                            solve_us,
+                                                            sig = %sim_target_ref.signature_b58,
+                                                            "[GEYSER INRAM-SVM GATE] Reverted in RAM (<0.5ms); preserved Jito & BlockRazor tokens: {}",
+                                                            err
+                                                        );
+                                                        continue;
+                                                    }
+                                                    InRamSvmOutcome::IncompleteState { reason, sim_us } => {
+                                                        inram_sim_fb_ing.fetch_add(1, Ordering::Relaxed);
+                                                        info!(
+                                                            slot = detect_slot,
+                                                            sim_us,
+                                                            reason = %reason,
+                                                            sig = %sim_target_ref.signature_b58,
+                                                            "[GEYSER INRAM-SVM INCOMPLETE] Firing 0-risk tx_jito; tx_br falls back directly to 0-retry RPC sim"
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
 
                                         // Rail 1 (`tx_jito`): fire IMMEDIATELY at 0 ms (0 RPC wait, 0 L on revert).
                                         if let Some(tx_jito) = dual.tx_jito {
@@ -4852,6 +5785,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         Arc::clone(&geyser_presim_inflight_ing),
                                                     );
                                                     let br_cl = br_cl.clone();
+                                                    let tx_br_rails_cl = Arc::clone(&tx_br_rails_ing);
+                                                    let swqos_cl = swqos_ing.clone();
                                                     let tel_cl = tel_ing.clone();
                                                     let rec_cl = rec_ing.clone();
                                                     let infl_cl = Arc::clone(&inflight_ing);
@@ -4895,10 +5830,61 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     let cu_limit =
                                                         tx_br.opportunity.calibrated_cu_limit;
                                                     let wire_bytes = tx_br.raw_tx_bytes.len();
+                                                    let pre_validated = geyser_inram_passed_units;
+                                                    let already_tried_inram = geyser_inram_attempted;
                                                     io_handle.spawn(async move {
                                                         let _presim_guard = presim_guard;
+                                                        if let Some((units_consumed, sim_us)) = pre_validated {
+                                                            geyser_presim_ok_cl.fetch_add(1, Ordering::Relaxed);
+                                                            sg_pass_cl.fetch_add(1, Ordering::Relaxed);
+                                                            if !try_claim_blockrazor_for_geyser(
+                                                                &last_br_cl,
+                                                                &shred_br_prio_cl,
+                                                                &shred_q_cl,
+                                                                br_min_interval_ms,
+                                                                GEYSER_BR_PRIORITY_YIELD_MS,
+                                                            ) {
+                                                                geyser_br_yield_cl.fetch_add(1, Ordering::Relaxed);
+                                                                return;
+                                                            }
+                                                            info!(
+                                                                slot = detect_slot,
+                                                                route = %route_lbl,
+                                                                units_consumed,
+                                                                cu_limit,
+                                                                tip_lamports = tx_br.opportunity.relay_tip_lamports,
+                                                                expected_net_raw = exp_net_raw,
+                                                                solve_us,
+                                                                sim_us,
+                                                                sig = %tx_br.signature_b58,
+                                                                "[GEYSER INRAM-SVM OK] Pre-validated in RAM (<0.5ms); firing tx_br"
+                                                            );
+                                                            submit_blockrazor_and_record(
+                                                                &br_cl,
+                                                                &tel_cl,
+                                                                &rec_cl,
+                                                                &infl_cl,
+                                                                &ofa_sent_cl,
+                                                                &ofa_err_cl,
+                                                                Some(&br_sent_geyser_cl),
+                                                                sim_cl,
+                                                                rpc_cl,
+                                                                &tx_br,
+                                                                "GEYSER",
+                                                                route_lbl,
+                                                                detect_slot,
+                                                                solve_us,
+                                                                wsol_mint,
+                                                                out_atas,
+                                                                &tx_br_rails_cl,
+                                                                swqos_cl.as_ref(),
+                                                                true,
+                                                            )
+                                                            .await;
+                                                            return;
+                                                        }
                                                         if let Some(ref sim) = inram_cl {
-                                                            if sim.loaded_program_count() > 0 {
+                                                            if !already_tried_inram && sim.loaded_program_count() > 0 {
                                                                 let inram_out = {
                                                                     let st_guard = store_cl.read();
                                                                     let alt_tables = alts_cl
@@ -4974,6 +5960,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                             solve_us,
                                                                             wsol_mint,
                                                                             out_atas,
+                                                                            &tx_br_rails_cl,
+                                                                            swqos_cl.as_ref(),
+                                                                            true,
                                                                         )
                                                                         .await;
                                                                         return;
@@ -5078,7 +6067,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                     debug!(
                                                                         slot = detect_slot,
                                                                         sig = %tx_br.signature_b58,
-                                                                        "[BLOCKRAZOR YIELD] Geyser yielded 334ms BlockRazor token to ShredStream"
+                                                                        "[BLOCKRAZOR YIELD] Geyser yielded BlockRazor token to ShredStream"
                                                                     );
                                                                     return;
                                                                 }
@@ -5111,6 +6100,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                     solve_us,
                                                                     wsol_mint,
                                                                     out_atas,
+                                                                    &tx_br_rails_cl,
+                                                                    swqos_cl.as_ref(),
+                                                                    true,
                                                                 )
                                                                 .await;
                                                             }
@@ -5238,14 +6230,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             ys_cfg.x_token = config.erpc.resolve_api_key();
         }
         ys_cfg.allowed_dexes = config.scanner.dexes.clone();
-        if ys_cfg.pool_accounts.is_empty() {
-            let mut init_pa = vec![SYSVAR_CLOCK_B58.to_string()];
-            if pumpswap_enabled {
-                init_pa.push(PUMPSWAP_GLOBAL_CONFIG_STR.to_string());
-                init_pa.push(PUMPSWAP_FEE_CONFIG_STR.to_string());
-            }
-            ys_cfg.pool_accounts = init_pa;
-        }
+        // Leave `ys_cfg.pool_accounts` empty when unconfigured so Dedicated Full gRPC streams
+        // 100% of enabled DEX programs via `owner` filter at 0 ms (while `watch_arc` streams
+        // `SysvarClock`, `GlobalConfig`, `FeeConfig`, Kamino vaults, Mints, and SPL vaults).
         validate_endpoint_url("geyser_endpoint", &ys_cfg.endpoint, &["http", "https"])?;
         let store_geys = Arc::clone(&exact_store);
         let mut s_rx = shutdown_rx.clone();
@@ -6385,6 +7372,127 @@ mod tests {
     }
 
     #[test]
+    fn v37_solver_cfg_uses_dedicated_borrow_caps_and_usdc_floor() {
+        let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("config.kolibrio.frankfurt.example.toml");
+        let mut cfg = AppConfig::load(&cfg_path).unwrap();
+        let defaults = SolverConfigInt::default();
+
+        // Legacy behaviour when the dedicated fields are unset.
+        cfg.b2b.max_borrow_wsol = 0.0;
+        cfg.b2b.max_borrow_usdc = 0.0;
+        cfg.b2b.min_net_profit_usdc = 0.0;
+        cfg.brain.budget_sol = 50.0;
+        cfg.scanner.sol_usd_price = 150.0;
+        let legacy = build_solver_config_int(&cfg);
+        assert_eq!(legacy.max_borrow_wsol_raw, 50_000_000_000);
+        assert_eq!(legacy.max_borrow_usdc_raw, defaults.max_borrow_usdc_raw);
+        assert_eq!(legacy.min_net_profit_usdc_raw, defaults.min_net_profit_usdc_raw);
+
+        // Dedicated caps are independent of `budget_sol` and of each other.
+        for usdc in [100_000.0f64, 300_000.0, 500_000.0, 2_000_000.0] {
+            cfg.b2b.max_borrow_usdc = usdc;
+            cfg.b2b.max_borrow_wsol = 2_000.0;
+            cfg.b2b.min_net_profit_usdc = 0.25;
+            let s = build_solver_config_int(&cfg);
+            assert_eq!(s.max_borrow_usdc_raw, (usdc as u64) * 1_000_000);
+            assert_eq!(s.max_borrow_wsol_raw, 2_000_000_000_000);
+            assert_eq!(s.min_net_profit_usdc_raw, 250_000);
+        }
+
+        // A cap below the old 35k default is honoured (a cap must be able to lower risk).
+        cfg.b2b.max_borrow_usdc = 10_000.0;
+        assert_eq!(build_solver_config_int(&cfg).max_borrow_usdc_raw, 10_000_000_000);
+
+        // Non-finite or negative values fall back to the legacy derivation.
+        cfg.b2b.max_borrow_usdc = f64::NAN;
+        cfg.b2b.max_borrow_wsol = -5.0;
+        cfg.b2b.min_net_profit_usdc = f64::INFINITY;
+        let bad = build_solver_config_int(&cfg);
+        assert_eq!(bad.max_borrow_usdc_raw, legacy.max_borrow_usdc_raw);
+        assert_eq!(bad.max_borrow_wsol_raw, legacy.max_borrow_wsol_raw);
+        assert_eq!(bad.min_net_profit_usdc_raw, legacy.min_net_profit_usdc_raw);
+    }
+
+    #[test]
+    fn v37_configured_2m_usdc_cap_is_still_clamped_by_live_kamino_vault() {
+        let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("config.kolibrio.frankfurt.example.toml");
+        let mut cfg = AppConfig::load(&cfg_path).unwrap();
+        cfg.b2b.max_borrow_usdc = 2_000_000.0;
+        let s = build_solver_config_int(&cfg);
+        assert_eq!(s.max_borrow_usdc_raw, 2_000_000_000_000);
+        // 800k USDC really available in the vault => 99.5% of it, not the configured 2M.
+        assert_eq!(
+            clamp_borrow_cap_to_vault(s.max_borrow_usdc_raw, 800_000_000_000, 0),
+            796_000_000_000
+        );
+        // Deep vault => the configured cap binds.
+        assert_eq!(
+            clamp_borrow_cap_to_vault(s.max_borrow_usdc_raw, 50_000_000_000_000, 0),
+            2_000_000_000_000
+        );
+        // Drained vault => fail closed.
+        assert_eq!(clamp_borrow_cap_to_vault(s.max_borrow_usdc_raw, 0, 0), 0);
+    }
+
+    #[test]
+    fn v37_shipped_frankfurt_example_carries_v37_universe_flashloan_and_rails() {
+        let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("config.kolibrio.frankfurt.example.toml");
+        let cfg = AppConfig::load(&cfg_path).unwrap();
+        assert_eq!(cfg.b2b.max_curated_pools, 8_000);
+        assert!(cfg.b2b.allow_usdc_borrow);
+        assert_eq!(cfg.b2b.max_borrow_usdc, 500_000.0);
+        assert_eq!(cfg.b2b.max_borrow_wsol, 2_000.0);
+        assert!(cfg.b2b.min_net_profit_usdc > 0.0);
+        assert_eq!(cfg.fees.max_tip_lamports, 500_000_000);
+        assert_eq!(cfg.blockrazor.max_tps, 3);
+        assert_eq!(cfg.blockrazor.min_send_interval_ms(), 334);
+        assert!(cfg.erpc.leader_slots_enabled);
+        // The QUIC rail ships disabled: it needs the operator's registered identity keypair.
+        assert!(!cfg.erpc_swqos.enabled);
+        assert_eq!(cfg.erpc_swqos.region, "frankfurt");
+        assert!(cfg.erpc_swqos.validate().is_ok());
+        let s = build_solver_config_int(&cfg);
+        assert!(s.allow_usdc_borrow);
+        assert_eq!(s.max_borrow_usdc_raw, 500_000_000_000);
+        assert_eq!(s.max_borrow_wsol_raw, 2_000_000_000_000);
+        // Six end-to-end venues only.
+        assert_eq!(cfg.scanner.dexes.len(), 6);
+    }
+
+    #[test]
+    fn v37_tx_br_rail_plan_never_exceeds_either_provider_rate() {
+        // Without the QUIC rail the gate is exactly the BlockRazor interval.
+        assert_eq!(tx_br_gate_interval_ms(334, None), 334);
+        assert_eq!(tx_br_gate_interval_ms(40, None), 40);
+        // With it, `tx_br` may be built as fast as the faster of the two rails allows.
+        assert_eq!(tx_br_gate_interval_ms(334, Some(20)), 20);
+        assert_eq!(tx_br_gate_interval_ms(10, Some(20)), 10);
+
+        let now = now_unix_ms();
+        let rails = TxBrRails::new(334, Some(20));
+        // First transaction: both rails fire.
+        assert_eq!(rails.claim(true), TxBrPlan { blockrazor: true, swqos: true });
+        // Immediately after: both intervals are closed.
+        assert_eq!(rails.claim(true), TxBrPlan { blockrazor: false, swqos: false });
+        // 25 ms later: QUIC reopens (20 ms), BlockRazor (334 ms) stays closed.
+        rails.last_swqos_ms.store(now.saturating_sub(25), Ordering::Relaxed);
+        rails.last_br_http_ms.store(now.saturating_sub(25), Ordering::Relaxed);
+        assert_eq!(rails.claim(true), TxBrPlan { blockrazor: false, swqos: true });
+        // A transaction that may not be mirrored (not pre-simulated) never uses QUIC.
+        rails.last_swqos_ms.store(0, Ordering::Relaxed);
+        rails.last_br_http_ms.store(0, Ordering::Relaxed);
+        assert_eq!(rails.claim(false), TxBrPlan { blockrazor: true, swqos: false });
+        // No QUIC rail: BlockRazor only, at its own interval.
+        let br_only = TxBrRails::new(334, None);
+        assert_eq!(br_only.claim(true), TxBrPlan { blockrazor: true, swqos: false });
+        // ...and its pacing stays with the upstream gate, exactly as before v3.7.
+        assert_eq!(br_only.claim(true), TxBrPlan { blockrazor: true, swqos: false });
+    }
+
+    #[test]
     fn effective_dry_run_and_solver_cfg_enforce_dual_gate_and_fee_config() {
         let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("config.kolibrio.frankfurt.example.toml");
@@ -6399,10 +7507,10 @@ mod tests {
         let s_cfg = build_solver_config_int(&cfg);
         assert_eq!(s_cfg.min_net_profit_wsol_raw, 25_000);
         assert_eq!(s_cfg.kamino_fee_ppm, 10);
-        assert!(!s_cfg.allow_usdc_borrow);
+        assert!(s_cfg.allow_usdc_borrow);
         assert_eq!(s_cfg.max_cu_limit, 600_000);
         assert_eq!(s_cfg.max_priority_fee_lamports, 50_000);
-        assert_eq!(s_cfg.max_borrow_wsol_raw, 50_000_000_000);
+        assert_eq!(s_cfg.max_borrow_wsol_raw, 2_000_000_000_000);
         assert_eq!(s_cfg.inter_leg_safety_ppm, 0);
         assert_eq!(s_cfg.adaptive_inter_leg_safety_max_ppm, 1_200);
         assert_eq!(
@@ -6779,5 +7887,59 @@ mod tests {
         // Shred always claims cleanly at >= 334 ms once idle.
         shred_active.store(0, Ordering::Release);
         assert!(try_claim_jito_interval(&last_br, 334));
+    }
+
+    #[test]
+    fn v36_clamp_eval_cfg_to_live_kamino_vaults_clamps_and_fails_closed() {
+        let payer = Pubkey::new_unique();
+        let kamino = kamino_flash::real::build_reserve_pair_for_payer(
+            &payer,
+            &arb_config::KaminoConfig::default(),
+        )
+        .expect("kamino reserves");
+        let wsol_v = arb_quote_exact::pda::from_b58(&kamino.wsol.reserve_source_liquidity).unwrap();
+        let usdc_v = arb_quote_exact::pda::from_b58(&kamino.usdc.reserve_source_liquidity).unwrap();
+
+        let mk_spl = |amt: u64| {
+            let mut d = vec![0u8; 165];
+            d[64..72].copy_from_slice(&amt.to_le_bytes());
+            d[108] = 1; // Initialized
+            d
+        };
+
+        // 1. Live vaults clamp to 99.5%.
+        let mut store = AccountStore::new();
+        store.upsert(wsol_v, 100, &mk_spl(1_000_000_000_000)); // 1,000 SOL
+        store.upsert(usdc_v, 100, &mk_spl(2_000_000_000_000)); // 2,000,000 USDC
+        let mut cfg = SolverConfigInt {
+            max_borrow_wsol_raw: 10_000_000_000_000,
+            max_borrow_usdc_raw: 5_000_000_000_000,
+            own_wsol_balance_raw: 0,
+            ..SolverConfigInt::default()
+        };
+        clamp_eval_cfg_to_live_kamino_vaults(&mut cfg, &store, &kamino);
+        assert_eq!(cfg.max_borrow_wsol_raw, 995_000_000_000);
+        assert_eq!(cfg.max_borrow_usdc_raw, 1_990_000_000_000);
+
+        // 2. Drained Kamino vaults fail-closed (0), while preserving Own-WSOL inventory on WSOL.
+        store.upsert(wsol_v, 101, &mk_spl(0));
+        store.upsert(usdc_v, 101, &mk_spl(0));
+        let mut cfg_drained = SolverConfigInt {
+            max_borrow_wsol_raw: 10_000_000_000_000,
+            max_borrow_usdc_raw: 5_000_000_000_000,
+            own_wsol_balance_raw: 5_000_000_000, // 5 SOL Own-WSOL
+            ..SolverConfigInt::default()
+        };
+        clamp_eval_cfg_to_live_kamino_vaults(&mut cfg_drained, &store, &kamino);
+        assert_eq!(cfg_drained.max_borrow_wsol_raw, 5_000_000_000);
+        assert_eq!(cfg_drained.max_borrow_usdc_raw, 0);
+
+        let mut cfg_zero_own = SolverConfigInt {
+            max_borrow_wsol_raw: 10_000_000_000_000,
+            own_wsol_balance_raw: 0,
+            ..SolverConfigInt::default()
+        };
+        clamp_eval_cfg_to_live_kamino_vaults(&mut cfg_zero_own, &store, &kamino);
+        assert_eq!(cfg_zero_own.max_borrow_wsol_raw, 0);
     }
 }

@@ -604,6 +604,7 @@ async fn proof_07_blockrazor_fast_mode_strips_revert_protection_over_http() {
         mode: "fast".into(),
         safe_window: 5,
         revert_protection: true,
+        max_tps: 0,
     };
     let fast_client = BlockrazorClient::new(&http, &fast_cfg).unwrap();
     fast_client.send_transaction("dHhGYXN0").await.unwrap();

@@ -9,9 +9,11 @@ default = []
 # eRPC Geyser (api-key token mode) and with direct Yellowstone endpoints.
 # Build on Linux Ubuntu RT: cargo build --features grpc
 grpc = ["dep:yellowstone-grpc-client", "dep:yellowstone-grpc-proto", "dep:prost", "dep:solana-sdk"]
+# ERPC SWQoS Premium QUIC rail (carries pre-signed bytes; no Solana crates involved).
+swqos = ["dep:erpc-sdk"]
 
 [lints.rust]
-unexpected_cfgs = { level = "allow", check-cfg = ['cfg(feature, values("grpc"))'] }
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(feature, values("grpc", "swqos"))'] }
 
 [dependencies]
 arb-config = { path = "../arb-config" }
@@ -39,3 +41,4 @@ prost = { workspace = true, optional = true }
 solana-sdk = { workspace = true, optional = true }
 yellowstone-grpc-client = { version = "6.0.0", optional = true }
 yellowstone-grpc-proto  = { version = "6.0.0", optional = true }
+erpc-sdk = { version = ">=0.14.0, <0.15", features = ["swqos"], optional = true }
