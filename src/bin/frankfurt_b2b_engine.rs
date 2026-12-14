@@ -1775,6 +1775,18 @@ fn global_rpc_confirmed_absent_pks() -> &'static PlRwLock<FxHashSet<Pubkey>> {
 /// Borrow ceiling after the live Kamino vault: 99.5% of the available liquidity, never
 /// below `own_inventory_raw` (funds already held, which need no loan).
 #[inline]
+/// PnL fed to `RiskManager`. A landed USDC cycle keeps its proceeds in the USDC ATA, so the payer's
+/// SOL delta only shows fees and tip: use the solver's all-in net (static FX) instead of booking a loss.
+fn risk_pnl_lamports(sol_trading_pnl: i64, is_wsol: bool, expected_net_raw: u64) -> i64 {
+    if is_wsol {
+        return sol_trading_pnl;
+    }
+    let fx = SolverConfigInt::default();
+    let est = (u128::from(expected_net_raw) * u128::from(fx.usdc_to_lamports_num))
+        / u128::from(fx.usdc_to_lamports_den.max(1));
+    sol_trading_pnl.max(est.min(i64::MAX as u128) as i64)
+}
+
 fn clamp_borrow_cap_to_vault(
     configured_cap: u64,
     vault_available: u64,
@@ -2547,6 +2559,8 @@ async fn submit_jito_and_kolibrio_and_record(
         } else {
             return;
         }
+    } else if kol_is_bundle_safe {
+        (Some(ofa_cl.submit_signed_v0(signed).await), (false, false, None))
     } else {
         return;
     };
@@ -6652,6 +6666,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     client_tx_bytes: &order.client_tx_bytes,
                     policy: order.policy,
                 };
+                let mut solver_cfg = solver_cfg.clone();
+                clamp_eval_cfg_to_live_kamino_vaults(&mut solver_cfg, &st_ro, &kamino_ws);
                 let signed = solve_and_build_v0_with_relay(
                     &trigger,
                     &snap,
@@ -6921,7 +6937,12 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     }
                                     if let Ok(mut rm) = risk_rec.lock() {
                                         rm.record_cycle(
-                                            trading_pnl as f64 / 1_000_000_000.0,
+                                            risk_pnl_lamports(
+                                                trading_pnl,
+                                                item.is_wsol,
+                                                item.expected_net_raw,
+                                            ) as f64
+                                                / 1_000_000_000.0,
                                             new_wal as f64 / 1_000_000_000.0,
                                         );
                                         rm.record_revert_outcome(false);
@@ -7207,7 +7228,7 @@ fn record_dispatch_and_maybe_queue_reconcile(
                 sig_b58: signed.signature_b58.clone(),
                 slot: signed.opportunity.detect_slot,
                 is_wsol,
-                is_blockrazor: channel == "blockrazor_swqos",
+                is_blockrazor: channel == "blockrazor_swqos" || channel == "erpc_swqos",
                 expected_net_raw: signed.opportunity.net_profit_raw,
                 rebate_lamports: signed.opportunity.partner_rebate_lamports,
                 fee_lamports: signed.opportunity.base_tx_fee_lamports,
@@ -7887,6 +7908,15 @@ mod tests {
         // Shred always claims cleanly at >= 334 ms once idle.
         shred_active.store(0, Ordering::Release);
         assert!(try_claim_jito_interval(&last_br, 334));
+    }
+
+    #[test]
+    fn v37_risk_pnl_does_not_book_landed_usdc_cycle_as_loss() {
+        // WSOL cycle: SOL delta is the truth.
+        assert_eq!(risk_pnl_lamports(-70_000, true, 1_000_000), -70_000);
+        // USDC cycle: fees+tip leave in SOL, 50 USDC net stays in the ATA.
+        assert_eq!(risk_pnl_lamports(-70_000, false, 50_000_000), 333_350_000);
+        assert_eq!(risk_pnl_lamports(-70_000, false, 0), 0);
     }
 
     #[test]
