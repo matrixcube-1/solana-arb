@@ -78,9 +78,6 @@ pub fn dex_program_filter() -> AccountFilter {
         arb_dex_parsers::METEORA_DLMM_PROGRAM,
         arb_dex_parsers::METEORA_POOLS_PROGRAM,
         arb_dex_parsers::PUMPSWAP_PROGRAM,
-        "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
-        "DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH",
-        "T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT",
     ]
     .iter()
     .filter_map(|s| account_from_base58(s))
@@ -450,20 +447,21 @@ mod tests {
     #[test]
     fn dex_program_filter_and_touches_work() {
         let f = dex_program_filter();
-        assert_eq!(f.len(), 10);
+        assert_eq!(f.len(), 7);
         let wp = account_from_base58(arb_dex_parsers::ORCA_WHIRLPOOL_PROGRAM).unwrap();
-        let jup_v6 = account_from_base58("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4").unwrap();
-        let dflow = account_from_base58("DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH").unwrap();
-        let titan = account_from_base58("T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT").unwrap();
-        let okx = account_from_base58("6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma").unwrap();
         assert!(f.contains(&wp));
-        assert!(f.contains(&jup_v6));
-        assert!(f.contains(&dflow));
-        assert!(f.contains(&titan));
-        // The closed OKX V1 router can never appear in a live transaction.
-        assert!(!f.contains(&okx));
+        // Aggregator routers are out of scope: only wired DEX programs are matched.
+        for router in [
+            "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
+            "DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH",
+            "T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT",
+            "6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma",
+        ] {
+            let r = account_from_base58(router).unwrap();
+            assert!(!f.contains(&r));
+            assert!(!tx_touches(&[[0xAA; 32], r], &f));
+        }
         assert!(tx_touches(&[[0xAA; 32], wp], &f));
-        assert!(tx_touches(&[[0xAA; 32], dflow], &f));
         assert!(!tx_touches(&[[0xAA; 32], [0xBB; 32]], &f));
     }
 }

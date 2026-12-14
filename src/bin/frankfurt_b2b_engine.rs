@@ -4044,7 +4044,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             }));
         }
 
-        let mut enabled_dex_progs: FxHashSet<[u8; 32]> = enabled_dexes
+        let enabled_dex_progs: FxHashSet<[u8; 32]> = enabled_dexes
             .iter()
             .filter_map(|d| match d {
                 ExecutableDex::RaydiumV4 => arb_quote_exact::pda::from_b58(arb_quote_exact::pda::RAYDIUM_V4),
@@ -4056,16 +4056,6 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 _ => None,
             })
             .collect();
-        enabled_dex_progs.insert(arb_b2b_engine::JUPITER_V6_PROGRAM.to_bytes());
-        for router_b58 in [
-            "DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH",
-            "T1TANpTeScyeqVzzgNViGDNrkQ6qHz9KrSBS4aNXvGT",
-            "6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma",
-        ] {
-            if let Some(rb) = arb_quote_exact::pda::from_b58(router_b58) {
-                enabled_dex_progs.insert(rb);
-            }
-        }
         let calt_refresh_shred = client_alt_refresh_tx.clone();
         let watch_shred = Arc::clone(&bin_watch_arc);
         let uni_shred = Arc::clone(&shared_universe);

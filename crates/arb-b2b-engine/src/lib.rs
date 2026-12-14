@@ -27,7 +27,6 @@ pub use blackbox_v0::{
 pub use client_tx_decoder::{
     decode_client_swap_bytes, decode_client_swap_bytes_with_alts, extract_v0_alt_table_keys,
     for_each_v0_alt_resolved_key, simulate_virtual_post_client_swap, DecodedClientSwap,
-    JUPITER_V6_PROGRAM,
 };
 pub use exact_int_solver::{
     calibrate_route_cu_limit, calibrate_route_cu_limit_for_mode, closed_form_cpmm_two_hop_seed_u64,
