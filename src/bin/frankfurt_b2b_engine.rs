@@ -1776,15 +1776,60 @@ fn global_rpc_confirmed_absent_pks() -> &'static PlRwLock<FxHashSet<Pubkey>> {
 /// below `own_inventory_raw` (funds already held, which need no loan).
 #[inline]
 /// PnL fed to `RiskManager`. A landed USDC cycle keeps its proceeds in the USDC ATA, so the payer's
-/// SOL delta only shows fees and tip: use the solver's all-in net (static FX) instead of booking a loss.
-fn risk_pnl_lamports(sol_trading_pnl: i64, is_wsol: bool, expected_net_raw: u64) -> i64 {
-    if is_wsol {
+/// SOL delta only shows fees and tip: add the realized on-chain USDC delta (static FX). Unknown delta
+/// stays conservative (SOL delta only).
+fn risk_pnl_lamports(sol_trading_pnl: i64, is_wsol: bool, realized_usdc_delta_raw: Option<i64>) -> i64 {
+    let Some(delta) = realized_usdc_delta_raw.filter(|_| !is_wsol) else {
         return sol_trading_pnl;
-    }
+    };
     let fx = SolverConfigInt::default();
-    let est = (u128::from(expected_net_raw) * u128::from(fx.usdc_to_lamports_num))
-        / u128::from(fx.usdc_to_lamports_den.max(1));
-    sol_trading_pnl.max(est.min(i64::MAX as u128) as i64)
+    let conv = (i128::from(delta) * i128::from(fx.usdc_to_lamports_num))
+        / i128::from(fx.usdc_to_lamports_den.max(1));
+    sol_trading_pnl.saturating_add(conv.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+}
+
+/// Sum of the payer-owned token balance change for `mint_b58` in a `getTransaction` JSON `result`.
+fn parse_payer_token_delta_raw(
+    result: &serde_json::Value,
+    payer_b58: &str,
+    mint_b58: &str,
+) -> Option<i64> {
+    let meta = result.get("meta")?;
+    let sum = |key: &str| -> Option<i128> {
+        let mut total: i128 = 0;
+        for e in meta.get(key)?.as_array()? {
+            let owner_ok = e.get("owner").and_then(|v| v.as_str()) == Some(payer_b58);
+            let mint_ok = e.get("mint").and_then(|v| v.as_str()) == Some(mint_b58);
+            if owner_ok && mint_ok {
+                let amt = e.pointer("/uiTokenAmount/amount")?.as_str()?.parse::<i128>().ok()?;
+                total += amt;
+            }
+        }
+        Some(total)
+    };
+    let d = sum("postTokenBalances")? - sum("preTokenBalances")?;
+    i64::try_from(d).ok()
+}
+
+async fn fetch_confirmed_payer_token_delta_raw(
+    http_client: &reqwest::Client,
+    rpc_url: &str,
+    sig_b58: &str,
+    payer_b58: &str,
+    mint_b58: &str,
+) -> Option<i64> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getTransaction",
+        "params": [
+            sig_b58,
+            { "encoding": "json", "maxSupportedTransactionVersion": 0, "commitment": "confirmed" }
+        ]
+    });
+    let resp = http_client.post(rpc_url).json(&body).send().await.ok()?;
+    let v: serde_json::Value = resp.error_for_status().ok()?.json().await.ok()?;
+    parse_payer_token_delta_raw(v.get("result")?, payer_b58, mint_b58)
 }
 
 fn clamp_borrow_cap_to_vault(
@@ -2520,12 +2565,14 @@ async fn submit_jito_and_kolibrio_and_record(
     let wire_bytes = signed.raw_tx_bytes.len();
     let max_targets = if tip_lamports >= 500_000 { 2 } else { 1 };
     let slot_elapsed_ms = global_slot_elapsed_ms(detect_slot);
+    let mut non_jito_arrival = false;
     let allow_jito_leader = if jito_direct_enabled && tip_lamports >= 1_000 {
         if leader_tracker_opt
             .and_then(|t| t.is_jito_arrival_slot(detect_slot, slot_elapsed_ms, 400))
             == Some(false)
         {
             jito_leader_skips_cl.fetch_add(1, Ordering::Relaxed);
+            non_jito_arrival = true;
             false
         } else {
             true
@@ -2559,7 +2606,7 @@ async fn submit_jito_and_kolibrio_and_record(
         } else {
             return;
         }
-    } else if kol_is_bundle_safe {
+    } else if kol_is_bundle_safe && !non_jito_arrival {
         (Some(ofa_cl.submit_signed_v0(signed).await), (false, false, None))
     } else {
         return;
@@ -6894,6 +6941,18 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         &known_rent_pks,
                                     )
                                     .await;
+                                    let usdc_delta_opt = if item.is_wsol {
+                                        None
+                                    } else {
+                                        fetch_confirmed_payer_token_delta_raw(
+                                            &http_rec,
+                                            &rpc_url_rec,
+                                            &item.sig_b58,
+                                            &payer_b58_rec,
+                                            USDC_MINT,
+                                        )
+                                        .await
+                                    };
                                     let (realized_wsol, created_rent, trading_pnl, new_wal) =
                                         if let Some((delta, rent)) = bal_opt {
                                             let nw = if delta >= 0 {
@@ -6940,7 +6999,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             risk_pnl_lamports(
                                                 trading_pnl,
                                                 item.is_wsol,
-                                                item.expected_net_raw,
+                                                usdc_delta_opt,
                                             ) as f64
                                                 / 1_000_000_000.0,
                                             new_wal as f64 / 1_000_000_000.0,
@@ -7911,12 +7970,26 @@ mod tests {
     }
 
     #[test]
-    fn v37_risk_pnl_does_not_book_landed_usdc_cycle_as_loss() {
-        // WSOL cycle: SOL delta is the truth.
-        assert_eq!(risk_pnl_lamports(-70_000, true, 1_000_000), -70_000);
-        // USDC cycle: fees+tip leave in SOL, 50 USDC net stays in the ATA.
-        assert_eq!(risk_pnl_lamports(-70_000, false, 50_000_000), 333_350_000);
-        assert_eq!(risk_pnl_lamports(-70_000, false, 0), 0);
+    fn v37_risk_pnl_uses_realized_usdc_delta_not_quote() {
+        assert_eq!(risk_pnl_lamports(-70_000, true, Some(50_000_000)), -70_000);
+        // 50 USDC realized: 50e6 * 6.667 - 70_000 lamports of fees.
+        assert_eq!(risk_pnl_lamports(-70_000, false, Some(50_000_000)), 333_280_000);
+        // Landed below quote with a realized USDC loss: the loss is booked.
+        assert_eq!(risk_pnl_lamports(-70_000, false, Some(-3_000_000)), -20_071_000);
+        // Unknown delta stays conservative.
+        assert_eq!(risk_pnl_lamports(-70_000, false, None), -70_000);
+        let tx = serde_json::json!({"meta": {
+            "preTokenBalances": [
+                {"owner": "P", "mint": "U", "uiTokenAmount": {"amount": "1000"}},
+                {"owner": "X", "mint": "U", "uiTokenAmount": {"amount": "9"}}
+            ],
+            "postTokenBalances": [
+                {"owner": "P", "mint": "U", "uiTokenAmount": {"amount": "1750"}},
+                {"owner": "P", "mint": "W", "uiTokenAmount": {"amount": "5"}}
+            ]
+        }});
+        assert_eq!(parse_payer_token_delta_raw(&tx, "P", "U"), Some(750));
+        assert_eq!(parse_payer_token_delta_raw(&serde_json::json!({}), "P", "U"), None);
     }
 
     #[test]
