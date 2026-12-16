@@ -42,7 +42,8 @@ use arb_executor::{
 };
 use arb_gate::RiskManager;
 use arb_graph_curator::{
-    CuratorFilterConfig, GraphCurator, PinaxTokenApiSource, PoolDiscoverySource,
+    decode_onchain_pool_topology, CuratorFilterConfig, GeyserDiscoveredPoolHint, GraphCurator,
+    PinaxTokenApiSource, PoolDiscoverySource, SharedGeyserDiscoveredPools,
 };
 use arb_monitor::{
     render_hft_tui_frame, spawn_offcore_telemetry_worker, TelemetryEvent, TelemetryHandle,
@@ -2079,6 +2080,115 @@ fn init_inram_svm_for_startup(enabled: bool) -> Option<Arc<InRamSvmSimulator>> {
         sim.set_boot_ready(false);
         sim
     })
+}
+
+#[inline]
+fn is_shadow_alt_pk(pk: &Pubkey) -> bool {
+    pk.as_ref()[..31].iter().all(|&b| b == 0x5Au8)
+}
+
+fn tx_uses_shadow_alt(raw_tx_bytes: &[u8]) -> bool {
+    let Ok(tx) = bincode::deserialize::<solana_sdk::transaction::VersionedTransaction>(raw_tx_bytes)
+    else {
+        return false;
+    };
+    match &tx.message {
+        solana_sdk::message::VersionedMessage::V0(v0) => v0
+            .address_table_lookups
+            .iter()
+            .any(|l| is_shadow_alt_pk(&l.account_key)),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dry_run_inram_svm_check(
+    inram_svm: Option<&Arc<InRamSvmSimulator>>,
+    store: &Arc<PlRwLock<AccountStore>>,
+    warm_alts: &Arc<LockFreeWarmAltCache>,
+    signed: &SignedV0Payload,
+    route: &str,
+    source: &str,
+    slot: u64,
+    last_sim_ms: &mut u64,
+    ok_cnt: &AtomicU64,
+    rej_cnt: &AtomicU64,
+    fb_cnt: &AtomicU64,
+) {
+    let Some(sim) = inram_svm else {
+        return;
+    };
+    if !sim.is_boot_ready() || sim.loaded_program_count() == 0 {
+        return;
+    }
+    let now_ms = now_mono_ms();
+    if now_ms.saturating_sub(*last_sim_ms) < 50 {
+        return;
+    }
+    *last_sim_ms = now_ms;
+    static LAST_DRY_SYNCED_ABS_GEN: AtomicU64 = AtomicU64::new(0);
+    let cur_gen = RPC_CONFIRMED_ABSENT_GEN.load(Ordering::Acquire);
+    if cur_gen != LAST_DRY_SYNCED_ABS_GEN.load(Ordering::Relaxed) {
+        sim.sync_verified_absent_set(&global_rpc_confirmed_absent_pks().read());
+        LAST_DRY_SYNCED_ABS_GEN.store(cur_gen, Ordering::Relaxed);
+    }
+    let out = {
+        let st_guard = store.read();
+        let alt_tables = warm_alts.load().active_lookup_accounts_at_slot(slot);
+        sim.simulate_v0_bytes_from_store_with_payer_lamports(
+            &signed.raw_tx_bytes,
+            &st_guard,
+            &alt_tables,
+            u64::from(signed.opportunity.calibrated_cu_limit),
+            500_000_000,
+        )
+    };
+    match out {
+        InRamSvmOutcome::Ok {
+            units_consumed,
+            sim_us,
+        } => {
+            ok_cnt.fetch_add(1, Ordering::Relaxed);
+            info!(
+                source,
+                slot,
+                %route,
+                units_consumed,
+                cu_limit = signed.opportunity.calibrated_cu_limit,
+                sim_us,
+                borrow_raw = signed.opportunity.flash_borrow_raw,
+                gross_raw = signed.opportunity.gross_profit_raw,
+                net_raw = signed.opportunity.net_profit_raw,
+                wire_bytes = signed.raw_tx_bytes.len(),
+                "[SHADOW INRAM-SVM PASS] LiteSVM simulated V0 bundle cleanly in RAM (0 SOL spent)"
+            );
+        }
+        InRamSvmOutcome::RuntimeError { err, sim_us } => {
+            rej_cnt.fetch_add(1, Ordering::Relaxed);
+            info!(
+                source,
+                slot,
+                %route,
+                sim_us,
+                net_raw = signed.opportunity.net_profit_raw,
+                reason = %err,
+                "[SHADOW INRAM-SVM REJECT] LiteSVM reverted simulated V0 bundle"
+            );
+        }
+        InRamSvmOutcome::IncompleteState { reason, sim_us } => {
+            let prev_fb = fb_cnt.fetch_add(1, Ordering::Relaxed);
+            if prev_fb < 5 || prev_fb % 50 == 0 {
+                info!(
+                    source,
+                    slot,
+                    %route,
+                    sim_us,
+                    reason = %reason,
+                    "[SHADOW INRAM-SVM FALLBACK] Incomplete account state in RAM"
+                );
+            }
+        }
+    }
 }
 
 fn clamp_borrow_cap_to_vault(
@@ -4148,6 +4258,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
 
     let (_new_vaults_tx, new_vaults_rx) = mpsc::channel::<Vec<String>>(128);
     let (replace_watch_tx, replace_watch_rx) = mpsc::channel::<Vec<String>>(16);
+    let (discovery_tx, mut discovery_rx) = mpsc::channel::<([u8; 32], [u8; 32], Vec<u8>)>(8_192);
+    let geyser_live_pools: SharedGeyserDiscoveredPools =
+        Arc::new(std::sync::RwLock::new(rustc_hash::FxHashMap::default()));
     struct PreBlockShredSwap {
         slot: u64,
         raw_tx: Vec<u8>,
@@ -4795,6 +4908,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let refresh_secs = config.b2b.curator_refresh_secs.max(30);
         let dexes_cur = enabled_dexes.clone();
         let static_watch_keys: Vec<String> = boot_static_keys.iter().cloned().collect();
+        let geyser_live_cur = Arc::clone(&geyser_live_pools);
         let mut s_rx = shutdown_rx.clone();
 
         bg_tasks.push(tokio::spawn(async move {
@@ -4833,7 +4947,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     .with_rpc_url(rpc_for_cur.clone())
                     .with_fallback_rpc_url(fb_rpc_for_cur.clone())
                     .with_enabled_dexes(dexes_cur)
-                    .with_max_candidates(max_pools),
+                    .with_max_candidates(max_pools)
+                    .with_geyser_live_pools(Arc::clone(&geyser_live_cur)),
             );
             let sources: Vec<Arc<dyn PoolDiscoverySource>> =
                 vec![Arc::clone(&pinax_arc) as Arc<dyn PoolDiscoverySource>];
@@ -5044,8 +5159,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         _ => {}
                                     }
                                 }
+                                let geyser_disc_cnt =
+                                    geyser_live_cur.read().map(|g| g.len()).unwrap_or(0);
                                 info!(
-                                    "[CURATOR] Epoch {} | Raw={} | Pools={} (v4={}, cpmm={}, clmm={}, orca={}, dlmm={}, ps={}) | Mints={} | PrewarmedArrays={} | PrefetchReused={} | RpcHydrated={} | Absent={} | Promotable={}/{} | Rej(tvl={}, quote={}, band={}, vel={}, org={}, fee={}, toxic={}, single={})",
+                                    "[CURATOR] Epoch {} | Raw={} | Pools={} (v4={}, cpmm={}, clmm={}, orca={}, dlmm={}, ps={}) | GeyserDiscovered={} | Mints={} | PrewarmedArrays={} | PrefetchReused={} | RpcHydrated={} | Absent={} | Promotable={}/{} | Rej(tvl={}, quote={}, band={}, vel={}, org={}, fee={}, toxic={}, single={})",
                                     rep.epoch_id,
                                     rep.total_raw_pools,
                                     rep.curated_pools,
@@ -5055,6 +5172,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     orca_cnt,
                                     dlmm_cnt,
                                     ps_cnt,
+                                    geyser_disc_cnt,
                                     rep.curated_mints,
                                     rep.prewarmed_alt_arrays,
                                     prefetched_reused,
@@ -5359,6 +5477,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let dry_sim_inflight_ing = Arc::clone(&dry_sim_inflight);
         let mut s_rx = shutdown_rx.clone();
         let mut preblock_rx_closed = shred_endpoint.is_empty();
+        let mut last_dry_inram_ms: u64 = 0;
         let mut brain_builder = std::thread::Builder::new().name("fra-brain-rt".to_string());
         if brain_rt_enabled && brain_prefault > 0 {
             let clamped = brain_prefault.min(arb_rt::MAX_PREFAULT_STACK_BYTES);
@@ -6121,6 +6240,13 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             }
                                                         }
                                                     } else {
+                                                        shadow_sim_ing.fetch_add(1, Ordering::Relaxed);
+                                                        arb_metrics::record_cycle(
+                                                            primary_ref.opportunity.legs.len() as u8,
+                                                        );
+                                                        arb_metrics::record_latency(
+                                                            solve_us as f64 / 1_000.0,
+                                                        );
                                                         info!(
                                                             shred_slot,
                                                             %route,
@@ -6130,6 +6256,19 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             solve_us,
                                                             sig = %primary_ref.signature_b58,
                                                             "[SHRED PRE-BLOCK SHADOW] Solved 0-ULP pre-block backrun (0 HTTP sent)"
+                                                        );
+                                                        run_dry_run_inram_svm_check(
+                                                            inram_svm_ing.as_ref(),
+                                                            &store_ing,
+                                                            &alts_ing,
+                                                            primary_ref,
+                                                            &route,
+                                                            "SHRED",
+                                                            shred_slot,
+                                                            &mut last_dry_inram_ms,
+                                                            &inram_sim_ok_ing,
+                                                            &inram_sim_rej_ing,
+                                                            &inram_sim_fb_ing,
                                                         );
                                                     }
                                                 }
@@ -6383,6 +6522,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             );
                                         } else {
                                             shadow_sim_ing.fetch_add(1, Ordering::Relaxed);
+                                            arb_metrics::record_cycle(
+                                                signed.opportunity.legs.len() as u8,
+                                            );
+                                            arb_metrics::record_latency(solve_us as f64 / 1_000.0);
                                             info!(
                                                 slot = signed.opportunity.detect_slot,
                                                 %route,
@@ -6395,8 +6538,22 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 sig = %signed.signature_b58,
                                                 "[SHADOW SIM] Solved 0-ULP V0 + Kolibrio wire payload (DRY-RUN, 0 SOL spent, 0 HTTP sent)"
                                             );
+                                            run_dry_run_inram_svm_check(
+                                                inram_svm_ing.as_ref(),
+                                                &store_ing,
+                                                &alts_ing,
+                                                &signed,
+                                                &route,
+                                                "GEYSER",
+                                                signed.opportunity.detect_slot,
+                                                &mut last_dry_inram_ms,
+                                                &inram_sim_ok_ing,
+                                                &inram_sim_rej_ing,
+                                                &inram_sim_fb_ing,
+                                            );
                                             if simulate_in_dry_run
                                                 && dry_sim_inflight_ing.load(Ordering::Relaxed) < 4
+                                                && !tx_uses_shadow_alt(&signed.raw_tx_bytes)
                                             {
                                                 let sim_b64_opt = if wal_lamports_ing
                                                     .load(Ordering::Relaxed)
@@ -7603,9 +7760,79 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             exact_tracked,
             exact_drops,
         }));
+        let enabled_dexes_disc = enabled_dexes.clone();
+        let geyser_live_disc = Arc::clone(&geyser_live_pools);
+        let wsol_disc = wsol_mint;
+        let usdc_disc = usdc_mint;
+        let mut s_disc = shutdown_rx.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            const MAX_GEYSER_DISCOVERED: usize = 32_768;
+            loop {
+                tokio::select! {
+                    _ = s_disc.changed() => {
+                        if *s_disc.borrow() { break; }
+                    }
+                    maybe_evt = discovery_rx.recv() => {
+                        let Some((pk_b, owner_b, raw_data)) = maybe_evt else { break; };
+                        let pool_pk = Pubkey::new_from_array(pk_b);
+                        let now_unix = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        if raw_data.is_empty() {
+                            if let Ok(mut guard) = geyser_live_disc.write() {
+                                if let Some(entry) = guard.get_mut(&pool_pk) {
+                                    entry.observed_updates = entry.observed_updates.saturating_add(1);
+                                    entry.last_seen_unix = now_unix;
+                                }
+                            }
+                            continue;
+                        }
+                        let owner_str = Pubkey::new_from_array(owner_b).to_string();
+                        let Some(dex) = ExecutableDex::from_program_id_str(&owner_str)
+                            .filter(|d| enabled_dexes_disc.contains(d))
+                        else {
+                            continue;
+                        };
+                        let Some((ma, mb, ..)) = decode_onchain_pool_topology(dex, &raw_data) else {
+                            continue;
+                        };
+                        let a_hub = ma == wsol_disc || ma == usdc_disc;
+                        let b_hub = mb == wsol_disc || mb == usdc_disc;
+                        if a_hub == b_hub {
+                            continue;
+                        }
+                        let ma_str = ma.to_string();
+                        let mb_str = mb.to_string();
+                        if let Ok(mut guard) = geyser_live_disc.write() {
+                            if guard.len() >= MAX_GEYSER_DISCOVERED && !guard.contains_key(&pool_pk) {
+                                guard.retain(|_, v| now_unix.saturating_sub(v.last_seen_unix) <= 1_800);
+                            }
+                            if guard.len() < MAX_GEYSER_DISCOVERED || guard.contains_key(&pool_pk) {
+                                guard
+                                    .entry(pool_pk)
+                                    .and_modify(|e| {
+                                        e.observed_updates = e.observed_updates.saturating_add(1);
+                                        e.last_seen_unix = now_unix;
+                                    })
+                                    .or_insert(GeyserDiscoveredPoolHint {
+                                        pool_pk,
+                                        dex,
+                                        mint_a: ma_str,
+                                        mint_b: mb_str,
+                                        observed_updates: 1,
+                                        last_seen_unix: now_unix,
+                                    });
+                            }
+                        }
+                    }
+                }
+            }
+        }));
         let exact_control = Arc::new(TokioMutex::new(ExactFeedControl {
             exact_meta_tx: Some(exact_meta_tx),
             replace_watch_rx: Some(replace_watch_rx),
+            discovery_tx: Some(discovery_tx),
         }));
 
         let mut ys_cfg = config.yellowstone.clone();
@@ -7665,6 +7892,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let alt_miss_cnt = Arc::clone(&alt_misses_total);
         let alt_rent_cl = Arc::clone(&alt_rent_spent_lamports);
         let wal_alt = Arc::clone(&wallet_lamports);
+        let allow_shadow_alt_injection = !simulate_in_dry_run
+            || (inram_svm.is_some() && config.execution.alt_table_pubkeys.is_empty());
         let effective_reserve_sol = config
             .execution
             .min_alt_extend_balance_sol
@@ -7723,7 +7952,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             if !changed_tables.is_empty() {
                                 let total_keys: usize =
                                     shadow_alt_tables.iter().map(Vec::len).sum();
-                                if simulate_in_dry_run {
+                                if !allow_shadow_alt_injection {
                                     if total_keys >= shadow_last_log_keys + 32
                                         || shadow_last_log_keys == 0
                                     {
@@ -10050,5 +10279,39 @@ mod tests {
         assert_eq!(rm.snapshot().total_submitted_cycles, 0);
         assert!(!rm.is_circuit_breaker_tripped());
         assert_eq!(rm.can_trade(), (false, "MAX_DAILY_LOSS_REACHED"));
+    }
+
+    #[test]
+    fn shadow_alt_detection_matches_0x5a_prefix_only() {
+        use solana_sdk::{
+            hash::Hash,
+            message::{v0::MessageAddressTableLookup, v0::Message as V0Msg, VersionedMessage},
+            transaction::VersionedTransaction,
+        };
+        let mut bytes = [0x5Au8; 32];
+        bytes[31] = 0x5B;
+        let shadow_pk = Pubkey::new_from_array(bytes);
+        let real_pk = Pubkey::new_unique();
+        assert!(is_shadow_alt_pk(&shadow_pk));
+        assert!(!is_shadow_alt_pk(&real_pk));
+
+        let build_tx_bytes = |alt_key: Pubkey| -> Vec<u8> {
+            let mut msg = V0Msg::default();
+            msg.recent_blockhash = Hash::new_unique();
+            msg.address_table_lookups.push(MessageAddressTableLookup {
+                account_key: alt_key,
+                writable_indexes: vec![0],
+                readonly_indexes: vec![],
+            });
+            let tx = VersionedTransaction {
+                signatures: vec![],
+                message: VersionedMessage::V0(msg),
+            };
+            bincode::serialize(&tx).expect("serialize v0 tx")
+        };
+
+        assert!(tx_uses_shadow_alt(&build_tx_bytes(shadow_pk)));
+        assert!(!tx_uses_shadow_alt(&build_tx_bytes(real_pk)));
+        assert!(!tx_uses_shadow_alt(&[]));
     }
 }

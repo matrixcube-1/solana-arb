@@ -139,6 +139,8 @@ pub struct ExactFeedControl {
     pub exact_meta_tx: Option<mpsc::Sender<ExactAccountUpdate>>,
     /// Full watch-set replacement channel emitted by the curator on epoch prune.
     pub replace_watch_rx: Option<mpsc::Receiver<Vec<String>>>,
+    /// Off-hot-path pool discovery feed `(pubkey, owner, raw_bytes_on_first_seen)`.
+    pub discovery_tx: Option<mpsc::Sender<([u8; 32], [u8; 32], Vec<u8>)>>,
 }
 
 /// Hard cap on dynamically watched SPL vault accounts subscribed mid-stream (`SYN-H05`).
@@ -532,6 +534,7 @@ async fn connect_and_stream(
     let mut orca_tick_spacing = std::collections::HashMap::<String, i32>::new();
     let mut orca_cache_cap_warned = false;
     let mut vault_watch_cap_warned = false;
+    let mut discovery_seen_slot = std::collections::HashMap::<[u8; 32], u64>::new();
 
     while let Some(msg_result) = stream.next().await {
         // [AUDIT 2026-11-03] Vault feed: drain newly-discovered vault
@@ -663,16 +666,16 @@ async fn connect_and_stream(
                         // `SnapshotService` still receives tick arrays
                         // and `AmmConfig` fee updates.
                         let route = route_watched_account(is_watched, is_exact_owned);
+                        let is_compact_pool_or_cfg = is_exact_owned
+                            && matches!(
+                                account_info.data.len(),
+                                117 | 211 | 236 | 243 | 300 | 311 | 637 | 643 | 653 | 752 | 904
+                                    | 1544 | 1576 | 1832
+                            );
                         let forward_exact = match route {
                             WatchRoute::ExactOnly | WatchRoute::Vault => true,
                             WatchRoute::PoolParser => {
                                 if is_exact_owned {
-                                    let dlen = account_info.data.len();
-                                    let is_compact_pool_or_cfg = matches!(
-                                        dlen,
-                                        117 | 211 | 236 | 243 | 300 | 311 | 637 | 643 | 653
-                                            | 752 | 904 | 1544 | 1576 | 1832
-                                    );
                                     let is_tracked_pk = <[u8; 32]>::try_from(
                                         account_info.pubkey.as_slice(),
                                     )
@@ -691,6 +694,36 @@ async fn connect_and_stream(
                                 }
                             }
                         };
+                        if is_compact_pool_or_cfg {
+                            if let Some(dtx) =
+                                exact_control.as_ref().and_then(|c| c.discovery_tx.as_ref())
+                            {
+                                if let (Ok(pk_b), Ok(owner_b)) = (
+                                    <[u8; 32]>::try_from(account_info.pubkey.as_slice()),
+                                    <[u8; 32]>::try_from(account_info.owner.as_slice()),
+                                ) {
+                                    if discovery_seen_slot.len() >= 32_768 {
+                                        discovery_seen_slot.clear();
+                                    }
+                                    match discovery_seen_slot.entry(pk_b) {
+                                        std::collections::hash_map::Entry::Vacant(e) => {
+                                            e.insert(slot);
+                                            let _ = dtx.try_send((
+                                                pk_b,
+                                                owner_b,
+                                                account_info.data.clone(),
+                                            ));
+                                        }
+                                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                                            if slot >= e.get().saturating_add(2) {
+                                                e.insert(slot);
+                                                let _ = dtx.try_send((pk_b, owner_b, Vec::new()));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if forward_exact {
                             let meta_tx = exact_control
                                 .as_ref()

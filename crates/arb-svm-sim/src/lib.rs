@@ -574,10 +574,15 @@ impl InRamSvmSimulator {
                         sim_us: el_us(),
                     };
                 }
+                let eff_lamports = if fee_payer_pk == Some(pk) {
+                    lamports.max(payer_lamports_hint)
+                } else {
+                    lamports
+                };
                 updates.push((
                     pk,
                     Account {
-                        lamports,
+                        lamports: eff_lamports,
                         data: data.to_vec(),
                         owner,
                         executable: false,

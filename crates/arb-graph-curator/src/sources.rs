@@ -253,6 +253,22 @@ struct PinaxSwapsEnvelope {
     data: Vec<PinaxSvmSwapRow>,
 }
 
+/// Live pool hint discovered off-hot-path from Yellowstone Geyser account updates
+/// across the 6 enabled DEX programs (`Stage-1G`).
+#[derive(Debug, Clone)]
+pub struct GeyserDiscoveredPoolHint {
+    pub pool_pk: Pubkey,
+    pub dex: ExecutableDex,
+    pub mint_a: String,
+    pub mint_b: String,
+    pub observed_updates: u32,
+    pub last_seen_unix: u64,
+}
+
+/// Shared registry of Geyser-discovered pools refreshed continuously off-hot-path.
+pub type SharedGeyserDiscoveredPools =
+    std::sync::Arc<std::sync::RwLock<FxHashMap<Pubkey, GeyserDiscoveredPoolHint>>>;
+
 /// Official The Graph / Pinax Token API SVM + RPC Hybrid Discovery Source.
 pub struct PinaxTokenApiSource {
     pub v1_svm_base: String,
@@ -266,6 +282,7 @@ pub struct PinaxTokenApiSource {
     pub fallback_sol_usd: f64,
     pub expand_mints_max: usize,
     pub max_candidates: usize,
+    pub geyser_live_pools: Option<SharedGeyserDiscoveredPools>,
     cached_jwt: RwLock<Option<(String, u64)>>,
     prefetched_accounts: std::sync::Mutex<Vec<(String, String, Vec<u8>, u64, u64)>>,
 }
@@ -289,6 +306,7 @@ impl PinaxTokenApiSource {
             fallback_sol_usd: 155.0,
             expand_mints_max: DEFAULT_STAGE1C_EXPAND_MINTS,
             max_candidates: 16_384,
+            geyser_live_pools: None,
             cached_jwt: RwLock::new(None),
             prefetched_accounts: std::sync::Mutex::new(Vec::new()),
         })
@@ -296,6 +314,13 @@ impl PinaxTokenApiSource {
 
     pub fn with_max_candidates(mut self, max_candidates: usize) -> Self {
         self.max_candidates = max_candidates;
+        self
+    }
+
+    /// Attach the live Geyser pool discovery cache so every curation epoch merges
+    /// freshly active pools (especially PumpSwap, DLMM, CLMM, CPMM, V4, Orca) seen on-chain.
+    pub fn with_geyser_live_pools(mut self, pools: SharedGeyserDiscoveredPools) -> Self {
+        self.geyser_live_pools = Some(pools);
         self
     }
 
@@ -482,7 +507,7 @@ impl PinaxTokenApiSource {
         let mut fallback_logged = false;
         for (idx, chunk) in keys.chunks(100).enumerate() {
             if idx > 0 {
-                let pace_ms = if active_endpoint == rpc_url { 20 } else { 250 };
+                let pace_ms = if active_endpoint == rpc_url { 5 } else { 250 };
                 tokio::time::sleep(Duration::from_millis(pace_ms)).await;
             }
             let str_keys: Vec<String> = chunk.iter().map(ToString::to_string).collect();
@@ -567,7 +592,7 @@ impl PinaxTokenApiSource {
             }
             if !prefetched_batch.is_empty() {
                 if let Ok(mut cache) = self.prefetched_accounts.lock() {
-                    const MAX_PREFETCH_CACHE: usize = 40_960;
+                    const MAX_PREFETCH_CACHE: usize = 98_304;
                     let room = MAX_PREFETCH_CACHE.saturating_sub(cache.len());
                     if room > 0 {
                         cache.extend(prefetched_batch.into_iter().take(room));
@@ -598,6 +623,8 @@ struct RollingPoolStats {
     single_leg_cus: Vec<u32>,
     native_tvl_usd: f64,
     from_native_feed: bool,
+    from_geyser_live: bool,
+    geyser_updates: u32,
     has_dexscreener_txns: bool,
 }
 
@@ -682,7 +709,7 @@ fn merge_native_hint(map: &mut FxHashMap<Pubkey, NativePoolHint>, hint: NativePo
 
 async fn fetch_raydium_v3_hints(client: &reqwest::Client) -> Vec<NativePoolHint> {
     let mut join_set = tokio::task::JoinSet::new();
-    for (sort_field, max_pages) in [("volume24h", 6usize), ("liquidity", 8usize)] {
+    for (sort_field, max_pages) in [("volume24h", 8usize), ("liquidity", 12usize)] {
         for page in 1..=max_pages {
             let url = format!(
                 "https://api-v3.raydium.io/pools/info/list?poolType=all&poolSortField={sort_field}&sortType=desc&pageSize=1000&page={page}"
@@ -812,7 +839,7 @@ fn parse_orca_v2_items(arr: &[Value], out: &mut Vec<NativePoolHint>) {
 
 async fn fetch_orca_v2_hints(client: &reqwest::Client) -> Vec<NativePoolHint> {
     let mut raw = Vec::new();
-    for (sort_by, max_pages) in [("volume", 5usize), ("tvl", 7usize)] {
+    for (sort_by, max_pages) in [("volume", 8usize), ("tvl", 12usize)] {
         let mut cursor: Option<String> = None;
         for _ in 0..max_pages {
             let url = match &cursor {
@@ -851,7 +878,7 @@ async fn fetch_orca_v2_hints(client: &reqwest::Client) -> Vec<NativePoolHint> {
 async fn fetch_meteora_dlmm_hints(client: &reqwest::Client) -> Vec<NativePoolHint> {
     let mut by_pk: FxHashMap<Pubkey, NativePoolHint> = FxHashMap::default();
     for sort_by in ["volume_24h:desc", "tvl:desc"] {
-        for batch_start in [1usize, 6usize, 11usize, 16usize, 21usize, 26usize] {
+        for batch_start in [1usize, 6, 11, 16, 21, 26, 31, 36, 41] {
             let mut join_set = tokio::task::JoinSet::new();
             for page in batch_start..(batch_start + 5) {
                 let url = format!(
@@ -1346,6 +1373,153 @@ pub fn decode_onchain_pool_topology(
     }
 }
 
+fn extract_non_hub_mint<'a>(mint_a: &'a str, mint_b: &'a str) -> Option<&'a str> {
+    let a_hub = mint_a == WSOL_MINT_STR || mint_a == USDC_MINT_STR;
+    let b_hub = mint_b == WSOL_MINT_STR || mint_b == USDC_MINT_STR;
+    if a_hub && !b_hub && !mint_b.is_empty() {
+        Some(mint_b)
+    } else if b_hub && !a_hub && !mint_a.is_empty() {
+        Some(mint_a)
+    } else {
+        None
+    }
+}
+
+fn ingest_geyser_live_hints(
+    geyser_live_pools: Option<&SharedGeyserDiscoveredPools>,
+    enabled_dexes: &[ExecutableDex],
+    now_unix: u64,
+    stats_by_pool: &mut FxHashMap<Pubkey, RollingPoolStats>,
+    mut candidate_mint_stats: Option<&mut FxHashMap<String, (u32, f64)>>,
+    mut pumpswap_priority_mints: Option<&mut FxHashSet<String>>,
+) {
+    let Some(shared) = geyser_live_pools else {
+        return;
+    };
+    let snapshot: Vec<GeyserDiscoveredPoolHint> = {
+        let Ok(guard) = shared.read() else {
+            return;
+        };
+        guard
+            .values()
+            .filter(|h| now_unix.saturating_sub(h.last_seen_unix) <= 1_800)
+            .cloned()
+            .collect()
+    };
+    for h in snapshot {
+        if !enabled_dexes.is_empty() && !enabled_dexes.contains(&h.dex) {
+            continue;
+        }
+        let Some(non_hub) = extract_non_hub_mint(&h.mint_a, &h.mint_b) else {
+            continue;
+        };
+        if let Some(ref mut cms) = candidate_mint_stats {
+            let e = cms.entry(non_hub.to_string()).or_insert((0, 0.0));
+            e.0 = e.0.saturating_add(1);
+            let proxy_vol = f64::from(h.observed_updates) * 150.0;
+            if proxy_vol > e.1 {
+                e.1 = proxy_vol;
+            }
+        }
+        if h.dex == ExecutableDex::PumpSwap {
+            if let Some(ref mut psm) = pumpswap_priority_mints {
+                psm.insert(non_hub.to_string());
+            }
+        }
+        let st = stats_by_pool.entry(h.pool_pk).or_default();
+        st.from_native_feed = true;
+        st.from_geyser_live = true;
+        st.geyser_updates = st.geyser_updates.max(h.observed_updates);
+        st.dex.get_or_insert(h.dex);
+        if st.non_hub_mint.is_none() {
+            st.non_hub_mint = Some(non_hub.to_string());
+        }
+    }
+}
+
+fn is_rolling_pool_solvency_eligible(
+    st: &RollingPoolStats,
+    enabled_dexes: &[ExecutableDex],
+) -> bool {
+    let dex_ok = enabled_dexes.is_empty() || st.dex.is_none_or(|d| enabled_dexes.contains(&d));
+    if !dex_ok {
+        return false;
+    }
+    let confirmed_one_way = st.has_dexscreener_txns
+        && ((st.buys >= 5 && st.sells == 0) || (st.sells >= 5 && st.buys == 0));
+    if confirmed_one_way {
+        return false;
+    }
+    (st.buys > 0 && st.sells > 0)
+        || (st.from_native_feed && st.native_tvl_usd >= 400.0)
+        || st.from_geyser_live
+}
+
+fn rolling_pool_score(st: &RollingPoolStats) -> f64 {
+    let vol = if st.vol_24h_usd.is_finite() {
+        st.vol_24h_usd
+    } else {
+        0.0
+    };
+    let tvl = if st.native_tvl_usd.is_finite() {
+        st.native_tvl_usd
+    } else {
+        0.0
+    };
+    vol + tvl + f64::from(st.geyser_updates) * 50.0
+}
+
+fn compute_native_fallback_activity(st: &RollingPoolStats, quote_usd: f64) -> (u32, u32, u32, f64, u32, u32) {
+    let use_native_lower_bound = !st.has_dexscreener_txns
+        && st.buys == 0
+        && st.sells == 0
+        && ((st.from_native_feed && (st.native_tvl_usd >= 400.0 || st.vol_24h_usd >= 50.0))
+            || (st.from_geyser_live && quote_usd >= 200.0));
+    let vol_1h = st.vol_1h_usd;
+    let est_swaps_1h = if use_native_lower_bound {
+        if st.from_geyser_live && vol_1h <= 0.0 {
+            st.geyser_updates.clamp(6, 200)
+        } else {
+            ((vol_1h / 150.0).round() as u32).clamp(6, 200)
+        }
+    } else {
+        0
+    };
+    let swaps_30m = if use_native_lower_bound {
+        st.swaps_30m.max(est_swaps_1h / 2)
+    } else {
+        st.swaps_30m
+    };
+    let distinct_signers_1h = if use_native_lower_bound {
+        (est_swaps_1h / 2).max(10)
+    } else {
+        (st.signers.len() as u32).max(st.estimated_signers_1h)
+    };
+    let max_single_swap_usd_1h = if use_native_lower_bound {
+        st.max_swap_usd.max((vol_1h * 0.15).max(120.0))
+    } else {
+        st.max_swap_usd
+    };
+    let buy_count_1h = if use_native_lower_bound {
+        est_swaps_1h / 2
+    } else {
+        st.buys
+    };
+    let sell_count_1h = if use_native_lower_bound {
+        est_swaps_1h / 2
+    } else {
+        st.sells
+    };
+    (
+        est_swaps_1h,
+        swaps_30m,
+        distinct_signers_1h,
+        max_single_swap_usd_1h,
+        buy_count_1h,
+        sell_count_1h,
+    )
+}
+
 #[async_trait]
 impl PoolDiscoverySource for PinaxTokenApiSource {
     fn source_name(&self) -> &'static str {
@@ -1630,6 +1804,15 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
             record_mint_hint(&m, 5_000.0);
         }
 
+        ingest_geyser_live_hints(
+            self.geyser_live_pools.as_ref(),
+            &self.enabled_dexes,
+            now_unix,
+            &mut stats_by_pool,
+            Some(&mut candidate_mint_stats),
+            Some(&mut pumpswap_priority_mints),
+        );
+
         // Stage 1C: Expand top candidate Long-Tail mints via DexScreener `/token-pairs/v1/solana/{mint}`
         // so single/dual-pool mints across PumpSwap, Meteora DLMM, Raydium & Orca get counterparties & 1h txns.
         let ranked_mints: Vec<(String, u32, f64)> = candidate_mint_stats
@@ -1639,6 +1822,19 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
         let expand_mints =
             rank_expand_mints(ranked_mints, &pumpswap_priority_mints, self.expand_mints_max);
         expand_dexscreener_token_pairs(&self.client, &expand_mints, &mut stats_by_pool).await;
+
+        let now_after_expand = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        ingest_geyser_live_hints(
+            self.geyser_live_pools.as_ref(),
+            &self.enabled_dexes,
+            now_after_expand,
+            &mut stats_by_pool,
+            None,
+            None,
+        );
 
         // Always include canonical Mainnet WSOL/USDC bridge pools so 3-hop cycles resolve!
         for &(pk_str, dex) in CANONICAL_WSOL_USDC_BRIDGE_POOLS {
@@ -1659,19 +1855,8 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
             .iter()
             .filter_map(|&(s, _)| s.parse::<Pubkey>().ok())
             .collect();
-        let is_solvency_eligible = |st: &RollingPoolStats| -> bool {
-            let dex_ok = self.enabled_dexes.is_empty()
-                || st.dex.is_none_or(|d| self.enabled_dexes.contains(&d));
-            if !dex_ok {
-                return false;
-            }
-            let confirmed_one_way = st.has_dexscreener_txns
-                && ((st.buys >= 5 && st.sells == 0) || (st.sells >= 5 && st.buys == 0));
-            if confirmed_one_way {
-                return false;
-            }
-            (st.buys > 0 && st.sells > 0) || (st.from_native_feed && st.native_tvl_usd >= 400.0)
-        };
+        let is_solvency_eligible =
+            |st: &RollingPoolStats| -> bool { is_rolling_pool_solvency_eligible(st, &self.enabled_dexes) };
         #[derive(Default)]
         struct MintActivitySummary {
             pool_count: usize,
@@ -1688,8 +1873,9 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
             };
             let entry = mint_summaries.entry(nh.as_str()).or_default();
             entry.pool_count += 1;
-            if st.vol_24h_usd.is_finite() && st.vol_24h_usd > entry.max_vol_24h {
-                entry.max_vol_24h = st.vol_24h_usd;
+            let eff_vol = st.vol_24h_usd.max(f64::from(st.geyser_updates) * 50.0);
+            if eff_vol.is_finite() && eff_vol > entry.max_vol_24h {
+                entry.max_vol_24h = eff_vol;
             }
             if st.buys > 0 && st.sells > 0 {
                 entry.has_two_way = true;
@@ -1710,15 +1896,7 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
             if !is_solvency_eligible(st) {
                 continue;
             }
-            let score = (if st.vol_24h_usd.is_finite() {
-                st.vol_24h_usd
-            } else {
-                0.0
-            }) + (if st.native_tvl_usd.is_finite() {
-                st.native_tvl_usd
-            } else {
-                0.0
-            });
+            let score = rolling_pool_score(st);
             match st.non_hub_mint.as_deref() {
                 Some(m) => {
                     let ok = mint_summaries.get(m).is_some_and(|s| s.pool_count >= 2);
@@ -1877,42 +2055,14 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
                 cus[((cus.len() - 1) * 99) / 100]
             };
 
-            let use_native_lower_bound = !st.has_dexscreener_txns
-                && st.buys == 0
-                && st.sells == 0
-                && st.from_native_feed
-                && (st.native_tvl_usd >= 400.0 || st.vol_24h_usd >= 50.0);
-            let vol_1h = st.vol_1h_usd;
-            let est_swaps_1h = if use_native_lower_bound {
-                ((vol_1h / 150.0).round() as u32).clamp(6, 200)
-            } else {
-                0
-            };
-            let swaps_30m = if use_native_lower_bound {
-                st.swaps_30m.max(est_swaps_1h / 2)
-            } else {
-                st.swaps_30m
-            };
-            let distinct_signers_1h = if use_native_lower_bound {
-                (est_swaps_1h / 2).max(10)
-            } else {
-                (st.signers.len() as u32).max(st.estimated_signers_1h)
-            };
-            let max_single_swap_usd_1h = if use_native_lower_bound {
-                st.max_swap_usd.max((vol_1h * 0.15).max(120.0))
-            } else {
-                st.max_swap_usd
-            };
-            let buy_count_1h = if use_native_lower_bound {
-                est_swaps_1h / 2
-            } else {
-                st.buys
-            };
-            let sell_count_1h = if use_native_lower_bound {
-                est_swaps_1h / 2
-            } else {
-                st.sells
-            };
+            let (
+                _est_swaps_1h,
+                swaps_30m,
+                distinct_signers_1h,
+                max_single_swap_usd_1h,
+                buy_count_1h,
+                sell_count_1h,
+            ) = compute_native_fallback_activity(st, quote_usd);
 
             out.push(RawDiscoveredPool {
                 pool_pk,
@@ -2153,5 +2303,158 @@ pub fn extract_non_contiguous_bitmap_array_indices(
         }
         ExecutableDex::MeteoraDlmm => slots.collect(),
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod geyser_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn geyser_live_hints_fuse_and_preserve_anti_honeypot_filter() {
+        let now_unix = 1_800_000_000u64;
+        let mint_x = Pubkey::new_unique().to_string();
+        let ps_pool = Pubkey::new_unique();
+        let dlmm_pool = Pubkey::new_unique();
+        let stale_pool = Pubkey::new_unique();
+        let honeypot_pool = Pubkey::new_unique();
+
+        let shared: SharedGeyserDiscoveredPools =
+            std::sync::Arc::new(std::sync::RwLock::new(FxHashMap::default()));
+        {
+            let mut g = shared.write().unwrap();
+            g.insert(
+                ps_pool,
+                GeyserDiscoveredPoolHint {
+                    pool_pk: ps_pool,
+                    dex: ExecutableDex::PumpSwap,
+                    mint_a: mint_x.clone(),
+                    mint_b: WSOL_MINT_STR.to_string(),
+                    observed_updates: 12,
+                    last_seen_unix: now_unix - 10,
+                },
+            );
+            g.insert(
+                dlmm_pool,
+                GeyserDiscoveredPoolHint {
+                    pool_pk: dlmm_pool,
+                    dex: ExecutableDex::MeteoraDlmm,
+                    mint_a: WSOL_MINT_STR.to_string(),
+                    mint_b: mint_x.clone(),
+                    observed_updates: 8,
+                    last_seen_unix: now_unix - 5,
+                },
+            );
+            g.insert(
+                stale_pool,
+                GeyserDiscoveredPoolHint {
+                    pool_pk: stale_pool,
+                    dex: ExecutableDex::RaydiumClmm,
+                    mint_a: mint_x.clone(),
+                    mint_b: USDC_MINT_STR.to_string(),
+                    observed_updates: 20,
+                    last_seen_unix: now_unix - 2_000,
+                },
+            );
+            g.insert(
+                honeypot_pool,
+                GeyserDiscoveredPoolHint {
+                    pool_pk: honeypot_pool,
+                    dex: ExecutableDex::PumpSwap,
+                    mint_a: mint_x.clone(),
+                    mint_b: WSOL_MINT_STR.to_string(),
+                    observed_updates: 15,
+                    last_seen_unix: now_unix - 2,
+                },
+            );
+        }
+
+        let mut stats = FxHashMap::default();
+        stats.insert(
+            honeypot_pool,
+            RollingPoolStats {
+                has_dexscreener_txns: true,
+                buys: 9,
+                sells: 0,
+                ..Default::default()
+            },
+        );
+        let mut cms = FxHashMap::default();
+        let mut ps_prio = FxHashSet::default();
+        let enabled = vec![ExecutableDex::PumpSwap, ExecutableDex::MeteoraDlmm];
+
+        ingest_geyser_live_hints(
+            Some(&shared),
+            &enabled,
+            now_unix,
+            &mut stats,
+            Some(&mut cms),
+            Some(&mut ps_prio),
+        );
+
+        assert!(ps_prio.contains(&mint_x));
+        assert_eq!(cms.get(&mint_x).map(|v| v.0), Some(3));
+        assert!(!stats.contains_key(&stale_pool));
+
+        let ps_st = stats.get(&ps_pool).expect("ps_pool merged");
+        let dlmm_st = stats.get(&dlmm_pool).expect("dlmm_pool merged");
+        assert!(is_rolling_pool_solvency_eligible(ps_st, &enabled));
+        assert!(is_rolling_pool_solvency_eligible(dlmm_st, &enabled));
+        assert!(rolling_pool_score(ps_st) > rolling_pool_score(dlmm_st));
+
+        // Confirmed one-way honeypot from DexScreener stays rejected even if Geyser saw updates.
+        let hp_st = stats.get(&honeypot_pool).expect("honeypot_pool present");
+        assert!(!is_rolling_pool_solvency_eligible(hp_st, &enabled));
+
+        // Quote >= $200 unlocks estimated two-way counts; < $200 stays zero and is filtered downstream.
+        let (est_ok, _, signers_ok, _, buys_ok, sells_ok) =
+            compute_native_fallback_activity(ps_st, 250.0);
+        assert_eq!(est_ok, 12);
+        assert!(buys_ok >= 6 && sells_ok >= 6 && signers_ok >= 10);
+
+        let (est_dust, _, _, _, buys_dust, sells_dust) =
+            compute_native_fallback_activity(ps_st, 150.0);
+        assert_eq!((est_dust, buys_dust, sells_dust), (0, 0, 0));
+    }
+
+    #[test]
+    fn decode_onchain_pool_topology_decodes_pumpswap_and_dlmm() {
+        let ma = Pubkey::new_unique();
+        let mb = Pubkey::new_unique();
+        let va = Pubkey::new_unique();
+        let vb = Pubkey::new_unique();
+
+        let mut ps = vec![0u8; 211];
+        ps[..8].copy_from_slice(&[0xf1, 0x9a, 0x6d, 0x04, 0x11, 0xb1, 0x6d, 0xbc]);
+        ps[43..75].copy_from_slice(ma.as_ref());
+        ps[75..107].copy_from_slice(mb.as_ref());
+        ps[139..171].copy_from_slice(va.as_ref());
+        ps[171..203].copy_from_slice(vb.as_ref());
+        let decoded_ps = decode_onchain_pool_topology(ExecutableDex::PumpSwap, &ps)
+            .expect("valid PumpSwap account must decode");
+        assert_eq!((decoded_ps.0, decoded_ps.1, decoded_ps.2, decoded_ps.3), (ma, mb, va, vb));
+
+        let mut dlmm = vec![0u8; 904];
+        dlmm[8..10].copy_from_slice(&2_000u16.to_le_bytes());
+        dlmm[76..80].copy_from_slice(&(-12i32).to_le_bytes());
+        dlmm[80..82].copy_from_slice(&10u16.to_le_bytes());
+        dlmm[88..120].copy_from_slice(ma.as_ref());
+        dlmm[120..152].copy_from_slice(mb.as_ref());
+        dlmm[152..184].copy_from_slice(va.as_ref());
+        dlmm[184..216].copy_from_slice(vb.as_ref());
+        let decoded_dlmm = decode_onchain_pool_topology(ExecutableDex::MeteoraDlmm, &dlmm)
+            .expect("valid DLMM account must decode");
+        assert_eq!(
+            (
+                decoded_dlmm.0,
+                decoded_dlmm.1,
+                decoded_dlmm.2,
+                decoded_dlmm.3,
+                decoded_dlmm.5,
+                decoded_dlmm.6,
+                decoded_dlmm.7
+            ),
+            (ma, mb, va, vb, Some(-12), Some(10), 200)
+        );
     }
 }
