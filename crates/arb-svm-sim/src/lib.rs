@@ -48,6 +48,7 @@ const BUILTIN_OR_PRELOADED_IDS: &[Pubkey] = &[
     solana_sdk::pubkey!("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"), // SPL Memo
     solana_sdk::pubkey!("Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo"), // SPL Memo v1
     solana_sdk::pubkey!("AddressLookupTab1e1111111111111111111111111"), // ALT Program
+    BPF_LOADER_UPGRADEABLE, // BPF Upgradeable Loader v3
     solana_sdk::pubkey!("SysvarC1ock11111111111111111111111111111111"),
     solana_sdk::pubkey!("SysvarRent111111111111111111111111111111111"),
     solana_sdk::pubkey!("Sysvar1nstructions1111111111111111111111111"),
