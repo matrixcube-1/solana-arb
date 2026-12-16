@@ -68,6 +68,7 @@ mod tests {
             tick_or_bin_spacing: Some(10),
             empirical_leg_cu_p99: 82_000,
             non_hub_mint_raw_account: None,
+            non_contiguous_array_indices: Vec::new(),
         }
     }
 
@@ -338,6 +339,34 @@ mod tests {
         assert_eq!(
             snap.pools.iter().filter(|p| p.dex == ExecutableDex::MeteoraDlmm).count(),
             2
+        );
+    }
+
+    #[test]
+    fn lot4_red_derive_prewarmed_arrays_includes_non_contiguous_bitmap_pdas() {
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+        let spl_prog: Pubkey = SPL_TOKEN_PROGRAM_STR.parse().unwrap();
+        let mut p = sample_valid_pool(ExecutableDex::RaydiumClmm, wsol, usdc, spl_prog);
+        p.active_tick_or_bin = Some(0);
+        p.tick_or_bin_spacing = Some(10);
+        p.non_contiguous_array_indices = vec![180_000, -180_000];
+
+        let cfg = CuratorFilterConfig {
+            prewarm_array_radius: 2,
+            ..CuratorFilterConfig::default()
+        };
+        let curator = GraphCurator::new(cfg, wsol, usdc);
+        let derived = curator.derive_prewarmed_arrays(&p);
+        let far_pos = Pubkey::from(
+            arb_quote_exact::pda::clmm_tick_array(&p.pool_pk.to_bytes(), 180_000).unwrap(),
+        );
+        let far_neg = Pubkey::from(
+            arb_quote_exact::pda::clmm_tick_array(&p.pool_pk.to_bytes(), -180_000).unwrap(),
+        );
+        assert!(
+            derived.contains(&far_pos) && derived.contains(&far_neg),
+            "derive_prewarmed_arrays must include non-contiguous bitmap PDAs"
         );
     }
 }

@@ -5,6 +5,7 @@
 //! simulating assembled `VersionedTransaction`s in-process in sub-millisecond time.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use arb_quote_exact::store::AccountStore;
@@ -17,6 +18,7 @@ use serde_json::json;
 use solana_sdk::{
     account::Account,
     address_lookup_table::AddressLookupTableAccount,
+    bpf_loader_upgradeable::{self, UpgradeableLoaderState},
     clock::Clock,
     message::VersionedMessage,
     pubkey::Pubkey,
@@ -77,6 +79,8 @@ fn serialize_alt_account_bytes(addresses: &[Pubkey]) -> Vec<u8> {
     let mut data = vec![0u8; ALT_META_SIZE + addresses.len().saturating_mul(32)];
     data[0..4].copy_from_slice(&1u32.to_le_bytes()); // ProgramState::LookupTable
     data[4..12].copy_from_slice(&u64::MAX.to_le_bytes()); // deactivation_slot = active
+    // Set last_extended_slot_start_index = addresses.len() so all entries are active even if Clock.slot == last_extended_slot.
+    data[20] = u8::try_from(addresses.len().min(usize::from(u8::MAX))).unwrap_or(u8::MAX);
     for (idx, addr) in addresses.iter().enumerate() {
         let off = ALT_META_SIZE + idx * 32;
         data[off..off + 32].copy_from_slice(addr.as_ref());
@@ -90,6 +94,8 @@ pub struct InRamSvmSimulator {
     loaded_programs: Mutex<FxHashSet<Pubkey>>,
     stateless_zero_data_pks: Mutex<FxHashSet<Pubkey>>,
     verified_absent_pks: Mutex<FxHashSet<Pubkey>>,
+    last_clock: Mutex<(u64, i64, u64)>,
+    boot_ready: AtomicBool,
 }
 
 impl Default for InRamSvmSimulator {
@@ -102,9 +108,14 @@ impl InRamSvmSimulator {
     /// Create a new simulator with `sigverify` and `blockhash_check` disabled so
     /// fresh mainnet `recent_blockhash` values never trigger false blockhash errors.
     pub fn new_empty() -> Self {
-        let svm = LiteSVM::new()
+        let mut svm = LiteSVM::new()
             .with_sigverify(false)
             .with_blockhash_check(false);
+        let init_clock = Clock {
+            slot: 1,
+            ..Clock::default()
+        };
+        svm.set_sysvar(&init_clock);
         let mut stateless = FxHashSet::default();
         let jdf = solana_sdk::pubkey!("jitodontfront111111111111111111111111111111");
         let v4_auth = solana_sdk::pubkey!("5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1");
@@ -123,7 +134,17 @@ impl InRamSvmSimulator {
             loaded_programs: Mutex::new(FxHashSet::default()),
             stateless_zero_data_pks: Mutex::new(stateless),
             verified_absent_pks: Mutex::new(FxHashSet::default()),
+            last_clock: Mutex::new((1, 0, 0)),
+            boot_ready: AtomicBool::new(true),
         }
+    }
+
+    pub fn set_boot_ready(&self, ready: bool) {
+        self.boot_ready.store(ready, Ordering::Release);
+    }
+
+    pub fn is_boot_ready(&self) -> bool {
+        self.boot_ready.load(Ordering::Acquire)
     }
 
     pub fn register_stateless_pda(&self, pk: Pubkey) {
@@ -136,11 +157,88 @@ impl InRamSvmSimulator {
         guard.extend(absent.iter().copied());
     }
 
-    /// Deploy an sBPF program ELF into the in-RAM SVM cache.
-    pub fn load_program_elf(&self, program_id: Pubkey, elf: &[u8]) {
+    /// Deploy an sBPF program ELF into the in-RAM SVM cache under `BPFLoaderUpgradeable`
+    /// (`36 B` `Program` account + separate `ProgramData`) so CPI account-data fees match Mainnet.
+    pub fn load_program_elf(&self, program_id: Pubkey, elf: &[u8]) -> bool {
+        if elf.len() < 64 || !elf.starts_with(b"\x7fELF") {
+            tracing::warn!(program = %program_id, len = elf.len(), "Rejected non-ELF bytes before LiteSVM load");
+            return false;
+        }
+        let (programdata_address, _) =
+            Pubkey::find_program_address(&[program_id.as_ref()], &bpf_loader_upgradeable::id());
+        let Ok(mut pd_bytes) = bincode::serialize(&UpgradeableLoaderState::ProgramData {
+            slot: 0,
+            upgrade_authority_address: None,
+        }) else {
+            return false;
+        };
+        pd_bytes.extend_from_slice(elf);
+        let Ok(prog_bytes) = bincode::serialize(&UpgradeableLoaderState::Program {
+            programdata_address,
+        }) else {
+            return false;
+        };
+
         let mut svm = self.svm.lock();
-        let _ = svm.add_program(program_id, elf);
-        self.loaded_programs.lock().insert(program_id);
+        let rent_pd = svm.minimum_balance_for_rent_exemption(pd_bytes.len());
+        let pd_acct = Account {
+            lamports: rent_pd,
+            data: pd_bytes,
+            owner: bpf_loader_upgradeable::id(),
+            executable: false,
+            rent_epoch: 0,
+        };
+        if let Err(e) = svm.set_account(programdata_address, pd_acct) {
+            tracing::warn!(program = %program_id, error = ?e, "Failed setting ProgramData account in LiteSVM");
+            return false;
+        }
+        let rent_prog = svm.minimum_balance_for_rent_exemption(prog_bytes.len());
+        let prog_acct = Account {
+            lamports: rent_prog,
+            data: prog_bytes,
+            owner: bpf_loader_upgradeable::id(),
+            executable: true,
+            rent_epoch: 0,
+        };
+        match svm.set_account(program_id, prog_acct) {
+            Ok(()) => {
+                self.loaded_programs.lock().insert(program_id);
+                true
+            }
+            Err(e) => {
+                let _ = svm.set_account(programdata_address, Account::default());
+                tracing::warn!(program = %program_id, error = ?e, "Failed loading upgradeable sBPF ELF into LiteSVM");
+                false
+            }
+        }
+    }
+
+    /// Load an sBPF program ELF `.so` from disk into `LiteSVM`, logging and returning its SHA-256 hex digest.
+    pub fn load_program_elf_from_path(&self, program_id: Pubkey, elf_path: &Path) -> Result<String> {
+        use std::fmt::Write as _;
+
+        let bytes = std::fs::read(elf_path)
+            .with_context(|| format!("failed reading sBPF ELF at {}", elf_path.display()))?;
+        if !self.load_program_elf(program_id, &bytes) {
+            anyhow::bail!(
+                "rejected or failed loading sBPF ELF for {} from {}",
+                program_id,
+                elf_path.display()
+            );
+        }
+        let digest = solana_sdk::hash::hash(&bytes);
+        let mut hex = String::with_capacity(64);
+        for b in digest.to_bytes() {
+            let _ = write!(&mut hex, "{:02x}", b);
+        }
+        tracing::info!(
+            program = %program_id,
+            elf_path = %elf_path.display(),
+            sha256 = %hex,
+            bytes = bytes.len(),
+            "[INRAM-SVM] Loaded local sBPF program ELF into LiteSVM"
+        );
+        Ok(hex)
     }
 
     /// Returns true if `program_id` ELF has been loaded (or is a LiteSVM builtin).
@@ -177,8 +275,7 @@ impl InRamSvmSimulator {
             if let Some(dir) = cache_dir {
                 let p = dir.join(format!("{pid}.so"));
                 if let Ok(bytes) = std::fs::read(&p) {
-                    if !bytes.is_empty() {
-                        self.load_program_elf(pid, &bytes);
+                    if !bytes.is_empty() && self.load_program_elf(pid, &bytes) {
                         loaded += 1;
                         continue;
                     }
@@ -205,14 +302,19 @@ impl InRamSvmSimulator {
         for pid in to_fetch {
             match fetch_program_elf_rpc(&client, rpc_url, pid).await {
                 Ok(elf) if !elf.is_empty() => {
-                    if let Some(dir) = cache_dir {
-                        let p = dir.join(format!("{pid}.so"));
-                        if let Err(e) = std::fs::write(&p, &elf) {
-                            tracing::warn!(program = %pid, error = %e, "Failed writing cached ELF");
+                    if self.load_program_elf(pid, &elf) {
+                        if let Some(dir) = cache_dir {
+                            let p = dir.join(format!("{pid}.so"));
+                            let tmp = dir.join(format!("{pid}.so.tmp"));
+                            if let Err(e) = std::fs::write(&tmp, &elf)
+                                .and_then(|()| std::fs::rename(&tmp, &p))
+                            {
+                                let _ = std::fs::remove_file(&tmp);
+                                tracing::warn!(program = %pid, error = %e, "Failed writing cached ELF atomically");
+                            }
                         }
+                        loaded += 1;
                     }
-                    self.load_program_elf(pid, &elf);
-                    loaded += 1;
                 }
                 Ok(_) => {
                     tracing::warn!(program = %pid, "Fetched empty ELF from RPC");
@@ -513,8 +615,14 @@ impl InRamSvmSimulator {
         }
 
         let mut svm = self.svm.lock();
-        if let Some(clk) = clock_override {
-            svm.set_sysvar(&clk);
+        if let Some(mut clk) = clock_override {
+            clk.slot = clk.slot.max(1);
+            let stamp = (clk.slot, clk.unix_timestamp, clk.epoch);
+            let mut last_clk = self.last_clock.lock();
+            if *last_clk != stamp {
+                svm.set_sysvar(&clk);
+                *last_clk = stamp;
+            }
         }
         for (pk, acc) in alt_updates {
             if let Err(e) = svm.set_account(pk, acc) {
@@ -795,6 +903,98 @@ mod tests {
         assert!(
             matches!(out, InRamSvmOutcome::Ok { .. }),
             "expected Ok with payer_lamports_hint + SysvarClock, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_elf_is_not_inserted_into_loaded_programs() {
+        let sim = InRamSvmSimulator::new_empty();
+        let pid = Pubkey::new_unique();
+        assert!(!sim.load_program_elf(pid, b"not-an-elf"));
+        assert!(!sim.has_program(&pid));
+        assert_eq!(sim.loaded_program_count(), 0);
+
+        // Passing header magic + >= 64B still fails LiteSVM ELF parsing via `set_account`.
+        let mut corrupt_elf = vec![0u8; 128];
+        corrupt_elf[..4].copy_from_slice(b"\x7fELF");
+        assert!(!sim.load_program_elf(pid, &corrupt_elf));
+        assert!(!sim.has_program(&pid));
+        assert_eq!(sim.loaded_program_count(), 0);
+        // Ensure failed upgradeable deployment did not leave a stray ProgramData account behind.
+        let (pd_pk, _) = Pubkey::find_program_address(&[pid.as_ref()], &bpf_loader_upgradeable::id());
+        assert!(
+            sim.svm.lock().get_account(&pd_pk).is_none_or(|a| a.data.is_empty()),
+            "stray ProgramData account must be cleared on ELF rejection"
+        );
+    }
+
+    #[test]
+    fn boot_ready_flag_toggles_cleanly() {
+        let sim = InRamSvmSimulator::new_empty();
+        assert!(sim.is_boot_ready());
+        sim.set_boot_ready(false);
+        assert!(!sim.is_boot_ready());
+        sim.set_boot_ready(true);
+        assert!(sim.is_boot_ready());
+    }
+
+    #[test]
+    fn load_program_elf_from_path_fails_closed_on_missing_or_invalid_file() {
+        let sim = InRamSvmSimulator::new_empty();
+        let pid = Pubkey::new_unique();
+        let missing = std::env::temp_dir().join("arb_svm_sim_missing_router_test.so");
+        let _ = std::fs::remove_file(&missing);
+        assert!(sim.load_program_elf_from_path(pid, &missing).is_err());
+
+        let bad_file = std::env::temp_dir().join("arb_svm_sim_bad_router_test.so");
+        std::fs::write(&bad_file, b"not-an-elf-binary").unwrap();
+        let res = sim.load_program_elf_from_path(pid, &bad_file);
+        let _ = std::fs::remove_file(&bad_file);
+        assert!(res.is_err());
+        assert!(!sim.has_program(&pid));
+    }
+
+    #[test]
+    fn v0_with_alt_succeeds_without_sysvar_clock_in_store() {
+        let sim = InRamSvmSimulator::new_empty();
+        let payer = deterministic_kp(9);
+        let recipient = deterministic_kp(10).pubkey();
+        let mut store = AccountStore::new();
+        let sys_owner = solana_sdk::system_program::ID.to_bytes();
+        store.upsert_with_full_meta(
+            payer.pubkey().to_bytes(),
+            100,
+            1,
+            None,
+            sys_owner,
+            1_000_000_000,
+            &[],
+        );
+        store.upsert_with_full_meta(recipient.to_bytes(), 100, 1, None, sys_owner, 0, &[]);
+
+        let alt = AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: vec![recipient],
+        };
+        let ix = system_instruction::transfer(&payer.pubkey(), &recipient, 10_000_000);
+        let msg = V0Message::try_compile(
+            &payer.pubkey(),
+            &[ix],
+            std::slice::from_ref(&alt),
+            Hash::new_unique(),
+        )
+        .expect("v0+alt compile");
+        assert!(
+            !msg.address_table_lookups.is_empty(),
+            "test requires ALT lookup compression"
+        );
+        let tx =
+            VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&payer]).expect("sign");
+
+        let out = sim.simulate_v0_from_store(&tx, &store, &[alt], 200_000);
+        assert!(
+            matches!(out, InRamSvmOutcome::Ok { .. }),
+            "expected Ok on V0+ALT without SysvarClock in store, got {out:?}"
         );
     }
 }

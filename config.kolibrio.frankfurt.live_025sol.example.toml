@@ -1,0 +1,229 @@
+# ==============================================================================
+# config.kolibrio.frankfurt.live_025sol.example.toml
+# Turnkey 0.25 SOL Budget Profile — ERPC SWQoS QUIC Priority #1 (50 RPS, 0 tip)
+# + Kolibrio OFA 0 ms + Public Jito Co-Send (No JITO_AUTH_UUID)
+# ==============================================================================
+# TOTAL TEST WALLET BUDGET ALLOCATION (0.250000 SOL = 250,000,000 lamports):
+#   1. Pinocchio Router deploy (`solana program deploy --max-len <BYTES>`) : ~0.045 - 0.075 SOL (100% recoverable via `solana program close`)
+#   2. Own-WSOL persistent ATA (`spl-token wrap 0.045` + 0.00204 SOL rent):  ~0.047 SOL          (100% recoverable via `spl-token unwrap`)
+#   3. At most 1 compact managed ALT + native SOL reserve cushion           :  ~0.128 SOL          (>= 0.030 SOL min_hub_balance_sol, circuit-breaker max_daily_loss_sol = 0.025)
+#      - Trades <= 0.045 SOL run Own-WSOL Pinocchio (< 150k CU, 0 Kamino lock)
+#      - Larger trades automatically flash-borrow Kamino WSOL / USDC (0.1 bp)
+#
+# Launch Protocol:
+#   Stage-1 Dry-Run (shipped default: dry_run=true, live_enabled=false, simulate_in_dry_run=true):
+#     ./target/release/frankfurt_b2b_engine --check-only /etc/solana-arb/kolibrio.toml
+#     ./target/release/frankfurt_b2b_engine --check-swqos /etc/solana-arb/kolibrio.toml
+#     sudo systemctl enable --now solana-arb-frankfurt.service
+#   Stage-2A Live Canary (15 min -> flip dry_run=false, live_enabled=true, pinocchio_router_enabled=true, program_id):
+#     sudo systemctl restart solana-arb-frankfurt.service
+# ==============================================================================
+
+[network]
+rpc_url = "https://api.mainnet-beta.solana.com"
+rpc_ws_url = ""
+jito_block_engine_url = "https://frankfurt.mainnet.block-engine.jito.wtf"
+jito_tip_accounts = [
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+    "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+    "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+]
+okx_router_url = ""
+
+[wallet]
+keypair_path = "/etc/solana-arb/frankfurt_solver_keypair.json"
+
+[hub]
+sol_mint = "So11111111111111111111111111111111111111112"
+usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+[scanner]
+min_pool_liquidity_usd = 1000.0
+sol_usd_price = 150.0
+max_tokens = 200
+poll_interval_ms = 200
+dexes = ["raydium_v4", "raydium_cpmm", "raydium_clmm", "orca_whirlpool", "meteora_dlmm", "pumpswap"]
+mode = "dexscreener"
+
+[brain]
+l_min = 2
+l_max = 4
+min_profit_threshold_pct = 0.03
+max_candidates = 64
+top_k_for_solver = 32
+budget_sol = 25.0
+max_simultaneous_cycles = 2
+reference_trade_sol = 0.25
+mlofi_k = 0.003719520463677073
+synth_penalty_bps = 2.5
+
+[fees]
+base_tx_fee_sol = 0.000005
+priority_fee_micro_lamports = 5000
+jito_tip_sol = 0.00004
+default_pool_fee_rate = 0.003
+kamino_flash_fee_bps = 0.1
+tip_profit_share_pct = 85.0
+max_tip_lamports = 500000000
+priority_fee_profit_share_pct = 5.0
+max_priority_fee_lamports = 35000
+min_profit_margin_lamports = 15000
+
+[execution]
+# Stage-1 safe default -> flip dry_run=false + live_enabled=true + pinocchio_router_enabled=true after Dry-Run GO.
+dry_run = true
+live_enabled = false
+
+exact_quotes = true
+exact_array_radius = 4
+exact_max_slot_lag = 2
+skip_cold_start_cycles = true
+max_slippage_bps = 50
+timeout_ms = 250
+bundle_rate_limit_ms = 50
+jito_bundle_min_interval_ms = 1100
+compute_unit_limit = 600000
+simulate_before_send = false
+simulate_in_dry_run = true
+jitodontfront_enabled = false
+simgate_min_slot_retry_ms = 0
+inter_leg_safety_bps = 0.0
+shredstream_preblock_live_send = true
+own_wsol_enabled = true
+inline_close_wsol_ata = false
+in_ram_svm_sim_enabled = true
+leader_schedule_enabled = true
+kill_switch_path = "/opt/solana-arb/stop.txt"
+decimals_store_path = "/var/lib/solana-arb/decimals_store.tsv"
+# Hard stop at 0.105 SOL so 0.25 SOL test budget creates at most ~1 compact ALT and preserves >= 0.075 SOL fee cushion.
+min_alt_extend_balance_sol = 0.105
+pinocchio_router_enabled = false
+pinocchio_router_program_id = ""
+pinocchio_router_elf_path = "/var/lib/solana-arb/programs/arb_pinocchio_router.so"
+
+alt_table_pubkey = ""
+alt_table_pubkeys = []
+
+[risk]
+min_hub_balance_sol = 0.030
+max_consecutive_failures = 5
+failure_cooldown_ms = 15000
+max_revert_rate_pct = 20.0
+max_daily_loss_sol = 0.025
+circuit_breaker_on_max_failures = true
+state_path = "/var/lib/solana-arb/risk_state_kolibrio_fra.json"
+
+[solver]
+mip_time_limit = 0.05
+mip_rel_gap = 0.01
+min_profit_threshold_solver = 0.0001
+latency_budget_ms = 2.0
+
+[yellowstone]
+endpoint = "https://grpc-fra1-1.erpc.global"
+x_token = ""
+commitment = "processed"
+reconnect_delay_ms = 1000
+buffer_capacity = 32768
+grpc_timeout_ms = 5000
+http_timeout_ms = 200
+
+[oracle]
+pyth_sol_usd_feed = ""
+pyth_max_confidence_bps = 50.0
+pyth_max_age_ms = 2000
+
+[rt]
+enabled = true
+brain_cpu = 2
+network_cpu = 3
+execution_cpu = 4
+brain_priority = 90
+mlockall = true
+prefault_stack_bytes = 8388608
+
+[kamino]
+program = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+main_market = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF"
+wsol_reserve = "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q"
+wsol_supply_vault = "GafNuUXj9rxGLn4y79dPu6MHSuPWeJR6UtTWuexpGh3U"
+wsol_fee_vault = "3JNof8s453bwG5UqiXBLJc77NRQXezYYEBbk3fqnoKph"
+usdc_reserve = "D6q6wuQSrifJKZYpR1M8R4YawnLDtDsMmWM1NbBmgJ59"
+usdc_supply_vault = "Bgq7trRgVMeq33yt235zM2onQ4bRDBsY5EWiTetF4qw6"
+usdc_fee_vault = "BbDUrk1bVtSixgQsPLBJFZEF7mwGstnD5joA1WzYvYFX"
+
+[metrics]
+enabled = true
+bind = "127.0.0.1:9091"
+
+[erpc]
+enabled = true
+grpc_endpoint = "https://grpc-fra1-1.erpc.global"
+shredstream_endpoint = "https://shreds-fra6-1.erpc.global"
+api_key_env = "ERPC_API_KEY"
+# On Frankfurt Unlimited RPC, set e.g. "http://151.241.178.88:8899" and keep Edge on edge_rpc_endpoint:
+rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
+edge_rpc_endpoint = ""
+vault_rpc_poller = false
+max_rpc_credits = 0
+poll_slot_leaders = false
+leader_slots_enabled = true
+leader_slots_refresh_secs = 20
+leader_slots_region = "frankfurt"
+
+[blockrazor]
+# Optional secondary rail (kept off by default when focusing on 0.25 SOL + ERPC SWQoS 0-tip + Kolibrio).
+enabled = false
+endpoint = "https://frankfurt.solana.blockrazor.io"
+api_key_env = "BLOCKRAZOR_API_KEY"
+mode = "fast"
+safe_window = 3
+revert_protection = true
+max_tps = 3
+
+[erpc_swqos]
+# Priority #1 Rail: ERPC SWQoS Premium persistent staked QUIC connection (50 RPS, 0 tip).
+# Cancel hourly contract manually in dashboard.erpc.global/en/user/swqos when session ends!
+enabled = true
+identity_path = "/etc/solana-arb/erpc-swqos-identity.json"
+region = "frankfurt"
+max_rps = 50
+# Protected default on 0.25 SOL budget (unsimulated ShredStream reverts burn fee); enable after 1st landed confirmation if desired.
+send_on_shred = false
+tip_enabled = false
+min_tip_lamports = 1000000
+
+[b2b]
+enabled = true
+pinax_endpoint = "https://api.pinax.network"
+pinax_jwt = ""
+pinax_jwt_env = "THEGRAPH_TOKEN_API_JWT"
+curator_refresh_secs = 180
+max_curated_pools = 8000
+revshare_default_recipient = "5EH6qM4b3mqW2WnagpakTj4YJgyVUCKiJFqr6GoDY6Fe"
+allow_usdc_borrow = true
+# Stage-2A Micro-Canary caps (after 1st landed TX + positive PnL, raise to 2000.0 / 500000.0 for Stage-2B).
+max_borrow_wsol = 25.0
+max_borrow_usdc = 5000.0
+min_net_profit_usdc = 0.05
+
+[b2b.ofa]
+enabled = true
+provider = "kolibrio"
+endpoint_url = "https://fra-sol-rpc.kolibr.io/"
+auth_header = ""
+rev_recv_address = "5EH6qM4b3mqW2WnagpakTj4YJgyVUCKiJFqr6GoDY6Fe"
+backrun_only = false
+broadcast_mode = "jito"
+priority_micro_lamports = 5000
+timeout_ms = 500
+
+[b2b.monitor]
+wal_jsonl_path = "logs/trades_b2b_wal.jsonl"
+sqlite_sql_log_path = "logs/trades_b2b_sqlite.sql"
+tui_refresh_secs = 15

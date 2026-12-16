@@ -26,10 +26,12 @@ pub mod vault_tracker;
 
 pub use blockrazor::{BlockrazorClient, BlockrazorError};
 #[cfg(feature = "swqos")]
-pub use erpc_swqos::{precheck_signed_tx, swqos_region_from_str, ErpcSwqosRail};
+pub use erpc_swqos::{
+    erpc_tip_recipient_bytes, precheck_signed_tx, swqos_region_from_str, ErpcSwqosRail,
+};
 pub use leader_schedule::{
     parse_erpc_leader_slots, run_erpc_leader_slots_poller, run_leader_schedule_poller,
-    ErpcLeaderSlot, LeaderScheduleSnapshot, LeaderScheduleTracker,
+    ErpcLeaderSlot, LeaderGeoFallback, LeaderScheduleSnapshot, LeaderScheduleTracker,
     DEFAULT_JITO_VALIDATORS_URL,
 };
 pub use grpc_stream::{

@@ -186,6 +186,11 @@ pub struct SolverConfigInt {
     pub own_wsol_balance_raw: u64,
     /// Optional Jito tip-share ceiling in bps (`0` = disabled) on Mega-Whale borrows (`>= 100 SOL` or `>= 25,000 USDC`).
     pub whale_relay_tip_share_cap_bps: u16,
+    /// When `true`, swaps route through `arb-pinocchio-router` (adds router + CPI dispatch CU budget).
+    pub pinocchio_router_enabled: bool,
+    /// When `true` (default in Kamino mode), closes the temporary WSOL ATA inline at tx end;
+    /// set `false` when reusing a persistent Own-WSOL ATA so Kamino fallbacks never close it.
+    pub inline_close_wsol_ata: bool,
 }
 
 impl Default for SolverConfigInt {
@@ -211,6 +216,8 @@ impl Default for SolverConfigInt {
             relay_tip_min_protocol_lamports: 0,
             own_wsol_balance_raw: 0,
             whale_relay_tip_share_cap_bps: 0,
+            pinocchio_router_enabled: false,
+            inline_close_wsol_ata: true,
         }
     }
 }
@@ -235,9 +242,26 @@ pub fn calibrate_route_cu_limit_for_mode(
     max_cu_limit: u32,
     use_own_wsol: bool,
 ) -> u32 {
+    calibrate_route_cu_limit_for_router_mode(universe, route, max_cu_limit, use_own_wsol, false)
+}
+
+/// Calibrate tight `SetComputeUnitLimit` for Kamino / Own-WSOL with optional Pinocchio router
+/// dispatch overhead (`+3_000` CU base + `+3_000` CU per CPI hop).
+pub fn calibrate_route_cu_limit_for_router_mode(
+    universe: &PoolUniverse,
+    route: &PrecomputedRoute,
+    max_cu_limit: u32,
+    use_own_wsol: bool,
+    pinocchio_router_enabled: bool,
+) -> u32 {
     const TOKEN_2022_BYTES: [u8; 32] =
         solana_sdk::pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb").to_bytes();
     let mut total: u32 = if use_own_wsol { 18_000 } else { 76_000 };
+    if pinocchio_router_enabled {
+        total = total
+            .saturating_add(3_000)
+            .saturating_add((route.legs.len() as u32).saturating_mul(3_000));
+    }
     let mut non_borrow_atas: SmallVec<[Pubkey; 4]> = SmallVec::new();
     for leg in &route.legs {
         if leg.output_mint != route.borrow_mint && !non_borrow_atas.contains(&leg.output_mint) {
@@ -253,12 +277,21 @@ pub fn calibrate_route_cu_limit_for_mode(
                 {
                     total = total.saturating_add(6_000);
                 }
-                m.dex.default_leg_cu_p99().min(75_000).saturating_add(5_000)
+                let baseline = m.dex.default_leg_cu_p99().min(75_000);
+                m.empirical_leg_cu_p99
+                    .min(150_000)
+                    .max(baseline)
+                    .saturating_add(5_000)
             })
             .unwrap_or(75_000);
         total = total.saturating_add(leg_cu);
     }
-    let floor = if use_own_wsol { 95_000 } else { 135_000 };
+    let base_floor: u32 = if use_own_wsol { 95_000 } else { 135_000 };
+    let floor = if pinocchio_router_enabled {
+        base_floor.saturating_add(6_000)
+    } else {
+        base_floor
+    };
     let ceil = max_cu_limit.max(floor);
     total.clamp(floor, ceil)
 }
@@ -707,7 +740,15 @@ pub(crate) fn compute_min_gross_req_and_cu(
     policy: &B2bBidPolicy,
     best_net_lamports_so_far: Option<u128>,
 ) -> Option<(i128, u32)> {
-    let cu_limit = calibrate_route_cu_limit_with_cap(universe, route, cfg.max_cu_limit);
+    let use_own_wsol_cu =
+        is_wsol && cfg.kamino_fee_ppm == 0 && cfg.own_wsol_balance_raw >= cfg.max_borrow_wsol_raw;
+    let cu_limit = calibrate_route_cu_limit_for_router_mode(
+        universe,
+        route,
+        cfg.max_cu_limit,
+        use_own_wsol_cu,
+        cfg.pinocchio_router_enabled,
+    );
     let prio_micro = match policy {
         B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
             priority_micro_lamports,
@@ -987,9 +1028,94 @@ fn optimize_route_exact_int_impl<'a>(
     spot_ratio_override: Option<Option<(u128, u128)>>,
     mut leg_memo: Option<&mut FxHashMap<(u16, bool, u64), Result<u64, QuoteError>>>,
 ) -> Option<ArbOpportunity> {
+    let kamino_cand = optimize_route_exact_int_inner(
+        universe,
+        route,
+        detect_slot,
+        wsol_mint,
+        cfg,
+        policy,
+        leg_states,
+        fast_monotone_prune,
+        best_net_lamports_so_far,
+        spot_ratio_override,
+        leg_memo.as_deref_mut(),
+    );
+    let is_wsol = &route.borrow_mint == wsol_mint;
+    if is_wsol
+        && cfg.own_wsol_balance_raw > 0
+        && cfg.kamino_fee_ppm > 0
+        && kamino_cand.as_ref().is_none_or(|o| !o.use_own_wsol)
+    {
+        let own_cap = cfg.max_borrow_wsol_raw.min(cfg.own_wsol_balance_raw);
+        if own_cap > 0 {
+            let own_cfg = SolverConfigInt {
+                max_borrow_wsol_raw: own_cap,
+                kamino_fee_ppm: 0,
+                ..*cfg
+            };
+            let own_cand = optimize_route_exact_int_inner(
+                universe,
+                route,
+                detect_slot,
+                wsol_mint,
+                &own_cfg,
+                policy,
+                leg_states,
+                fast_monotone_prune,
+                best_net_lamports_so_far,
+                spot_ratio_override,
+                leg_memo,
+            );
+            return match (kamino_cand, own_cand) {
+                (Some(k), Some(o)) => {
+                    if o.net_profit_raw >= k.net_profit_raw {
+                        Some(o)
+                    } else {
+                        Some(k)
+                    }
+                }
+                (None, Some(o)) => Some(o),
+                (k, None) => k,
+            };
+        }
+    }
+    kamino_cand
+}
+
+#[allow(clippy::too_many_arguments)]
+fn optimize_route_exact_int_inner<'a>(
+    universe: &PoolUniverse,
+    route: &PrecomputedRoute,
+    detect_slot: u64,
+    wsol_mint: &Pubkey,
+    cfg: &SolverConfigInt,
+    policy: &B2bBidPolicy,
+    leg_states: &[&'a PoolStateEnum],
+    fast_monotone_prune: bool,
+    best_net_lamports_so_far: Option<u128>,
+    spot_ratio_override: Option<Option<(u128, u128)>>,
+    mut leg_memo: Option<&mut FxHashMap<(u16, bool, u64), Result<u64, QuoteError>>>,
+) -> Option<ArbOpportunity> {
     if route.legs.len() < 2 || leg_states.len() != route.legs.len() {
         return None;
     }
+    let router_cfg_override;
+    let cfg = if cfg.pinocchio_router_enabled
+        && (cfg.inter_leg_safety_ppm != 0
+            || cfg.adaptive_inter_leg_safety_max_ppm != 0
+            || cfg.inter_leg_atomic_guard != 0)
+    {
+        router_cfg_override = SolverConfigInt {
+            inter_leg_safety_ppm: 0,
+            adaptive_inter_leg_safety_max_ppm: 0,
+            inter_leg_atomic_guard: 0,
+            ..cfg.clone()
+        };
+        &router_cfg_override
+    } else {
+        cfg
+    };
     let mut leg_metas: SmallVec<[&CuratedPoolMeta; 4]> = SmallVec::with_capacity(route.legs.len());
     for (idx, leg) in route.legs.iter().enumerate() {
         let meta = universe.pools.get(usize::from(leg.pool_id))?;
@@ -1697,7 +1823,13 @@ fn optimize_route_exact_int_impl<'a>(
         kamino_fee_ceil_raw(best_q, cfg.kamino_fee_ppm)?
     };
     let calibrated_cu_limit = if use_own_wsol {
-        calibrate_route_cu_limit_for_mode(universe, route, cfg.max_cu_limit, true)
+        calibrate_route_cu_limit_for_router_mode(
+            universe,
+            route,
+            cfg.max_cu_limit,
+            true,
+            cfg.pinocchio_router_enabled,
+        )
     } else {
         calibrated_cu_limit
     };

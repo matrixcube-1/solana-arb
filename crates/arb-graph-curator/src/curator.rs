@@ -151,7 +151,24 @@ impl GraphCurator {
                     let start = cur_start.saturating_add(k.saturating_mul(step));
                     if (min_start..=max_start).contains(&start) {
                         if let Some(pk_b) = arb_quote_exact::pda::clmm_tick_array(&pool_bytes, start) {
-                            out.push(Pubkey::from(pk_b));
+                            let pk = Pubkey::from(pk_b);
+                            if !out.contains(&pk) {
+                                out.push(pk);
+                            }
+                        }
+                    }
+                }
+                for &start64 in &p.non_contiguous_array_indices {
+                    if let Ok(start) = i32::try_from(start64) {
+                        if (min_start..=max_start).contains(&start) {
+                            if let Some(pk_b) =
+                                arb_quote_exact::pda::clmm_tick_array(&pool_bytes, start)
+                            {
+                                let pk = Pubkey::from(pk_b);
+                                if !out.contains(&pk) {
+                                    out.push(pk);
+                                }
+                            }
                         }
                     }
                 }
@@ -182,7 +199,18 @@ impl GraphCurator {
                     if let Some(pk_b) =
                         arb_quote_exact::pda::dlmm_bin_array(&pool_bytes, cur_idx + k)
                     {
-                        out.push(Pubkey::from(pk_b));
+                        let pk = Pubkey::from(pk_b);
+                        if !out.contains(&pk) {
+                            out.push(pk);
+                        }
+                    }
+                }
+                for &idx in &p.non_contiguous_array_indices {
+                    if let Some(pk_b) = arb_quote_exact::pda::dlmm_bin_array(&pool_bytes, idx) {
+                        let pk = Pubkey::from(pk_b);
+                        if !out.contains(&pk) {
+                            out.push(pk);
+                        }
                     }
                 }
             }

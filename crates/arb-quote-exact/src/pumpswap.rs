@@ -382,9 +382,10 @@ impl PumpSwapPool {
         let mut protocol_fee_bps = gf.protocol_fee_bps;
         let mut dynamic_creator_bps = gf.creator_fee_bps;
 
-        if let (Some(fcfg_bytes), Some(supply)) = (fee_cfg, base_mint_supply) {
-            if supply > 0 && base_vault > 0 {
-                if let Ok(fcfg) = parse_fee_config_tiers(fcfg_bytes) {
+        if let Some(fcfg_bytes) = fee_cfg {
+            let fcfg = parse_fee_config_tiers(fcfg_bytes)?;
+            if let Some(supply) = base_mint_supply {
+                if supply > 0 && base_vault > 0 {
                     let mc = (eff_check as u128)
                         .checked_mul(supply as u128)
                         .and_then(|num| num.checked_div(base_vault as u128));
@@ -779,5 +780,32 @@ mod tests {
 
         let q = pool.quote_exact_in(3_045_682_929, false).unwrap();
         assert_eq!(q.amount_out, 96_037_016_130);
+    }
+
+    #[test]
+    fn lot3_red_corrupt_fee_config_fails_closed() {
+        let mut raw = vec![0u8; 301];
+        raw[..8].copy_from_slice(&POOL_DISC);
+        raw[OFF_BASE_MINT..OFF_BASE_MINT + 32].copy_from_slice(&[1u8; 32]);
+        raw[OFF_QUOTE_MINT..OFF_QUOTE_MINT + 32].copy_from_slice(&[2u8; 32]);
+        raw[OFF_LP_SUPPLY..OFF_LP_SUPPLY + 8].copy_from_slice(&1_000_000u64.to_le_bytes());
+
+        let mut gcfg = vec![0u8; 64];
+        gcfg[8..40].copy_from_slice(&[7u8; 32]);
+        gcfg[40..48].copy_from_slice(&20u64.to_le_bytes());
+
+        let bad_fcfg = vec![0xAAu8; 16];
+        let res = PumpSwapPool::from_accounts_with_fee_config(
+            &raw,
+            Some(&gcfg),
+            Some(&bad_fcfg),
+            Some(1_000_000_000),
+            1_000_000_000,
+            1_000_000_000,
+        );
+        assert!(
+            matches!(res, Err(QuoteError::BadAccount(_))),
+            "corrupt FeeConfig must fail closed instead of falling back to GlobalConfig, got {res:?}"
+        );
     }
 }

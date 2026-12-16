@@ -20,6 +20,7 @@ pub struct Metrics {
     /// Total transactions submitted (by relay)
     pub tx_submitted_jito: AtomicU64,
     pub tx_submitted_blockrazor: AtomicU64,
+    pub tx_submitted_swqos: AtomicU64,
 
     /// Total transactions confirmed
     pub tx_confirmed: AtomicU64,
@@ -77,6 +78,7 @@ impl Metrics {
             cycles_detected_l8: AtomicU64::new(0),
             tx_submitted_jito: AtomicU64::new(0),
             tx_submitted_blockrazor: AtomicU64::new(0),
+            tx_submitted_swqos: AtomicU64::new(0),
             tx_confirmed: AtomicU64::new(0),
             tx_reverted: AtomicU64::new(0),
             pnl_total_lamports: AtomicU64::new(0),
@@ -133,6 +135,7 @@ impl Metrics {
         match relay {
             RelayType::Jito => self.tx_submitted_jito.fetch_add(1, Ordering::Relaxed),
             RelayType::Blockrazor => self.tx_submitted_blockrazor.fetch_add(1, Ordering::Relaxed),
+            RelayType::Swqos => self.tx_submitted_swqos.fetch_add(1, Ordering::Relaxed),
         };
     }
 
@@ -306,6 +309,10 @@ impl Metrics {
             "arb_tx_submitted_total{{relay=\"blockrazor\"}} {}\n",
             self.tx_submitted_blockrazor.load(Ordering::Relaxed)
         ));
+        output.push_str(&format!(
+            "arb_tx_submitted_total{{relay=\"swqos\"}} {}\n",
+            self.tx_submitted_swqos.load(Ordering::Relaxed)
+        ));
 
         output.push_str("\n# TYPE arb_tx_confirmed_total counter\n");
         output.push_str(&format!(
@@ -402,6 +409,7 @@ impl Default for Metrics {
 pub enum RelayType {
     Jito,
     Blockrazor,
+    Swqos,
 }
 
 /// JSON-RPC methods whose calls are provider-metered.

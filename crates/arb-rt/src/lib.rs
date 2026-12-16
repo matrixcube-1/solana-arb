@@ -381,27 +381,43 @@ pub fn worker_rt_policy(
 #[cfg(target_os = "linux")]
 pub fn prefault_stack(bytes: usize) {
     const PAGE_BYTES: usize = 4096;
+    const CHUNK_BYTES: usize = 65_536;
     let clamped = bytes.min(MAX_PREFAULT_STACK_BYTES);
-    let pages = clamped / PAGE_BYTES;
-    if pages == 0 {
+    let chunks = clamped / CHUNK_BYTES;
+    let rem_pages = (clamped % CHUNK_BYTES) / PAGE_BYTES;
+    if chunks == 0 && rem_pages == 0 {
         return;
     }
 
     #[inline(never)]
-    fn touch_pages(remaining: usize) {
-        let mut page = [0u8; PAGE_BYTES];
-        // SAFETY: volatile write to our own stack frame forces page commits
-        // without LLVM eliding the write as dead store.
-        unsafe {
-            std::ptr::write_volatile(page.as_mut_ptr(), 0u8);
+    fn touch_chunks(remaining_chunks: usize, rem_pages: usize) {
+        let mut buf = [0u8; CHUNK_BYTES];
+        let mut off = 0usize;
+        while off < CHUNK_BYTES {
+            // SAFETY: volatile write to our own stack frame forces page commits.
+            unsafe {
+                std::ptr::write_volatile(buf.as_mut_ptr().add(off), 0u8);
+            }
+            off += PAGE_BYTES;
         }
-        std::hint::black_box(&page);
-        if remaining > 1 {
-            touch_pages(remaining - 1);
+        std::hint::black_box(&buf);
+        if remaining_chunks > 1 {
+            touch_chunks(remaining_chunks - 1, rem_pages);
+        } else if rem_pages > 0 {
+            let mut tail = [0u8; PAGE_BYTES];
+            for _ in 0..1 {
+                unsafe {
+                    std::ptr::write_volatile(tail.as_mut_ptr(), 0u8);
+                }
+            }
+            std::hint::black_box(&tail);
         }
     }
 
-    touch_pages(pages);
+    if chunks > 0 {
+        touch_chunks(chunks, rem_pages);
+    }
+    let pages = clamped / PAGE_BYTES;
     info!(
         "[RT] ✓ prefault_stack — {} bytes ({} pages) touched",
         pages * PAGE_BYTES,
@@ -633,6 +649,17 @@ CapBnd:\t000001ffffffffff
                 ThreadRtPolicy { affinity: CpuAffinity::AllExcept(brain), fifo: false }
             );
         }
+    }
+
+    #[test]
+    fn test_prefault_stack_8mib_in_10mib_thread() {
+        let handle = std::thread::Builder::new()
+            .stack_size(MAX_PREFAULT_STACK_BYTES + STACK_HEADROOM_BYTES)
+            .spawn(|| {
+                prefault_stack(MAX_PREFAULT_STACK_BYTES);
+            })
+            .expect("spawn 10 MiB stack thread");
+        handle.join().expect("prefault_stack fits inside 10 MiB thread stack");
     }
 
     #[test]

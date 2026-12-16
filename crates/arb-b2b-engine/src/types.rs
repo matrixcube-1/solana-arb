@@ -636,9 +636,7 @@ impl PoolUniverse {
                         Pubkey::from_str_const("So11111111111111111111111111111111111111112");
                     const USDC_MINT: Pubkey =
                         Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
-                    if p.token_a_mint != WSOL_MINT && p.token_a_mint != USDC_MINT {
-                        out.push(p.token_a_mint);
-                    }
+                    out.push(p.token_a_mint);
                     if p.token_b_mint != WSOL_MINT && p.token_b_mint != USDC_MINT {
                         out.push(p.token_b_mint);
                     }

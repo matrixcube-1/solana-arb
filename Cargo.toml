@@ -20,7 +20,7 @@ members = [
     "crates/arb-monitor",
     ".",
 ]
-exclude = ["fuzz"]
+exclude = ["fuzz", "crates/arb-pinocchio-router"]
 
 [package]
 name = "solana-arb"

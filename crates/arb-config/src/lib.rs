@@ -75,6 +75,7 @@ impl AppConfig {
 
         self.erpc.grpc_endpoint = expand_env_placeholders(&self.erpc.grpc_endpoint);
         self.erpc.rpc_endpoint = expand_env_placeholders(&self.erpc.rpc_endpoint);
+        self.erpc.edge_rpc_endpoint = expand_env_placeholders(&self.erpc.edge_rpc_endpoint);
         self.erpc.shredstream_endpoint = expand_env_placeholders(&self.erpc.shredstream_endpoint);
 
         self.blockrazor.endpoint = expand_env_placeholders(&self.blockrazor.endpoint);
@@ -94,6 +95,46 @@ impl AppConfig {
         }
     }
 
+    /// Validate Pinocchio on-chain router configuration whenever enabled (both dry-run and live).
+    pub fn validate_pinocchio_router_config(&self) -> Result<()> {
+        if self.execution.pinocchio_router_enabled {
+            let raw_pid = self.execution.pinocchio_router_program_id.trim();
+            if raw_pid.is_empty() {
+                anyhow::bail!(
+                    "execution.pinocchio_router_enabled=true requires a non-empty execution.pinocchio_router_program_id"
+                );
+            }
+            let decoded = bs58::decode(raw_pid).into_vec().map_err(|e| {
+                anyhow::anyhow!(
+                    "execution.pinocchio_router_program_id '{}' is invalid base58: {}",
+                    raw_pid,
+                    e
+                )
+            })?;
+            if decoded.len() != 32 || decoded.iter().all(|&b| b == 0) {
+                anyhow::bail!(
+                    "execution.pinocchio_router_program_id '{}' must be a valid non-default 32-byte Solana pubkey",
+                    raw_pid
+                );
+            }
+            if self.execution.in_ram_svm_sim_enabled
+                && self.execution.pinocchio_router_elf_path.trim().is_empty()
+            {
+                anyhow::bail!(
+                    "execution.pinocchio_router_enabled=true with in_ram_svm_sim_enabled=true requires non-empty execution.pinocchio_router_elf_path"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate structural config invariants independent of dry-run vs live mode.
+    pub fn validate(&self) -> Result<()> {
+        self.erpc_swqos.validate()?;
+        self.validate_pinocchio_router_config()?;
+        Ok(())
+    }
+
     /// Validate that no live endpoint URL still carries an unexpanded `{...}`
     /// or `${...}` placeholder (or a dangling empty `api-key=` parameter),
     /// failing closed before the engine connects to external providers.
@@ -105,6 +146,7 @@ impl AppConfig {
             ("network.okx_router_url", &self.network.okx_router_url),
             ("erpc.grpc_endpoint", &self.erpc.grpc_endpoint),
             ("erpc.rpc_endpoint", &self.erpc.rpc_endpoint),
+            ("erpc.edge_rpc_endpoint", &self.erpc.edge_rpc_endpoint),
             ("erpc.shredstream_endpoint", &self.erpc.shredstream_endpoint),
             ("blockrazor.endpoint", &self.blockrazor.endpoint),
             ("pallas.base_url", &self.pallas.base_url),
@@ -128,6 +170,8 @@ impl AppConfig {
                 );
             }
         }
+
+        self.erpc_swqos.validate()?;
 
         if !self.execution.dry_run && self.blockrazor.enabled {
             if self.blockrazor.resolve_api_key().trim().is_empty() {
@@ -159,6 +203,19 @@ impl AppConfig {
                 self.execution.inter_leg_atomic_guard
             );
         }
+        self.validate_pinocchio_router_config()?;
+        if !self.execution.dry_run
+            && self.execution.pinocchio_router_enabled
+            && self.execution.in_ram_svm_sim_enabled
+        {
+            let elf_p = self.execution.pinocchio_router_elf_path.trim();
+            if !std::path::Path::new(elf_p).is_file() {
+                anyhow::bail!(
+                    "live pinocchio_router_enabled=true with in_ram_svm_sim_enabled=true requires existing ELF file at '{}'",
+                    elf_p
+                );
+            }
+        }
 
         Ok(())
     }
@@ -179,6 +236,16 @@ impl AppConfig {
             expand_env_placeholders(&self.erpc.rpc_endpoint)
         } else {
             expand_env_placeholders(&self.network.rpc_url)
+        }
+    }
+
+    /// Effective ERPC Edge JSON-RPC URL for ERPC-exclusive calls (`getLeaderSlots`),
+    /// falling back to `effective_rpc_url()` when `erpc.edge_rpc_endpoint` is empty.
+    pub fn effective_edge_rpc_url(&self) -> String {
+        if self.erpc.enabled && !self.erpc.edge_rpc_endpoint.trim().is_empty() {
+            expand_env_placeholders(self.erpc.edge_rpc_endpoint.trim())
+        } else {
+            self.effective_rpc_url()
         }
     }
 
@@ -717,6 +784,19 @@ pub struct ExecutionConfig {
     /// Enable local `LeaderScheduleTracker` to skip direct Jito bundle submissions on non-Jito slots.
     #[serde(default = "default_true")]
     pub leader_schedule_enabled: bool,
+    /// Route multi-hop swaps through the single-instruction on-chain Pinocchio router program.
+    #[serde(default)]
+    pub pinocchio_router_enabled: bool,
+    /// Base58 program ID of the deployed `arb-pinocchio-router` on-chain program.
+    #[serde(default)]
+    pub pinocchio_router_program_id: String,
+    /// Local filesystem path to `arb_pinocchio_router.so` ELF loaded into `InRamSvmSimulator`.
+    #[serde(default = "default_pinocchio_router_elf_path")]
+    pub pinocchio_router_elf_path: String,
+}
+
+fn default_pinocchio_router_elf_path() -> String {
+    "/var/lib/solana-arb/programs/arb_pinocchio_router.so".to_string()
 }
 
 fn default_simgate_min_slot_retry_ms() -> u64 {
@@ -819,9 +899,14 @@ pub struct ErpcConfig {
     /// Name of an environment variable holding the API key.
     #[serde(default)]
     pub api_key_env: String,
-    /// Optional RPC endpoint (e.g. "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}").
+    /// Optional RPC endpoint (e.g. Unlimited RPC node `"http://151.241.178.88:8899"` or Edge).
     #[serde(default)]
     pub rpc_endpoint: String,
+    /// Optional dedicated ERPC Edge JSON-RPC endpoint for ERPC-exclusive methods such as
+    /// `getLeaderSlots` (`https://edge.erpc.global?api-key={ERPC_EDGE_KEY}`); falls back to
+    /// `rpc_endpoint` when empty.
+    #[serde(default)]
+    pub edge_rpc_endpoint: String,
     /// eRPC Direct Shreds gRPC endpoint (Jito `ShredstreamProxy` protocol).
     #[serde(default)]
     pub shredstream_endpoint: String,
@@ -858,6 +943,8 @@ pub const ERPC_SWQOS_REGIONS: [&str; 6] =
     ["frankfurt", "amsterdam", "london", "ny", "tokyo", "singapore"];
 /// Contract allowance: 50 transactions per second per key.
 pub const ERPC_SWQOS_MAX_RPS: u32 = 50;
+/// Minimum ERPC SWQoS block-engine tip (`erpc_sdk::swqos::MIN_TIP_LAMPORTS`), when tipping is enabled.
+pub const ERPC_SWQOS_MIN_TIP_LAMPORTS: u64 = 1_000_000;
 
 /// ERPC SWQoS Premium — pre-signed transactions over one persistent staked QUIC connection.
 /// The identity keypair only authenticates the connection; it never signs a transaction.
@@ -879,13 +966,24 @@ pub struct ErpcSwqosConfig {
     pub endpoint: String,
     #[serde(default = "default_erpc_swqos_max_rps")]
     pub max_rps: u32,
-    /// Also mirror ShredStream pre-block transactions (not pre-simulated, no revert protection).
+    /// Also dispatch ShredStream pre-block transactions (not pre-simulated, no revert protection).
     #[serde(default)]
     pub send_on_shred: bool,
+    /// Optional ERPC SWQoS tip (`TIP_RECIPIENTS`, `>= 1_000_000` L). Disabled by default (`0` tip,
+    /// `100%` `SetComputeUnitPrice` over staked QUIC).
+    #[serde(default)]
+    pub tip_enabled: bool,
+    /// Minimum ERPC tip in lamports when `tip_enabled = true` (`>= 1_000_000` L).
+    #[serde(default = "default_erpc_swqos_min_tip_lamports")]
+    pub min_tip_lamports: u64,
 }
 
 fn default_erpc_swqos_max_rps() -> u32 {
     ERPC_SWQOS_MAX_RPS
+}
+
+fn default_erpc_swqos_min_tip_lamports() -> u64 {
+    ERPC_SWQOS_MIN_TIP_LAMPORTS
 }
 
 impl Default for ErpcSwqosConfig {
@@ -898,6 +996,8 @@ impl Default for ErpcSwqosConfig {
             endpoint: String::new(),
             max_rps: default_erpc_swqos_max_rps(),
             send_on_shred: false,
+            tip_enabled: false,
+            min_tip_lamports: default_erpc_swqos_min_tip_lamports(),
         }
     }
 }
@@ -929,6 +1029,13 @@ impl ErpcSwqosConfig {
         if !endpoint.is_empty() && endpoint.parse::<std::net::SocketAddr>().is_err() {
             anyhow::bail!("erpc_swqos.endpoint must be an ip:port socket address");
         }
+        if self.tip_enabled && self.min_tip_lamports < ERPC_SWQOS_MIN_TIP_LAMPORTS {
+            anyhow::bail!(
+                "erpc_swqos.tip_enabled=true requires min_tip_lamports >= {} (got {})",
+                ERPC_SWQOS_MIN_TIP_LAMPORTS,
+                self.min_tip_lamports
+            );
+        }
         Ok(())
     }
 }
@@ -946,6 +1053,7 @@ impl fmt::Debug for ErpcConfig {
             .field("api_key", &masked_key)
             .field("api_key_env", &self.api_key_env)
             .field("rpc_endpoint", &redact_url(&self.rpc_endpoint))
+            .field("edge_rpc_endpoint", &redact_url(&self.edge_rpc_endpoint))
             .field(
                 "shredstream_endpoint",
                 &redact_url(&self.shredstream_endpoint),
@@ -953,6 +1061,9 @@ impl fmt::Debug for ErpcConfig {
             .field("vault_rpc_poller", &self.vault_rpc_poller)
             .field("max_rpc_credits", &self.max_rpc_credits)
             .field("poll_slot_leaders", &self.poll_slot_leaders)
+            .field("leader_slots_enabled", &self.leader_slots_enabled)
+            .field("leader_slots_refresh_secs", &self.leader_slots_refresh_secs)
+            .field("leader_slots_region", &self.leader_slots_region)
             .finish()
     }
 }
@@ -2089,12 +2200,28 @@ mod tests {
         assert_eq!(enabled(&|c| c.max_rps = 500).min_send_interval_us(), 20_000);
         assert_eq!(enabled(&|c| c.max_rps = 10).min_send_interval_us(), 100_000);
         assert_eq!(enabled(&|c| c.max_rps = 0).min_send_interval_us(), 20_000);
+        // Optional ERPC tip: disabled by default, requires >= 1_000_000 L when enabled.
+        assert!(!d.tip_enabled);
+        assert_eq!(d.min_tip_lamports, ERPC_SWQOS_MIN_TIP_LAMPORTS);
+        assert!(enabled(&|c| {
+            c.tip_enabled = true;
+            c.min_tip_lamports = 999_999;
+        })
+        .validate()
+        .is_err());
+        assert!(enabled(&|c| {
+            c.tip_enabled = true;
+            c.min_tip_lamports = 1_000_000;
+        })
+        .validate()
+        .is_ok());
 
         let parsed: ErpcConfig =
             toml::from_str("enabled = true\nleader_slots_enabled = true").unwrap();
         assert!(parsed.leader_slots_enabled);
         assert_eq!(parsed.leader_slots_refresh_secs, 20);
         assert_eq!(parsed.leader_slots_region, "frankfurt");
+        assert_eq!(parsed.edge_rpc_endpoint, "");
     }
 
     #[test]
@@ -2263,6 +2390,7 @@ mod tests {
             api_key: "SUPER_SECRET_5".into(),
             api_key_env: "ERPC_API_KEY".into(),
             rpc_endpoint: "https://edge.example.com?api-key=SUPER_SECRET_6".into(),
+            edge_rpc_endpoint: "https://edge.example.com?api-key=SUPER_SECRET_EDGE".into(),
             shredstream_endpoint: String::new(),
             vault_rpc_poller: false,
             max_rpc_credits: 0,
@@ -2338,6 +2466,9 @@ mod tests {
             own_wsol_enabled: false,
             in_ram_svm_sim_enabled: true,
             leader_schedule_enabled: true,
+            pinocchio_router_enabled: false,
+            pinocchio_router_program_id: String::new(),
+            pinocchio_router_elf_path: default_pinocchio_router_elf_path(),
         }
     }
 
@@ -2846,6 +2977,75 @@ stale_pool_ttl_ms=0"#,
         assert!(out.contains("api-key=<REDACTED>"));
         assert!(out.contains("échec"));
         assert!(out.contains("🦀"));
+    }
+
+    #[test]
+    fn app_config_validate_checks_erpc_swqos_and_live_requires_blockrazor() {
+        let mut cfg: AppConfig =
+            toml::from_str(include_str!("../../../config_mainnet_canary.toml")).unwrap();
+        cfg.network.rpc_url = "https://rpc.example.invalid".into();
+        cfg.network.rpc_ws_url = "wss://rpc.example.invalid".into();
+        cfg.erpc.grpc_endpoint = "https://grpc.example.invalid".into();
+        cfg.erpc.rpc_endpoint = "https://rpc.example.invalid".into();
+        cfg.erpc.shredstream_endpoint = String::new();
+
+        // Invalid erpc_swqos (enabled without identity) fails AppConfig::validate()
+        cfg.erpc_swqos.enabled = true;
+        cfg.erpc_swqos.identity_path.clear();
+        cfg.erpc_swqos.identity_env.clear();
+        assert!(cfg.validate().is_err());
+
+        // Valid erpc_swqos passes AppConfig::validate()
+        cfg.erpc_swqos.identity_path = "/etc/solana-arb/id.json".into();
+        assert!(cfg.validate().is_ok());
+
+        // Decoupled: erpc_swqos.enabled=true works autonomously WITHOUT blockrazor.enabled=true
+        cfg.blockrazor.enabled = false;
+        assert!(cfg.validate_live_ready().is_ok());
+
+        // With blockrazor.enabled = true as well, validate_live_ready passes
+        cfg.blockrazor.enabled = true;
+        assert!(cfg.validate_live_ready().is_ok());
+
+        // Dedicated edge_rpc_endpoint takes precedence over rpc_endpoint, and falls back when empty
+        cfg.erpc.enabled = true;
+        cfg.erpc.rpc_endpoint = "http://151.241.178.88:8899".into();
+        cfg.erpc.edge_rpc_endpoint.clear();
+        assert_eq!(cfg.effective_rpc_url(), "http://151.241.178.88:8899");
+        assert_eq!(cfg.effective_edge_rpc_url(), "http://151.241.178.88:8899");
+        cfg.erpc.edge_rpc_endpoint = "https://edge.example.invalid?api-key={UNSET_EDGE_KEY}".into();
+        assert!(cfg.validate_live_ready().is_err());
+        cfg.erpc.edge_rpc_endpoint = "https://edge.example.invalid?api-key=ok".into();
+        assert_eq!(cfg.effective_rpc_url(), "http://151.241.178.88:8899");
+        assert_eq!(cfg.effective_edge_rpc_url(), "https://edge.example.invalid?api-key=ok");
+        assert!(cfg.validate_live_ready().is_ok());
+
+        // Pinocchio router validation: empty / invalid / default rejected when enabled
+        // in BOTH validate() (Stage-1 dry-run --check-only) AND validate_live_ready().
+        cfg.execution.pinocchio_router_enabled = true;
+        assert!(cfg.validate().is_err());
+        assert!(cfg.validate_live_ready().is_err());
+        cfg.execution.pinocchio_router_program_id = "11111111111111111111111111111111".into();
+        assert!(cfg.validate().is_err());
+        assert!(cfg.validate_live_ready().is_err());
+        cfg.execution.pinocchio_router_program_id = "not_base58_000".into();
+        assert!(cfg.validate().is_err());
+        assert!(cfg.validate_live_ready().is_err());
+        cfg.execution.pinocchio_router_program_id =
+            "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin".into();
+        // Empty elf_path with both pinocchio_router_enabled and in_ram_svm_sim_enabled must fail.
+        let saved_elf_path = cfg.execution.pinocchio_router_elf_path.clone();
+        cfg.execution.in_ram_svm_sim_enabled = true;
+        cfg.execution.pinocchio_router_elf_path.clear();
+        assert!(cfg.validate().is_err());
+        cfg.execution.pinocchio_router_elf_path = saved_elf_path;
+        assert!(cfg.validate().is_ok());
+        assert!(cfg.validate_live_ready().is_ok());
+
+        // In live mode (dry_run = false) with in_ram_svm_sim_enabled, missing ELF file must fail.
+        cfg.execution.dry_run = false;
+        cfg.execution.pinocchio_router_elf_path = "/nonexistent/arb_pinocchio_router.so".into();
+        assert!(cfg.validate_live_ready().is_err());
     }
 }
 

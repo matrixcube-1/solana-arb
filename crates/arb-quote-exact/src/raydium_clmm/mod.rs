@@ -24,6 +24,11 @@ const TICK_ARRAY_DISC: [u8; 8] = [192, 155, 85, 205, 49, 249, 129, 42];
 pub const POOL_LEN: usize = 1544;
 pub const TICK_ARRAY_LEN: usize = 10240;
 pub const TICK_ARRAY_SIZE: i32 = 60;
+pub const TICK_ARRAY_BITMAP_EXT_LEN: usize = 1832;
+pub const EXTENSION_TICKARRAY_BITMAP_SIZE: usize = 14;
+const TICK_ARRAY_BITMAP_SIZE: i32 = 512;
+const MAX_EXT_SLOT_INCL: i32 = 512 + (EXTENSION_TICKARRAY_BITMAP_SIZE as i32) * 512 - 1;
+const MIN_EXT_SLOT_INCL: i32 = -(512 + (EXTENSION_TICKARRAY_BITMAP_SIZE as i32) * 512);
 /// Max tick arrays carried by a single Direct-CPI `swap_v2` instruction (`tx_array_budget`).
 pub const MAX_TX_ARRAYS: usize = crate::MAX_TX_ARRAYS;
 const TICK_STRIDE: usize = 168;
@@ -69,6 +74,51 @@ impl TickLite {
 }
 
 #[derive(Debug, Clone)]
+pub struct ClmmBitmapExtension {
+    pub positive_tick_array_bitmap: [[u64; 8]; EXTENSION_TICKARRAY_BITMAP_SIZE],
+    pub negative_tick_array_bitmap: [[u64; 8]; EXTENSION_TICKARRAY_BITMAP_SIZE],
+}
+
+impl ClmmBitmapExtension {
+    #[inline]
+    pub fn is_slot_set(&self, slot_idx: i32) -> bool {
+        if (TICK_ARRAY_BITMAP_SIZE..=MAX_EXT_SLOT_INCL).contains(&slot_idx) {
+            let rel = (slot_idx - TICK_ARRAY_BITMAP_SIZE) as usize;
+            let seg = rel / 512;
+            let bit = rel % 512;
+            ((self.positive_tick_array_bitmap[seg][bit / 64] >> (bit % 64)) & 1) != 0
+        } else if (MIN_EXT_SLOT_INCL..-TICK_ARRAY_BITMAP_SIZE).contains(&slot_idx) {
+            let dist = (-TICK_ARRAY_BITMAP_SIZE - 1 - slot_idx) as usize;
+            let seg = dist / 512;
+            let rem = dist % 512;
+            let bit = 511 - rem;
+            ((self.negative_tick_array_bitmap[seg][bit / 64] >> (bit % 64)) & 1) != 0
+        } else {
+            false
+        }
+    }
+}
+
+pub fn parse_bitmap_extension(d: &[u8]) -> Result<ClmmBitmapExtension, QuoteError> {
+    if d.len() < TICK_ARRAY_BITMAP_EXT_LEN {
+        return Err(QuoteError::BadAccount("raydium_clmm TickArrayBitmapExtension"));
+    }
+    let e = QuoteError::BadAccount("raydium_clmm bitmap_ext read");
+    let mut pos = [[0u64; 8]; EXTENSION_TICKARRAY_BITMAP_SIZE];
+    let mut neg = [[0u64; 8]; EXTENSION_TICKARRAY_BITMAP_SIZE];
+    for c in 0..EXTENSION_TICKARRAY_BITMAP_SIZE {
+        for w in 0..8 {
+            pos[c][w] = u64_at(d, 40 + (c * 8 + w) * 8).ok_or(e)?;
+            neg[c][w] = u64_at(d, 936 + (c * 8 + w) * 8).ok_or(e)?;
+        }
+    }
+    Ok(ClmmBitmapExtension {
+        positive_tick_array_bitmap: pos,
+        negative_tick_array_bitmap: neg,
+    })
+}
+
+#[derive(Debug, Clone)]
 pub struct ClmmPool {
     pub tick_spacing: u16,
     pub liquidity: u128,
@@ -78,6 +128,7 @@ pub struct ClmmPool {
     pub fee_on: u8,
     pub open_time: u64,
     pub tick_array_bitmap: [u64; 16],
+    pub bitmap_extension: Option<ClmmBitmapExtension>,
     pub dynamic_fee_enabled: bool,
     pub trade_fee_rate: u32,
     pub protocol_fee_rate: u32,
@@ -88,6 +139,8 @@ pub struct ClmmPool {
     /// Maximum tick arrays a swap may traverse (`usize::MAX` by default;
     /// set to `MAX_TX_ARRAYS = 3` via `with_max_arrays` for Direct-CPI sizing).
     pub max_arrays: usize,
+    /// `true` unless RPC/store explicitly confirmed the bitmap extension PDA absent.
+    pub has_bitmap_extension: bool,
 }
 
 pub fn parse_tick_array(data: &[u8]) -> Result<(i32, Vec<TickLite>), QuoteError> {
@@ -150,6 +203,7 @@ impl ClmmPool {
             fee_on: u8_at(pool, off::FEE_ON).ok_or(e)?,
             open_time: u64_at(pool, off::OPEN_TIME).ok_or(e)?,
             tick_array_bitmap: bitmap,
+            bitmap_extension: None,
             dynamic_fee_enabled: dfi.iter().any(|b| *b != 0),
             trade_fee_rate,
             protocol_fee_rate: u32_at(config, off::CFG_PROTOCOL_FEE_RATE).ok_or(e)?,
@@ -157,12 +211,38 @@ impl ClmmPool {
             tick_arrays: arrays,
             now: None,
             max_arrays: usize::MAX,
+            has_bitmap_extension: true,
         })
     }
 
     pub fn with_max_arrays(mut self, max_arrays: usize) -> Self {
         self.max_arrays = max_arrays;
         self
+    }
+
+    pub fn with_bitmap_extension(mut self, ext: Option<ClmmBitmapExtension>) -> Self {
+        self.bitmap_extension = ext;
+        if self.bitmap_extension.is_some() {
+            self.has_bitmap_extension = true;
+        }
+        self
+    }
+
+    pub fn with_has_bitmap_extension(mut self, has_ext: bool) -> Self {
+        self.has_bitmap_extension = has_ext;
+        self
+    }
+
+    #[inline]
+    fn is_slot_initialized(&self, slot_idx: i32) -> bool {
+        if (-TICK_ARRAY_BITMAP_SIZE..TICK_ARRAY_BITMAP_SIZE).contains(&slot_idx) {
+            let bit_pos = (slot_idx + TICK_ARRAY_BITMAP_SIZE) as usize;
+            ((self.tick_array_bitmap[bit_pos / 64] >> (bit_pos % 64)) & 1) != 0
+        } else {
+            self.bitmap_extension
+                .as_ref()
+                .is_some_and(|ext| ext.is_slot_set(slot_idx))
+        }
     }
 
     pub fn array_start_index(tick: i32, tick_spacing: u16) -> i32 {
@@ -184,23 +264,69 @@ impl ClmmPool {
         start >= bound || start < -bound
     }
 
-    /// `next_tick_array_index_with_extension_info`, default bitmap only.
+    /// `next_tick_array_index_with_extension_info`, supporting `TickArrayBitmapExtension` when present.
     fn next_array_start(&self, last: i32, zero_for_one: bool) -> Result<Option<i32>, QuoteError> {
         let last = Self::array_start_index(last, self.tick_spacing);
-        let (found, start) = tick_array_bit_map::next_initialized_tick_array_start_index(
-            U1024(self.tick_array_bitmap),
-            last,
-            self.tick_spacing,
-            zero_for_one,
-        )
-        .map_err(|_| QuoteError::Math)?;
-        if found {
-            return Ok(Some(start));
+        if self.bitmap_extension.is_none() {
+            if !self.has_bitmap_extension {
+                if self.overflows_default_bitmap(last) {
+                    return Ok(None);
+                }
+                let (found, start) = tick_array_bit_map::next_initialized_tick_array_start_index(
+                    U1024(self.tick_array_bitmap),
+                    last,
+                    self.tick_spacing,
+                    zero_for_one,
+                )
+                .map_err(|_| QuoteError::Math)?;
+                return Ok(found.then_some(start));
+            }
+            if self.overflows_default_bitmap(last) {
+                return Err(QuoteError::Unsupported("raydium_clmm tick-array bitmap extension"));
+            }
+            let (found, start) = tick_array_bit_map::next_initialized_tick_array_start_index(
+                U1024(self.tick_array_bitmap),
+                last,
+                self.tick_spacing,
+                zero_for_one,
+            )
+            .map_err(|_| QuoteError::Math)?;
+            if found {
+                return Ok(Some(start));
+            }
+            if self.tick_spacing >= 15 {
+                return Ok(None);
+            }
+            return Err(QuoteError::Unsupported("raydium_clmm tick-array bitmap extension"));
         }
-        if self.tick_spacing >= 15 {
-            return Ok(None);
+
+        let stride = TICK_ARRAY_SIZE * i32::from(self.tick_spacing);
+        let last_slot = last.div_euclid(stride);
+        let min_tick_slot =
+            Self::array_start_index(tick_math::MIN_TICK, self.tick_spacing).div_euclid(stride);
+        let max_tick_slot =
+            Self::array_start_index(tick_math::MAX_TICK, self.tick_spacing).div_euclid(stride);
+        let min_search = MIN_EXT_SLOT_INCL.max(min_tick_slot);
+        let max_search = MAX_EXT_SLOT_INCL.min(max_tick_slot);
+
+        if zero_for_one {
+            let mut s = last_slot.saturating_sub(1).min(max_search);
+            while s >= min_search {
+                if self.is_slot_initialized(s) {
+                    return Ok(Some(s * stride));
+                }
+                s -= 1;
+            }
+        } else {
+            let mut s = last_slot.saturating_add(1).max(min_search);
+            while s <= max_search {
+                if self.is_slot_initialized(s) {
+                    return Ok(Some(s * stride));
+                }
+                s += 1;
+            }
         }
-        Err(QuoteError::Unsupported("raydium_clmm tick-array bitmap extension"))
+        Ok(None)
     }
 
     fn array(&self, start: i32) -> Result<&Vec<TickLite>, QuoteError> {
@@ -376,15 +502,25 @@ impl ClmmPool {
         if !ok {
             return Err(QuoteError::InsufficientLiquidity); // SqrtPriceLimitOverflow
         }
-        if self.overflows_default_bitmap(self.tick_current) {
-            return Err(QuoteError::Unsupported("raydium_clmm tick-array bitmap extension"));
-        }
         // first_tick_array_index_with_extension_info
-        let (init, start) = m(tick_array_bit_map::check_current_tick_array_is_initialized(
-            U1024(self.tick_array_bitmap),
-            self.tick_current,
-            self.tick_spacing,
-        ))?;
+        let (init, start) = if self.overflows_default_bitmap(self.tick_current) {
+            if self.bitmap_extension.is_none() {
+                return Err(QuoteError::Unsupported("raydium_clmm tick-array bitmap extension"));
+            }
+            let cur_start = Self::array_start_index(self.tick_current, self.tick_spacing);
+            let stride = TICK_ARRAY_SIZE * i32::from(self.tick_spacing);
+            let slot_idx = cur_start.div_euclid(stride);
+            if !(MIN_EXT_SLOT_INCL..=MAX_EXT_SLOT_INCL).contains(&slot_idx) {
+                return Err(QuoteError::Unsupported("raydium_clmm tick-array bitmap extension"));
+            }
+            (self.is_slot_initialized(slot_idx), cur_start)
+        } else {
+            m(tick_array_bit_map::check_current_tick_array_is_initialized(
+                U1024(self.tick_array_bitmap),
+                self.tick_current,
+                self.tick_spacing,
+            ))?
+        };
         let (mut first_contains_tick, mut cur_start) = if init {
             (true, start)
         } else {
@@ -490,5 +626,95 @@ impl ClmmPool {
             tick,
             liquidity,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_tick_array(start_tick: i32, init_ticks: &[(usize, i32, i128, u128)]) -> Vec<u8> {
+        let mut d = vec![0u8; TICK_ARRAY_LEN];
+        d[..8].copy_from_slice(&TICK_ARRAY_DISC);
+        d[40..44].copy_from_slice(&start_tick.to_le_bytes());
+        for &(slot_off, tick, net, gross) in init_ticks {
+            let b = TICKS_OFFSET + slot_off * TICK_STRIDE;
+            d[b..b + 4].copy_from_slice(&tick.to_le_bytes());
+            d[b + 4..b + 20].copy_from_slice(&net.to_le_bytes());
+            d[b + 20..b + 36].copy_from_slice(&gross.to_le_bytes());
+        }
+        d
+    }
+
+    fn mk_pool_and_cfg(tick_current: i32) -> (Vec<u8>, Vec<u8>) {
+        let mut pool = vec![0u8; POOL_LEN];
+        pool[..8].copy_from_slice(&POOL_DISC);
+        pool[off::TICK_SPACING..off::TICK_SPACING + 2].copy_from_slice(&1u16.to_le_bytes());
+        pool[off::LIQUIDITY..off::LIQUIDITY + 16].copy_from_slice(&10_000_000_000u128.to_le_bytes());
+        let sqrt_p = tick_math::get_sqrt_price_at_tick(tick_current).unwrap();
+        pool[off::SQRT_PRICE..off::SQRT_PRICE + 16].copy_from_slice(&sqrt_p.to_le_bytes());
+        pool[off::TICK_CURRENT..off::TICK_CURRENT + 4].copy_from_slice(&tick_current.to_le_bytes());
+
+        let mut cfg = vec![0u8; 64];
+        cfg[..8].copy_from_slice(&CONFIG_DISC);
+        cfg[off::CFG_TICK_SPACING..off::CFG_TICK_SPACING + 2].copy_from_slice(&1u16.to_le_bytes());
+        cfg[off::CFG_TRADE_FEE_RATE..off::CFG_TRADE_FEE_RATE + 4]
+            .copy_from_slice(&2_500u32.to_le_bytes());
+        (pool, cfg)
+    }
+
+    fn set_ext_slot_bit(ext: &mut [u8], slot_idx: i32) {
+        if slot_idx >= TICK_ARRAY_BITMAP_SIZE {
+            let rel = (slot_idx - TICK_ARRAY_BITMAP_SIZE) as usize;
+            let seg = rel / 512;
+            let bit = rel % 512;
+            let off = 40 + seg * 64 + (bit / 64) * 8;
+            let mut w = u64::from_le_bytes(ext[off..off + 8].try_into().unwrap());
+            w |= 1u64 << (bit % 64);
+            ext[off..off + 8].copy_from_slice(&w.to_le_bytes());
+        } else {
+            let dist = (-TICK_ARRAY_BITMAP_SIZE - 1 - slot_idx) as usize;
+            let seg = dist / 512;
+            let rem = dist % 512;
+            let bit = 511 - rem;
+            let off = 936 + seg * 64 + (bit / 64) * 8;
+            let mut w = u64::from_le_bytes(ext[off..off + 8].try_into().unwrap());
+            w |= 1u64 << (bit % 64);
+            ext[off..off + 8].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn clmm_quotes_with_bitmap_extension_positive_and_negative_ranges() {
+        // 1. Positive extension slot 600 (start = 36_000, tick_current = 36_010)
+        let (pool_pos, cfg) = mk_pool_and_cfg(36_010);
+        let ta_pos = mk_tick_array(36_000, &[(0, 36_000, 10_000_000_000, 10_000_000_000)]);
+        let mut ext_pos_bytes = vec![0u8; TICK_ARRAY_BITMAP_EXT_LEN];
+        set_ext_slot_bit(&mut ext_pos_bytes, 600);
+        let ext_pos = parse_bitmap_extension(&ext_pos_bytes).unwrap();
+
+        let no_ext = ClmmPool::from_accounts(&pool_pos, &cfg, &[&ta_pos]).unwrap();
+        assert!(matches!(
+            no_ext.quote_exact_in(100_000, true),
+            Err(QuoteError::Unsupported(_))
+        ));
+
+        let with_ext = no_ext.with_bitmap_extension(Some(ext_pos));
+        let q_pos = with_ext.quote_exact_in(100_000, true).unwrap();
+        assert!(q_pos.amount_out > 0);
+
+        // 2. Negative extension slot -600 (start = -36_000, tick_current = -35_990)
+        let (pool_neg, _) = mk_pool_and_cfg(-35_990);
+        let ta_neg = mk_tick_array(-36_000, &[(59, -35_941, -10_000_000_000, 10_000_000_000)]);
+        let mut ext_neg_bytes = vec![0u8; TICK_ARRAY_BITMAP_EXT_LEN];
+        set_ext_slot_bit(&mut ext_neg_bytes, -600);
+        let ext_neg = parse_bitmap_extension(&ext_neg_bytes).unwrap();
+
+        let q_neg = ClmmPool::from_accounts(&pool_neg, &cfg, &[&ta_neg])
+            .unwrap()
+            .with_bitmap_extension(Some(ext_neg))
+            .quote_exact_in(100_000, false)
+            .unwrap();
+        assert!(q_neg.amount_out > 0);
     }
 }

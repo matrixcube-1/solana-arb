@@ -16,12 +16,11 @@
 use crate::client_tx_decoder::{
     decode_client_swap_bytes_with_alts, simulate_virtual_post_client_swap_with_constraints,
 };
-#[cfg(feature = "solana")]
-use crate::exact_int_solver::BASE_SIGNATURE_FEE_LAMPORTS;
 use crate::exact_int_solver::{
     compute_min_gross_req_and_cu, leg_spot_ceiling_ratio, mul_ceil_ratio,
     optimize_route_exact_int_with_refs, priority_fee_lamports_int, quote_pool_state_exact,
-    spot_slope_profitable, spot_upper_bound_gross, SolverConfigInt, PPM_DENOM,
+    spot_slope_profitable, spot_upper_bound_gross, SolverConfigInt, BASE_SIGNATURE_FEE_LAMPORTS,
+    PPM_DENOM,
 };
 #[cfg(feature = "solana")]
 use crate::types::SignedV0Payload;
@@ -59,10 +58,21 @@ pub const WHALE_CONCENTRATED_MAX_ARRAYS: usize = 6;
 pub const MAX_THREE_HOP_EVALS_PER_MINT: usize = 24;
 
 #[cfg(feature = "solana")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SwqosBuildConfig {
+    pub enabled: bool,
+    /// Optional ERPC tip recipient (`TIP_RECIPIENTS`) when `erpc_swqos.tip_enabled = true`.
+    pub tip_account: Option<Pubkey>,
+    /// Minimum ERPC tip in lamports (`>= 1_000_000`) when `erpc_swqos.tip_enabled = true`.
+    pub min_tip_lamports: u64,
+}
+
+#[cfg(feature = "solana")]
 #[derive(Debug, Clone)]
 pub struct DualSignedV0Payloads {
     pub tx_jito: Option<SignedV0Payload>,
     pub tx_br: Option<SignedV0Payload>,
+    pub tx_swqos: Option<SignedV0Payload>,
 }
 
 #[inline]
@@ -265,6 +275,23 @@ pub fn hydrate_pool_state_ro(
     }
 }
 
+static LATEST_LAMPORTS_PER_1M_USDC: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Latest live integer exchange rate (`lamports` per `1_000_000` micro-USDC) observed from
+/// hydrated `WSOL/USDC` bridge pools, falling back to `SolverConfigInt::default()` when cold.
+#[inline]
+pub fn latest_live_lamports_per_1m_usdc() -> u64 {
+    let v = LATEST_LAMPORTS_PER_1M_USDC.load(std::sync::atomic::Ordering::Relaxed);
+    if v > 0 {
+        v
+    } else {
+        let fx = SolverConfigInt::default();
+        (u128::from(fx.usdc_to_lamports_num) * 1_000_000 / u128::from(fx.usdc_to_lamports_den.max(1)))
+            as u64
+    }
+}
+
 /// Derive a live integer `(usdc_to_lamports_num, usdc_to_lamports_den)` exchange rate from any
 /// hydrated `WSOL/USDC` bridge pool in `AccountStore` (quoting `1_000_000` micro-USDC = `$1.00`),
 /// preventing stale static FX assumptions on `USDC`-borrowed flash-loan cycles!
@@ -310,6 +337,7 @@ fn derive_live_usdc_to_lamports_ratio(
     } else {
         quotes[quotes.len() / 2]
     };
+    LATEST_LAMPORTS_PER_1M_USDC.store(pick, std::sync::atomic::Ordering::Relaxed);
     Some((pick, ONE_USDC_MICRO))
 }
 
@@ -601,7 +629,9 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
         }
 
         if let Some(r) = spot_acc {
-            if !spot_slope_profitable(r, live_cfg.kamino_fee_ppm) {
+            let own_active = is_wsol && live_cfg.own_wsol_balance_raw > 0;
+            let eff_spot_fee_ppm = if own_active { 0 } else { live_cfg.kamino_fee_ppm };
+            if !spot_slope_profitable(r, eff_spot_fee_ppm) {
                 continue;
             }
             let q_max_route = if is_wsol {
@@ -612,10 +642,25 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
             if let Some((min_gross_req, _)) =
                 compute_min_gross_req_and_cu(universe, route, is_wsol, &live_cfg, &policy, None)
             {
-                if let Some(max_ub) = spot_upper_bound_gross(q_max_route, r, live_cfg.kamino_fee_ppm) {
-                    if max_ub <= (min_gross_req - 1).max(0) {
-                        continue;
-                    }
+                let kamino_ok = spot_slope_profitable(r, live_cfg.kamino_fee_ppm)
+                    && spot_upper_bound_gross(q_max_route, r, live_cfg.kamino_fee_ppm)
+                        .is_none_or(|max_ub| max_ub > (min_gross_req - 1).max(0));
+                let own_ok = if own_active {
+                    let own_cfg = SolverConfigInt {
+                        max_borrow_wsol_raw: q_max_route.min(live_cfg.own_wsol_balance_raw),
+                        kamino_fee_ppm: 0,
+                        ..live_cfg
+                    };
+                    compute_min_gross_req_and_cu(universe, route, true, &own_cfg, &policy, None)
+                        .is_some_and(|(min_own, _)| {
+                            spot_upper_bound_gross(own_cfg.max_borrow_wsol_raw, r, 0)
+                                .is_none_or(|ub| ub > (min_own - 1).max(0))
+                        })
+                } else {
+                    false
+                };
+                if !kamino_ok && !own_ok {
+                    continue;
                 }
             }
         }
@@ -820,6 +865,8 @@ pub fn compile_v0_message_for_opportunity(
         None,
         None,
         false,
+        None,
+        true,
     )
 }
 
@@ -859,6 +906,50 @@ pub fn compile_v0_message_for_opportunity_with_relay(
         None,
         relay_tip_account,
         jitodontfront,
+        None,
+        true,
+    )
+}
+
+/// Compile the signed-ready Kamino / Own-WSOL V0 message optionally routing all DEX swaps
+/// through the single-instruction on-chain Pinocchio router (`router_program_id_opt`).
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn compile_v0_message_for_opportunity_with_router(
+    opp: &ArbOpportunity,
+    policy: B2bBidPolicy,
+    payer_pk: Pubkey,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    active_alts: &[AddressLookupTableAccount],
+    kamino_reserves: &KaminoReservePair,
+    wsol_mint: &Pubkey,
+    recent_blockhash: Hash,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    relay_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
+    router_program_id_opt: Option<Pubkey>,
+) -> Option<solana_sdk::message::v0::Message> {
+    compile_v0_message_with_cache(
+        opp,
+        policy,
+        payer_pk,
+        universe,
+        exact_store,
+        active_alts,
+        kamino_reserves,
+        wsol_mint,
+        recent_blockhash,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        None,
+        relay_tip_account,
+        jitodontfront,
+        router_program_id_opt,
+        true,
     )
 }
 
@@ -880,6 +971,8 @@ fn compile_v0_message_with_cache(
     hydrated_cache: Option<&rustc_hash::FxHashMap<u16, PoolStateEnum>>,
     relay_tip_account: Option<Pubkey>,
     jitodontfront: bool,
+    router_program_id_opt: Option<Pubkey>,
+    inline_close_wsol_ata: bool,
 ) -> Option<solana_sdk::message::v0::Message> {
     use arb_executor::{dex_cpi, exact_ixs_account_locks, exact_v0_message_size, kamino_flash};
     use arb_quote_exact::ExactPool;
@@ -978,6 +1071,15 @@ fn compile_v0_message_with_cache(
     // 4. Typed Direct-CPI swap legs (all 6 venues + Token-2022 + verified DLMM BinArrays, 0 Base58 String allocs).
     let eff_lag = AccountStore::effective_max_lag(max_slot_lag);
     let mut now_ts_cached: Option<Option<i64>> = None;
+    let mut built_legs: smallvec::SmallVec<
+        [(
+            arb_executor::pinocchio_router::RouterDexVariant,
+            bool,
+            Pubkey,
+            Pubkey,
+            Instruction,
+        ); 4],
+    > = smallvec::SmallVec::with_capacity(opp.legs.len());
 
     for leg in &opp.legs {
         let meta = universe.pools.get(usize::from(leg.pool_id))?;
@@ -991,7 +1093,7 @@ fn compile_v0_message_with_cache(
         let out_ata = cached_derive_ata(payer_pk, out_prog, leg.output_mint, &ATA_PROG);
         let uses_t22 = in_prog != SPL_TOK_PROG || out_prog != SPL_TOK_PROG;
 
-        let swap_ix = match meta.dex {
+        let (dex_variant, swap_ix) = match meta.dex {
             ExecutableDex::RaydiumClmm => {
                 let mut patched_pool: Option<Vec<u8>> = None;
                 if let Some(PoolStateEnum::Core(ep)) =
@@ -1010,45 +1112,52 @@ fn compile_v0_message_with_cache(
                     }
                 }
                 let eff_pool_raw = patched_pool.as_deref().unwrap_or(pool_raw);
+                const CLMM_EXT_BITMAP_ACCOUNT_LEN: usize = 1832;
                 let clmm_ext = cached_bitmap_ext_pda(ExecutableDex::RaydiumClmm, &meta.pool_pk)
                     .filter(|pk| {
                         exact_store
-                            .get_at_slot(&pk.to_bytes(), opp.detect_slot, u64::MAX)
-                            .is_some_and(|d| d.len() >= 16)
+                            .get_at_slot(&pk.to_bytes(), opp.detect_slot, eff_lag)
+                            .is_some_and(|d| d.len() >= CLMM_EXT_BITMAP_ACCOUNT_LEN)
                     });
                 let clmm_ext_data = clmm_ext
-                    .and_then(|pk| exact_store.get_at_slot(&pk.to_bytes(), opp.detect_slot, u64::MAX))
-                    .filter(|d| d.len() >= 16);
+                    .and_then(|pk| exact_store.get_at_slot(&pk.to_bytes(), opp.detect_slot, eff_lag))
+                    .filter(|d| d.len() >= CLMM_EXT_BITMAP_ACCOUNT_LEN);
                 if uses_t22 {
-                    dex_cpi::raydium_clmm::real::swap_v2_ix_with_ext_data(
-                        &meta.pool_pk,
-                        eff_pool_raw,
-                        &payer_pk,
-                        &leg.input_mint,
-                        &leg.output_mint,
-                        &in_ata,
-                        &out_ata,
-                        leg.amount_in_raw,
-                        leg.min_out_raw,
-                        clmm_ext,
-                        clmm_ext_data,
+                    (
+                        arb_executor::pinocchio_router::RouterDexVariant::RaydiumClmmV2,
+                        dex_cpi::raydium_clmm::real::swap_v2_ix_with_ext_data(
+                            &meta.pool_pk,
+                            eff_pool_raw,
+                            &payer_pk,
+                            &leg.input_mint,
+                            &leg.output_mint,
+                            &in_ata,
+                            &out_ata,
+                            leg.amount_in_raw,
+                            leg.min_out_raw,
+                            clmm_ext,
+                            clmm_ext_data,
+                        )
+                        .ok()?,
                     )
-                    .ok()?
                 } else {
-                    dex_cpi::raydium_clmm::real::swap_ix_with_ext_data(
-                        &meta.pool_pk,
-                        eff_pool_raw,
-                        &payer_pk,
-                        &leg.input_mint,
-                        &leg.output_mint,
-                        &in_ata,
-                        &out_ata,
-                        leg.amount_in_raw,
-                        leg.min_out_raw,
-                        clmm_ext,
-                        clmm_ext_data,
+                    (
+                        arb_executor::pinocchio_router::RouterDexVariant::RaydiumClmmV1,
+                        dex_cpi::raydium_clmm::real::swap_ix_with_ext_data(
+                            &meta.pool_pk,
+                            eff_pool_raw,
+                            &payer_pk,
+                            &leg.input_mint,
+                            &leg.output_mint,
+                            &in_ata,
+                            &out_ata,
+                            leg.amount_in_raw,
+                            leg.min_out_raw,
+                            clmm_ext,
+                            clmm_ext_data,
+                        )
+                        .ok()?,
                     )
-                    .ok()?
                 }
             }
             ExecutableDex::PumpSwap => {
@@ -1064,7 +1173,33 @@ fn compile_v0_message_with_cache(
                     .and_then(|b| arb_quote_exact::pumpswap::parse_buyback_fee_recipients(b).ok())
                     .and_then(|recips| recips.last().copied())
                     .map(Pubkey::new_from_array);
-                dex_cpi::pumpswap::real::swap_exact_in_v2_ix(
+                let variant = if leg.a_to_b {
+                    arb_executor::pinocchio_router::RouterDexVariant::PumpSwapSellV2
+                } else {
+                    arb_executor::pinocchio_router::RouterDexVariant::PumpSwapBuyExactQuoteInV2
+                };
+                (
+                    variant,
+                    dex_cpi::pumpswap::real::swap_exact_in_v2_ix(
+                        &meta.pool_pk,
+                        pool_raw,
+                        &payer_pk,
+                        &leg.input_mint,
+                        &leg.output_mint,
+                        &in_ata,
+                        &out_ata,
+                        leg.amount_in_raw,
+                        leg.min_out_raw,
+                        Some(&base_prog),
+                        Some(&quote_prog),
+                        buyback_override.as_ref(),
+                    )
+                    .ok()?,
+                )
+            }
+            ExecutableDex::RaydiumCpmm => (
+                arb_executor::pinocchio_router::RouterDexVariant::RaydiumCpmm,
+                dex_cpi::raydium_cpmm::real::swap_base_input_ix(
                     &meta.pool_pk,
                     pool_raw,
                     &payer_pk,
@@ -1074,36 +1209,24 @@ fn compile_v0_message_with_cache(
                     &out_ata,
                     leg.amount_in_raw,
                     leg.min_out_raw,
-                    Some(&base_prog),
-                    Some(&quote_prog),
-                    buyback_override.as_ref(),
                 )
-                .ok()?
-            }
-            ExecutableDex::RaydiumCpmm => dex_cpi::raydium_cpmm::real::swap_base_input_ix(
-                &meta.pool_pk,
-                pool_raw,
-                &payer_pk,
-                &leg.input_mint,
-                &leg.output_mint,
-                &in_ata,
-                &out_ata,
-                leg.amount_in_raw,
-                leg.min_out_raw,
-            )
-            .ok()?,
-            ExecutableDex::RaydiumV4 => dex_cpi::raydium_v4::real::swap_base_in_v2_ix(
-                &meta.pool_pk,
-                pool_raw,
-                &payer_pk,
-                &leg.input_mint,
-                &leg.output_mint,
-                &in_ata,
-                &out_ata,
-                leg.amount_in_raw,
-                leg.min_out_raw,
-            )
-            .ok()?,
+                .ok()?,
+            ),
+            ExecutableDex::RaydiumV4 => (
+                arb_executor::pinocchio_router::RouterDexVariant::RaydiumV4,
+                dex_cpi::raydium_v4::real::swap_base_in_v2_ix(
+                    &meta.pool_pk,
+                    pool_raw,
+                    &payer_pk,
+                    &leg.input_mint,
+                    &leg.output_mint,
+                    &in_ata,
+                    &out_ata,
+                    leg.amount_in_raw,
+                    leg.min_out_raw,
+                )
+                .ok()?,
+            ),
             ExecutableDex::OrcaWhirlpool => {
                 let mut patched_pool: Option<Vec<u8>> = None;
                 if let Some(PoolStateEnum::Core(ep)) =
@@ -1129,20 +1252,23 @@ fn compile_v0_message_with_cache(
                 };
                 // Route 100% of Orca Whirlpool swaps (SPL & Token-2022) through `swap_v2_ix`
                 // to avoid `3002 AccountDiscriminatorMismatch` / `3012` on adaptive/v2 pools.
-                dex_cpi::orca_whirlpool::real::swap_v2_ix(
-                    &meta.pool_pk,
-                    eff_pool_raw,
-                    &payer_pk,
-                    &leg.input_mint,
-                    &leg.output_mint,
-                    &ata_a,
-                    &ata_b,
-                    leg.amount_in_raw,
-                    leg.min_out_raw,
-                    &prog_a,
-                    &prog_b,
+                (
+                    arb_executor::pinocchio_router::RouterDexVariant::OrcaWhirlpoolV2,
+                    dex_cpi::orca_whirlpool::real::swap_v2_ix(
+                        &meta.pool_pk,
+                        eff_pool_raw,
+                        &payer_pk,
+                        &leg.input_mint,
+                        &leg.output_mint,
+                        &ata_a,
+                        &ata_b,
+                        leg.amount_in_raw,
+                        leg.min_out_raw,
+                        &prog_a,
+                        &prog_b,
+                    )
+                    .ok()?,
                 )
-                .ok()?
             }
             ExecutableDex::MeteoraDlmm => {
                 if pool_raw.len() < dex_cpi::meteora_dlmm::off::POOL_LEN {
@@ -1191,10 +1317,10 @@ fn compile_v0_message_with_cache(
                 let dlmm_ext = cached_bitmap_ext_pda(ExecutableDex::MeteoraDlmm, &meta.pool_pk)
                     .filter(|pk| {
                         exact_store
-                            .get_at_slot(&pk.to_bytes(), opp.detect_slot, u64::MAX)
+                            .get_at_slot(&pk.to_bytes(), opp.detect_slot, eff_lag)
                             .is_some_and(|d| d.len() >= 16)
                     });
-                if !dlmm_bin_arrays.is_empty() {
+                let dlmm_ix = if !dlmm_bin_arrays.is_empty() {
                     dex_cpi::meteora_dlmm::real::swap2_ix_with_bin_arrays(
                         &meta.pool_pk,
                         pool_raw,
@@ -1228,11 +1354,53 @@ fn compile_v0_message_with_cache(
                         true,
                     )
                     .ok()?
-                }
+                };
+                (
+                    arb_executor::pinocchio_router::RouterDexVariant::MeteoraDlmmSwap2,
+                    dlmm_ix,
+                )
             }
             _ => return None,
         };
-        ixs.push(swap_ix);
+        built_legs.push((dex_variant, leg.a_to_b, in_ata, out_ata, swap_ix));
+    }
+
+    if let Some(router_pk) = router_program_id_opt {
+        let req_floor = opp.legs.last()?.min_out_raw;
+        let min_gross_delta = req_floor.checked_sub(opp.flash_borrow_raw)?;
+        let repay_total = if use_own_wsol {
+            0
+        } else {
+            opp.flash_borrow_raw.checked_add(opp.kamino_fee_raw)?
+        };
+        let leg_specs: smallvec::SmallVec<[arb_executor::pinocchio_router::real::RouterLegSpec<'_>; 4]> =
+            built_legs
+                .iter()
+                .map(|(variant, a_to_b, in_ata, out_ata, ix)| {
+                    arb_executor::pinocchio_router::real::RouterLegSpec {
+                        dex_variant: *variant,
+                        a_to_b: *a_to_b,
+                        in_ata: *in_ata,
+                        out_ata: *out_ata,
+                        ix,
+                    }
+                })
+                .collect();
+        let router_ix = arb_executor::pinocchio_router::real::build_router_ix(
+            &router_pk,
+            &borrow_ata,
+            opp.flash_borrow_raw,
+            min_gross_delta,
+            repay_total,
+            !use_own_wsol,
+            &leg_specs,
+        )
+        .ok()?;
+        ixs.push(router_ix);
+    } else {
+        for (_, _, _, _, swap_ix) in built_legs {
+            ixs.push(swap_ix);
+        }
     }
 
     // 5. Kamino `flash_repay_reserve_liquidity` (`principal + exact borrow_ix_index`) when using Kamino.
@@ -1247,8 +1415,8 @@ fn compile_v0_message_with_cache(
     }
 
     // 6. Inline SPL Token `CloseAccount` (tag `9`) on `borrow_ata` in Kamino WSOL mode.
-    //    In Own-WSOL fast-path (`use_own_wsol == true`), keep the persistent WSOL ATA open.
-    if !use_own_wsol && &opp.borrow_mint == wsol_mint {
+    //    Skipped in Own-WSOL fast-path (`use_own_wsol == true`) or when `inline_close_wsol_ata == false`.
+    if inline_close_wsol_ata && !use_own_wsol && &opp.borrow_mint == wsol_mint {
         ixs.push(Instruction {
             program_id: SPL_TOK_PROG,
             accounts: vec![
@@ -1448,7 +1616,51 @@ pub fn solve_and_build_v0_with_relay(
     relay_tip_account: Option<Pubkey>,
     jitodontfront: bool,
 ) -> Option<SignedV0Payload> {
-    solve_and_build_v0_with_relay_and_client_alts(
+    solve_and_build_v0_with_relay_and_router(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        warm_alts,
+        recent_blockhash,
+        kamino_reserves,
+        payer,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        relay_tip_account,
+        jitodontfront,
+        None,
+    )
+}
+
+/// Complete `< 2 ms` Black-Box entry point with optional relay tip, `jitodontfront`,
+/// and Pinocchio on-chain router (`router_program_id_opt`).
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn solve_and_build_v0_with_relay_and_router(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    relay_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
+    router_program_id_opt: Option<Pubkey>,
+) -> Option<SignedV0Payload> {
+    solve_and_build_v0_with_relay_and_router_with_client_alts(
         trigger,
         universe,
         exact_store,
@@ -1466,7 +1678,57 @@ pub fn solve_and_build_v0_with_relay(
         alt_miss_tx,
         relay_tip_account,
         jitodontfront,
+        router_program_id_opt,
     )
+}
+
+/// Complete `< 2 ms` Black-Box entry point with optional relay tip, `jitodontfront`,
+/// Pinocchio on-chain router (`router_program_id_opt`), and read-only client ALTs.
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn solve_and_build_v0_with_relay_and_router_with_client_alts(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    client_decode_alts: &[AddressLookupTableAccount],
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    relay_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
+    router_program_id_opt: Option<Pubkey>,
+) -> Option<SignedV0Payload> {
+    solve_and_build_v0_tiered_inner(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        warm_alts,
+        client_decode_alts,
+        recent_blockhash,
+        kamino_reserves,
+        payer,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        relay_tip_account,
+        None,
+        jitodontfront,
+        false,
+        router_program_id_opt,
+    )
+    .map(|(p, _, _)| p)
 }
 
 /// Variant accepting extra read-only 3rd-party client ALTs ONLY for decoding pre-block client
@@ -1561,6 +1823,7 @@ pub fn solve_and_build_v0_with_tiered_relay_and_client_alts(
         high_tip_override,
         jitodontfront,
         false,
+        None,
     )
     .map(|(primary, used_hi, _)| (primary, used_hi))
 }
@@ -1607,6 +1870,7 @@ pub fn solve_and_build_v0_with_tiered_relay_and_jito_fallback(
         high_tip_override,
         jitodontfront,
         true,
+        None,
     )
 }
 
@@ -1632,6 +1896,7 @@ fn solve_and_build_v0_tiered_inner(
     high_tip_override: Option<(Pubkey, u64)>,
     jitodontfront: bool,
     build_jito_fallback: bool,
+    router_program_id_opt: Option<Pubkey>,
 ) -> Option<(SignedV0Payload, bool, Option<SignedV0Payload>)> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use solana_sdk::{
@@ -1708,6 +1973,8 @@ fn solve_and_build_v0_tiered_inner(
             Some(&hydrated_cache),
             tip_acct,
             jdf,
+            router_program_id_opt,
+            solver_cfg.inline_close_wsol_ata,
         )?;
         let vtx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[payer]).ok()?;
         let raw_tx_bytes = bincode::serialize(&vtx).ok()?;
@@ -1810,15 +2077,167 @@ pub fn solve_and_build_v0_dual_jito_and_blockrazor_with_policy(
     jitodontfront: bool,
     br_policy_override: Option<Option<(u64, u64)>>,
 ) -> Option<DualSignedV0Payloads> {
+    solve_and_build_v0_dual_jito_and_blockrazor_with_router(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        warm_alts,
+        client_decode_alts,
+        recent_blockhash,
+        kamino_reserves,
+        payer,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        jito_tip_account,
+        br_tip_account,
+        jitodontfront,
+        br_policy_override,
+        None,
+    )
+}
+
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn solve_and_build_v0_dual_jito_and_blockrazor_with_router(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    client_decode_alts: &[AddressLookupTableAccount],
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    jito_tip_account: Option<Pubkey>,
+    br_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
+    br_policy_override: Option<Option<(u64, u64)>>,
+    router_program_id_opt: Option<Pubkey>,
+) -> Option<DualSignedV0Payloads> {
+    solve_and_build_v0_multi_rail_with_router(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        warm_alts,
+        client_decode_alts,
+        recent_blockhash,
+        kamino_reserves,
+        payer,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        jito_tip_account,
+        br_tip_account,
+        jitodontfront,
+        br_policy_override,
+        None,
+        router_program_id_opt,
+    )
+}
+
+/// Single-pass `< 2 ms` solver producing up to THREE independently priced V0 payloads in parallel:
+/// - `tx_jito`: `tip >= 25_000 L`, minimal `SetComputeUnitPrice <= 1_500 L` total, full Jito tip.
+/// - `tx_br`: built when `[blockrazor]` has a tip account and `total_mev_budget >= 115_000 L`,
+///   with BlockRazor tip `100_000 L` and EV-calibrated `SetComputeUnitPrice`.
+/// - `tx_swqos`: built autonomously when `swqos_cfg.enabled` (`0` tip by default, `100%`
+///   EV-calibrated `SetComputeUnitPrice` over ERPC SWQoS QUIC, unlocking `< 115_000 L`
+///   opportunities; optionally pays ERPC `TIP_RECIPIENTS >= 1_000_000 L` when configured).
+pub fn apply_jito_usdc_cost_guard(
+    opp: &ArbOpportunity,
+    fx_cfg: &SolverConfigInt,
+    cu_price_micro: u64,
+    tip_lamports: u64,
+) -> Option<ArbOpportunity> {
+    let new_base_tx_fee = BASE_SIGNATURE_FEE_LAMPORTS
+        .saturating_add(priority_fee_lamports_int(opp.calibrated_cu_limit, cu_price_micro));
+    let den = u128::from(fx_cfg.usdc_to_lamports_den.max(1));
+    let num = u128::from(fx_cfg.usdc_to_lamports_num.max(1));
+    let tx_fee_usdc = (u128::from(new_base_tx_fee) * den).div_ceil(num) as u64;
+    let tip_usdc = if tip_lamports == 0 {
+        0
+    } else {
+        (u128::from(tip_lamports) * den).div_ceil(num) as u64
+    };
+    let rebate_usdc = if opp.partner_rebate_lamports == 0 {
+        0
+    } else {
+        (u128::from(opp.partner_rebate_lamports) * den).div_ceil(num) as u64
+    };
+    let min_net_usdc = fx_cfg.min_net_profit_usdc_raw.max(1);
+    let costs = opp
+        .flash_borrow_raw
+        .checked_add(opp.kamino_fee_raw)?
+        .checked_add(tx_fee_usdc)?
+        .checked_add(rebate_usdc)?
+        .checked_add(tip_usdc)?;
+    let req_floor = costs.checked_add(min_net_usdc)?;
+    if req_floor > opp.expected_out_raw {
+        return None;
+    }
+    let mut jito_opp = opp.clone();
+    jito_opp.priority_micro_lamports = cu_price_micro;
+    jito_opp.relay_tip_lamports = tip_lamports;
+    jito_opp.base_tx_fee_lamports = new_base_tx_fee;
+    jito_opp.net_profit_raw = jito_opp.expected_out_raw - costs;
+    if let Some(last_leg) = jito_opp.legs.last_mut() {
+        if req_floor > last_leg.expected_out_raw {
+            return None;
+        }
+        last_leg.min_out_raw = last_leg.min_out_raw.max(req_floor);
+    }
+    Some(jito_opp)
+}
+
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn solve_and_build_v0_multi_rail_with_router(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    client_decode_alts: &[AddressLookupTableAccount],
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    jito_tip_account: Option<Pubkey>,
+    br_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
+    br_policy_override: Option<Option<(u64, u64)>>,
+    swqos_cfg: Option<SwqosBuildConfig>,
+    router_program_id_opt: Option<Pubkey>,
+) -> Option<DualSignedV0Payloads> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use solana_sdk::{
         message::VersionedMessage, signature::Signer, transaction::VersionedTransaction,
     };
 
+    let swqos_enabled = swqos_cfg.is_some_and(|c| c.enabled);
     if recent_blockhash == Hash::default() {
         return None;
     }
-    if jito_tip_account.is_none() && br_tip_account.is_none() {
+    if jito_tip_account.is_none() && br_tip_account.is_none() && !swqos_enabled {
         return None;
     }
 
@@ -1864,7 +2283,7 @@ pub fn solve_and_build_v0_dual_jito_and_blockrazor_with_policy(
         opp.priority_micro_lamports,
         opp.relay_tip_lamports,
     );
-    if jito_split.is_none() && br_split.is_none() {
+    if jito_split.is_none() && br_split.is_none() && !swqos_enabled {
         return None;
     }
 
@@ -1875,7 +2294,7 @@ pub fn solve_and_build_v0_dual_jito_and_blockrazor_with_policy(
     };
 
     let compile_variant = |variant_opp: ArbOpportunity,
-                           tip_acct: Pubkey,
+                           tip_acct: Option<Pubkey>,
                            jdf: bool,
                            cache: &rustc_hash::FxHashMap<u16, PoolStateEnum>|
      -> Option<SignedV0Payload> {
@@ -1893,8 +2312,10 @@ pub fn solve_and_build_v0_dual_jito_and_blockrazor_with_policy(
             array_radius,
             alt_miss_tx,
             Some(cache),
-            Some(tip_acct),
+            tip_acct,
             jdf,
+            router_program_id_opt,
+            solver_cfg.inline_close_wsol_ata,
         )?;
         let vtx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[payer]).ok()?;
         let raw_tx_bytes = bincode::serialize(&vtx).ok()?;
@@ -1911,14 +2332,44 @@ pub fn solve_and_build_v0_dual_jito_and_blockrazor_with_policy(
         })
     };
 
+    let mut fx_cfg = *solver_cfg;
+    if &opp.borrow_mint != wsol_mint
+        && ((jito_tip_account.is_some() && jito_split.is_some())
+            || (br_tip_account.is_some() && br_split.is_some())
+            || swqos_enabled)
+    {
+        let eff_lag = AccountStore::effective_max_lag(max_slot_lag);
+        let now_ts_opt =
+            read_passive_sysvar_clock_ts_at_slot(exact_store, opp.detect_slot, eff_lag);
+        if let Some((num, den)) = derive_live_usdc_to_lamports_ratio(
+            universe,
+            exact_store,
+            now_ts_opt,
+            opp.detect_slot,
+            eff_lag,
+            array_radius,
+            wsol_mint,
+            usdc_mint,
+            &mut hydrated_cache,
+        ) {
+            fx_cfg.usdc_to_lamports_num = num;
+            fx_cfg.usdc_to_lamports_den = den;
+        }
+    }
+
     let tx_jito = match (jito_tip_account, jito_split) {
         (Some(jito_pk), Some((cu_price_micro, tip_lamports))) => {
-            let mut jito_opp = opp.clone();
-            jito_opp.priority_micro_lamports = cu_price_micro;
-            jito_opp.relay_tip_lamports = tip_lamports;
-            jito_opp.base_tx_fee_lamports = BASE_SIGNATURE_FEE_LAMPORTS
-                .saturating_add(priority_fee_lamports_int(jito_opp.calibrated_cu_limit, cu_price_micro));
-            compile_variant(jito_opp, jito_pk, jitodontfront, &hydrated_cache)
+            let jito_opp = if &opp.borrow_mint != wsol_mint {
+                apply_jito_usdc_cost_guard(&opp, &fx_cfg, cu_price_micro, tip_lamports)
+            } else {
+                let mut o = opp.clone();
+                o.priority_micro_lamports = cu_price_micro;
+                o.relay_tip_lamports = tip_lamports;
+                o.base_tx_fee_lamports = BASE_SIGNATURE_FEE_LAMPORTS
+                    .saturating_add(priority_fee_lamports_int(o.calibrated_cu_limit, cu_price_micro));
+                Some(o)
+            };
+            jito_opp.and_then(|o| compile_variant(o, Some(jito_pk), jitodontfront, &hydrated_cache))
         }
         _ => None,
     };
@@ -1933,34 +2384,15 @@ pub fn solve_and_build_v0_dual_jito_and_blockrazor_with_policy(
         }),
     };
 
+    let eff_cu = opp.calibrated_cu_limit.max(1);
+    let orig_prio = priority_fee_lamports_int(eff_cu, opp.priority_micro_lamports);
+    let total_mev_budget = opp.relay_tip_lamports.saturating_add(orig_prio);
+    let orig_retained_l = net_profit_in_lamports_int(&opp, wsol_mint, &fx_cfg)
+        .min(u128::from(u64::MAX)) as u64;
+
     let tx_br = match (br_tip_account, br_split, resolved_br_policy) {
         (Some(br_pk), Some((_raw_cu_micro, br_fixed_tip)), Some((k_ev_raw, mode_cap))) => {
             let k_ev = k_ev_raw.max(1);
-            let mut fx_cfg = *solver_cfg;
-            if &opp.borrow_mint != wsol_mint {
-                let eff_lag = AccountStore::effective_max_lag(max_slot_lag);
-                let now_ts_opt =
-                    read_passive_sysvar_clock_ts_at_slot(exact_store, opp.detect_slot, eff_lag);
-                if let Some((num, den)) = derive_live_usdc_to_lamports_ratio(
-                    universe,
-                    exact_store,
-                    now_ts_opt,
-                    opp.detect_slot,
-                    eff_lag,
-                    array_radius,
-                    wsol_mint,
-                    usdc_mint,
-                    &mut hydrated_cache,
-                ) {
-                    fx_cfg.usdc_to_lamports_num = num;
-                    fx_cfg.usdc_to_lamports_den = den;
-                }
-            }
-            let eff_cu = opp.calibrated_cu_limit.max(1);
-            let orig_prio = priority_fee_lamports_int(eff_cu, opp.priority_micro_lamports);
-            let total_mev_budget = opp.relay_tip_lamports.saturating_add(orig_prio);
-            let orig_retained_l = net_profit_in_lamports_int(&opp, wsol_mint, &fx_cfg)
-                .min(u128::from(u64::MAX)) as u64;
             let surplus_after_br_tip =
                 orig_retained_l.saturating_add(total_mev_budget.saturating_sub(br_fixed_tip));
             let min_rev_penalty = BASE_SIGNATURE_FEE_LAMPORTS.saturating_mul(k_ev);
@@ -1982,12 +2414,27 @@ pub fn solve_and_build_v0_dual_jito_and_blockrazor_with_policy(
                 } else if &opp.borrow_mint == wsol_mint {
                     let saved_mev =
                         total_mev_budget.saturating_sub(br_fixed_tip.saturating_add(actual_prio));
-                    let mut br_opp = opp;
+                    let mut br_opp = opp.clone();
                     br_opp.priority_micro_lamports = final_micro;
                     br_opp.relay_tip_lamports = br_fixed_tip;
                     br_opp.base_tx_fee_lamports = new_base_tx_fee;
                     br_opp.net_profit_raw = br_opp.net_profit_raw.saturating_add(saved_mev);
-                    compile_variant(br_opp, br_pk, false, &hydrated_cache)
+                    if let Some(last_leg) = br_opp.legs.last_mut() {
+                        let min_net_wsol = solver_cfg.min_net_profit_wsol_raw.max(1);
+                        let req_floor = br_opp
+                            .flash_borrow_raw
+                            .saturating_add(br_opp.kamino_fee_raw)
+                            .saturating_add(new_base_tx_fee)
+                            .saturating_add(br_opp.partner_rebate_lamports)
+                            .saturating_add(br_fixed_tip)
+                            .saturating_add(min_net_wsol);
+                        last_leg.min_out_raw = last_leg
+                            .min_out_raw
+                            .saturating_sub(saved_mev)
+                            .max(req_floor)
+                            .min(last_leg.expected_out_raw);
+                    }
+                    compile_variant(br_opp, Some(br_pk), false, &hydrated_cache)
                 } else {
                     let den = u128::from(fx_cfg.usdc_to_lamports_den.max(1));
                     let num = u128::from(fx_cfg.usdc_to_lamports_num.max(1));
@@ -2009,7 +2456,7 @@ pub fn solve_and_build_v0_dual_jito_and_blockrazor_with_policy(
                         Some(costs)
                             if costs.saturating_add(min_net_usdc) <= opp.expected_out_raw =>
                         {
-                            let mut br_opp = opp;
+                            let mut br_opp = opp.clone();
                             br_opp.priority_micro_lamports = final_micro;
                             br_opp.relay_tip_lamports = br_fixed_tip;
                             br_opp.base_tx_fee_lamports = new_base_tx_fee;
@@ -2017,13 +2464,10 @@ pub fn solve_and_build_v0_dual_jito_and_blockrazor_with_policy(
                             if let Some(last_leg) = br_opp.legs.last_mut() {
                                 let req_floor = costs.saturating_add(min_net_usdc);
                                 if req_floor <= last_leg.expected_out_raw {
-                                    last_leg.min_out_raw = last_leg
-                                        .min_out_raw
-                                        .max(req_floor)
-                                        .min(last_leg.expected_out_raw);
+                                    last_leg.min_out_raw = req_floor;
                                 }
                             }
-                            compile_variant(br_opp, br_pk, false, &hydrated_cache)
+                            compile_variant(br_opp, Some(br_pk), false, &hydrated_cache)
                         }
                         _ => None,
                     }
@@ -2033,9 +2477,118 @@ pub fn solve_and_build_v0_dual_jito_and_blockrazor_with_policy(
         _ => None,
     };
 
-    if tx_jito.is_none() && tx_br.is_none() {
+    let tx_swqos = match (swqos_cfg, resolved_br_policy) {
+        (Some(sc), Some((k_ev_raw, mode_cap))) if sc.enabled => {
+            let k_ev = k_ev_raw.max(1);
+            let min_net_lamports = if &opp.borrow_mint == wsol_mint {
+                solver_cfg.min_net_profit_wsol_raw.max(1)
+            } else {
+                let den = u128::from(fx_cfg.usdc_to_lamports_den.max(1));
+                let num = u128::from(fx_cfg.usdc_to_lamports_num.max(1));
+                ((u128::from(fx_cfg.min_net_profit_usdc_raw.max(1)) * num) / den)
+                    .min(u128::from(u64::MAX)) as u64
+            };
+            let total_surplus_l = orig_retained_l.saturating_add(total_mev_budget);
+            let max_total_mev = total_surplus_l.saturating_sub(min_net_lamports);
+            let (swqos_tip, swqos_tip_acct) = match (sc.tip_account, sc.min_tip_lamports) {
+                (Some(tip_pk), req_tip) if req_tip > 0 && max_total_mev > req_tip => {
+                    (req_tip, Some(tip_pk))
+                }
+                _ => (0u64, None),
+            };
+            let surplus_after_tip = total_surplus_l.saturating_sub(swqos_tip);
+            let min_rev_penalty = BASE_SIGNATURE_FEE_LAMPORTS.saturating_mul(k_ev);
+            let max_budget_prio = max_total_mev.saturating_sub(swqos_tip);
+            let ev_prio_cap = if surplus_after_tip > min_rev_penalty {
+                (surplus_after_tip - min_rev_penalty) / (k_ev + 1)
+            } else {
+                0
+            };
+            let final_prio_budget = ev_prio_cap.min(mode_cap).min(max_budget_prio);
+            let final_micro = floor_cu_price_for_lamport_budget(eff_cu, final_prio_budget);
+            let actual_prio = priority_fee_lamports_int(eff_cu, final_micro);
+            let new_base_tx_fee = BASE_SIGNATURE_FEE_LAMPORTS.saturating_add(actual_prio);
+            if final_micro == 0 {
+                None
+            } else if &opp.borrow_mint == wsol_mint {
+                let min_net_wsol = solver_cfg.min_net_profit_wsol_raw.max(1);
+                let cost_before_net = opp
+                    .flash_borrow_raw
+                    .checked_add(opp.kamino_fee_raw)
+                    .and_then(|v| v.checked_add(new_base_tx_fee))
+                    .and_then(|v| v.checked_add(opp.partner_rebate_lamports))
+                    .and_then(|v| v.checked_add(swqos_tip));
+                match cost_before_net {
+                    Some(costs)
+                        if costs.saturating_add(min_net_wsol) <= opp.expected_out_raw =>
+                    {
+                        let mut swqos_opp = opp;
+                        swqos_opp.priority_micro_lamports = final_micro;
+                        swqos_opp.relay_tip_lamports = swqos_tip;
+                        swqos_opp.base_tx_fee_lamports = new_base_tx_fee;
+                        swqos_opp.net_profit_raw = swqos_opp.expected_out_raw - costs;
+                        if let Some(last_leg) = swqos_opp.legs.last_mut() {
+                            let req_floor = costs.saturating_add(min_net_wsol);
+                            if req_floor <= last_leg.expected_out_raw {
+                                last_leg.min_out_raw = req_floor;
+                            }
+                        }
+                        compile_variant(swqos_opp, swqos_tip_acct, false, &hydrated_cache)
+                    }
+                    _ => None,
+                }
+            } else {
+                let den = u128::from(fx_cfg.usdc_to_lamports_den.max(1));
+                let num = u128::from(fx_cfg.usdc_to_lamports_num.max(1));
+                let tx_fee_usdc = (u128::from(new_base_tx_fee) * den).div_ceil(num) as u64;
+                let tip_usdc = if swqos_tip == 0 {
+                    0
+                } else {
+                    (u128::from(swqos_tip) * den).div_ceil(num) as u64
+                };
+                let rebate_usdc = if opp.partner_rebate_lamports == 0 {
+                    0
+                } else {
+                    (u128::from(opp.partner_rebate_lamports) * den).div_ceil(num) as u64
+                };
+                let min_net_usdc = fx_cfg.min_net_profit_usdc_raw.max(1);
+                let cost_before_net = opp
+                    .flash_borrow_raw
+                    .checked_add(opp.kamino_fee_raw)
+                    .and_then(|v| v.checked_add(tx_fee_usdc))
+                    .and_then(|v| v.checked_add(rebate_usdc))
+                    .and_then(|v| v.checked_add(tip_usdc));
+                match cost_before_net {
+                    Some(costs)
+                        if costs.saturating_add(min_net_usdc) <= opp.expected_out_raw =>
+                    {
+                        let mut swqos_opp = opp;
+                        swqos_opp.priority_micro_lamports = final_micro;
+                        swqos_opp.relay_tip_lamports = swqos_tip;
+                        swqos_opp.base_tx_fee_lamports = new_base_tx_fee;
+                        swqos_opp.net_profit_raw = swqos_opp.expected_out_raw - costs;
+                        if let Some(last_leg) = swqos_opp.legs.last_mut() {
+                            let req_floor = costs.saturating_add(min_net_usdc);
+                            if req_floor <= last_leg.expected_out_raw {
+                                last_leg.min_out_raw = req_floor;
+                            }
+                        }
+                        compile_variant(swqos_opp, swqos_tip_acct, false, &hydrated_cache)
+                    }
+                    _ => None,
+                }
+            }
+        }
+        _ => None,
+    };
+
+    if tx_jito.is_none() && tx_br.is_none() && tx_swqos.is_none() {
         return None;
     }
 
-    Some(DualSignedV0Payloads { tx_jito, tx_br })
+    Some(DualSignedV0Payloads {
+        tx_jito,
+        tx_br,
+        tx_swqos,
+    })
 }

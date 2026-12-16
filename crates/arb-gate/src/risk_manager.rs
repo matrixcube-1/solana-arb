@@ -271,20 +271,24 @@ impl RiskManager {
         }
     }
 
-    /// Persist the current state atomically (tmp file + rename).
-    pub fn save_state(&self, path: &std::path::Path) -> std::io::Result<()> {
+    /// Persist a [`RiskState`] snapshot atomically (tmp file + rename) without needing `&self`.
+    pub fn save_snapshot(state: &RiskState, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension("json.tmp");
-        let body = serde_json::to_vec(&self.snapshot())
-            .map_err(std::io::Error::other)?;
+        let body = serde_json::to_vec(state).map_err(std::io::Error::other)?;
         std::fs::write(&tmp, body)?;
         // Windows refuses rename over an existing target — remove first.
         if path.exists() {
             std::fs::remove_file(path)?;
         }
         std::fs::rename(&tmp, path)
+    }
+
+    /// Persist the current state atomically (tmp file + rename).
+    pub fn save_state(&self, path: &std::path::Path) -> std::io::Result<()> {
+        Self::save_snapshot(&self.snapshot(), path)
     }
 
     /// Load persisted state. `None` on missing/corrupt file — the caller

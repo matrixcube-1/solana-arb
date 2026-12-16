@@ -7,7 +7,12 @@
 use std::net::SocketAddr;
 
 use arb_config::ErpcSwqosConfig;
-use erpc_sdk::swqos::{check_transaction, Swqos, SwqosRegion};
+use erpc_sdk::swqos::{check_transaction, Swqos, SwqosRegion, TIP_RECIPIENTS};
+
+/// Pick one ERPC SWQoS tip recipient (`erpc_sdk::swqos::TIP_RECIPIENTS`) by round-robin index.
+pub fn erpc_tip_recipient_bytes(index: usize) -> [u8; 32] {
+    TIP_RECIPIENTS[index % TIP_RECIPIENTS.len()].to_bytes()
+}
 
 /// Map a config region name onto the SDK region (`None` = not an ERPC SWQoS region).
 pub fn swqos_region_from_str(region: &str) -> Option<SwqosRegion> {
@@ -27,6 +32,21 @@ pub fn precheck_signed_tx(raw_tx_bytes: &[u8]) -> Result<(), String> {
     check_transaction(raw_tx_bytes)
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// Resolve optional `ip:port` endpoint override (TOML field takes priority over `ERPC_SWQOS_ENDPOINT`).
+pub fn effective_swqos_endpoint_override(
+    cfg: &ErpcSwqosConfig,
+    env_override: Option<&str>,
+) -> Option<String> {
+    let toml_ep = cfg.endpoint.trim();
+    if !toml_ep.is_empty() {
+        return Some(toml_ep.to_string());
+    }
+    env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 /// Persistent SWQoS QUIC connection to one ERPC region.
@@ -53,12 +73,11 @@ impl ErpcSwqosRail {
         }
         .map_err(|e| format!("erpc_swqos identity: {e}"))?;
         let mut builder = builder.regions([region]);
-        if !cfg.endpoint.trim().is_empty() {
-            let addr: SocketAddr = cfg
-                .endpoint
-                .trim()
+        let env_ep = std::env::var("ERPC_SWQOS_ENDPOINT").ok();
+        if let Some(ep_str) = effective_swqos_endpoint_override(cfg, env_ep.as_deref()) {
+            let addr: SocketAddr = ep_str
                 .parse()
-                .map_err(|_| "erpc_swqos.endpoint must be ip:port".to_string())?;
+                .map_err(|_| "erpc_swqos.endpoint / ERPC_SWQOS_ENDPOINT must be ip:port".to_string())?;
             builder = builder.endpoint(region, addr);
         }
         let client = builder
@@ -77,8 +96,30 @@ impl ErpcSwqosRail {
         self.region
     }
 
+    /// Snapshot active QUIC connection metadata `(region, address, handshake_dur, rtt_dur)`.
+    pub fn connection_summaries(
+        &self,
+    ) -> Vec<(String, SocketAddr, std::time::Duration, std::time::Duration)> {
+        self.client
+            .connections()
+            .into_iter()
+            .map(|c| (c.region.as_str().to_string(), c.address, c.handshake, c.rtt))
+            .collect()
+    }
+
+    /// Gracefully close the persistent SWQoS QUIC connection.
+    pub async fn close(&self) {
+        self.client.close().await;
+    }
+
+    /// Reject empty/malformed/oversized wire bytes before touching QUIC.
+    pub fn validate_wire_for_send(raw_tx_bytes: &[u8]) -> Result<(), String> {
+        precheck_signed_tx(raw_tx_bytes)
+    }
+
     /// Hand already-signed bytes to QUIC. Never retried: a late arbitrage is worthless.
     pub async fn send(&self, raw_tx_bytes: Vec<u8>) -> Result<(), String> {
+        Self::validate_wire_for_send(&raw_tx_bytes)?;
         self.client
             .send(raw_tx_bytes)
             .await
@@ -101,10 +142,47 @@ mod tests {
     }
 
     #[test]
+    fn erpc_swqos_tip_recipients_and_min_tip_match_sdk() {
+        assert_eq!(
+            erpc_sdk::swqos::MIN_TIP_LAMPORTS,
+            arb_config::ERPC_SWQOS_MIN_TIP_LAMPORTS
+        );
+        assert!(!TIP_RECIPIENTS.is_empty());
+        let first = erpc_tip_recipient_bytes(0);
+        let wrapped = erpc_tip_recipient_bytes(TIP_RECIPIENTS.len());
+        assert_eq!(first, wrapped);
+        if TIP_RECIPIENTS.len() > 1 {
+            assert_ne!(erpc_tip_recipient_bytes(0), erpc_tip_recipient_bytes(1));
+        }
+    }
+
+    #[test]
     fn v37_swqos_precheck_rejects_malformed_or_oversized_bytes() {
         assert!(precheck_signed_tx(&[]).is_err());
         assert!(precheck_signed_tx(&[1u8; 40]).is_err());
         assert!(precheck_signed_tx(&vec![1u8; 4_096]).is_err());
+    }
+
+    #[test]
+    fn lot4_red_swqos_validate_wire_for_send_rejects_malformed() {
+        assert!(ErpcSwqosRail::validate_wire_for_send(&[]).is_err());
+        assert!(ErpcSwqosRail::validate_wire_for_send(&[1u8; 40]).is_err());
+    }
+
+    #[test]
+    fn swqos_endpoint_env_override_prefers_toml_then_env() {
+        let mut cfg = ErpcSwqosConfig::default();
+        assert_eq!(effective_swqos_endpoint_override(&cfg, None), None);
+        assert_eq!(effective_swqos_endpoint_override(&cfg, Some("   ")), None);
+        assert_eq!(
+            effective_swqos_endpoint_override(&cfg, Some(" 127.0.0.1:10000 ")),
+            Some("127.0.0.1:10000".to_string())
+        );
+        cfg.endpoint = "10.0.0.2:9001".to_string();
+        assert_eq!(
+            effective_swqos_endpoint_override(&cfg, Some("127.0.0.1:10000")),
+            Some("10.0.0.2:9001".to_string())
+        );
     }
 
     #[tokio::test]

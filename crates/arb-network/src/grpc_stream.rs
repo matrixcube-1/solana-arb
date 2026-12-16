@@ -532,111 +532,86 @@ async fn connect_and_stream(
     let mut orca_tick_spacing = std::collections::HashMap::<String, i32>::new();
     let mut orca_cache_cap_warned = false;
     let mut vault_watch_cap_warned = false;
-    // One-shot: if the provider rejects mid-stream request updates the
-    // first resubscribe fails — warn once, then stop trying (the legacy
-    // RPC poller remains the documented fallback via
-    // `erpc.vault_rpc_poller`).
-    let mut resubscribe_broken = false;
 
     while let Some(msg_result) = stream.next().await {
         // [AUDIT 2026-11-03] Vault feed: drain newly-discovered vault
         // addresses → grow the subscription's exact-account filter.
         // Non-blocking: updates keep flowing while a batch waits.
-        if !resubscribe_broken {
-            if let Some(feed) = vault_feed.as_mut() {
-                let mut changed = false;
-                let mut newly_inserted: Vec<String> = Vec::new();
-                let mut prev_watch_snapshot: Option<std::collections::HashSet<String>> = None;
-                let has_exact_meta = exact_control
-                    .as_ref()
-                    .and_then(|c| c.exact_meta_tx.as_ref())
-                    .is_some();
-                let watch_cap = if feed.exact_tx.is_some() || has_exact_meta {
-                    MAX_CURATOR_WATCH_ACCOUNTS
-                } else {
-                    MAX_VAULT_WATCH_ACCOUNTS
-                };
-                if let Some(ctrl) = exact_control.as_mut() {
-                    if let Some(replace_rx) = ctrl.replace_watch_rx.as_mut() {
-                        let mut latest_replace: Option<Vec<String>> = None;
-                        while let Ok(next_set) = replace_rx.try_recv() {
-                            latest_replace = Some(next_set);
-                        }
-                        if let Some(next_set) = latest_replace {
-                            if let Ok(mut w) = feed.watch.write() {
-                                if prev_watch_snapshot.is_none() {
-                                    prev_watch_snapshot = Some(w.clone());
-                                }
-                                w.clear();
-                                let (_, hit_cap, _) =
-                                    insert_vault_batch_bounded(&mut w, next_set, watch_cap);
-                                changed = true;
-                                if hit_cap && !vault_watch_cap_warned {
-                                    warn!(
-                                        "[GRPC] watch replace set reached cap ({}) — excess subscriptions trimmed",
-                                        watch_cap
-                                    );
-                                    vault_watch_cap_warned = true;
-                                }
-                            }
-                        }
+        if let Some(feed) = vault_feed.as_mut() {
+            let mut changed = false;
+            let has_exact_meta = exact_control
+                .as_ref()
+                .and_then(|c| c.exact_meta_tx.as_ref())
+                .is_some();
+            let watch_cap = if feed.exact_tx.is_some() || has_exact_meta {
+                MAX_CURATOR_WATCH_ACCOUNTS
+            } else {
+                MAX_VAULT_WATCH_ACCOUNTS
+            };
+            if let Some(ctrl) = exact_control.as_mut() {
+                if let Some(replace_rx) = ctrl.replace_watch_rx.as_mut() {
+                    let mut latest_replace: Option<Vec<String>> = None;
+                    while let Ok(next_set) = replace_rx.try_recv() {
+                        latest_replace = Some(next_set);
                     }
-                }
-                while let Ok(batch) = feed.new_vaults_rx.try_recv() {
-                    if let Ok(mut w) = feed.watch.write() {
-                        let (batch_changed, hit_cap, inserted) =
-                            insert_vault_batch_bounded(&mut w, batch, watch_cap);
-                        changed |= batch_changed;
-                        newly_inserted.extend(inserted);
-                        if hit_cap && !vault_watch_cap_warned {
-                            warn!(
-                                "[GRPC] vault watch set reached cap ({}) — ignoring excess vault subscriptions",
-                                watch_cap
-                            );
-                            vault_watch_cap_warned = true;
-                        }
-                    }
-                }
-                if changed {
-                    let vaults: std::collections::HashSet<String> =
-                        feed.watch.read().map(|g| g.clone()).unwrap_or_default();
-                    let mut bm_map = std::collections::HashMap::new();
-                    bm_map.insert(
-                        "passive_blockhash".to_string(),
-                        yellowstone_grpc_proto::prelude::SubscribeRequestFilterBlocksMeta {},
-                    );
-                    let req = SubscribeRequest {
-                        accounts: build_accounts_filter(&program_ids, &vaults, &config.pool_accounts),
-                        blocks_meta: bm_map,
-                        commitment: Some(commitment as i32),
-                        ..Default::default()
-                    };
-                    if let Err(e) = request_tx.send(req).await {
-                        // [AUDIT-4 P0.2] The server never received these
-                        // keys — restore previous `watch` state so the exact
-                        // store's dynamic scope never claims unsubscribed coverage.
+                    if let Some(next_set) = latest_replace {
                         if let Ok(mut w) = feed.watch.write() {
-                            if let Some(prev) = prev_watch_snapshot {
-                                *w = prev;
-                            } else {
-                                for k in &newly_inserted {
-                                    w.remove(k);
-                                }
+                            w.clear();
+                            let (_, hit_cap, _) =
+                                insert_vault_batch_bounded(&mut w, next_set, watch_cap);
+                            changed = true;
+                            if hit_cap && !vault_watch_cap_warned {
+                                warn!(
+                                    "[GRPC] watch replace set reached cap ({}) — excess subscriptions trimmed",
+                                    watch_cap
+                                );
+                                vault_watch_cap_warned = true;
                             }
                         }
-                        warn!(
-                            "[GRPC] vault resubscribe rejected ({}): provider \
-                             may not support mid-stream request updates — \
-                             keeping dex_pools subscription only",
-                            arb_config::redact_url(&e.to_string())
-                        );
-                        resubscribe_broken = true;
-                    } else {
-                        info!(
-                            "[GRPC] vault subscription now covering {} accounts",
-                            vaults.len()
-                        );
                     }
+                }
+            }
+            while let Ok(batch) = feed.new_vaults_rx.try_recv() {
+                if let Ok(mut w) = feed.watch.write() {
+                    let (batch_changed, hit_cap, _inserted) =
+                        insert_vault_batch_bounded(&mut w, batch, watch_cap);
+                    changed |= batch_changed;
+                    if hit_cap && !vault_watch_cap_warned {
+                        warn!(
+                            "[GRPC] vault watch set reached cap ({}) — ignoring excess vault subscriptions",
+                            watch_cap
+                        );
+                        vault_watch_cap_warned = true;
+                    }
+                }
+            }
+            if changed {
+                let vaults: std::collections::HashSet<String> =
+                    feed.watch.read().map(|g| g.clone()).unwrap_or_default();
+                let mut bm_map = std::collections::HashMap::new();
+                bm_map.insert(
+                    "passive_blockhash".to_string(),
+                    yellowstone_grpc_proto::prelude::SubscribeRequestFilterBlocksMeta {},
+                );
+                let req = SubscribeRequest {
+                    accounts: build_accounts_filter(&program_ids, &vaults, &config.pool_accounts),
+                    blocks_meta: bm_map,
+                    commitment: Some(commitment as i32),
+                    ..Default::default()
+                };
+                if let Err(e) = request_tx.send(req).await {
+                    warn!(
+                        "[GRPC] vault resubscribe rejected ({}): keeping updated watch set and forcing reconnect",
+                        arb_config::redact_url(&e.to_string())
+                    );
+                    if let Some(err) = resubscribe_failure_action(&feed.exact_drops) {
+                        return Err(err);
+                    }
+                } else {
+                    info!(
+                        "[GRPC] vault subscription now covering {} accounts",
+                        vaults.len()
+                    );
                 }
             }
         }
@@ -1064,6 +1039,14 @@ async fn connect_and_stream(
     Err(GrpcStreamError::StreamBroken(None))
 }
 
+#[cfg(any(feature = "grpc", test))]
+fn resubscribe_failure_action(
+    exact_drops: &std::sync::atomic::AtomicU64,
+) -> Option<GrpcStreamError> {
+    exact_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(GrpcStreamError::StreamBroken(None))
+}
+
 /// Compute backoff delay for testing.
 pub fn compute_backoff(current: Duration, max: Duration) -> Duration {
     (current * 2).min(max)
@@ -1412,5 +1395,20 @@ mod tests {
         let raw_auth = "https://user:DEMO_PASS_456@grpc.erpc.example:10000";
         let redacted_auth = arb_config::redact_url(raw_auth);
         assert!(!redacted_auth.contains("DEMO_PASS_456"));
+    }
+
+    #[test]
+    fn lot4_red_resubscribe_failure_forces_reconnect_and_marks_gap() {
+        let drops = std::sync::atomic::AtomicU64::new(0);
+        let action = resubscribe_failure_action(&drops);
+        assert!(
+            matches!(action, Some(GrpcStreamError::StreamBroken(_))),
+            "mid-stream resubscribe failure must force StreamBroken reconnect"
+        );
+        assert_eq!(
+            drops.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "forced reconnect across missed resubscribe must increment exact_drops to reset watermark"
+        );
     }
 }

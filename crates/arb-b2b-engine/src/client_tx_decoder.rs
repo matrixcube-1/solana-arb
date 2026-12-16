@@ -861,7 +861,7 @@ pub fn simulate_virtual_post_client_swap_with_constraints(
                         amount_in,
                         client_a_to_b,
                         sqrt_price_limit_x64,
-                        3,
+                        6,
                     )
                     .ok()?;
                 if min_out_raw > 0 && q.amount_out < min_out_raw {
@@ -875,7 +875,7 @@ pub fn simulate_virtual_post_client_swap_with_constraints(
                         amount_in,
                         client_a_to_b,
                         sqrt_price_limit_x64,
-                        3,
+                        6,
                     )
                     .ok()?;
                 if min_out_raw > 0 && q.amount_out < min_out_raw {
@@ -885,7 +885,7 @@ pub fn simulate_virtual_post_client_swap_with_constraints(
             }
             ExactPool::MeteoraDlmm(dl) => {
                 let (next, q) = dl
-                    .apply_virtual_swap_exact_in(amount_in, client_a_to_b, 3)
+                    .apply_virtual_swap_exact_in(amount_in, client_a_to_b, 6)
                     .ok()?;
                 if min_out_raw > 0 && q.amount_out < min_out_raw {
                     return None;
@@ -1554,6 +1554,53 @@ mod tests {
         assert_eq!(
             visited,
             vec![(writable_k.to_bytes(), true), (readonly_k.to_bytes(), false)]
+        );
+    }
+
+    #[test]
+    fn lot5_red_virtual_swap_traverses_six_arrays() {
+        use arb_quote_exact::{
+            whirlpool::{off, WhirlpoolPool, WHIRLPOOL_LEN},
+            ExactPool,
+        };
+
+        let liq = 1_000_000_000u128;
+        let sqrt_p = 18_446_744_073_709_551_616u128;
+        let mut pool_raw = vec![0u8; WHIRLPOOL_LEN];
+        pool_raw[..8].copy_from_slice(&[63, 149, 209, 12, 225, 128, 99, 9]);
+        pool_raw[off::TICK_SPACING..off::TICK_SPACING + 2].copy_from_slice(&10u16.to_le_bytes());
+        pool_raw[off::FEE_TIER_INDEX_SEED..off::FEE_TIER_INDEX_SEED + 2]
+            .copy_from_slice(&10u16.to_le_bytes());
+        pool_raw[off::FEE_RATE..off::FEE_RATE + 2].copy_from_slice(&400u16.to_le_bytes());
+        pool_raw[off::LIQUIDITY..off::LIQUIDITY + 16].copy_from_slice(&liq.to_le_bytes());
+        pool_raw[off::SQRT_PRICE..off::SQRT_PRICE + 16].copy_from_slice(&sqrt_p.to_le_bytes());
+        pool_raw[off::TICK_CURRENT..off::TICK_CURRENT + 4].copy_from_slice(&0i32.to_le_bytes());
+        let mk_ta = |start: i32| -> Vec<u8> {
+            let mut ta = vec![0u8; 9988];
+            ta[..8].copy_from_slice(&[69, 97, 189, 190, 110, 7, 66, 187]);
+            ta[8..12].copy_from_slice(&start.to_le_bytes());
+            ta
+        };
+        let ta0 = mk_ta(0);
+        let ta1 = mk_ta(880);
+        let ta2 = mk_ta(1760);
+        let ta3 = mk_ta(2640);
+        let ta4 = mk_ta(3520);
+        let pre_wp = PoolStateEnum::Core(Arc::new(ExactPool::Whirlpool(
+            WhirlpoolPool::from_accounts(&pool_raw, &[&ta0, &ta1, &ta2, &ta3, &ta4], &[]).unwrap(),
+        )));
+
+        // Amount moving price across 4 arrays (0 -> 880 -> 1760 -> 2640 -> ~2800).
+        let post = simulate_virtual_post_client_swap_with_constraints(
+            &pre_wp,
+            150_000_000,
+            1,
+            0,
+            false,
+        );
+        assert!(
+            post.is_some(),
+            "client_tx_decoder virtual swap must support up to 6 arrays cleanly"
         );
     }
 }

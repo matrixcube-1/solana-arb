@@ -115,13 +115,16 @@ compute_unit_limit = 600000
 simulate_before_send = false
 simulate_in_dry_run = false
 jitodontfront_enabled = false
-simgate_min_slot_retry_ms = 12
+simgate_min_slot_retry_ms = 0
 inter_leg_safety_bps = 0.0
 shredstream_preblock_live_send = false
 inline_close_wsol_ata = true
 kill_switch_path = "/opt/solana-arb/stop.txt"
 decimals_store_path = "/var/lib/solana-arb/decimals_store.tsv"
 min_alt_extend_balance_sol = 0.060
+pinocchio_router_enabled = false
+pinocchio_router_program_id = ""
+pinocchio_router_elf_path = "/var/lib/solana-arb/programs/arb_pinocchio_router.so"
 
 # Optional pre-warmed Mainnet Address Lookup Tables (`S+1` warmup enforced in RAM).
 alt_table_pubkey = ""
@@ -185,14 +188,19 @@ enabled = true
 bind = "127.0.0.1:9091"
 
 [erpc]
-# Frankfurt eRPC Yellowstone Geyser + ShredStream + Edge JSON-RPC.
+# Frankfurt eRPC Yellowstone Geyser + ShredStream + Dedicated/Edge JSON-RPC.
 enabled = true
 grpc_endpoint = "https://grpc-fra1-1.erpc.global"
 shredstream_endpoint = "https://shreds-fra6-1.erpc.global"
 api_key_env = "ERPC_API_KEY"
 rpc_endpoint = "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}"
+# Optional dedicated ERPC Edge JSON-RPC endpoint for ERPC-exclusive calls (`getLeaderSlots`);
+# falls back to `rpc_endpoint` when empty. E.g. set `rpc_endpoint` to an Unlimited node
+# ("http://151.241.178.88:8899") and `edge_rpc_endpoint` to "https://edge.erpc.global?api-key={ERPC_EDGE_KEY}".
+edge_rpc_endpoint = ""
 vault_rpc_poller = false
-max_rpc_credits = 400000
+# `0` = uncapped so getLeaderSlots every 20s (~1.81M credits/day on Edge RPC Pro) never hits a cutoff.
+max_rpc_credits = 0
 poll_slot_leaders = false
 # getLeaderSlots: measured Frankfurt -> leader latency (420 tokens per call).
 leader_slots_enabled = true
@@ -211,15 +219,19 @@ revert_protection = true
 max_tps = 3
 
 [erpc_swqos]
-# ERPC SWQoS Premium: the signed tx_br is mirrored over one persistent staked QUIC connection
-# (50 RPS). Requires [blockrazor] enabled. The identity keypair only authenticates QUIC, it
-# never signs a transaction; register its public key in the ERPC dashboard. Never commit it.
+# ERPC SWQoS Premium: autonomous persistent staked QUIC connection (50 RPS) sending `tx_swqos`
+# at 0 tip (100% SetComputeUnitPrice). Independent of [blockrazor].
+# The identity keypair only authenticates QUIC, it never signs a transaction; register its
+# public key in the ERPC dashboard. Never commit it.
 enabled = false
 identity_path = "/etc/solana-arb/erpc-swqos-identity.json"
 region = "frankfurt"
 max_rps = 50
-# Also mirror ShredStream pre-block transactions (not pre-simulated: a revert costs the fee).
+# Also dispatch ShredStream pre-block transactions (not pre-simulated: a revert costs the fee).
 send_on_shred = false
+# Optional ERPC block-engine tip (`TIP_RECIPIENTS`, >= 1_000_000 L). Disabled by default (0 tip).
+tip_enabled = false
+min_tip_lamports = 1000000
 
 [b2b]
 enabled = true

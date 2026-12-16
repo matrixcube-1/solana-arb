@@ -667,6 +667,7 @@ fn mc_layer1_amm_formulas_rounding_and_conservation() {
             fee_on: (rng.next_u64() % 3) as u8,
             open_time: 0,
             tick_array_bitmap: bitmap,
+            bitmap_extension: None,
             dynamic_fee_enabled: false,
             trade_fee_rate: rng.range_u64(100, 3_000) as u32,
             protocol_fee_rate: 120_000,
@@ -1629,6 +1630,7 @@ fn mc_layer6_curator_token2022_tlv_fuzz_and_shred_dirty_set() {
                     tick_or_bin_spacing: Some(20),
                     empirical_leg_cu_p99: 80_000,
                     non_hub_mint_raw_account: Some((spl.into(), make_spl_mint_bytes(1_000_000, 6, false))),
+                    non_contiguous_array_indices: Vec::new(),
                 },
                 RawDiscoveredPool {
                     pool_pk: rng.gen_pubkey(),
@@ -1660,6 +1662,7 @@ fn mc_layer6_curator_token2022_tlv_fuzz_and_shred_dirty_set() {
                     tick_or_bin_spacing: Some(60),
                     empirical_leg_cu_p99: 80_000,
                     non_hub_mint_raw_account: Some((spl.into(), make_spl_mint_bytes(1_000_000, 6, false))),
+                    non_contiguous_array_indices: Vec::new(),
                 },
             ],
         };

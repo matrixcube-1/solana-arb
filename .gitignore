@@ -100,6 +100,9 @@ nul
 tests/shred_probe.rs
 smoke.bat
 config_live*.toml
+config.*.live.toml
+*.live.toml
+*identity*.json
 id_boot_tmp*
 
 # Working artifacts (server sync bundles, RPC probes, debug dumps)

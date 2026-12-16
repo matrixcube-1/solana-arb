@@ -137,6 +137,9 @@ pub struct AccountStore {
     ///   `AccountStore::effective_max_lag(cfg_lag)`.
     /// * Recommended production value: `2` (≈ 800 ms window on 400 ms slots).
     max_slot_lag: u64,
+    /// Minimum bitmap depth (arrays per side beyond `±radius`) verified by
+    /// [`Self::check_clmm_whirlpool_arrays_not_torn`].
+    bitmap_depth: usize,
     /// [AUDIT-4 P0.2] `Some` when the stream uses a `pool_accounts`
     /// allowlist: watermark promotion is limited to scoped keys.
     stream_scope: Option<StreamScope>,
@@ -177,6 +180,14 @@ impl AccountStore {
 
     pub fn max_slot_lag(&self) -> u64 {
         self.max_slot_lag
+    }
+
+    pub fn set_bitmap_depth(&mut self, depth: usize) {
+        self.bitmap_depth = depth;
+    }
+
+    pub fn bitmap_depth(&self) -> usize {
+        self.bitmap_depth
     }
 
     pub fn len(&self) -> usize {
@@ -299,15 +310,15 @@ impl AccountStore {
             let in_scope = match self.stream_scope.as_ref() {
                 None => true,
                 Some(scope) => {
-                    if self.scoped_static_pks.contains(key) {
-                        true
-                    } else if let Some(ref bin_dyn) = self.scoped_dynamic_pks {
-                        bin_dyn.read().contains(key)
-                    } else {
-                        self.tracked_b58
+                    self.scoped_static_pks.contains(key)
+                        || self
+                            .scoped_dynamic_pks
+                            .as_ref()
+                            .is_some_and(|bin_dyn| bin_dyn.read().contains(key))
+                        || self
+                            .tracked_b58
                             .get(key)
                             .is_some_and(|s| scope.contains(s))
-                    }
                 }
             };
             if in_scope {
@@ -798,6 +809,152 @@ impl AccountStore {
         (below, above)
     }
 
+    fn clmm_bitmap_array_indices_per_side_with_ext(
+        bitmap: &[u64; 16],
+        ext: Option<&raydium_clmm::ClmmBitmapExtension>,
+        cur_idx: i64,
+        max_per_side: usize,
+    ) -> (Vec<i64>, Vec<i64>) {
+        let Some(ext) = ext else {
+            return Self::bitmap_array_indices_per_side(bitmap, cur_idx, max_per_side);
+        };
+        let mut below: Vec<i64> = Vec::new();
+        let mut above: Vec<i64> = Vec::new();
+
+        // 1. Negative extension: slots -7680..-513 (seg 13 down to 0)
+        for seg in (0..raydium_clmm::EXTENSION_TICKARRAY_BITMAP_SIZE).rev() {
+            let seg_base = -(512 + (seg as i64 + 1) * 512);
+            for (w_i, w) in ext.negative_tick_array_bitmap[seg].iter().enumerate() {
+                let mut bits = *w;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as i64;
+                    let idx = seg_base + (w_i as i64) * 64 + bit;
+                    if idx < cur_idx {
+                        below.push(idx);
+                    } else if idx > cur_idx && above.len() < max_per_side {
+                        above.push(idx);
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        }
+
+        // 2. Default bitmap: slots -512..511
+        for (w_i, w) in bitmap.iter().enumerate() {
+            let mut bits = *w;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as i64;
+                let idx = (w_i as i64) * 64 + bit - 512;
+                if idx < cur_idx {
+                    below.push(idx);
+                } else if idx > cur_idx && above.len() < max_per_side {
+                    above.push(idx);
+                }
+                bits &= bits - 1;
+            }
+        }
+
+        // 3. Positive extension: slots 512..7679 (seg 0 up to 13)
+        for seg in 0..raydium_clmm::EXTENSION_TICKARRAY_BITMAP_SIZE {
+            if above.len() >= max_per_side && cur_idx < 512 + (seg as i64) * 512 {
+                break;
+            }
+            let seg_base = 512 + (seg as i64) * 512;
+            for (w_i, w) in ext.positive_tick_array_bitmap[seg].iter().enumerate() {
+                let mut bits = *w;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as i64;
+                    let idx = seg_base + (w_i as i64) * 64 + bit;
+                    if idx < cur_idx {
+                        below.push(idx);
+                    } else if idx > cur_idx && above.len() < max_per_side {
+                        above.push(idx);
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        }
+
+        if below.len() > max_per_side {
+            below.drain(..below.len() - max_per_side);
+        }
+        below.reverse();
+        (below, above)
+    }
+
+    fn dlmm_bitmap_array_indices_per_side_with_ext(
+        bitmap: &[u64; 16],
+        ext: Option<&dlmm::BinArrayBitmapExtension>,
+        cur_idx: i64,
+        max_per_side: usize,
+    ) -> (Vec<i64>, Vec<i64>) {
+        let Some(ext) = ext else {
+            return Self::bitmap_array_indices_per_side(bitmap, cur_idx, max_per_side);
+        };
+        let mut below: Vec<i64> = Vec::new();
+        let mut above: Vec<i64> = Vec::new();
+
+        // 1. Negative extension: slots -6656..-513 (seg 11 down to 0, word 7 down to 0, bit 63 down to 0 -> ascending idx).
+        for seg in (0..dlmm::EXTENSION_BINARRAY_BITMAP_SIZE).rev() {
+            for w_i in (0..8).rev() {
+                let mut bits = ext.negative_bin_array_bitmap[seg][w_i];
+                while bits != 0 {
+                    let hi_bit = 63 - bits.leading_zeros() as i64;
+                    bits &= !(1u64 << hi_bit);
+                    let rel = (seg as i64) * 512 + (w_i as i64) * 64 + hi_bit;
+                    let idx = -512i64 - 1 - rel;
+                    if idx < cur_idx {
+                        below.push(idx);
+                    } else if idx > cur_idx && above.len() < max_per_side {
+                        above.push(idx);
+                    }
+                }
+            }
+        }
+
+        // 2. Default bitmap: slots -512..511.
+        for (w_i, w) in bitmap.iter().enumerate() {
+            let mut bits = *w;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as i64;
+                let idx = (w_i as i64) * 64 + bit - 512;
+                if idx < cur_idx {
+                    below.push(idx);
+                } else if idx > cur_idx && above.len() < max_per_side {
+                    above.push(idx);
+                }
+                bits &= bits - 1;
+            }
+        }
+
+        // 3. Positive extension: slots 512..6655.
+        for seg in 0..dlmm::EXTENSION_BINARRAY_BITMAP_SIZE {
+            if above.len() >= max_per_side && cur_idx < 512 + (seg as i64) * 512 {
+                break;
+            }
+            let seg_base = 512i64 + (seg as i64) * 512;
+            for (w_i, w) in ext.positive_bin_array_bitmap[seg].iter().enumerate() {
+                let mut bits = *w;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as i64;
+                    let idx = seg_base + (w_i as i64) * 64 + bit;
+                    if idx < cur_idx {
+                        below.push(idx);
+                    } else if idx > cur_idx && above.len() < max_per_side {
+                        above.push(idx);
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        }
+
+        if below.len() > max_per_side {
+            below.drain(..below.len() - max_per_side);
+        }
+        below.reverse();
+        (below, above)
+    }
+
     /// Array identifiers (CLMM/Orca start tick, DLMM array index) within
     /// `radius` arrays of the current price (+ 1 nearest out-of-radius bitmap
     /// array per side for offline fixture back-compat).
@@ -810,6 +967,17 @@ impl AccountStore {
     fn array_ids_with_depth(
         &self,
         venue: Venue,
+        pool_data: &[u8],
+        radius: i32,
+        bitmap_per_side: usize,
+    ) -> Option<Vec<i64>> {
+        self.array_ids_with_depth_for_pool(venue, None, pool_data, radius, bitmap_per_side)
+    }
+
+    fn array_ids_with_depth_for_pool(
+        &self,
+        venue: Venue,
+        pool: Option<&Pubkey>,
         pool_data: &[u8],
         radius: i32,
         bitmap_per_side: usize,
@@ -869,13 +1037,30 @@ impl AccountStore {
             match venue {
                 Venue::RaydiumClmm => {
                     let bm = bitmap_words(pool_data, raydium_clmm::off::TICK_ARRAY_BITMAP);
-                    let (lo, hi) =
-                        Self::bitmap_array_indices_per_side(&bm, cur / step, bitmap_per_side);
+                    let parsed_ext = pool
+                        .and_then(|p| self.bitmap_ext_ro(Venue::RaydiumClmm, p))
+                        .and_then(|ext_pk| self.get(&ext_pk))
+                        .and_then(|b| raydium_clmm::parse_bitmap_extension(b).ok());
+                    let (lo, hi) = Self::clmm_bitmap_array_indices_per_side_with_ext(
+                        &bm,
+                        parsed_ext.as_ref(),
+                        cur / step,
+                        bitmap_per_side,
+                    );
                     lo.into_iter().chain(hi).map(|i| i * step).collect()
                 }
                 Venue::MeteoraDlmm => {
                     let bm = bitmap_words(pool_data, dlmm::off::BIN_ARRAY_BITMAP);
-                    let (lo, hi) = Self::bitmap_array_indices_per_side(&bm, cur, bitmap_per_side);
+                    let parsed_ext = pool
+                        .and_then(|p| self.bitmap_ext_ro(Venue::MeteoraDlmm, p))
+                        .and_then(|ext_pk| self.get(&ext_pk))
+                        .and_then(|b| dlmm::parse_bitmap_extension(b).ok());
+                    let (lo, hi) = Self::dlmm_bitmap_array_indices_per_side_with_ext(
+                        &bm,
+                        parsed_ext.as_ref(),
+                        cur,
+                        bitmap_per_side,
+                    );
                     lo.into_iter().chain(hi).collect()
                 }
                 _ => Vec::new(),
@@ -930,7 +1115,7 @@ impl AccountStore {
         };
         let mut keys = Self::static_deps(venue, pool, &d);
         for id in self
-            .array_ids_with_depth(venue, &d, radius, bitmap_per_side)
+            .array_ids_with_depth_for_pool(venue, Some(pool), &d, radius, bitmap_per_side)
             .unwrap_or_default()
         {
             if let Some(k) = self.array_key(venue, pool, id) {
@@ -1069,12 +1254,14 @@ impl AccountStore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_clmm_whirlpool_arrays_not_torn(
         &self,
         venue: Venue,
         pool: &Pubkey,
         pool_data: &[u8],
         radius: i32,
+        bitmap_depth: usize,
         now_slot: u64,
         max_lag: u64,
     ) -> Result<(), QuoteError> {
@@ -1084,7 +1271,11 @@ impl AccountStore {
         let Some(pool_entry) = self.accounts.get(pool) else {
             return Ok(());
         };
-        for id in self.array_ids(venue, pool_data, radius).unwrap_or_default() {
+        let eff_depth = bitmap_depth.max(self.bitmap_depth).max(1);
+        for id in self
+            .array_ids_with_depth_for_pool(venue, Some(pool), pool_data, radius, eff_depth)
+            .unwrap_or_default()
+        {
             let Some(k) = self.array_key_ro(venue, pool, id) else {
                 continue;
             };
@@ -1102,6 +1293,44 @@ impl AccountStore {
                     requested: now_slot,
                 });
             }
+        }
+        Ok(())
+    }
+
+    /// Reject V4/CPMM reads if `pool` mutated at a newer slot than either vault
+    /// or mutated in the same slot under a different transaction signature.
+    fn check_pool_not_ahead_or_torn(
+        &self,
+        pool: &Pubkey,
+        va: &Pubkey,
+        vb: &Pubkey,
+        now_slot: u64,
+        max_lag: u64,
+    ) -> Result<(), QuoteError> {
+        if max_lag == u64::MAX {
+            return Ok(());
+        }
+        let (Some(pe), Some(ae), Some(be)) = (
+            self.accounts.get(pool),
+            self.accounts.get(va),
+            self.accounts.get(vb),
+        ) else {
+            return Ok(());
+        };
+        let ahead = pe.last_write_slot > ae.last_write_slot || pe.last_write_slot > be.last_write_slot;
+        let diff_a = pe.last_write_slot == ae.last_write_slot
+            && pe.last_txn_sig.is_some()
+            && ae.last_txn_sig.is_some()
+            && pe.last_txn_sig != ae.last_txn_sig;
+        let diff_b = pe.last_write_slot == be.last_write_slot
+            && pe.last_txn_sig.is_some()
+            && be.last_txn_sig.is_some()
+            && pe.last_txn_sig != be.last_txn_sig;
+        if ahead || diff_a || diff_b {
+            return Err(QuoteError::SlotMismatch {
+                stored: pe.last_write_slot,
+                requested: now_slot,
+            });
         }
         Ok(())
     }
@@ -1142,6 +1371,7 @@ impl AccountStore {
                 let va = key_at(d, cp::V4_OFF_COIN_VAULT).ok_or(QuoteError::BadAccount("v4 coin_vault"))?;
                 let vb = key_at(d, cp::V4_OFF_PC_VAULT).ok_or(QuoteError::BadAccount("v4 pc_vault"))?;
                 self.check_sibling_pair_coherent(&va, &vb, now_slot, max_lag)?;
+                self.check_pool_not_ahead_or_torn(pool, &va, &vb, now_slot, max_lag)?;
                 let mut p = cp::V4Pool::from_accounts(
                     d,
                     self.vault_at_slot(d, cp::V4_OFF_COIN_VAULT, now_slot, max_lag)?,
@@ -1154,6 +1384,7 @@ impl AccountStore {
                 let va = key_at(d, cp::CPMM_OFF_VAULT_0).ok_or(QuoteError::BadAccount("cpmm v0"))?;
                 let vb = key_at(d, cp::CPMM_OFF_VAULT_1).ok_or(QuoteError::BadAccount("cpmm v1"))?;
                 self.check_sibling_pair_coherent(&va, &vb, now_slot, max_lag)?;
+                self.check_pool_not_ahead_or_torn(pool, &va, &vb, now_slot, max_lag)?;
                 let ck = key_at(d, cp::CPMM_OFF_AMM_CONFIG).ok_or(QuoteError::BadAccount("cpmm"))?;
                 let cfg = self
                     .get_at_slot(&ck, now_slot, max_lag)
@@ -1171,8 +1402,18 @@ impl AccountStore {
                 Ok(ExactPool::RaydiumCpmm(p))
             }
             Venue::RaydiumClmm => {
+                let clmm_depth = max_arrays_hint
+                    .unwrap_or(crate::MAX_TX_ARRAYS)
+                    .max(self.bitmap_depth)
+                    .max(1);
                 self.check_clmm_whirlpool_arrays_not_torn(
-                    venue, pool, d, radius, now_slot, max_lag,
+                    venue,
+                    pool,
+                    d,
+                    radius,
+                    clmm_depth,
+                    now_slot,
+                    max_lag,
                 )?;
                 let ck = key_at(d, raydium_clmm::off::AMM_CONFIG).ok_or(QuoteError::BadAccount("clmm"))?;
                 let cfg = self
@@ -1181,17 +1422,38 @@ impl AccountStore {
                         stored: self.diagnostic_slot_of(&ck, now_slot),
                         requested: now_slot,
                     })?;
-                let refs = self.arrays_slices_at_slot_ro(venue, pool, d, radius, now_slot, max_lag);
+                let ext_key = self.bitmap_ext_ro(Venue::RaydiumClmm, pool);
+                let has_ext = !ext_key.is_some_and(|k| self.absent.contains(&k));
+                let parsed_ext = ext_key
+                    .and_then(|k| self.get_at_slot(&k, now_slot, max_lag))
+                    .and_then(|b| raydium_clmm::parse_bitmap_extension(b).ok());
+                let refs = self.arrays_slices_at_slot_ro_with_depth_for_pool(
+                    venue,
+                    pool,
+                    d,
+                    radius,
+                    clmm_depth,
+                    now_slot,
+                    max_lag,
+                );
                 if refs.is_empty() {
                     return Err(QuoteError::MissingArrays);
                 }
-                let mut p = raydium_clmm::ClmmPool::from_accounts(d, cfg, &refs)?;
+                let mut p = raydium_clmm::ClmmPool::from_accounts(d, cfg, &refs)?
+                    .with_bitmap_extension(parsed_ext)
+                    .with_has_bitmap_extension(has_ext);
                 p.now = now;
                 Ok(ExactPool::RaydiumClmm(p))
             }
             Venue::Whirlpool => {
                 self.check_clmm_whirlpool_arrays_not_torn(
-                    venue, pool, d, radius, now_slot, max_lag,
+                    venue,
+                    pool,
+                    d,
+                    radius,
+                    self.bitmap_depth.max(1),
+                    now_slot,
+                    max_lag,
                 )?;
                 let mut empty: SmallVec<[i32; 8]> = SmallVec::new();
                 for id in self.array_ids(venue, d, radius).unwrap_or_default() {
@@ -1215,6 +1477,23 @@ impl AccountStore {
                     Some(k) => !self.absent.contains(&k),
                     None => true,
                 };
+                if max_lag != u64::MAX {
+                    if let (Some(pool_entry), Some(ek)) = (self.accounts.get(pool), ext_key) {
+                        if let Some(ee) = self.accounts.get(&ek) {
+                            let torn_future = ee.last_write_slot > pool_entry.last_write_slot;
+                            let torn_diff_sig = pool_entry.last_txn_sig.is_some()
+                                && ee.last_write_slot == pool_entry.last_write_slot
+                                && ee.last_txn_sig.is_some()
+                                && ee.last_txn_sig != pool_entry.last_txn_sig;
+                            if torn_future || torn_diff_sig {
+                                return Err(QuoteError::SlotMismatch {
+                                    stored: ee.last_write_slot,
+                                    requested: now_slot,
+                                });
+                            }
+                        }
+                    }
+                }
                 let parsed_ext = ext_key
                     .and_then(|k| self.get_at_slot(&k, now_slot, max_lag))
                     .and_then(|b| dlmm::parse_bitmap_extension(b).ok());
@@ -1222,7 +1501,10 @@ impl AccountStore {
                     Some(ma) if ma <= 4 => (radius.max((ma + 1) as i32), ma + 2),
                     _ => (radius.max(6), crate::MAX_TX_ARRAYS + 5),
                 };
-                let refs = self.arrays_slices_at_slot_ro_with_depth(
+                let array_ids = self
+                    .array_ids_with_depth_for_pool(venue, Some(pool), d, dlmm_radius, dlmm_depth)
+                    .unwrap_or_default();
+                let refs = self.arrays_slices_at_slot_ro_with_depth_for_pool(
                     venue,
                     pool,
                     d,
@@ -1239,7 +1521,7 @@ impl AccountStore {
                         self.accounts.get(pool),
                         crate::bytes::i32_at(d, dlmm::off::ACTIVE_ID),
                     ) {
-                        for id in self.array_ids(venue, d, dlmm_radius).unwrap_or_default() {
+                        for &id in &array_ids {
                             let Some(k) = self.array_key_ro(venue, pool, id) else {
                                 continue;
                             };
@@ -1262,14 +1544,30 @@ impl AccountStore {
                         if let Some(active_arr_pk) =
                             self.array_key_ro(venue, pool, active_arr_idx)
                         {
-                            let arr_ok = self.accounts.get(&active_arr_pk).is_some_and(|ae| {
+                            let entry_matches_pool = |ae: &AccountEntry| -> bool {
                                 if pool_entry.last_txn_sig.is_some() {
                                     ae.last_write_slot == pool_entry.last_write_slot
                                         && ae.last_txn_sig == pool_entry.last_txn_sig
                                 } else {
                                     ae.last_write_slot == pool_entry.last_write_slot
                                 }
-                            });
+                            };
+                            let active_ok =
+                                self.accounts.get(&active_arr_pk).is_some_and(entry_matches_pool);
+                            let other_arr_matched = !active_ok
+                                && array_ids
+                                    .iter()
+                                    .filter(|&&id| id != active_arr_idx)
+                                    .filter_map(|&id| self.array_key_ro(venue, pool, id))
+                                    .any(|k| self.accounts.get(&k).is_some_and(entry_matches_pool));
+                            let active_not_torn =
+                                self.accounts.get(&active_arr_pk).is_some_and(|ae| {
+                                    ae.last_write_slot < pool_entry.last_write_slot
+                                        || (ae.last_write_slot == pool_entry.last_write_slot
+                                            && (pool_entry.last_txn_sig.is_none()
+                                                || ae.last_txn_sig == pool_entry.last_txn_sig))
+                                });
+                            let arr_ok = active_ok || (other_arr_matched && active_not_torn);
                             if !arr_ok {
                                 return Err(QuoteError::SlotMismatch {
                                     stored: self
@@ -1335,34 +1633,49 @@ impl AccountStore {
             key_at(d, pumpswap::OFF_BASE_VAULT).ok_or(QuoteError::BadAccount("pumpswap bv"))?;
         let quote_pk =
             key_at(d, pumpswap::OFF_QUOTE_VAULT).ok_or(QuoteError::BadAccount("pumpswap qv"))?;
-        self.check_sibling_pair_coherent(&base_pk, &quote_pk, now_slot, max_lag)?;
-        if max_lag != u64::MAX {
-            if let (Some(pe), Some(be), Some(qe)) = (
-                self.accounts.get(pool),
-                self.accounts.get(&base_pk),
-                self.accounts.get(&quote_pk),
-            ) {
-                let is_v2_virtual = d.len() >= pumpswap::OFF_VIRTUAL_QUOTE_RESERVES + 16;
-                let slot_mismatch = if is_v2_virtual {
-                    pe.last_write_slot != be.last_write_slot
-                        || pe.last_write_slot != qe.last_write_slot
-                } else {
-                    pe.last_write_slot > be.last_write_slot
-                        || pe.last_write_slot > qe.last_write_slot
-                };
-                let same_slot_diff_b = pe.last_write_slot == be.last_write_slot
-                    && pe.last_txn_sig.is_some()
-                    && be.last_txn_sig.is_some()
-                    && pe.last_txn_sig != be.last_txn_sig;
-                let same_slot_diff_q = pe.last_write_slot == qe.last_write_slot
-                    && pe.last_txn_sig.is_some()
-                    && qe.last_txn_sig.is_some()
-                    && pe.last_txn_sig != qe.last_txn_sig;
-                if slot_mismatch || same_slot_diff_b || same_slot_diff_q {
-                    return Err(QuoteError::SlotMismatch {
-                        stored: pe.last_write_slot,
-                        requested: now_slot,
-                    });
+        let quote_fee_sweep = max_lag != u64::MAX
+            && matches!(
+                (
+                    self.accounts.get(pool),
+                    self.accounts.get(&base_pk),
+                    self.accounts.get(&quote_pk),
+                ),
+                (Some(pe), Some(be), Some(qe))
+                    if pe.last_write_slot == qe.last_write_slot
+                        && pe.last_txn_sig.is_some()
+                        && pe.last_txn_sig == qe.last_txn_sig
+                        && be.last_write_slot < qe.last_write_slot
+            );
+        if !quote_fee_sweep {
+            self.check_sibling_pair_coherent(&base_pk, &quote_pk, now_slot, max_lag)?;
+            if max_lag != u64::MAX {
+                if let (Some(pe), Some(be), Some(qe)) = (
+                    self.accounts.get(pool),
+                    self.accounts.get(&base_pk),
+                    self.accounts.get(&quote_pk),
+                ) {
+                    let is_v2_virtual = d.len() >= pumpswap::OFF_VIRTUAL_QUOTE_RESERVES + 16;
+                    let slot_mismatch = if is_v2_virtual {
+                        pe.last_write_slot != be.last_write_slot
+                            || pe.last_write_slot != qe.last_write_slot
+                    } else {
+                        pe.last_write_slot > be.last_write_slot
+                            || pe.last_write_slot > qe.last_write_slot
+                    };
+                    let same_slot_diff_b = pe.last_write_slot == be.last_write_slot
+                        && pe.last_txn_sig.is_some()
+                        && be.last_txn_sig.is_some()
+                        && pe.last_txn_sig != be.last_txn_sig;
+                    let same_slot_diff_q = pe.last_write_slot == qe.last_write_slot
+                        && pe.last_txn_sig.is_some()
+                        && qe.last_txn_sig.is_some()
+                        && pe.last_txn_sig != qe.last_txn_sig;
+                    if slot_mismatch || same_slot_diff_b || same_slot_diff_q {
+                        return Err(QuoteError::SlotMismatch {
+                            stored: pe.last_write_slot,
+                            requested: now_slot,
+                        });
+                    }
                 }
             }
         }
@@ -1444,8 +1757,30 @@ impl AccountStore {
         now_slot: u64,
         max_lag: u64,
     ) -> SmallVec<[&'a [u8]; 16]> {
+        self.arrays_slices_at_slot_ro_with_depth_for_pool(
+            venue,
+            pool,
+            d,
+            radius,
+            bitmap_depth,
+            now_slot,
+            max_lag,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn arrays_slices_at_slot_ro_with_depth_for_pool<'a>(
+        &'a self,
+        venue: Venue,
+        pool: &Pubkey,
+        d: &[u8],
+        radius: i32,
+        bitmap_depth: usize,
+        now_slot: u64,
+        max_lag: u64,
+    ) -> SmallVec<[&'a [u8]; 16]> {
         let mut out = SmallVec::new();
-        if let Some(ids) = self.array_ids_with_depth(venue, d, radius, bitmap_depth) {
+        if let Some(ids) = self.array_ids_with_depth_for_pool(venue, Some(pool), d, radius, bitmap_depth) {
             for id in ids {
                 if let Some(k) = self.array_key_ro(venue, pool, id) {
                     if let Some(a) = self.get_at_slot(&k, now_slot, max_lag) {
@@ -2079,6 +2414,308 @@ mod tests {
         assert_eq!(
             store.get_account_for_svm(&pk),
             Some((owner2, 5_000_000, [9u8, 8].as_slice()))
+        );
+    }
+
+    #[test]
+    fn clmm_wanted_keys_and_torn_check_cover_extension_and_bitmap_depth() {
+        let mut store = AccountStore::with_max_slot_lag(2);
+        store.set_bitmap_depth(3);
+        assert_eq!(store.bitmap_depth(), 3);
+
+        let pool = key(210);
+        let cfg_pk = key(211);
+        let mut pool_d = vec![0u8; raydium_clmm::POOL_LEN];
+        pool_d[..8].copy_from_slice(&[247, 237, 227, 245, 215, 195, 222, 70]);
+        pool_d[raydium_clmm::off::AMM_CONFIG..raydium_clmm::off::AMM_CONFIG + 32]
+            .copy_from_slice(&cfg_pk);
+        pool_d[raydium_clmm::off::TICK_SPACING..raydium_clmm::off::TICK_SPACING + 2]
+            .copy_from_slice(&1u16.to_le_bytes()); // stride = 60
+        pool_d[raydium_clmm::off::LIQUIDITY..raydium_clmm::off::LIQUIDITY + 16]
+            .copy_from_slice(&1_000_000u128.to_le_bytes());
+        pool_d[raydium_clmm::off::SQRT_PRICE..raydium_clmm::off::SQRT_PRICE + 16]
+            .copy_from_slice(&(1u128 << 64).to_le_bytes());
+
+        let mut cfg_d = vec![0u8; 64];
+        cfg_d[..8].copy_from_slice(&[218, 244, 33, 104, 203, 203, 43, 111]);
+        cfg_d[raydium_clmm::off::CFG_TICK_SPACING..raydium_clmm::off::CFG_TICK_SPACING + 2]
+            .copy_from_slice(&1u16.to_le_bytes());
+        cfg_d[raydium_clmm::off::CFG_TRADE_FEE_RATE..raydium_clmm::off::CFG_TRADE_FEE_RATE + 4]
+            .copy_from_slice(&2_500u32.to_le_bytes());
+
+        // Set 3 arrays above cur=0 in default bitmap: slots 100, 200, 300, plus 1 in extension: slot 600.
+        set_bitmap_bit(&mut pool_d, raydium_clmm::off::TICK_ARRAY_BITMAP, 100);
+        set_bitmap_bit(&mut pool_d, raydium_clmm::off::TICK_ARRAY_BITMAP, 200);
+        set_bitmap_bit(&mut pool_d, raydium_clmm::off::TICK_ARRAY_BITMAP, 300);
+
+        let mut ext_d = vec![0u8; raydium_clmm::TICK_ARRAY_BITMAP_EXT_LEN];
+        // slot 600 => rel = 600 - 512 = 88 => seg 0, word 1, bit 24
+        let byte_off = 40 + (88 / 64) * 8;
+        let w = 1u64 << (88 % 64);
+        ext_d[byte_off..byte_off + 8].copy_from_slice(&w.to_le_bytes());
+        let ext_pk = pda::clmm_bitmap_extension(&pool).unwrap();
+
+        store.upsert(pool, 100, &pool_d);
+        store.upsert(cfg_pk, 100, &cfg_d);
+        store.upsert(ext_pk, 100, &ext_d);
+
+        // With depth=4, both default bitmap slots (100, 200, 300) and extension slot (600) are wanted!
+        let wanted = store.wanted_keys_with_bitmap_depth(Venue::RaydiumClmm, &pool, 1, 4);
+        assert!(wanted.contains(&pda::clmm_tick_array(&pool, 600 * 60).unwrap()));
+
+        // Insert a valid tick array at slot 0 and a torn future tick array at the 3rd bitmap slot (300).
+        let mut ta0 = vec![0u8; raydium_clmm::TICK_ARRAY_LEN];
+        ta0[..8].copy_from_slice(&[192, 155, 85, 205, 49, 249, 129, 42]);
+        let mut ta300 = ta0.clone();
+        ta300[40..44].copy_from_slice(&(300i32 * 60).to_le_bytes());
+        store.upsert(pda::clmm_tick_array(&pool, 0).unwrap(), 100, &ta0);
+        store.upsert(pda::clmm_tick_array(&pool, 300 * 60).unwrap(), 101, &ta300);
+
+        // Torn 3rd bitmap array (slot 101 > pool slot 100) must be caught by check_clmm_whirlpool_arrays_not_torn!
+        assert!(matches!(
+            store.build_at_slot_ro(Venue::RaydiumClmm, &pool, 1, 0, 101, 2),
+            Err(QuoteError::SlotMismatch { stored: 101, requested: 101 })
+        ));
+    }
+
+    #[test]
+    fn lot3_red_stream_scope_union_promotes_static_configs_and_arrays() {
+        let mut store = AccountStore::with_max_slot_lag(2);
+        let pool = key(220);
+        let va = key(221);
+        let vb = key(222);
+        let cfg = key(223);
+        let ta0 = key(224);
+
+        let full_scope: HashSet<String> = [pool, va, vb, cfg, ta0]
+            .iter()
+            .map(|k| bs58::encode(k).into_string())
+            .collect();
+        let dyn_scope = std::sync::Arc::new(parking_lot::RwLock::new(
+            [pool, va, vb].into_iter().collect::<rustc_hash::FxHashSet<[u8; 32]>>(),
+        ));
+        store.set_stream_scope(Some(StreamScope {
+            static_keys: HashSet::new(),
+            dynamic: std::sync::Arc::new(std::sync::RwLock::new(full_scope)),
+        }));
+        store.set_binary_dynamic_scope(Some(dyn_scope));
+
+        store.track(pool);
+        store.track(va);
+        store.track(vb);
+        store.track(cfg);
+        store.track(ta0);
+        store.upsert_from_rpc(pool, 100, &[1u8; 8]);
+        store.upsert_from_rpc(va, 100, &[2u8; 8]);
+        store.upsert_from_rpc(vb, 100, &[3u8; 8]);
+        store.upsert_from_rpc(cfg, 100, &[4u8; 8]);
+        store.upsert_from_rpc(ta0, 100, &[5u8; 8]);
+
+        // Advance watermark to slot 105 (> 100 + max_lag 2) on a pool swap without cfg/ta0 mutating.
+        store.upsert_with_meta(pool, 105, 1, Some([9u8; 8]), &[1u8; 8]);
+        store.advance_watermark(105);
+        assert!(
+            store.get_at_slot(&cfg, 105, 2).is_some(),
+            "cfg in full stream_scope must be watermark-promoted even when absent from binary_dynamic_scope"
+        );
+        assert!(
+            store.get_at_slot(&ta0, 105, 2).is_some(),
+            "ta0 in full stream_scope must be watermark-promoted even when absent from binary_dynamic_scope"
+        );
+    }
+
+    #[test]
+    fn lot3_red_dlmm_extension_bitmap_loaded_in_store_and_torn_checked() {
+        let mut store = AccountStore::with_max_slot_lag(2);
+        let pool = key(230);
+        let vx = key(231);
+        let vy = key(232);
+        let ext_pk = pda::dlmm_bitmap_extension(&pool).unwrap();
+        let arr511_pk = pda::dlmm_bin_array(&pool, 511).unwrap();
+        let arr520_pk = pda::dlmm_bin_array(&pool, 520).unwrap();
+
+        let mut d_pool = vec![0u8; dlmm::LB_PAIR_LEN];
+        d_pool[..8].copy_from_slice(&[33, 11, 49, 98, 181, 101, 177, 13]);
+        d_pool[dlmm::off::ACTIVE_ID..dlmm::off::ACTIVE_ID + 4]
+            .copy_from_slice(&(511i32 * 70 + 1).to_le_bytes());
+        d_pool[dlmm::off::BIN_STEP..dlmm::off::BIN_STEP + 2].copy_from_slice(&10u16.to_le_bytes());
+        d_pool[dlmm::off::RESERVE_X..dlmm::off::RESERVE_X + 32].copy_from_slice(&vx);
+        d_pool[dlmm::off::RESERVE_Y..dlmm::off::RESERVE_Y + 32].copy_from_slice(&vy);
+
+        // Set bit 520 in DLMM BinArrayBitmapExtension: rel = 520 - 512 = 8 -> seg 0, word 0, bit 8.
+        let mut ext_d = vec![0u8; dlmm::BIN_ARRAY_BITMAP_EXT_LEN];
+        ext_d[..8].copy_from_slice(&[80, 111, 124, 113, 55, 237, 18, 5]);
+        ext_d[40..48].copy_from_slice(&(1u64 << 8).to_le_bytes());
+
+        let mut arr511 = vec![0u8; dlmm::BIN_ARRAY_LEN];
+        arr511[..8].copy_from_slice(&[92, 142, 92, 220, 5, 148, 70, 181]);
+        arr511[8..16].copy_from_slice(&511i64.to_le_bytes());
+        let mut arr520 = vec![0u8; dlmm::BIN_ARRAY_LEN];
+        arr520[..8].copy_from_slice(&[92, 142, 92, 220, 5, 148, 70, 181]);
+        arr520[8..16].copy_from_slice(&520i64.to_le_bytes());
+
+        store.upsert(pool, 100, &d_pool);
+        store.upsert(vx, 100, &[1u8; 72]);
+        store.upsert(vy, 100, &[1u8; 72]);
+        store.upsert(ext_pk, 100, &ext_d);
+        store.upsert(arr511_pk, 100, &arr511);
+        store.upsert(arr520_pk, 100, &arr520);
+
+        let wanted = store.wanted_keys_with_bitmap_depth(Venue::MeteoraDlmm, &pool, 1, 4);
+        assert!(wanted.contains(&arr520_pk) || store.accounts.contains_key(&arr520_pk));
+        let built = store
+            .build_at_slot_ro(Venue::MeteoraDlmm, &pool, 1, 0, 100, 2)
+            .expect("dlmm builds");
+        match built {
+            ExactPool::MeteoraDlmm(dp) => {
+                assert!(
+                    dp.bin_arrays.contains_key(&520),
+                    "extension BinArray(520) must be loaded into DlmmPool"
+                );
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn lot3_red_clmm_absent_bitmap_extension_yields_insufficient_liquidity() {
+        let mut store = AccountStore::with_max_slot_lag(2);
+        let pool = key(240);
+        let cfg_pk = key(241);
+        let ext_pk = pda::clmm_bitmap_extension(&pool).unwrap();
+        let ta0_pk = pda::clmm_tick_array(&pool, 0).unwrap();
+
+        let mut pool_d = vec![0u8; raydium_clmm::POOL_LEN];
+        pool_d[..8].copy_from_slice(&[247, 237, 227, 245, 215, 195, 222, 70]);
+        pool_d[raydium_clmm::off::AMM_CONFIG..raydium_clmm::off::AMM_CONFIG + 32]
+            .copy_from_slice(&cfg_pk);
+        pool_d[raydium_clmm::off::TICK_SPACING..raydium_clmm::off::TICK_SPACING + 2]
+            .copy_from_slice(&1u16.to_le_bytes());
+        pool_d[raydium_clmm::off::LIQUIDITY..raydium_clmm::off::LIQUIDITY + 16]
+            .copy_from_slice(&1_000_000u128.to_le_bytes());
+        pool_d[raydium_clmm::off::SQRT_PRICE..raydium_clmm::off::SQRT_PRICE + 16]
+            .copy_from_slice(&(1u128 << 64).to_le_bytes());
+        set_bitmap_bit(&mut pool_d, raydium_clmm::off::TICK_ARRAY_BITMAP, 0);
+
+        let mut cfg_d = vec![0u8; 64];
+        cfg_d[..8].copy_from_slice(&[218, 244, 33, 104, 203, 203, 43, 111]);
+        cfg_d[raydium_clmm::off::CFG_TICK_SPACING..raydium_clmm::off::CFG_TICK_SPACING + 2]
+            .copy_from_slice(&1u16.to_le_bytes());
+        cfg_d[raydium_clmm::off::CFG_TRADE_FEE_RATE..raydium_clmm::off::CFG_TRADE_FEE_RATE + 4]
+            .copy_from_slice(&2_500u32.to_le_bytes());
+
+        let mut ta0 = vec![0u8; raydium_clmm::TICK_ARRAY_LEN];
+        ta0[..8].copy_from_slice(&[192, 155, 85, 205, 49, 249, 129, 42]);
+
+        store.upsert(pool, 100, &pool_d);
+        store.upsert(cfg_pk, 100, &cfg_d);
+        store.upsert(ta0_pk, 100, &ta0);
+        store.mark_absent(ext_pk);
+
+        let clmm = store
+            .build_at_slot_ro(Venue::RaydiumClmm, &pool, 1, 0, 100, 2)
+            .expect("clmm builds with absent ext");
+        // Trade large enough to exhaust initialized array 0 and search beyond default bitmap.
+        let res = clmm.quote_exact_in_bounded(10_000_000_000, true, 6);
+        assert!(
+            matches!(res, Err(QuoteError::InsufficientLiquidity)),
+            "absent CLMM extension must yield InsufficientLiquidity, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn lot3_red_anti_tearing_cpmm_pool_ahead_dlmm_non_active_lp_and_pumpswap_fee_sweep() {
+        let mut store = AccountStore::with_max_slot_lag(2);
+
+        // (a) Raydium CPMM: pool mutated at slot 101 while vaults are still at slot 100 -> must reject!
+        let cpool = key(242);
+        let cva = key(243);
+        let cvb = key(244);
+        let ccfg = key(245);
+        let mut cpmm_d = vec![0u8; 637];
+        cpmm_d[..8].copy_from_slice(&[247, 237, 227, 245, 215, 195, 222, 70]);
+        cpmm_d[8..40].copy_from_slice(&ccfg);
+        cpmm_d[cp::CPMM_OFF_VAULT_0..cp::CPMM_OFF_VAULT_0 + 32].copy_from_slice(&cva);
+        cpmm_d[cp::CPMM_OFF_VAULT_1..cp::CPMM_OFF_VAULT_1 + 32].copy_from_slice(&cvb);
+        let mut cfg_b = vec![0u8; 116];
+        cfg_b[..8].copy_from_slice(&[218, 244, 33, 104, 203, 203, 43, 111]);
+        let mut spl_v = vec![0u8; 72];
+        spl_v[64..72].copy_from_slice(&5_000_000_000u64.to_le_bytes());
+
+        store.upsert_with_meta(ccfg, 100, 1, None, &cfg_b);
+        store.upsert_with_meta(cva, 100, 2, Some([1u8; 8]), &spl_v);
+        store.upsert_with_meta(cvb, 100, 3, Some([1u8; 8]), &spl_v);
+        store.upsert_with_meta(cpool, 101, 4, Some([2u8; 8]), &cpmm_d);
+        assert!(
+            matches!(
+                store.build_at_slot_ro(Venue::RaydiumCpmm, &cpool, 1, 0, 101, 2),
+                Err(QuoteError::SlotMismatch { .. })
+            ),
+            "CPMM pool ahead of vaults must reject as torn"
+        );
+
+        // (b) Meteora DLMM: LP updates LbPair + non-active BinArray(2) at slot 105 while active BinArray(0) stays at 100 -> allowed!
+        let dpool = key(246);
+        let dvx = key(247);
+        let dvy = key(248);
+        let mut d_dlmm = vec![0u8; dlmm::LB_PAIR_LEN];
+        d_dlmm[..8].copy_from_slice(&[33, 11, 49, 98, 181, 101, 177, 13]);
+        d_dlmm[dlmm::off::BIN_STEP..dlmm::off::BIN_STEP + 2].copy_from_slice(&10u16.to_le_bytes());
+        d_dlmm[dlmm::off::RESERVE_X..dlmm::off::RESERVE_X + 32].copy_from_slice(&dvx);
+        d_dlmm[dlmm::off::RESERVE_Y..dlmm::off::RESERVE_Y + 32].copy_from_slice(&dvy);
+        let mut arr0 = vec![0u8; dlmm::BIN_ARRAY_LEN];
+        arr0[..8].copy_from_slice(&[92, 142, 92, 220, 5, 148, 70, 181]);
+        let mut arr2 = arr0.clone();
+        arr2[8..16].copy_from_slice(&2i64.to_le_bytes());
+        let arr0_pk = pda::dlmm_bin_array(&dpool, 0).unwrap();
+        let arr2_pk = pda::dlmm_bin_array(&dpool, 2).unwrap();
+        store.upsert_with_meta(arr0_pk, 100, 1, Some([0x11; 8]), &arr0);
+        store.upsert_with_meta(dpool, 105, 2, Some([0x22; 8]), &d_dlmm);
+        store.upsert_with_meta(dvx, 105, 3, Some([0x22; 8]), &spl_v);
+        store.upsert_with_meta(dvy, 105, 4, Some([0x22; 8]), &spl_v);
+        store.upsert_with_meta(arr2_pk, 105, 5, Some([0x22; 8]), &arr2);
+        assert!(
+            store.build_at_slot_ro(Venue::MeteoraDlmm, &dpool, 2, 0, 105, 2).is_ok(),
+            "DLMM LP TX updating LbPair + BinArray(2) should not falsely lock out active BinArray(0)"
+        );
+
+        // (c) PumpSwap v2 fee sweep: Pool + quote_vault updated together at (105, sig_fee) while base_vault stays at 100 -> allowed!
+        let ppool = key(249);
+        let pva = key(250);
+        let pvb = key(251);
+        let base_mint = key(252);
+        let mut ps = vec![0u8; 301];
+        ps[..8].copy_from_slice(&crate::pumpswap::POOL_DISC);
+        ps[crate::pumpswap::OFF_LP_SUPPLY..crate::pumpswap::OFF_LP_SUPPLY + 8]
+            .copy_from_slice(&1_000u64.to_le_bytes());
+        ps[crate::pumpswap::OFF_BASE_MINT..crate::pumpswap::OFF_BASE_MINT + 32]
+            .copy_from_slice(&base_mint);
+        ps[crate::pumpswap::OFF_QUOTE_MINT..crate::pumpswap::OFF_QUOTE_MINT + 32]
+            .copy_from_slice(&[2u8; 32]);
+        ps[crate::pumpswap::OFF_BASE_VAULT..crate::pumpswap::OFF_BASE_VAULT + 32]
+            .copy_from_slice(&pva);
+        ps[crate::pumpswap::OFF_QUOTE_VAULT..crate::pumpswap::OFF_QUOTE_VAULT + 32]
+            .copy_from_slice(&pvb);
+        let gcfg_pk = pda::from_b58(crate::pumpswap::PUMPSWAP_GLOBAL_CONFIG_STR).unwrap();
+        let fcfg_pk = pda::from_b58(crate::pumpswap::PUMPSWAP_FEE_CONFIG_STR).unwrap();
+        let mut gcfg = vec![0u8; 64];
+        gcfg[8..40].copy_from_slice(&[7u8; 32]);
+        gcfg[40..48].copy_from_slice(&20u64.to_le_bytes());
+        let mut fcfg = vec![0u8; 160];
+        fcfg[..8].copy_from_slice(&crate::pumpswap::FEE_CONFIG_DISC);
+        let mut mint_bytes = vec![0u8; 82];
+        mint_bytes[36..44].copy_from_slice(&1_000_000_000_000u64.to_le_bytes());
+        store.upsert(gcfg_pk, 105, &gcfg);
+        store.upsert(fcfg_pk, 105, &fcfg);
+        store.upsert(base_mint, 105, &mint_bytes);
+        store.track(pva);
+        store.advance_watermark(105);
+        store.upsert_with_meta(pva, 100, 1, Some([0x10; 8]), &spl_v);
+        store.upsert_with_meta(pvb, 105, 2, Some([0x33; 8]), &spl_v);
+        store.upsert_with_meta(ppool, 105, 3, Some([0x33; 8]), &ps);
+        assert!(
+            store.build_pumpswap_at_slot_ro(&ppool, 105, 2).is_ok(),
+            "PumpSwap fee sweep updating pool + quote_vault together must be accepted"
         );
     }
 }

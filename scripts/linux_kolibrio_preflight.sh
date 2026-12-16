@@ -103,6 +103,16 @@ if [[ -r /sys/kernel/mm/transparent_hugepage/enabled ]]; then
     echo "  - Transparent THP   : ${THP}"
 fi
 
+if command -v chronyc >/dev/null 2>&1; then
+    CHRONY_OFFSET="$(chronyc tracking 2>/dev/null | awk -F: '/System time/ {gsub(/^[ \t]+/, "", $2); print $2}' || true)"
+    if [[ -n "${CHRONY_OFFSET}" ]]; then
+        echo "  - NTP (chrony)      : System time offset ${CHRONY_OFFSET}"
+    fi
+elif command -v timedatectl >/dev/null 2>&1; then
+    NTP_SYNC="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown)"
+    echo "  - NTP (timedatectl) : NTPSynchronized=${NTP_SYNC}"
+fi
+
 MEMLOCK_RAW="$(ulimit -l || echo "0")"
 echo "  - ulimit -l (KiB)   : ${MEMLOCK_RAW}"
 if [[ "${MEMLOCK_RAW}" != "unlimited" ]]; then
@@ -173,13 +183,22 @@ echo "  - cmake             : $(cmake --version | head -n 1)"
 echo "  - pkg-config/ssl    : OK ($(pkg-config --modversion openssl 2>/dev/null || echo 'headers present'))"
 
 echo "  - Secret Env Status (redacted):"
-for var_name in ERPC_API_KEY ERPC_EDGE_KEY THEGRAPH_TOKEN_API_JWT SOLANA_KEYPAIR KOLIBRIO_AUTH_HEADER KOLIBRIO_WS_TOKEN; do
+for var_name in ERPC_API_KEY ERPC_EDGE_KEY ERPC_SWQOS_ENDPOINT THEGRAPH_TOKEN_API_JWT SOLANA_KEYPAIR KOLIBRIO_AUTH_HEADER KOLIBRIO_WS_TOKEN BLOCKRAZOR_API_KEY; do
     if [[ -n "${!var_name:-}" ]]; then
         echo "      ${var_name} = SET"
     else
         echo "      ${var_name} = UNSET"
     fi
 done
+if [[ -f /etc/solana-arb/erpc-swqos-identity.json ]]; then
+    if command -v solana-keygen >/dev/null 2>&1; then
+        echo "      ERPC_SWQOS_IDENTITY_PUBKEY = $(solana-keygen pubkey /etc/solana-arb/erpc-swqos-identity.json)"
+    else
+        echo "      /etc/solana-arb/erpc-swqos-identity.json = PRESENT"
+    fi
+else
+    echo "      /etc/solana-arb/erpc-swqos-identity.json = MISSING"
+fi
 
 # ------------------------------------------------------------------------------
 # 3. TLS & Frankfurt Colocation RTT Probes (ERPC, Pinax, Kolibrio OFA)
@@ -211,6 +230,7 @@ probe_https_endpoint "eRPC JSON-RPC Edge" "https://edge.erpc.global"
 probe_https_endpoint "Pinax Substreams API" "https://api.pinax.network"
 probe_https_endpoint "Kolibrio OFA Frankfurt" "https://fra-sol-rpc.kolibr.io/"
 probe_https_endpoint "Kolibrio OFA Global (AMS)" "https://sol-rpc.kolibr.io/"
+probe_https_endpoint "BlockRazor Frankfurt" "https://frankfurt.solana.blockrazor.io"
 
 # ------------------------------------------------------------------------------
 # 4. Release Build & Workspace Library Unit Test Gate
@@ -225,9 +245,17 @@ if (( SKIP_BUILD == 0 )); then
     RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}" cargo build --release --locked --bin frankfurt_b2b_engine --bin b2b_shadow_auditor --features solana
 
     echo ""
-    echo "[5/6] Checking All Workspace Targets & Running Library Test Suite (--locked)..."
+    echo "[5/6] Checking All Workspace Targets & Running Full Verification Suite (--locked)..."
     cargo check --workspace --all-targets --locked --features solana
+    cargo test --manifest-path crates/arb-pinocchio-router/Cargo.toml
     cargo test --workspace --locked --features solana --lib
+    if [[ -f /var/lib/solana-arb/programs/arb_pinocchio_router.so ]]; then
+        PINOCCHIO_ROUTER_REQUIRE_SBPF=1 PINOCCHIO_ROUTER_ELF_PATH=/var/lib/solana-arb/programs/arb_pinocchio_router.so \
+            cargo test --locked -p arb-svm-sim --test pinocchio_router_sbpf_e2e -- --nocapture
+    else
+        echo "  [WARN] /var/lib/solana-arb/programs/arb_pinocchio_router.so missing — skipping strict sBPF E2E check"
+    fi
+    cargo test --locked --features solana --test flaw_verification --test pre_deploy_audit --test production_readiness
 else
     echo "[4/6] Skipping cargo build (--skip-build set)."
     echo "[5/6] Skipping cargo test (--skip-build set)."

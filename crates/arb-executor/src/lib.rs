@@ -21,6 +21,7 @@ pub mod account_resolver;
 pub mod alt_manager;
 pub mod confirmation;
 pub mod flashloan;
+pub mod pinocchio_router;
 
 pub use route_mapper::RouteMapper;
 pub use tx_builder::{
