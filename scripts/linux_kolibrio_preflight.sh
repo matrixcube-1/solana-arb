@@ -242,7 +242,7 @@ AUDITOR_BIN="${TARGET_ROOT}/release/b2b_shadow_auditor"
 echo ""
 if (( SKIP_BUILD == 0 )); then
     echo "[4/6] Building Release Binaries (frankfurt_b2b_engine + b2b_shadow_auditor --locked --features solana)..."
-    RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}" cargo build --release --locked --bin frankfurt_b2b_engine --bin b2b_shadow_auditor --features solana
+    RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native -C target-feature=-avx512ifma}" cargo build --release --locked --bin frankfurt_b2b_engine --bin b2b_shadow_auditor --features solana
 
     echo ""
     echo "[5/6] Checking All Workspace Targets & Running Full Verification Suite (--locked)..."

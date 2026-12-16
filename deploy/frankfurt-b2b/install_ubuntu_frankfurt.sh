@@ -67,7 +67,7 @@ else
 fi
 
 echo "[5/8] Compiling Pinocchio on-chain sBPF router ELF..."
-cargo build-sbf --manifest-path crates/arb-pinocchio-router/Cargo.toml --features bpf-entrypoint
+cargo build-sbf --manifest-path crates/arb-pinocchio-router/Cargo.toml --features bpf-entrypoint --arch v0 --optimize-size
 SBPF_OUT="crates/arb-pinocchio-router/target/deploy/arb_pinocchio_router.so"
 if [[ ! -f "${SBPF_OUT}" ]]; then
     echo "[FATAL] Expected compiled sBPF ELF not found at ${SBPF_OUT}" >&2
@@ -82,7 +82,7 @@ echo "  -> Installed /var/lib/solana-arb/programs/arb_pinocchio_router.so (${ELF
 echo "  -> Exact --max-len Mainnet deploy rent: ${MAX_LEN_RENT_LAMPORTS} lamports"
 
 echo "[6/8] Building native release binaries (--locked --features solana)..."
-RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}" cargo build --release --locked \
+RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native -C target-feature=-avx512ifma}" cargo build --release --locked \
     --bin frankfurt_b2b_engine --bin b2b_shadow_auditor --features solana
 sudo setcap 'cap_sys_nice,cap_ipc_lock=ep' "${REPO_ROOT}/target/release/frankfurt_b2b_engine" || true
 

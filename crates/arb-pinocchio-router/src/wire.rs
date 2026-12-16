@@ -68,17 +68,19 @@ pub struct ParsedRoute {
 #[inline(always)]
 fn read_u32_le(data: &[u8], off: usize) -> Result<u32, ProgramError> {
     let end = off.checked_add(4).ok_or_else(err_invalid_input)?;
-    let slice = data.get(off..end).ok_or_else(err_invalid_input)?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    data.get(off..end)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map(u32::from_le_bytes)
+        .ok_or_else(err_invalid_input)
 }
 
 #[inline(always)]
 fn read_u64_le(data: &[u8], off: usize) -> Result<u64, ProgramError> {
     let end = off.checked_add(8).ok_or_else(err_invalid_input)?;
-    let slice = data.get(off..end).ok_or_else(err_invalid_input)?;
-    Ok(u64::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-    ]))
+    data.get(off..end)
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(err_invalid_input)
 }
 
 pub fn parse_route(data: &[u8], num_accounts: usize) -> Result<ParsedRoute, ProgramError> {
@@ -86,10 +88,9 @@ pub fn parse_route(data: &[u8], num_accounts: usize) -> Result<ParsedRoute, Prog
         return Err(err_invalid_input());
     }
 
-    let version = data[0];
-    let flags = data[1];
-    let n_legs = data[2];
-    let source_ata_idx = data[3];
+    let Some(&[version, flags, n_legs, source_ata_idx]) = data.get(0..4) else {
+        return Err(err_invalid_input());
+    };
     let amount_in = read_u64_le(data, 4)?;
     let min_gross_delta = read_u64_le(data, 12)?;
     let repay_total = read_u64_le(data, 20)?;
@@ -120,22 +121,33 @@ pub fn parse_route(data: &[u8], num_accounts: usize) -> Result<ParsedRoute, Prog
     let mut legs = [LegView::empty(); MAX_LEGS];
     let mut offset = HEADER_LEN;
 
-    for leg_slot in legs.iter_mut().take(n_legs as usize) {
+    let mut i = 0usize;
+    while i < n_legs as usize {
         let fixed_end = offset
             .checked_add(LEG_FIXED_LEN)
             .ok_or_else(err_invalid_input)?;
-        if fixed_end > data.len() {
+        let fixed = data.get(offset..fixed_end).ok_or_else(err_invalid_input)?;
+        let &[
+            dex_variant,
+            a_to_b,
+            prog_idx,
+            in_ata_idx,
+            out_ata_idx,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            acct_count,
+        ] = fixed
+        else {
             return Err(err_invalid_input());
-        }
-
-        let dex_variant = data[offset];
-        let a_to_b = data[offset + 1];
-        let prog_idx = data[offset + 2];
-        let in_ata_idx = data[offset + 3];
-        let out_ata_idx = data[offset + 4];
-        let writable_mask = read_u32_le(data, offset + 5)?;
-        let signer_mask = read_u32_le(data, offset + 9)?;
-        let acct_count = data[offset + 13];
+        };
+        let writable_mask = read_u32_le(fixed, 5)?;
+        let signer_mask = read_u32_le(fixed, 9)?;
         offset = fixed_end;
 
         if dex_variant > 7 || a_to_b > 1 {
@@ -168,15 +180,19 @@ pub fn parse_route(data: &[u8], num_accounts: usize) -> Result<ParsedRoute, Prog
         }
 
         let mut acct_indices = [0u8; MAX_HOP_ACCOUNTS];
-        for (k, slot) in acct_indices.iter_mut().take(acct_count as usize).enumerate() {
-            let idx = data[offset + k];
+        let mut k = 0usize;
+        while k < acct_count as usize {
+            let idx = *data.get(offset + k).ok_or_else(err_invalid_input)?;
             if (idx as usize) >= num_accounts {
                 return Err(err_invalid_input());
             }
+            let slot = acct_indices.get_mut(k).ok_or_else(err_invalid_input)?;
             *slot = idx;
+            k += 1;
         }
         offset = indices_end;
 
+        let leg_slot = legs.get_mut(i).ok_or_else(err_invalid_input)?;
         *leg_slot = LegView {
             dex_variant,
             a_to_b,
@@ -188,6 +204,7 @@ pub fn parse_route(data: &[u8], num_accounts: usize) -> Result<ParsedRoute, Prog
             acct_count,
             acct_indices,
         };
+        i += 1;
     }
 
     if offset != data.len() {
@@ -195,24 +212,34 @@ pub fn parse_route(data: &[u8], num_accounts: usize) -> Result<ParsedRoute, Prog
     }
 
     let n = n_legs as usize;
-    if legs[0].in_ata_idx != source_ata_idx {
+    let leg0 = legs.first().ok_or_else(err_invalid_input)?;
+    let leg_last = n
+        .checked_sub(1)
+        .and_then(|idx| legs.get(idx))
+        .ok_or_else(err_invalid_input)?;
+    if leg0.in_ata_idx != source_ata_idx {
         return Err(err_invalid_input());
     }
-    if legs[n - 1].out_ata_idx != source_ata_idx {
+    if leg_last.out_ata_idx != source_ata_idx {
         return Err(err_invalid_input());
     }
-    if legs[0].out_ata_idx == source_ata_idx {
+    if leg0.out_ata_idx == source_ata_idx {
         return Err(err_invalid_input());
     }
-    for i in 1..n {
-        if legs[i].in_ata_idx != legs[i - 1].out_ata_idx {
+    let mut j = 1usize;
+    while j < n {
+        let prev = legs.get(j - 1).ok_or_else(err_invalid_input)?;
+        let curr = legs.get(j).ok_or_else(err_invalid_input)?;
+        if curr.in_ata_idx != prev.out_ata_idx {
             return Err(err_invalid_input());
         }
+        j += 1;
     }
-    if n == 3
-        && (legs[1].out_ata_idx == source_ata_idx || legs[1].out_ata_idx == legs[0].out_ata_idx)
-    {
-        return Err(err_invalid_input());
+    if n == 3 {
+        let leg1 = legs.get(1).ok_or_else(err_invalid_input)?;
+        if leg1.out_ata_idx == source_ata_idx || leg1.out_ata_idx == leg0.out_ata_idx {
+            return Err(err_invalid_input());
+        }
     }
 
     Ok(ParsedRoute {

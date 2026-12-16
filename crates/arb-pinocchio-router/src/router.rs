@@ -30,7 +30,6 @@ pub trait HopInvoker {
 pub struct PinocchioCpiInvoker;
 
 impl HopInvoker for PinocchioCpiInvoker {
-    #[inline(never)]
     fn invoke_hop(
         &self,
         leg_idx: u32,
@@ -42,7 +41,6 @@ impl HopInvoker for PinocchioCpiInvoker {
     }
 }
 
-#[inline(never)]
 pub fn invoke_hop_cpi(
     leg_idx: u32,
     accounts: &[AccountView],
@@ -57,13 +55,21 @@ pub fn invoke_hop_cpi(
     let mut hop_views = [const { MaybeUninit::<AccountView>::uninit() }; MAX_HOP_ACCOUNTS];
     let mut hop_metas = [const { MaybeUninit::<InstructionAccount>::uninit() }; MAX_HOP_ACCOUNTS];
 
-    for k in 0..n {
-        let idx = leg.acct_indices[k] as usize;
+    let mut k = 0usize;
+    while k < n {
+        let idx = *leg.acct_indices.get(k).ok_or_else(err_invalid_input)? as usize;
         let acc = accounts.get(idx).ok_or_else(err_invalid_input)?;
         let is_w = ((leg.writable_mask >> k) & 1) != 0;
         let is_s = ((leg.signer_mask >> k) & 1) != 0;
-        hop_views[k].write(*acc);
-        hop_metas[k].write(InstructionAccount::new(acc.address(), is_w, is_s));
+        hop_views
+            .get_mut(k)
+            .ok_or_else(err_invalid_input)?
+            .write(*acc);
+        hop_metas
+            .get_mut(k)
+            .ok_or_else(err_invalid_input)?
+            .write(InstructionAccount::new(acc.address(), is_w, is_s));
+        k += 1;
     }
 
     // SAFETY: indices `0..n` were initialized above and `MaybeUninit<T>` has identical
@@ -99,24 +105,19 @@ fn read_token_account_fields(acc: &AccountView) -> Result<([u8; 32], [u8; 32], u
         return Err(err_invalid_input());
     }
     let data = acc.try_borrow()?;
-    let mint_slice = data.get(0..32).ok_or_else(err_invalid_input)?;
-    let owner_slice = data.get(32..64).ok_or_else(err_invalid_input)?;
-    let amt_slice = data.get(64..72).ok_or_else(err_invalid_input)?;
-
-    let mut mint = [0u8; 32];
-    let mut owner = [0u8; 32];
-    mint.copy_from_slice(mint_slice);
-    owner.copy_from_slice(owner_slice);
-    let amount = u64::from_le_bytes([
-        amt_slice[0],
-        amt_slice[1],
-        amt_slice[2],
-        amt_slice[3],
-        amt_slice[4],
-        amt_slice[5],
-        amt_slice[6],
-        amt_slice[7],
-    ]);
+    let mint: [u8; 32] = data
+        .get(0..32)
+        .and_then(|s| <[u8; 32]>::try_from(s).ok())
+        .ok_or_else(err_invalid_input)?;
+    let owner: [u8; 32] = data
+        .get(32..64)
+        .and_then(|s| <[u8; 32]>::try_from(s).ok())
+        .ok_or_else(err_invalid_input)?;
+    let amount = data
+        .get(64..72)
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(err_invalid_input)?;
     Ok((mint, owner, amount))
 }
 
@@ -126,20 +127,12 @@ fn read_token_amount(acc: &AccountView) -> Result<u64, ProgramError> {
         return Err(err_invalid_input());
     }
     let data = acc.try_borrow()?;
-    let amt_slice = data.get(64..72).ok_or_else(err_invalid_input)?;
-    Ok(u64::from_le_bytes([
-        amt_slice[0],
-        amt_slice[1],
-        amt_slice[2],
-        amt_slice[3],
-        amt_slice[4],
-        amt_slice[5],
-        amt_slice[6],
-        amt_slice[7],
-    ]))
+    data.get(64..72)
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(err_invalid_input)
 }
 
-#[inline(never)]
 pub fn execute(
     program_id: &Address,
     accounts: &[AccountView],
@@ -148,7 +141,6 @@ pub fn execute(
     execute_with_invoker(program_id, accounts, instruction_data, &PinocchioCpiInvoker)
 }
 
-#[inline(never)]
 pub fn execute_with_invoker<I: HopInvoker>(
     _program_id: &Address,
     accounts: &[AccountView],
@@ -158,7 +150,9 @@ pub fn execute_with_invoker<I: HopInvoker>(
     let parsed = parse_route(instruction_data, accounts.len())?;
     let n_legs = parsed.header.n_legs as usize;
 
-    let source_ata = &accounts[parsed.header.source_ata_idx as usize];
+    let source_ata = accounts
+        .get(parsed.header.source_ata_idx as usize)
+        .ok_or_else(err_invalid_input)?;
     if !source_ata.is_writable() {
         return Err(err_invalid_input());
     }
@@ -176,15 +170,21 @@ pub fn execute_with_invoker<I: HopInvoker>(
     }
 
     for i in 0..n_legs {
-        let leg = &parsed.legs[i];
+        let leg = parsed.legs.get(i).ok_or_else(err_invalid_input)?;
         let expected_prog = expected_program_id(leg.dex_variant).ok_or_else(err_invalid_input)?;
-        let prog_acc = &accounts[leg.prog_idx as usize];
+        let prog_acc = accounts
+            .get(leg.prog_idx as usize)
+            .ok_or_else(err_invalid_input)?;
         if prog_acc.address() != expected_prog {
             return Err(err_invalid_input());
         }
 
-        let in_ata = &accounts[leg.in_ata_idx as usize];
-        let out_ata = &accounts[leg.out_ata_idx as usize];
+        let in_ata = accounts
+            .get(leg.in_ata_idx as usize)
+            .ok_or_else(err_invalid_input)?;
+        let out_ata = accounts
+            .get(leg.out_ata_idx as usize)
+            .ok_or_else(err_invalid_input)?;
         if !in_ata.is_writable() || !out_ata.is_writable() {
             return Err(err_invalid_input());
         }
@@ -208,7 +208,8 @@ pub fn execute_with_invoker<I: HopInvoker>(
         }
 
         for k in 0..(leg.acct_count as usize) {
-            let acc = &accounts[leg.acct_indices[k] as usize];
+            let acc_idx = *leg.acct_indices.get(k).ok_or_else(err_invalid_input)? as usize;
+            let acc = accounts.get(acc_idx).ok_or_else(err_invalid_input)?;
             if ((leg.writable_mask >> k) & 1) != 0 && !acc.is_writable() {
                 return Err(err_invalid_input());
             }
@@ -219,8 +220,14 @@ pub fn execute_with_invoker<I: HopInvoker>(
     }
 
     if n_legs == 3 {
-        let inter0 = &accounts[parsed.legs[0].out_ata_idx as usize];
-        let inter1 = &accounts[parsed.legs[1].out_ata_idx as usize];
+        let leg0 = parsed.legs.first().ok_or_else(err_invalid_input)?;
+        let leg1 = parsed.legs.get(1).ok_or_else(err_invalid_input)?;
+        let inter0 = accounts
+            .get(leg0.out_ata_idx as usize)
+            .ok_or_else(err_invalid_input)?;
+        let inter1 = accounts
+            .get(leg1.out_ata_idx as usize)
+            .ok_or_else(err_invalid_input)?;
         if inter0.address() == inter1.address() {
             return Err(err_invalid_input());
         }
@@ -230,8 +237,10 @@ pub fn execute_with_invoker<I: HopInvoker>(
     let mut ix_buf = [0u8; 48];
 
     for i in 0..n_legs {
-        let leg = &parsed.legs[i];
-        let out_ata = &accounts[leg.out_ata_idx as usize];
+        let leg = parsed.legs.get(i).ok_or_else(err_invalid_input)?;
+        let out_ata = accounts
+            .get(leg.out_ata_idx as usize)
+            .ok_or_else(err_invalid_input)?;
         let before = read_token_amount(out_ata)?;
         let ix_data = encode_swap_ix_data(leg.dex_variant, leg.a_to_b, cur_in, &mut ix_buf)?;
 

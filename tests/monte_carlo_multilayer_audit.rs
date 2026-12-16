@@ -675,6 +675,7 @@ fn mc_layer1_amm_formulas_rounding_and_conservation() {
             tick_arrays,
             now: None,
             max_arrays: 3,
+            has_bitmap_extension: false,
         };
         let a_to_b = rng.gen_bool();
         let q1 = rng.range_u64(1_000, 50_000_000);

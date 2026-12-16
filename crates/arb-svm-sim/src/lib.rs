@@ -172,6 +172,7 @@ impl InRamSvmSimulator {
         }) else {
             return false;
         };
+        pd_bytes.resize(UpgradeableLoaderState::size_of_programdata_metadata(), 0);
         pd_bytes.extend_from_slice(elf);
         let Ok(prog_bytes) = bincode::serialize(&UpgradeableLoaderState::Program {
             programdata_address,

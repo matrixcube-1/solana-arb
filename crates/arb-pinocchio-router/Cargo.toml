@@ -19,7 +19,7 @@ pinocchio = { version = "0.12.0", default-features = false, features = ["cpi", "
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
