@@ -125,6 +125,18 @@ impl RiskManager {
         };
     }
 
+    /// Deduct real SOL fees burned by an exempted multi-rail sibling collision
+    /// (`total_pnl_sol` and `hub_balance_sol`) without penalizing `consecutive_failures`
+    /// or `reverted_cycles` / `total_submitted_cycles`.
+    pub fn record_collateral_fee_loss(&mut self, loss_sol: f64, new_balance: f64) {
+        if loss_sol.is_finite() {
+            self.total_pnl_sol -= loss_sol.abs();
+        }
+        if new_balance.is_finite() {
+            self.hub_balance_sol = new_balance;
+        }
+    }
+
     /// Check if we can trade right now.
     pub fn can_trade(&self) -> (bool, &'static str) {
         if self.circuit_breaker_tripped {
@@ -520,5 +532,23 @@ mod tests {
         rm.record_revert_outcome(true);
         // 3/11 = 27.27% > 20.0% -> trips permanent circuit breaker
         assert_eq!(rm.can_trade(), (false, "CIRCUIT_BREAKER_TRIPPED"));
+    }
+
+    #[test]
+    fn collateral_fee_loss_updates_total_pnl_and_trips_loss_cap_without_revert_streak() {
+        let mut rm = RiskManager::new(0.25, 0.030, 5, 10_000);
+        rm.set_max_daily_loss(0.025);
+        rm.set_max_revert_rate_pct(20.0);
+
+        for _ in 0..12 {
+            rm.record_collateral_fee_loss(0.001, 0.24);
+        }
+        assert!(rm.can_trade().0);
+        assert_eq!(rm.cycles_executed(), 0);
+        assert_eq!(rm.snapshot().total_submitted_cycles, 0);
+
+        rm.record_collateral_fee_loss(0.014, 0.22);
+        assert_eq!(rm.can_trade(), (false, "MAX_DAILY_LOSS_REACHED"));
+        assert!(!rm.is_circuit_breaker_tripped());
     }
 }

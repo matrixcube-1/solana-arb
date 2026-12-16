@@ -55,12 +55,36 @@ fn p2_kamino_program_id_correct() {
 }
 
 #[test]
-fn p2_dex_router_program_id_correct() {
+fn p2_six_dex_program_ids_and_live_025sol_config_verified() {
     assert_eq!(
-        arb_executor::tx_builder::DEX_ROUTER_PROGRAM,
-        "6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma",
-        "CRITICAL: DEX Router Program ID must match official docs"
+        arb_quote_exact::pda::RAYDIUM_V4,
+        "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
     );
+    assert_eq!(
+        arb_quote_exact::pda::RAYDIUM_CPMM,
+        "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
+    );
+    assert_eq!(
+        arb_quote_exact::pda::RAYDIUM_CLMM,
+        "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
+    );
+    assert_eq!(
+        arb_quote_exact::pda::WHIRLPOOL,
+        "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc"
+    );
+    assert_eq!(
+        arb_quote_exact::pda::METEORA_DLMM,
+        "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"
+    );
+    assert_eq!(
+        arb_quote_exact::pumpswap::PUMPSWAP_PROGRAM_STR,
+        "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+    );
+    let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("config.kolibrio.frankfurt.live_025sol.example.toml");
+    let cfg = arb_config::AppConfig::load(&cfg_path).expect("live_025sol config");
+    assert!(cfg.network.okx_router_url.is_empty());
+    assert_eq!(cfg.scanner.dexes.len(), 6);
 }
 
 #[test]

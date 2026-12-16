@@ -65,6 +65,10 @@ pub struct SwqosBuildConfig {
     pub tip_account: Option<Pubkey>,
     /// Minimum ERPC tip in lamports (`>= 1_000_000`) when `erpc_swqos.tip_enabled = true`.
     pub min_tip_lamports: u64,
+    /// Dedicated SWQoS leader policy `(k_ev, mode_cap)` (`None` = fallback defaults, `Some(None)` = skip slot).
+    pub policy_override: Option<Option<(u64, u64)>>,
+    /// Hard priority-fee ceiling in lamports (`config.fees.max_priority_fee_lamports` when > 0).
+    pub max_priority_fee_lamports: Option<u64>,
 }
 
 #[cfg(feature = "solana")]
@@ -2477,9 +2481,25 @@ pub fn solve_and_build_v0_multi_rail_with_router(
         _ => None,
     };
 
-    let tx_swqos = match (swqos_cfg, resolved_br_policy) {
+    let resolved_swqos_policy: Option<(u64, u64)> = match swqos_cfg {
+        Some(sc) if sc.enabled => match sc.policy_override {
+            Some(explicit) => explicit,
+            None => Some(if is_shred {
+                (2, BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS)
+            } else {
+                (3, BLOCKRAZOR_GEYSER_MAX_PRIORITY_FEE_LAMPORTS)
+            }),
+        },
+        _ => None,
+    };
+
+    let tx_swqos = match (swqos_cfg, resolved_swqos_policy) {
         (Some(sc), Some((k_ev_raw, mode_cap))) if sc.enabled => {
             let k_ev = k_ev_raw.max(1);
+            let effective_mode_cap = match sc.max_priority_fee_lamports.filter(|&v| v > 0) {
+                Some(hard_cap) => mode_cap.min(hard_cap),
+                None => mode_cap,
+            };
             let min_net_lamports = if &opp.borrow_mint == wsol_mint {
                 solver_cfg.min_net_profit_wsol_raw.max(1)
             } else {
@@ -2504,7 +2524,7 @@ pub fn solve_and_build_v0_multi_rail_with_router(
             } else {
                 0
             };
-            let final_prio_budget = ev_prio_cap.min(mode_cap).min(max_budget_prio);
+            let final_prio_budget = ev_prio_cap.min(effective_mode_cap).min(max_budget_prio);
             let final_micro = floor_cu_price_for_lamport_budget(eff_cu, final_prio_budget);
             let actual_prio = priority_fee_lamports_int(eff_cu, final_micro);
             let new_base_tx_fee = BASE_SIGNATURE_FEE_LAMPORTS.saturating_add(actual_prio);

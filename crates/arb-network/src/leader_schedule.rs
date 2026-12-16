@@ -290,6 +290,78 @@ impl LeaderScheduleTracker {
             }
         }
     }
+
+    /// Dedicated arrival-slot leader EV multiplier & geo/RTT eligibility for ERPC SWQoS QUIC (`50 RPS`).
+    ///
+    /// Unlike BlockRazor (EU-only on Geyser), ERPC SWQoS QUIC also serves Mid US-East leaders on
+    /// both ShredStream (`<= 180 ms`) and Geyser (`<= 220 ms`), plus early Far ShredStream (`<= 120 ms`).
+    #[inline]
+    pub fn arrival_leader_swqos_ev_k(
+        &self,
+        slot: u64,
+        slot_elapsed_ms: u64,
+        slot_budget_ms: u64,
+        is_shred: bool,
+    ) -> Option<u64> {
+        let default_k = if is_shred { 2 } else { 3 };
+        let snap = self.inner.load();
+        if slot < snap.start_slot || snap.slot_leaders.is_empty() {
+            return Some(default_k);
+        }
+        let handoff_imminent =
+            (slot % 4 == 3) && slot_elapsed_ms >= slot_budget_ms.saturating_sub(120);
+        let check_slot = if handoff_imminent || slot_elapsed_ms >= slot_budget_ms.saturating_sub(55)
+        {
+            slot.saturating_add(1)
+        } else {
+            slot
+        };
+        let target_elapsed_ms = if check_slot > slot { 0 } else { slot_elapsed_ms };
+        let idx = (check_slot - snap.start_slot) as usize;
+        let Some(leader) = snap.slot_leaders.get(idx).filter(|l| !l.is_empty()) else {
+            return Some(default_k);
+        };
+        let rtts = self.rtt_us_by_identity.load();
+        match rtts.get(leader).copied() {
+            Some(rtt_us) if rtt_us <= 38_000 => Some(default_k),
+            Some(rtt_us) if rtt_us <= 95_000 => {
+                let max_ms = if is_shred { 180 } else { 220 };
+                if target_elapsed_ms <= max_ms {
+                    Some(if is_shred { 4 } else { 5 })
+                } else {
+                    None
+                }
+            }
+            Some(_) => {
+                if is_shred && target_elapsed_ms <= 120 {
+                    Some(6)
+                } else {
+                    None
+                }
+            }
+            None => {
+                let geos = self.geo_fallback_by_identity.load();
+                match geos.get(leader).copied() {
+                    Some(LeaderGeoFallback::Local) | None => Some(default_k),
+                    Some(LeaderGeoFallback::Mid) => {
+                        let max_ms = if is_shred { 180 } else { 220 };
+                        if target_elapsed_ms <= max_ms {
+                            Some(if is_shred { 4 } else { 5 })
+                        } else {
+                            None
+                        }
+                    }
+                    Some(LeaderGeoFallback::Far) => {
+                        if is_shred && target_elapsed_ms <= 120 {
+                            Some(6)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1598,5 +1670,54 @@ mod tests {
             !methods.iter().any(|m| m == "getSlot"),
             "poller must wait briefly on boot for live_slot instead of firing HTTP getSlot: {methods:?}"
         );
+    }
+
+    #[test]
+    fn swqos_arrival_leader_policy_decouples_mid_and_far_slots_from_blockrazor() {
+        let tracker = LeaderScheduleTracker::new();
+        let mut jito = HashSet::new();
+        jito.insert("JitoEU".to_string());
+        tracker.update(LeaderScheduleSnapshot {
+            start_slot: 300,
+            slot_leaders: vec![
+                "NonJitoEU".to_string(), // 300
+                "JitoEU".to_string(),    // 301
+                "MidUS".to_string(),     // 302
+                "FarAPAC".to_string(),   // 303 (handoff slot)
+                "GeoMid".to_string(),    // 304 (ICMP blocked, geo Mid fallback)
+            ],
+            jito_identities: jito,
+            updated_at_ms: 1,
+        });
+        let mut rtts = HashMap::new();
+        rtts.insert("NonJitoEU".to_string(), 14_000);
+        rtts.insert("JitoEU".to_string(), 16_000);
+        rtts.insert("MidUS".to_string(), 65_000);
+        rtts.insert("FarAPAC".to_string(), 175_000);
+        tracker.update_leader_rtts(rtts);
+        tracker.apply_erpc_leader_slots(&[ErpcLeaderSlot {
+            slot: 304,
+            identity: "GeoMid".to_string(),
+            rtt_us: None,
+            leader_region: Some("us-east".to_string()),
+            geo_fallback: Some(LeaderGeoFallback::Mid),
+        }]);
+
+        // Local EU serves both Shred & Geyser
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(300, 90, 400, true), Some(2));
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(300, 90, 400, false), Some(3));
+        // Mid US-East: SWQoS stays open on BOTH Shred (<=180ms -> k=4) & Geyser (<=220ms -> k=5),
+        // even though BlockRazor gates Mid Geyser.
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(302, 160, 400, true), Some(4));
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(302, 200, 400, false), Some(5));
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(302, 240, 400, false), None);
+        assert_eq!(tracker.arrival_leader_br_ev_k(302, 200, 400, false), None);
+        // Geo-fallback Mid (e.g. icmpReplied=false) obeys same Mid policy
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(304, 200, 400, false), Some(5));
+        // Far APAC: Shred allowed early (<=120ms -> k=6), Geyser skipped, handoff switches to 304 (GeoMid)
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(303, 100, 400, true), Some(6));
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(303, 140, 400, true), None);
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(303, 100, 400, false), None);
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(303, 300, 400, false), Some(5));
     }
 }

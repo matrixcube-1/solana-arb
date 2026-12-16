@@ -76,7 +76,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use parking_lot::RwLock as PlRwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -662,6 +662,17 @@ fn build_alt_account_from_record(
     Some(AddressLookupTableAccount { key, addresses })
 }
 
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn now_mono_ms() -> u64 {
+    MONO_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 86_400_000
+}
+
 #[inline]
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -849,7 +860,7 @@ fn drain_and_commit_geyser_updates(
         } else if upd.pubkey == payer_wsol_ata_b58 {
             update_own_wsol_ata_balance(own_wsol_bal, upd.lamports, &upd.data);
         }
-        st.upsert_pool_or_tracked_with_full_meta(
+        st.upsert_if_tracked_with_full_meta(
             &upd.pubkey,
             upd.slot,
             upd.write_version,
@@ -857,7 +868,6 @@ fn drain_and_commit_geyser_updates(
             upd.owner,
             upd.lamports,
             &upd.data,
-            262_144,
         );
         if let Some(pk_b) = arb_quote_exact::pda::from_b58(&upd.pubkey) {
             clear_intra_slot_shred_lock_for_account(snap, &pk_b);
@@ -1839,7 +1849,7 @@ async fn fetch_confirmed_blockhash_atomic(
 }
 
 fn try_claim_jito_interval(last_jito_ms: &AtomicU64, min_interval_ms: u64) -> bool {
-    let now = now_unix_ms();
+    let now = now_mono_ms();
     let prev = last_jito_ms.load(Ordering::Relaxed);
     if now.saturating_sub(prev) < min_interval_ms {
         return false;
@@ -2014,6 +2024,31 @@ fn should_penalize_risk_on_revert(
 }
 
 #[inline]
+fn should_defer_reverted_sibling_for_settlement(
+    _opp_group_key: (u64, u64),
+    get_tx_retries: u8,
+    has_active_inflight_sibling: bool,
+) -> bool {
+    has_active_inflight_sibling && get_tx_retries < 2
+}
+
+fn apply_reconciled_revert_to_risk(
+    rm: &mut RiskManager,
+    loss_lamports: u64,
+    new_wal_lamports: u64,
+    penalize_risk: bool,
+) {
+    let loss_sol = loss_lamports as f64 / 1_000_000_000.0;
+    let new_wal_sol = new_wal_lamports as f64 / 1_000_000_000.0;
+    if penalize_risk {
+        rm.record_cycle(-loss_sol, new_wal_sol);
+        rm.record_revert_outcome(true);
+    } else {
+        rm.record_collateral_fee_loss(loss_sol, new_wal_sol);
+    }
+}
+
+#[inline]
 const fn effective_simgate_retry_ms(_config: &AppConfig) -> u64 {
     0
 }
@@ -2089,6 +2124,7 @@ fn pick_swqos_build_config(
         enabled: true,
         tip_account,
         min_tip_lamports: if tip_enabled { min_tip_lamports } else { 0 },
+        ..Default::default()
     })
 }
 
@@ -2469,7 +2505,7 @@ fn observe_slot_first_seen(slot: u64) {
     }
     let bucket = &slot_seen_ring()[(slot as usize) & 63];
     if bucket.0.load(Ordering::Relaxed) != slot {
-        bucket.1.store(now_unix_ms(), Ordering::Relaxed);
+        bucket.1.store(now_mono_ms(), Ordering::Relaxed);
         bucket.0.store(slot, Ordering::Release);
     }
 }
@@ -2478,7 +2514,7 @@ fn observe_slot_first_seen(slot: u64) {
 fn global_slot_elapsed_ms(slot: u64) -> u64 {
     let bucket = &slot_seen_ring()[(slot as usize) & 63];
     if bucket.0.load(Ordering::Acquire) == slot {
-        now_unix_ms().saturating_sub(bucket.1.load(Ordering::Relaxed))
+        now_mono_ms().saturating_sub(bucket.1.load(Ordering::Relaxed))
     } else {
         0
     }
@@ -2486,7 +2522,7 @@ fn global_slot_elapsed_ms(slot: u64) -> u64 {
 
 #[inline]
 fn any_jito_endpoint_available(pool: &[(String, AtomicU64)], min_interval_ms: u64) -> bool {
-    let now = now_unix_ms();
+    let now = now_mono_ms();
     pool.iter()
         .any(|(_, last_ms)| now.saturating_sub(last_ms.load(Ordering::Relaxed)) >= min_interval_ms)
 }
@@ -2680,7 +2716,7 @@ async fn submit_jito_eu_fanout(
                     let extra_backoff = 1_250u64.saturating_sub(min_interval_ms);
                     for (u, ts) in pool {
                         if u == &ep {
-                            ts.store(now_unix_ms().saturating_add(extra_backoff), Ordering::Release);
+                            ts.store(now_mono_ms().saturating_add(extra_backoff), Ordering::Release);
                         }
                     }
                 }
@@ -4068,7 +4104,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                         }
                     }
                     _ = warm_ticker.tick() => {
-                        let now_ms = now_unix_ms();
+                        let now_ms = now_mono_ms();
                         for (ep_base, last_ms) in jito_eu_warm.iter() {
                             if now_ms.saturating_sub(last_ms.load(Ordering::Relaxed)) >= 25_000 {
                                 let ep_url = format!("{}/api/v1/bundles", ep_base.trim_end_matches('/'));
@@ -4237,12 +4273,22 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                         Some(Path::new("/var/lib/solana-arb/programs")),
                     )
                     .await;
-                sim_cl.set_boot_ready(true);
-                info!(
-                    loaded,
-                    total = pids.len(),
-                    "[INRAM-SVM] Preloaded Mainnet DEX/Kamino ELF programs into RAM"
-                );
+                if loaded > 0 {
+                    sim_cl.set_boot_ready(true);
+                }
+                if loaded < pids.len() {
+                    warn!(
+                        loaded,
+                        total = pids.len(),
+                        "[INRAM-SVM] Partial DEX/Kamino ELF preload — unloaded programs will fall back via IncompleteState"
+                    );
+                } else {
+                    info!(
+                        loaded,
+                        total = pids.len(),
+                        "[INRAM-SVM] Preloaded Mainnet DEX/Kamino ELF programs into RAM"
+                    );
+                }
             }));
         }
     }
@@ -4272,6 +4318,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     Arc::clone(&leader_tracker),
                     shutdown_rx.clone(),
                 )));
+            } else {
+                warn!(
+                    endpoint = %arb_config::redact_url(&edge_leader_slots_url),
+                    "[ERPC] getLeaderSlots poller skipped: unexpanded env placeholder in edge RPC URL — export ERPC_EDGE_KEY / ERPC_API_KEY"
+                );
             }
         }
     }
@@ -4430,7 +4481,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                         }
                         maybe_ext_pk = client_alt_refresh_rx.recv() => {
                             if let Some(pk) = maybe_ext_pk {
-                                let now = now_unix_ms();
+                                let now = now_mono_ms();
                                 if now.saturating_sub(last_refresh_ms.get(&pk).copied().unwrap_or(0)) >= 5_000
                                     && queued.len() < MAX_QUEUED_ALTS
                                 {
@@ -4479,7 +4530,6 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 }
             }));
     }
-    let _ = &client_alt_refresh_tx;
 
     if !shred_endpoint.is_empty() {
         let (shred_batch_tx, mut shred_batch_rx) = mpsc::channel::<ShredBatch>(256);
@@ -5499,7 +5549,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             .lock()
                                             .map(|rm| rm.can_trade().0)
                                             .unwrap_or(false);
-                                        let now_ms = now_unix_ms();
+                                        let now_ms = now_mono_ms();
                                         let br_ready = br_cl_ing.is_some()
                                             && !br_tips_ing.is_empty()
                                             && now_ms.saturating_sub(
@@ -5578,7 +5628,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 own_wsol_enabled,
                                                 own_wsol_bal_ing.load(Ordering::Relaxed),
                                             );
-                                            let swqos_cfg_shred = pick_swqos_build_config(
+                                            let mut swqos_cfg_shred = pick_swqos_build_config(
                                                 !dry_run
                                                     && shredstream_live_send
                                                     && swqos_on_shred
@@ -5646,7 +5696,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 .and_then(|t| t.is_jito_arrival_slot(shred_slot, shred_elapsed_ms, 400))
                                                 == Some(true);
                                             let shred_jito_ready = jito_direct_enabled
-                                                && now_unix_ms().saturating_sub(last_disp_ing.load(Ordering::Relaxed))
+                                                && now_mono_ms().saturating_sub(last_disp_ing.load(Ordering::Relaxed))
                                                     >= effective_rate_limit_ms
                                                 && any_jito_endpoint_available(&jito_pool_ing, jito_min_interval_ms);
                                             let shred_br_policy: Option<(u64, u64)> = leader_tracker_ing
@@ -5661,6 +5711,23 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         (k_geo, BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS)
                                                     }
                                                 });
+                                            let swqos_prio_cap = (solver_cfg.max_priority_fee_lamports > 0)
+                                                .then_some(solver_cfg.max_priority_fee_lamports);
+                                            let shred_swqos_policy: Option<(u64, u64)> = leader_tracker_ing
+                                                .as_deref()
+                                                .map_or(Some(2u64), |t| {
+                                                    t.arrival_leader_swqos_ev_k(shred_slot, shred_elapsed_ms, 400, true)
+                                                })
+                                                .map(|k_geo| {
+                                                    (
+                                                        k_geo,
+                                                        swqos_prio_cap.unwrap_or(BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS),
+                                                    )
+                                                });
+                                            if let Some(ref mut sc) = swqos_cfg_shred {
+                                                sc.policy_override = Some(shred_swqos_policy);
+                                                sc.max_priority_fee_lamports = swqos_prio_cap;
+                                            }
                                             let dual_opt = {
                                                 let st_ro = store_ing.read();
                                                 clamp_eval_cfg_to_live_kamino_vaults(
@@ -6123,7 +6190,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     {
                                         continue;
                                     }
-                                    let now_ms = now_unix_ms();
+                                    let now_ms = now_mono_ms();
                                     let br_ready_for_geyser =
                                         shred_br_prio_ing.load(Ordering::Acquire) == 0
                                             && shred_q_ing.load(Ordering::Acquire) == 0
@@ -6171,7 +6238,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     own_wsol_enabled,
                                     own_wsol_bal_ing.load(Ordering::Relaxed),
                                 );
-                                let swqos_cfg_geyser = pick_swqos_build_config(
+                                let mut swqos_cfg_geyser = pick_swqos_build_config(
                                     !dry_run && swqos_ing.is_some(),
                                     swqos_tip_enabled,
                                     swqos_min_tip_lamports,
@@ -6210,7 +6277,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     .and_then(|t| t.is_jito_arrival_slot(batch_slot, geyser_elapsed_ms, 400))
                                     == Some(true);
                                 let geyser_jito_ready = jito_direct_enabled
-                                    && now_unix_ms().saturating_sub(last_disp_ing.load(Ordering::Relaxed))
+                                    && now_mono_ms().saturating_sub(last_disp_ing.load(Ordering::Relaxed))
                                         >= effective_rate_limit_ms
                                     && any_jito_endpoint_available(&jito_pool_ing, jito_min_interval_ms);
                                 let geyser_br_policy: Option<(u64, u64)> = leader_tracker_ing
@@ -6226,6 +6293,23 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         };
                                         (eff_k, BLOCKRAZOR_GEYSER_MAX_PRIORITY_FEE_LAMPORTS)
                                     });
+                                let swqos_prio_cap = (solver_cfg.max_priority_fee_lamports > 0)
+                                    .then_some(solver_cfg.max_priority_fee_lamports);
+                                let geyser_swqos_policy: Option<(u64, u64)> = leader_tracker_ing
+                                    .as_deref()
+                                    .map_or(Some(3u64), |t| {
+                                        t.arrival_leader_swqos_ev_k(batch_slot, geyser_elapsed_ms, 400, false)
+                                    })
+                                    .map(|k_geo| {
+                                        (
+                                            k_geo,
+                                            swqos_prio_cap.unwrap_or(BLOCKRAZOR_GEYSER_MAX_PRIORITY_FEE_LAMPORTS),
+                                        )
+                                    });
+                                if let Some(ref mut sc) = swqos_cfg_geyser {
+                                    sc.policy_override = Some(geyser_swqos_policy);
+                                    sc.max_priority_fee_lamports = swqos_prio_cap;
+                                }
                                 let dual_opt = {
                                     let st_ro = store_ing.read();
                                     clamp_eval_cfg_to_live_kamino_vaults(
@@ -6714,7 +6798,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 {
                                                     geyser_br_yield_ing
                                                         .fetch_add(1, Ordering::Relaxed);
-                                                } else if now_unix_ms().saturating_sub(
+                                                } else if now_mono_ms().saturating_sub(
                                                     geyser_br_ing.load(Ordering::Relaxed),
                                                 ) >= br_min_interval_ms
                                                     && geyser_presim_inflight_ing
@@ -7125,7 +7209,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         > 0);
                                             if cur_wal >= min_needed_sol
                                                 && !yield_to_shred
-                                                && now_unix_ms().saturating_sub(
+                                                && now_mono_ms().saturating_sub(
                                                     last_swqos_ing.load(Ordering::Relaxed),
                                                 ) >= swqos_iv
                                                 && geyser_presim_inflight_ing
@@ -7381,6 +7465,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             if sim_us > GEYSER_BR_MAX_PRESIM_US {
                                                                 geyser_presim_slow_cl
                                                                     .fetch_add(1, Ordering::Relaxed);
+                                                                debug!(
+                                                                    sim_us,
+                                                                    max_us = GEYSER_BR_MAX_PRESIM_US,
+                                                                    "[SWQOS SIM-GATE] Dropped HTTP fallback exceeding 3.5 ms latency cap"
+                                                                );
                                                                 return;
                                                             }
                                                             geyser_presim_ok_cl
@@ -7918,6 +8007,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let own_wsol_enabled_ws = config.execution.own_wsol_enabled;
         let calt_ws = Arc::clone(&client_alt_cache);
         let calt_req_ws = client_alt_req_tx.clone();
+        let calt_refresh_ws = client_alt_refresh_tx.clone();
         let s_rx = shutdown_rx.clone();
         let chan_label = ws_cfg.partner.label();
 
@@ -7935,7 +8025,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                         return None;
                     }
                     let prev_ms = last_d_ws.load(Ordering::Relaxed);
-                    if now_unix_ms().saturating_sub(prev_ms) < effective_rate_limit_ms {
+                    if now_mono_ms().saturating_sub(prev_ms) < effective_rate_limit_ms {
                         return None;
                     }
                 }
@@ -7955,6 +8045,13 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     let mut list = Vec::with_capacity(v0_alts.len());
                     for tbl_pk in &v0_alts {
                         if let Some(acc) = calt_ro.get(tbl_pk) {
+                            if v0_tx_needs_alt_extension_refresh(
+                                &order.client_tx_bytes,
+                                tbl_pk,
+                                acc.addresses.len(),
+                            ) {
+                                let _ = calt_refresh_ws.try_send(*tbl_pk);
+                            }
                             list.push(acc.clone());
                         } else {
                             let _ = calt_req_ws.try_send(*tbl_pk);
@@ -8042,7 +8139,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                         return None;
                     }
                     infl_ws.fetch_add(1, Ordering::Relaxed);
-                    last_d_ws.store(now_unix_ms(), Ordering::Relaxed);
+                    last_d_ws.store(now_mono_ms(), Ordering::Relaxed);
                     record_dispatch_and_maybe_queue_reconcile(
                         &tel_ws,
                         Some(&rec_ws),
@@ -8125,7 +8222,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         inflight_fifo.push_back(sig);
                                     }
                                 }
-                                let now_ms = now_unix_ms();
+                                let now_ms = now_mono_ms();
                                 if now_ms.saturating_sub(last_rec_err_log_ms) >= 10_000 {
                                     last_rec_err_log_ms = now_ms;
                                     warn!(
@@ -8386,7 +8483,21 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         realized_rebate_lamports: item.rebate_lamports,
                                     });
                             }
-                            for (_sig, st, item) in settled_err {
+                            for (sig, st, mut item) in settled_err {
+                                let has_active_sibling = inflight
+                                    .values()
+                                    .any(|other| other.opp_group_key == item.opp_group_key);
+                                if should_defer_reverted_sibling_for_settlement(
+                                    item.opp_group_key,
+                                    item.get_tx_retries,
+                                    has_active_sibling,
+                                ) {
+                                    item.get_tx_retries = item.get_tx_retries.saturating_add(1);
+                                    if inflight.insert(sig, item).is_none() {
+                                        inflight_fifo.push_back(sig);
+                                    }
+                                    continue;
+                                }
                                 infl_rec.fetch_sub(1, Ordering::Relaxed);
                                 let loss_lamports = item.fee_lamports.max(5_000) as i64;
                                 let estimated_wal = wal_l_rec
@@ -8405,18 +8516,17 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     item.opp_group_key,
                                     &landed_opp_groups,
                                 );
-                                if penalize_risk {
-                                    let snap_to_save = risk_rec.lock().ok().map(|mut rm| {
-                                        rm.record_cycle(
-                                            -(loss_lamports as f64) / 1_000_000_000.0,
-                                            new_wal as f64 / 1_000_000_000.0,
-                                        );
-                                        rm.record_revert_outcome(true);
-                                        rm.snapshot()
-                                    });
-                                    if let Some(snap) = snap_to_save {
-                                        let _ = RiskManager::save_snapshot(&snap, &risk_path_rec);
-                                    }
+                                let snap_to_save = risk_rec.lock().ok().map(|mut rm| {
+                                    apply_reconciled_revert_to_risk(
+                                        &mut rm,
+                                        loss_lamports as u64,
+                                        new_wal,
+                                        penalize_risk,
+                                    );
+                                    rm.snapshot()
+                                });
+                                if let Some(snap) = snap_to_save {
+                                    let _ = RiskManager::save_snapshot(&snap, &risk_path_rec);
                                 }
                                 arb_metrics::METRICS.record_tx_confirmed(penalize_risk);
                                 arb_metrics::record_profit(-loss_lamports);
@@ -9036,7 +9146,7 @@ mod tests {
         assert!(try_claim_jito_interval(&last_sw, 20));
         assert!(!try_claim_jito_interval(&last_br, 334));
         assert!(!try_claim_jito_interval(&last_sw, 20));
-        let now = now_unix_ms();
+        let now = now_mono_ms();
         last_sw.store(now.saturating_sub(25), Ordering::Relaxed);
         last_br.store(now.saturating_sub(25), Ordering::Relaxed);
         assert!(try_claim_jito_interval(&last_sw, 20));
@@ -9412,7 +9522,7 @@ mod tests {
 
     #[test]
     fn blockrazor_rate_limiter_prioritizes_shred_over_geyser() {
-        let now = now_unix_ms();
+        let now = now_mono_ms();
         let last_br = AtomicU64::new(now.saturating_sub(340));
         let shred_active = AtomicUsize::new(0);
         let shred_queued = AtomicUsize::new(0);
@@ -9428,7 +9538,7 @@ mod tests {
         assert!(!try_claim_jito_interval(&last_br, 334));
 
         // Even well past +334 ms, queued OR active ShredStream strictly blocks Geyser.
-        last_br.store(now_unix_ms().saturating_sub(1_000), Ordering::Relaxed);
+        last_br.store(now_mono_ms().saturating_sub(1_000), Ordering::Relaxed);
         shred_queued.store(1, Ordering::Release);
         assert!(!try_claim_blockrazor_for_geyser(
             &last_br,
@@ -9916,5 +10026,29 @@ mod tests {
         assert_eq!(cfg.scanner.dexes.len(), 6);
         run_check_only(cfg_path.to_str().expect("utf8 path"))
             .expect("0.25 SOL profile must pass --check-only");
+        assert_eq!(cfg.rt.brain_cpu, 1);
+        assert_eq!(cfg.rt.network_cpu, 2);
+        assert_eq!(cfg.rt.execution_cpu, 3);
+    }
+
+    #[test]
+    fn reconciler_defers_colliding_sibling_and_books_collateral_fee_loss() {
+        let k = (480_000_000u64, 7u64);
+        assert!(should_defer_reverted_sibling_for_settlement(k, 0, true));
+        assert!(should_defer_reverted_sibling_for_settlement(k, 1, true));
+        assert!(!should_defer_reverted_sibling_for_settlement(k, 2, true));
+        assert!(!should_defer_reverted_sibling_for_settlement(k, 0, false));
+
+        let mut rm = RiskManager::new(0.25, 0.030, 5, 10_000);
+        rm.set_max_daily_loss(0.025);
+        rm.set_max_revert_rate_pct(20.0);
+
+        // Exempted sibling collision (penalize_risk = false) MUST still deduct SOL fee loss
+        // without tripping consecutive_failures or revert rate.
+        apply_reconciled_revert_to_risk(&mut rm, 25_000_000, 225_000_000, false);
+        assert_eq!(rm.cycles_executed(), 0);
+        assert_eq!(rm.snapshot().total_submitted_cycles, 0);
+        assert!(!rm.is_circuit_breaker_tripped());
+        assert_eq!(rm.can_trade(), (false, "MAX_DAILY_LOSS_REACHED"));
     }
 }

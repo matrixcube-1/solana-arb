@@ -140,9 +140,9 @@ pyth_max_age_ms = 2000
 
 [rt]
 enabled = true
-brain_cpu = 2
-network_cpu = 3
-execution_cpu = 4
+brain_cpu = 1
+network_cpu = 2
+execution_cpu = 3
 brain_priority = 90
 mlockall = true
 prefault_stack_bytes = 8388608
@@ -193,7 +193,7 @@ enabled = true
 identity_path = "/etc/solana-arb/erpc-swqos-identity.json"
 region = "frankfurt"
 max_rps = 50
-# Protected default on 0.25 SOL budget (unsimulated ShredStream reverts burn fee); enable after 1st landed confirmation if desired.
+# Protected default on 0.25 SOL budget (unsimulated ShredStream reverts burn fee); if flipped to true, `tx_swqos` priority fee remains strictly capped by `fees.max_priority_fee_lamports` (35000 L).
 send_on_shred = false
 tip_enabled = false
 min_tip_lamports = 1000000

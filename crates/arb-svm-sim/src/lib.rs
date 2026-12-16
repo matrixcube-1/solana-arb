@@ -29,6 +29,8 @@ use solana_sdk::{
 /// BPF Upgradeable Loader v3 program ID (whose programdata accounts store the ELF).
 const BPF_LOADER_UPGRADEABLE: Pubkey =
     solana_sdk::pubkey!("BPFLoaderUpgradeab1e11111111111111111111111");
+const BPF_LOADER_V2: Pubkey = solana_sdk::pubkey!("BPFLoader2111111111111111111111111111111111");
+const BPF_LOADER_V1: Pubkey = solana_sdk::pubkey!("BPFLoader1111111111111111111111111111111111");
 
 const ALT_PROGRAM_ID: Pubkey =
     solana_sdk::pubkey!("AddressLookupTab1e1111111111111111111111111");
@@ -556,6 +558,16 @@ impl InRamSvmSimulator {
                     };
                 }
                 let owner = Pubkey::new_from_array(owner_bytes);
+                if (owner == BPF_LOADER_UPGRADEABLE
+                    && data.len() >= 36
+                    && data[0..4] == 2u32.to_le_bytes())
+                    || ((owner == BPF_LOADER_V2 || owner == BPF_LOADER_V1) && !data.is_empty())
+                {
+                    return InRamSvmOutcome::IncompleteState {
+                        reason: format!("unloaded executable program account {pk}"),
+                        sim_us: el_us(),
+                    };
+                }
                 if !is_builtin_or_sysvar(&owner) && !loaded_progs.contains(&owner) {
                     return InRamSvmOutcome::IncompleteState {
                         reason: format!("unloaded CPI owner program {owner}"),
@@ -997,6 +1009,61 @@ mod tests {
         assert!(
             matches!(out, InRamSvmOutcome::Ok { .. }),
             "expected Ok on V0+ALT without SysvarClock in store, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn unloaded_upgradeable_program_account_returns_incomplete_state_not_runtime_error() {
+        let sim = InRamSvmSimulator::new_empty();
+        let payer = deterministic_kp(11);
+        let router_id = Pubkey::new_unique();
+        let unpreloaded_dex = Pubkey::new_unique();
+        let progdata_pk = Pubkey::new_unique();
+        let mut store = AccountStore::new();
+        let sys_owner = solana_sdk::system_program::ID.to_bytes();
+        store.upsert_with_full_meta(
+            payer.pubkey().to_bytes(),
+            100,
+            1,
+            None,
+            sys_owner,
+            1_000_000_000,
+            &[],
+        );
+        let mut router_elf = vec![0u8; 64];
+        router_elf[..4].copy_from_slice(&2u32.to_le_bytes());
+        router_elf[4..36].copy_from_slice(&progdata_pk.to_bytes());
+        // Simulate an unloaded UpgradeableLoaderState::Program account (discriminant = 2) cached in AccountStore.
+        store.upsert_with_full_meta(
+            unpreloaded_dex.to_bytes(),
+            100,
+            1,
+            None,
+            BPF_LOADER_UPGRADEABLE.to_bytes(),
+            1_000_000,
+            &router_elf[..36],
+        );
+        // Reference `unpreloaded_dex` in a dummy CPI/helper account slot while `router_id` is loaded
+        // or as an instruction program account: either way must map to IncompleteState, never RuntimeError.
+        let mut prog_elf = Vec::new();
+        prog_elf.extend_from_slice(b"\x7fELF");
+        // Empty sim without `router_id` loaded also returns IncompleteState, so test directly with `unpreloaded_dex`
+        // as an account read by a simple System/ComputeBudget tx where `unpreloaded_dex` sits in the store!
+        let _ = router_id;
+        let ix = solana_sdk::instruction::Instruction {
+            program_id: solana_sdk::pubkey!("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"),
+            accounts: vec![solana_sdk::instruction::AccountMeta::new_readonly(
+                unpreloaded_dex,
+                false,
+            )],
+            data: b"hi".to_vec(),
+        };
+        let msg = V0Message::try_compile(&payer.pubkey(), &[ix], &[], Hash::new_unique()).unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&payer]).unwrap();
+        let out = sim.simulate_v0_from_store(&tx, &store, &[], 200_000);
+        assert!(
+            matches!(out, InRamSvmOutcome::IncompleteState { .. }),
+            "unloaded UpgradeableLoaderState::Program in AccountStore must yield IncompleteState, got {out:?}"
         );
     }
 }

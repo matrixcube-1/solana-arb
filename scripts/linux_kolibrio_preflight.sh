@@ -248,14 +248,18 @@ if (( SKIP_BUILD == 0 )); then
     echo "[5/6] Checking All Workspace Targets & Running Full Verification Suite (--locked)..."
     cargo check --workspace --all-targets --locked --features solana
     cargo test --manifest-path crates/arb-pinocchio-router/Cargo.toml
-    cargo test --workspace --locked --features solana --lib
+    cargo test --workspace --locked --features solana --lib --bin frankfurt_b2b_engine
+    cargo test --locked -p arb-quote-exact --tests
     if [[ -f /var/lib/solana-arb/programs/arb_pinocchio_router.so ]]; then
         PINOCCHIO_ROUTER_REQUIRE_SBPF=1 PINOCCHIO_ROUTER_ELF_PATH=/var/lib/solana-arb/programs/arb_pinocchio_router.so \
             cargo test --locked -p arb-svm-sim --test pinocchio_router_sbpf_e2e -- --nocapture
+        PINOCCHIO_ROUTER_ELF_PATH=/var/lib/solana-arb/programs/arb_pinocchio_router.so \
+            cargo test --locked --features solana --test b2b_zero_slot_pipeline_e2e -- --nocapture
     else
         echo "  [WARN] /var/lib/solana-arb/programs/arb_pinocchio_router.so missing — skipping strict sBPF E2E check"
+        cargo test --locked --features solana --test b2b_zero_slot_pipeline_e2e
     fi
-    cargo test --locked --features solana --test flaw_verification --test pre_deploy_audit --test production_readiness
+    cargo test --locked --features solana --test flaw_verification --test pre_deploy_audit --test production_readiness --test monte_carlo_multilayer_audit --test phase_a_part3_verification --test quant_live_readiness_audit
 else
     echo "[4/6] Skipping cargo build (--skip-build set)."
     echo "[5/6] Skipping cargo test (--skip-build set)."

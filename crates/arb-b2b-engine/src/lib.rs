@@ -3779,6 +3779,7 @@ mod tests {
                 enabled: true,
                 tip_account: None,
                 min_tip_lamports: 0,
+                ..Default::default()
             }),
             None,
         )
@@ -3833,6 +3834,7 @@ mod tests {
                 enabled: true,
                 tip_account: None,
                 min_tip_lamports: 0,
+                ..Default::default()
             }),
             None,
         )
@@ -3895,6 +3897,7 @@ mod tests {
                 enabled: true,
                 tip_account: None,
                 min_tip_lamports: 0,
+                ..Default::default()
             }),
             Some(router_pk),
         )
@@ -3938,6 +3941,7 @@ mod tests {
                 enabled: true,
                 tip_account: Some(erpc_tip),
                 min_tip_lamports: 1_000_000,
+                ..Default::default()
             }),
             Some(router_pk),
         )
@@ -4098,6 +4102,7 @@ mod tests {
                 enabled: true,
                 tip_account: None,
                 min_tip_lamports: 0,
+                ..Default::default()
             }),
             Some(router_pk),
         )
@@ -4190,6 +4195,7 @@ mod tests {
                 enabled: true,
                 tip_account: None,
                 min_tip_lamports: 0,
+                ..Default::default()
             }),
             Some(router_pk),
         )

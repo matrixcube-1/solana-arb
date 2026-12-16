@@ -473,6 +473,30 @@ impl AccountStore {
         false
     }
 
+    /// Live-feed entry point with full `(owner, lamports, data)` metadata:
+    /// updates ONLY accounts already tracked in `AccountStore` (curated pools, vaults,
+    /// configs, sysvars, wallet, WSOL ATA, PumpSwap extras), dropping uncurated DEX noise.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_if_tracked_with_full_meta(
+        &mut self,
+        key: &str,
+        slot: u64,
+        write_version: u64,
+        txn_sig_prefix: Option<[u8; 8]>,
+        owner: [u8; 32],
+        lamports: u64,
+        data: &[u8],
+    ) -> bool {
+        let Some(k) = pda::from_b58(key) else {
+            return false;
+        };
+        if self.tracked.contains(&k) || self.accounts.contains_key(&k) {
+            self.upsert_with_full_meta(k, slot, write_version, txn_sig_prefix, owner, lamports, data);
+            return true;
+        }
+        false
+    }
+
     /// Ingest a `processed` RPC `getMultipleAccounts` snapshot without pushing
     /// `self.max_slot` ahead of the live Geyser `watermark_slot` (preventing false
     /// `SlotMismatch` rejections on sibling accounts when an HTTP RPC node leads Geyser

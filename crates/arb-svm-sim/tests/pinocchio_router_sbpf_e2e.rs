@@ -218,4 +218,46 @@ fn compiled_pinocchio_router_sbpf_passes_size_rent_and_litesvm_guard_execution()
         }
         other => panic!("expected RuntimeError on rogue DEX whitelist test, got {other:?}"),
     }
+
+    // 3) P0-2 regression: unloaded 36-byte UpgradeableLoaderState::Program in AccountStore
+    //    must fail closed with IncompleteState, never false RuntimeError.
+    let unpreloaded_dex = Pubkey::new_unique();
+    let mut prog_bytes = vec![0u8; 36];
+    prog_bytes[..4].copy_from_slice(&2u32.to_le_bytes());
+    prog_bytes[4..36].copy_from_slice(&Pubkey::new_unique().to_bytes());
+    store.upsert_with_full_meta(
+        unpreloaded_dex.to_bytes(),
+        100,
+        2,
+        None,
+        solana_sdk::bpf_loader_upgradeable::ID.to_bytes(),
+        1_000_000,
+        &prog_bytes,
+    );
+    let ix_unloaded = Instruction {
+        program_id: router_id,
+        accounts: vec![
+            AccountMeta::new(payer.pubkey(), true),
+            AccountMeta::new(source_ata, false),
+            AccountMeta::new(mid_ata, false),
+            AccountMeta::new_readonly(unpreloaded_dex, false),
+        ],
+        data: encode_two_hop_wire(0, 50_000_000, 10_000, 0, 3),
+    };
+    let msg_unloaded =
+        V0Message::try_compile(&payer.pubkey(), &[ix_unloaded], &[], Hash::new_unique()).unwrap();
+    let tx_unloaded =
+        VersionedTransaction::try_new(VersionedMessage::V0(msg_unloaded), &[&payer]).unwrap();
+    match sim.simulate_v0_from_store_with_payer_lamports(
+        &tx_unloaded,
+        &store,
+        &[],
+        100_000,
+        250_000_000,
+    ) {
+        InRamSvmOutcome::IncompleteState { reason, .. } => {
+            println!("[SBPF E2E] Unloaded Upgradeable program guard verified: {reason}");
+        }
+        other => panic!("expected IncompleteState for unloaded Upgradeable program, got {other:?}"),
+    }
 }
