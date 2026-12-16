@@ -1202,7 +1202,17 @@ fn mc_layer4_v0_compiler_wire_size_64_locks_kamino_and_alt_warmup() {
             gcfg_raw.resize(bb + 8 * 32, 0);
             gcfg_raw[bb..bb + 32].copy_from_slice(custom_recipient.as_ref());
             store.upsert(gcfg_pk.to_bytes(), cur_slot, &gcfg_raw);
-            store.upsert(fcfg_pk.to_bytes(), cur_slot, &[0u8; 69]);
+            let mut fcfg_raw = [0u8; pumpswap::FEE_CONFIG_OFF_TIERS_START];
+            fcfg_raw[..8].copy_from_slice(&pumpswap::FEE_CONFIG_DISC);
+            fcfg_raw[pumpswap::FEE_CONFIG_OFF_FLAT_FEES..pumpswap::FEE_CONFIG_OFF_FLAT_FEES + 8]
+                .copy_from_slice(&20u64.to_le_bytes());
+            fcfg_raw[pumpswap::FEE_CONFIG_OFF_FLAT_FEES + 8
+                ..pumpswap::FEE_CONFIG_OFF_FLAT_FEES + 16]
+                .copy_from_slice(&5u64.to_le_bytes());
+            fcfg_raw[pumpswap::FEE_CONFIG_OFF_FLAT_FEES + 16
+                ..pumpswap::FEE_CONFIG_OFF_FLAT_FEES + 24]
+                .copy_from_slice(&5u64.to_le_bytes());
+            store.upsert(fcfg_pk.to_bytes(), cur_slot, &fcfg_raw);
             // Slot-guarded PumpSwap hydration requires the base mint (supply `@36`).
             let mut usdc_mint_raw = [0u8; 82];
             usdc_mint_raw[36..44].copy_from_slice(&10_000_000_000_000_000u64.to_le_bytes());
