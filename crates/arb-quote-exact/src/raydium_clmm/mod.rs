@@ -424,7 +424,36 @@ impl ClmmPool {
         max_arrays: usize,
     ) -> Result<Quote, QuoteError> {
         self.swap_internal_with_end_state(amount_in, zero_for_one, sqrt_price_limit_x64, max_arrays)
-            .map(|(q, _, _, _)| q)
+            .map(|(q, _, _, _, _)| q)
+    }
+
+    /// Resolve exact traversed `TickArrayState` `start_tick_index` values for `amount_in`,
+    /// appending up to `margin_arrays` additional next initialized starts ONLY when those
+    /// neighbor arrays are already hydrated in `self.tick_arrays` (capped at `6` total).
+    /// Prevents attaching unhydrated distant bitmap arrays that would trigger `IncompleteState`.
+    pub fn resolve_swap_tick_arrays(
+        &self,
+        amount_in: u64,
+        zero_for_one: bool,
+        margin_arrays: usize,
+    ) -> Result<(Quote, Vec<i32>), QuoteError> {
+        let (q, _, _, _, mut starts) =
+            self.swap_internal_with_end_state(amount_in, zero_for_one, 0, self.max_arrays)?;
+        for _ in 0..margin_arrays {
+            if starts.len() >= 6 {
+                break;
+            }
+            let Some(&last) = starts.last() else {
+                break;
+            };
+            match self.next_array_start(last, zero_for_one) {
+                Ok(Some(nxt)) if self.tick_arrays.contains_key(&nxt) && !starts.contains(&nxt) => {
+                    starts.push(nxt);
+                }
+                _ => break,
+            }
+        }
+        Ok((q, starts))
     }
 
     /// Apply a client swap virtually to a cloned [`ClmmPool`] (`0-ULP`), returning the updated
@@ -447,7 +476,7 @@ impl ClmmPool {
         sqrt_price_limit_x64: u128,
         max_arrays: usize,
     ) -> Result<(Self, Quote), QuoteError> {
-        let (q, end_sqrt_price, end_tick, end_liquidity) = self.swap_internal_with_end_state(
+        let (q, end_sqrt_price, end_tick, end_liquidity, _) = self.swap_internal_with_end_state(
             amount_in,
             zero_for_one,
             sqrt_price_limit_x64,
@@ -466,7 +495,7 @@ impl ClmmPool {
         zero_for_one: bool,
         sqrt_price_limit_x64: u128,
         max_arrays: usize,
-    ) -> Result<(Quote, u128, i32, u128), QuoteError> {
+    ) -> Result<(Quote, u128, i32, u128, Vec<i32>), QuoteError> {
         if amount_in == 0 {
             return Err(QuoteError::ZeroAmount);
         }
@@ -531,6 +560,8 @@ impl ClmmPool {
             }
         };
         self.array(cur_start)?;
+        let mut traversed_starts: Vec<i32> = Vec::with_capacity(4);
+        traversed_starts.push(cur_start);
         let mut arrays_used: usize = 1;
 
         let is_fee_on_input = self.is_fee_on_input(zero_for_one)?;
@@ -558,6 +589,7 @@ impl ClmmPool {
                     return Err(QuoteError::InsufficientLiquidity);
                 }
                 cur_start = nxt;
+                traversed_starts.push(cur_start);
                 self.first_initialized_in_array(cur_start, zero_for_one)?
             };
             // get_target_price_based_on_next_tick
@@ -625,6 +657,7 @@ impl ClmmPool {
             sqrt_price,
             tick,
             liquidity,
+            traversed_starts,
         ))
     }
 }

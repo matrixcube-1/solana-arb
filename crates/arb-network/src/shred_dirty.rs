@@ -10,7 +10,69 @@
 use arc_swap::ArcSwap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+#[inline]
+fn now_mono_slot_ms() -> u64 {
+    static BOOT: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(BOOT.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn global_slot_seen_ring() -> &'static [(AtomicU64, AtomicU64); 128] {
+    static RING: OnceLock<[(AtomicU64, AtomicU64); 128]> = OnceLock::new();
+    RING.get_or_init(|| std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0))))
+}
+
+/// Anchor monotonic `t0` (ms) for `slot` on its earliest physical observation (ShredStream,
+/// Geyser `BlockMeta`, or Geyser `AccountUpdate`), back-dating via monotonic `400 ms` slot
+/// cadence (`1 <= delta <= 4`, max `380 ms` back-date) when watched accounts were quiet early in `slot`.
+#[inline]
+pub fn observe_slot_first_seen_global(slot: u64) {
+    if slot == 0 {
+        return;
+    }
+    let ring = global_slot_seen_ring();
+    let bucket = &ring[(slot as usize) & 127];
+    if bucket.0.load(Ordering::Acquire) == slot {
+        return;
+    }
+    let now = now_mono_slot_ms();
+    let mut anchor_ms = now;
+    for delta in 1u64..=4 {
+        let Some(prev_slot) = slot.checked_sub(delta) else {
+            break;
+        };
+        if prev_slot == 0 {
+            break;
+        }
+        let prev_b = &ring[(prev_slot as usize) & 127];
+        if prev_b.0.load(Ordering::Acquire) == prev_slot {
+            let prev_t0 = prev_b.1.load(Ordering::Relaxed);
+            if prev_t0 > 0 {
+                let extrap = prev_t0.saturating_add(delta.saturating_mul(400));
+                // Clamp back-dating to at most 380 ms before `now` so delayed blocks never over-age.
+                anchor_ms = now.min(extrap).max(now.saturating_sub(380));
+                break;
+            }
+        }
+    }
+    bucket.1.store(anchor_ms, Ordering::Relaxed);
+    bucket.0.store(slot, Ordering::Release);
+}
+
+/// Exact monotonic elapsed milliseconds since `slot` began (`0` if `slot` has not been observed).
+#[inline]
+pub fn global_slot_elapsed_ms(slot: u64) -> u64 {
+    if slot == 0 {
+        return 0;
+    }
+    let bucket = &global_slot_seen_ring()[(slot as usize) & 127];
+    if bucket.0.load(Ordering::Acquire) == slot {
+        now_mono_slot_ms().saturating_sub(bucket.1.load(Ordering::Relaxed))
+    } else {
+        0
+    }
+}
 
 #[inline]
 fn now_unix_ms() -> u64 {

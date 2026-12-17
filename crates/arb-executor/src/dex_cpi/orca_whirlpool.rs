@@ -142,20 +142,53 @@ pub mod real {
             .ok_or_else(|| DexCpiError::InvalidPoolData(format!("whirlpool: u16 @{offset}")))
     }
 
-    /// PDA `["tick_array", pool, start_index.to_string()]` — seed string decimal.
+    /// PDA `["tick_array", pool, start_index.to_string()]` — seed string decimal (memoized).
     pub fn tick_array_pda(pool: &Pubkey, start_index: i32) -> Pubkey {
-        let program = parse_pk(WHIRLPOOL_PROGRAM).expect("whirlpool const");
-        Pubkey::find_program_address(
+        use std::collections::HashMap;
+        use std::sync::{OnceLock, RwLock};
+        static CACHE: OnceLock<RwLock<HashMap<(Pubkey, i32), Pubkey>>> = OnceLock::new();
+        let lock = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        let key = (*pool, start_index);
+        if let Ok(r) = lock.read() {
+            if let Some(&pk) = r.get(&key) {
+                return pk;
+            }
+        }
+        const PROG: Pubkey = Pubkey::from_str_const(WHIRLPOOL_PROGRAM);
+        let derived = Pubkey::find_program_address(
             &[b"tick_array", pool.as_ref(), start_index.to_string().as_bytes()],
-            &program,
+            &PROG,
         )
-        .0
+        .0;
+        if let Ok(mut w) = lock.write() {
+            if w.len() >= 32_768 {
+                w.clear();
+            }
+            w.insert(key, derived);
+        }
+        derived
     }
 
-    /// PDA `["oracle", pool]`.
+    /// PDA `["oracle", pool]` (memoized).
     pub fn oracle_pda(pool: &Pubkey) -> Pubkey {
-        let program = parse_pk(WHIRLPOOL_PROGRAM).expect("whirlpool const");
-        Pubkey::find_program_address(&[b"oracle", pool.as_ref()], &program).0
+        use std::collections::HashMap;
+        use std::sync::{OnceLock, RwLock};
+        static CACHE: OnceLock<RwLock<HashMap<Pubkey, Pubkey>>> = OnceLock::new();
+        let lock = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Ok(r) = lock.read() {
+            if let Some(&pk) = r.get(pool) {
+                return pk;
+            }
+        }
+        const PROG: Pubkey = Pubkey::from_str_const(WHIRLPOOL_PROGRAM);
+        let derived = Pubkey::find_program_address(&[b"oracle", pool.as_ref()], &PROG).0;
+        if let Ok(mut w) = lock.write() {
+            if w.len() >= 8_192 {
+                w.clear();
+            }
+            w.insert(*pool, derived);
+        }
+        derived
     }
 
     /// Monta a `Instruction` de `swap` Whirlpool (11 contas).

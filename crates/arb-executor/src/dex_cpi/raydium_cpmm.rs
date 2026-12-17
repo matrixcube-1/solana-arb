@@ -60,9 +60,14 @@ pub mod real {
         .0
     }
 
-    /// Authority PDA do CPMM: `["vault_and_lp_mint_auth_seed"]`.
+    /// Authority PDA do CPMM: `["vault_and_lp_mint_auth_seed"]` (`OnceLock`).
     pub fn cpmm_authority() -> Pubkey {
-        Pubkey::find_program_address(&[AUTH_SEED], &parse_pk(CPMM_PROGRAM).expect("cpmm const")).0
+        use std::sync::OnceLock;
+        static AUTH: OnceLock<Pubkey> = OnceLock::new();
+        *AUTH.get_or_init(|| {
+            const PROG: Pubkey = Pubkey::from_str_const(CPMM_PROGRAM);
+            Pubkey::find_program_address(&[AUTH_SEED], &PROG).0
+        })
     }
 
     /// Monta a `Instruction` de `swap_base_input`.

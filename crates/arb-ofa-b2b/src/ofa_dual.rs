@@ -105,7 +105,7 @@ pub enum KolibrioBroadcastMode {
     BackrunOnly,
     /// Broadcasts via public RPCs / SWQoS after the auction window (`tx_broadcast_mode=public`).
     Public,
-    /// Forwards target tx to Jito (requires a Jito tip instruction inside tx, `tx_broadcast_mode=jito`).
+    /// Forwards target tx to Jito (requires `Authorization` GUID / `api_key` to avoid public TPU fallback, plus a Jito tip instruction inside tx, `tx_broadcast_mode=jito`).
     Jito,
     /// Submits to Jito packaged with a Kolibrio subsidy tx (requires `Authorization` GUID, `tx_broadcast_mode=subsidy`).
     Subsidy,
@@ -135,9 +135,11 @@ impl KolibrioBroadcastMode {
         }
     }
 
-    /// Per `docs.kolibrio.xyz`, `subsidy` and `tips_rebate` require authentication (`Authorization` GUID or `api_key`).
+    /// Per Kolibrio behavior and live safety guarantees, `jito`, `subsidy`, and `tips_rebate`
+    /// require explicit partner authentication (`Authorization` GUID or `api_key`) so unauthenticated
+    /// requests never degrade silently onto public TPU propagation.
     pub const fn requires_auth(self) -> bool {
-        matches!(self, Self::Subsidy | Self::TipsRebate)
+        matches!(self, Self::Jito | Self::Subsidy | Self::TipsRebate)
     }
 }
 

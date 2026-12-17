@@ -626,6 +626,8 @@ async fn connect_and_stream(
 
         if let Some(update) = msg.update_oneof {
             if let UpdateOneof::BlockMeta(ref bm) = update {
+                crate::shred_dirty::observe_slot_first_seen_global(bm.slot);
+                crate::shred_dirty::observe_slot_first_seen_global(bm.slot.saturating_add(1));
                 let height = bm.block_height.as_ref().map(|h| h.block_height).unwrap_or(0);
                 crate::shred_dirty::global_blockhash_cache().store_b58(
                     bm.slot,
@@ -635,6 +637,7 @@ async fn connect_and_stream(
                 continue;
             }
             if let UpdateOneof::Account(account_update) = update {
+                crate::shred_dirty::observe_slot_first_seen_global(account_update.slot);
                 msg_count += 1;
                 // Batched meter: one atomic op per 2048 msgs (~40k msg/s
                 // makes per-message counting wasteful); ±2047 msgs lost

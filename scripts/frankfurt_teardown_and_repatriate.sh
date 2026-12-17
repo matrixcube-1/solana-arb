@@ -7,6 +7,8 @@
 # ==============================================================================
 set -euo pipefail
 
+export PATH="${HOME}/.local/share/solana/install/active_release/bin:${HOME}/.cargo/bin:${PATH}"
+
 TREASURY_DEFAULT="5EH6qM4b3mqW2WnagpakTj4YJgyVUCKiJFqr6GoDY6Fe"
 SERVICE_NAME="solana-arb-frankfurt.service"
 KEYPAIR_PATH="${SOLANA_KEYPAIR:-/etc/solana-arb/frankfurt_solver_keypair.json}"
@@ -17,6 +19,7 @@ DO_STOP=0
 DO_ARCHIVE=0
 CONFIRM_SWEEP=0
 CLOSE_ROUTER_ID=""
+ALT_PUBKEY=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -52,6 +55,10 @@ while [[ $# -gt 0 ]]; do
             CLOSE_ROUTER_ID="$2"
             shift 2
             ;;
+        --alt)
+            ALT_PUBKEY="$2"
+            shift 2
+            ;;
         --keep-sol)
             KEEP_SOL="$2"
             shift 2
@@ -65,6 +72,7 @@ Usage: bash scripts/frankfurt_teardown_and_repatriate.sh [OPTIONS]
   --confirm-sweep            Unwrap WSOL, GC 0-balance ATAs, optionally close router, transfer SOL -> treasury
   --repatriate-to <PUBKEY>   Destination pubkey (default: ${TREASURY_DEFAULT})
   --close-router <PROGRAM>   Close router program account via solana program close to reclaim ~0.05-0.075 SOL rent
+  --alt <ALT_PUBKEY>         Deactivate & close V0 AddressLookupTable (waits/checks 513-slot cooldown)
   --keep-sol <SOL>           Amount to leave on solver wallet (default: 0.0 => ALL sweep)
   --keypair <PATH>           Solver keypair JSON (default: ${KEYPAIR_PATH})
   --rpc-url <URL>            Solana JSON-RPC URL (default: SOLANA_RPC_URL or public mainnet)
@@ -158,7 +166,15 @@ fi
 
 if [[ -n "${CLOSE_ROUTER_ID}" ]]; then
     echo "[SWEEP] Closing router program ${CLOSE_ROUTER_ID} to reclaim program rent..."
-    solana program close "${CLOSE_ROUTER_ID}" --authority "${KEYPAIR_PATH}" --recipient "${SOLVER_PK}" --bypass-warning --url "${RPC_URL}"
+    solana program close "${CLOSE_ROUTER_ID}" --authority "${KEYPAIR_PATH}" -k "${KEYPAIR_PATH}" --recipient "${REPATRIATE_TO}" --bypass-warning --url "${RPC_URL}"
+fi
+
+if [[ -n "${ALT_PUBKEY}" ]]; then
+    echo "[SWEEP] Closing / deactivating V0 ALT ${ALT_PUBKEY}..."
+    if ! solana address-lookup-table close "${ALT_PUBKEY}" --authority "${KEYPAIR_PATH}" -k "${KEYPAIR_PATH}" --recipient "${REPATRIATE_TO}" --bypass-warning --url "${RPC_URL}" 2>/dev/null; then
+        echo "[SWEEP] ALT not cooled down yet -> issuing deactivate (re-run --alt after 513 slots)..."
+        solana address-lookup-table deactivate "${ALT_PUBKEY}" --authority "${KEYPAIR_PATH}" -k "${KEYPAIR_PATH}" --bypass-warning --url "${RPC_URL}" || true
+    fi
 fi
 
 if [[ "${KEEP_SOL}" == "0.0" || "${KEEP_SOL}" == "0" ]]; then

@@ -92,36 +92,82 @@ pub mod real {
     }
 
     pub fn derive_ata(owner: &Pubkey, token_program: &Pubkey, mint: &Pubkey) -> Pubkey {
-        let ata_prog = Pubkey::from_str(ATA_PROGRAM).expect("ATA program const");
-        Pubkey::find_program_address(&[owner.as_ref(), token_program.as_ref(), mint.as_ref()], &ata_prog).0
+        use std::collections::HashMap;
+        use std::sync::{OnceLock, RwLock};
+        static CACHE: OnceLock<RwLock<HashMap<(Pubkey, Pubkey, Pubkey), Pubkey>>> = OnceLock::new();
+        let lock = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        let key = (*owner, *token_program, *mint);
+        if let Ok(r) = lock.read() {
+            if let Some(&pk) = r.get(&key) {
+                return pk;
+            }
+        }
+        const ATA_PROG: Pubkey = Pubkey::from_str_const(ATA_PROGRAM);
+        let derived = Pubkey::find_program_address(
+            &[owner.as_ref(), token_program.as_ref(), mint.as_ref()],
+            &ATA_PROG,
+        )
+        .0;
+        if let Ok(mut w) = lock.write() {
+            if w.len() >= 16_384 {
+                w.clear();
+            }
+            w.insert(key, derived);
+        }
+        derived
     }
 
     pub fn creator_vault_authority_pda(coin_creator: &Pubkey) -> Pubkey {
-        let prog = Pubkey::from_str(PUMPSWAP_PROGRAM).expect("pumpswap const");
-        Pubkey::find_program_address(&[b"creator_vault", coin_creator.as_ref()], &prog).0
+        const PROG: Pubkey = Pubkey::from_str_const(PUMPSWAP_PROGRAM);
+        Pubkey::find_program_address(&[b"creator_vault", coin_creator.as_ref()], &PROG).0
     }
 
     pub fn global_volume_accumulator_pda() -> Pubkey {
-        let prog = Pubkey::from_str(PUMPSWAP_PROGRAM).expect("pumpswap const");
-        Pubkey::find_program_address(&[b"global_volume_accumulator"], &prog).0
+        use std::sync::OnceLock;
+        static GVA: OnceLock<Pubkey> = OnceLock::new();
+        *GVA.get_or_init(|| {
+            const PROG: Pubkey = Pubkey::from_str_const(PUMPSWAP_PROGRAM);
+            Pubkey::find_program_address(&[b"global_volume_accumulator"], &PROG).0
+        })
     }
 
     pub fn user_volume_accumulator_pda(user: &Pubkey) -> Pubkey {
-        let prog = Pubkey::from_str(PUMPSWAP_PROGRAM).expect("pumpswap const");
-        Pubkey::find_program_address(&[b"user_volume_accumulator", user.as_ref()], &prog).0
+        use std::collections::HashMap;
+        use std::sync::{OnceLock, RwLock};
+        static CACHE: OnceLock<RwLock<HashMap<Pubkey, Pubkey>>> = OnceLock::new();
+        let lock = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Ok(r) = lock.read() {
+            if let Some(&pk) = r.get(user) {
+                return pk;
+            }
+        }
+        const PROG: Pubkey = Pubkey::from_str_const(PUMPSWAP_PROGRAM);
+        let derived =
+            Pubkey::find_program_address(&[b"user_volume_accumulator", user.as_ref()], &PROG).0;
+        if let Ok(mut w) = lock.write() {
+            if w.len() >= 128 {
+                w.clear();
+            }
+            w.insert(*user, derived);
+        }
+        derived
     }
 
     pub fn fee_config_pda() -> Pubkey {
-        let pump_amm = Pubkey::from_str(PUMPSWAP_PROGRAM).expect("pumpswap const");
-        let fee_prog = Pubkey::from_str(PUMPSWAP_FEE_PROGRAM).expect("fee_program const");
-        Pubkey::find_program_address(&[b"fee_config", pump_amm.as_ref()], &fee_prog).0
+        use std::sync::OnceLock;
+        static FCFG: OnceLock<Pubkey> = OnceLock::new();
+        *FCFG.get_or_init(|| {
+            const PUMP_AMM: Pubkey = Pubkey::from_str_const(PUMPSWAP_PROGRAM);
+            const FEE_PROG: Pubkey = Pubkey::from_str_const(PUMPSWAP_FEE_PROGRAM);
+            Pubkey::find_program_address(&[b"fee_config", PUMP_AMM.as_ref()], &FEE_PROG).0
+        })
     }
 
     /// Pool-v2 PDA (`["pool-v2", base_mint]`) required as trailing readonly account for
     /// PumpSwap `sell` / `buy_exact_quote_in` on upgraded pools (prevents `Custom(6062) InvalidPoolV2`).
     pub fn pool_v2_pda(base_mint: &Pubkey) -> Pubkey {
-        let prog = Pubkey::from_str(PUMPSWAP_PROGRAM).expect("pumpswap const");
-        Pubkey::find_program_address(&[b"pool-v2", base_mint.as_ref()], &prog).0
+        const PROG: Pubkey = Pubkey::from_str_const(PUMPSWAP_PROGRAM);
+        Pubkey::find_program_address(&[b"pool-v2", base_mint.as_ref()], &PROG).0
     }
 
     /// Build exact-in Direct-CPI instruction for PumpSwap (`sell` when `input_mint == base_mint`,

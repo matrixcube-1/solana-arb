@@ -247,33 +247,70 @@ pub mod real {
             .ok_or_else(|| DexCpiError::InvalidPoolData(format!("dlmm: i32 @{offset}")))
     }
 
-    /// PDA `["bin_array", lb_pair, index.to_le_bytes()]` — i64 little-endian.
+    /// PDA `["bin_array", lb_pair, index.to_le_bytes()]` — i64 little-endian (memoized).
     pub fn bin_array_pda(pool: &Pubkey, index: i32) -> Pubkey {
-        let program = parse_pk(DLMM_PROGRAM).expect("dlmm const");
-        Pubkey::find_program_address(
+        use std::collections::HashMap;
+        use std::sync::{OnceLock, RwLock};
+        static CACHE: OnceLock<RwLock<HashMap<(Pubkey, i32), Pubkey>>> = OnceLock::new();
+        let lock = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        let key = (*pool, index);
+        if let Ok(r) = lock.read() {
+            if let Some(&pk) = r.get(&key) {
+                return pk;
+            }
+        }
+        const PROG: Pubkey = Pubkey::from_str_const(DLMM_PROGRAM);
+        let derived = Pubkey::find_program_address(
             &[b"bin_array", pool.as_ref(), &(index as i64).to_le_bytes()],
-            &program,
+            &PROG,
         )
-        .0
+        .0;
+        if let Ok(mut w) = lock.write() {
+            if w.len() >= 32_768 {
+                w.clear();
+            }
+            w.insert(key, derived);
+        }
+        derived
     }
 
-    /// PDA `["oracle", lb_pair]`.
+    /// PDA `["oracle", lb_pair]` (memoized).
     pub fn oracle_pda(pool: &Pubkey) -> Pubkey {
-        let program = parse_pk(DLMM_PROGRAM).expect("dlmm const");
-        Pubkey::find_program_address(&[b"oracle", pool.as_ref()], &program).0
+        const PROG: Pubkey = Pubkey::from_str_const(DLMM_PROGRAM);
+        Pubkey::find_program_address(&[b"oracle", pool.as_ref()], &PROG).0
     }
 
     /// [SYN-F03] PDA `["bitmap", lb_pair]` — matches Meteora `lb_clmm` on-chain
-    /// and `arb_quote_exact::pda::dlmm_bitmap_extension`.
+    /// and `arb_quote_exact::pda::dlmm_bitmap_extension` (memoized).
     pub fn bitmap_extension_pda(pool: &Pubkey) -> Pubkey {
-        let program = parse_pk(DLMM_PROGRAM).expect("dlmm const");
-        Pubkey::find_program_address(&[b"bitmap", pool.as_ref()], &program).0
+        use std::collections::HashMap;
+        use std::sync::{OnceLock, RwLock};
+        static CACHE: OnceLock<RwLock<HashMap<Pubkey, Pubkey>>> = OnceLock::new();
+        let lock = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Ok(r) = lock.read() {
+            if let Some(&pk) = r.get(pool) {
+                return pk;
+            }
+        }
+        const PROG: Pubkey = Pubkey::from_str_const(DLMM_PROGRAM);
+        let derived = Pubkey::find_program_address(&[b"bitmap", pool.as_ref()], &PROG).0;
+        if let Ok(mut w) = lock.write() {
+            if w.len() >= 8_192 {
+                w.clear();
+            }
+            w.insert(*pool, derived);
+        }
+        derived
     }
 
-    /// PDA `["__event_authority"]` — constante do programa DLMM.
+    /// PDA `["__event_authority"]` — constante do programa DLMM (`OnceLock`).
     pub fn event_authority_pda() -> Pubkey {
-        let program = parse_pk(DLMM_PROGRAM).expect("dlmm const");
-        Pubkey::find_program_address(&[b"__event_authority"], &program).0
+        use std::sync::OnceLock;
+        static AUTH: OnceLock<Pubkey> = OnceLock::new();
+        *AUTH.get_or_init(|| {
+            const PROG: Pubkey = Pubkey::from_str_const(DLMM_PROGRAM);
+            Pubkey::find_program_address(&[b"__event_authority"], &PROG).0
+        })
     }
 
     /// Monta a `Instruction` de `swap2` DLMM.

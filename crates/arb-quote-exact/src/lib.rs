@@ -159,6 +159,22 @@ impl ExactPool {
             _ => None,
         }
     }
+
+    /// Resolve exact traversed + hydrated-margin `TickArrayState` start indices for Raydium CLMM.
+    /// Returns `None` on non-CLMM venues.
+    pub fn clmm_resolve_swap_tick_arrays(
+        &self,
+        amount_in: u64,
+        zero_for_one: bool,
+        margin_arrays: usize,
+    ) -> Option<Result<(Quote, Vec<i32>), QuoteError>> {
+        match self {
+            ExactPool::RaydiumClmm(p) => {
+                Some(p.resolve_swap_tick_arrays(amount_in, zero_for_one, margin_arrays))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl ExactQuote for ExactPool {

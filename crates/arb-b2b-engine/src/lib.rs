@@ -6,10 +6,11 @@ pub mod exact_int_solver;
 pub mod types;
 
 pub use blackbox_v0::{
-    apply_jito_usdc_cost_guard, compute_dual_rail_fee_split, hydrate_pool_state_ro,
-    read_passive_sysvar_clock_ts,
+    apply_jito_usdc_cost_guard, compute_dual_rail_fee_split, compute_ev_prio_cap,
+    hydrate_pool_state_ro, read_passive_sysvar_clock_ts,
     solve_best_opportunity_int, solve_best_opportunity_int_with_alts,
-    verify_onchain_mint_orientation, BLOCKRAZOR_CANNIBAL_GUARD_MAX_PRIO_LAMPORTS,
+    verify_onchain_mint_orientation, Stage2aExecutionPolicy,
+    BLOCKRAZOR_CANNIBAL_GUARD_MAX_PRIO_LAMPORTS,
     BLOCKRAZOR_GEYSER_MAX_PRIORITY_FEE_LAMPORTS, BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS,
     BLOCKRAZOR_MIN_MEV_BUDGET_LAMPORTS, BLOCKRAZOR_MIN_PRIORITY_FEE_LAMPORTS,
     BLOCKRAZOR_MIN_TIP_LAMPORTS, JITO_MAX_PRIORITY_FEE_LAMPORTS, JITO_MIN_TIP_LAMPORTS,
@@ -18,11 +19,13 @@ pub use blackbox_v0::{
 #[cfg(feature = "solana")]
 pub use blackbox_v0::{
     compile_v0_message_for_opportunity, compile_v0_message_for_opportunity_with_relay,
-    compile_v0_message_for_opportunity_with_router, encode_unsigned_sim_v0_base64,
+    compile_v0_message_for_opportunity_with_router, count_legacy_tokenkeg_cpis,
+    encode_unsigned_sim_v0_base64, recalibrate_and_sign_v0_payload,
     solve_and_build_v0, solve_and_build_v0_dual_jito_and_blockrazor,
     solve_and_build_v0_dual_jito_and_blockrazor_with_policy,
     solve_and_build_v0_dual_jito_and_blockrazor_with_router,
-    solve_and_build_v0_multi_rail_with_router, solve_and_build_v0_with_relay,
+    solve_and_build_v0_multi_rail_stage2a, solve_and_build_v0_multi_rail_with_router,
+    solve_and_build_v0_with_relay,
     solve_and_build_v0_with_relay_and_client_alts, solve_and_build_v0_with_relay_and_router,
     solve_and_build_v0_with_relay_and_router_with_client_alts,
     solve_and_build_v0_with_tiered_relay_and_client_alts,
@@ -3109,7 +3112,7 @@ mod tests {
         assert_eq!(build(16), 240);
         // Beyond the cap the route table stays bounded.
         assert_eq!(build(18), MAX_ROUTES_PER_MINT);
-        assert_eq!(MAX_THREE_HOP_EVALS_PER_MINT, 24);
+        assert_eq!(MAX_THREE_HOP_EVALS_PER_MINT, 6);
     }
     #[test]
     fn v37_usdc_flashloan_net_covers_all_fees_at_100k_300k_500k_2m() {
@@ -4610,6 +4613,243 @@ mod tests {
         assert!(
             keys.contains(&wsol) && !keys.contains(&usdc),
             "PumpSwap all_subscribed_account_pubkeys must include hub base_mint while keeping non-base quote hub excluded"
+        );
+    }
+
+    #[test]
+    fn all_pay_ev_prio_cap_deducts_full_base_signature_fee_and_enforces_positive_ev() {
+        // Tier 1 (k_bps = 11_500 => beta = 10_000 / 21_500 = 0.465116):
+        // On G = 100_000 L: floor(beta * G) = 46_511 L => F_prio = 46_511 - 5_000 = 41_511 L
+        // so C_tx = 5_000 + 41_511 = 46_511 L <= beta * G.
+        let prio_t1 = compute_ev_prio_cap(100_000, 11_500);
+        assert_eq!(prio_t1, 41_511);
+        assert_eq!(prio_t1 + 5_000, 46_511);
+
+        // Tier 2 (k_bps = 17_000 => beta = 10_000 / 27_000 = 0.370370):
+        // On G = 100_000 L: floor(beta * G) = 37_037 L => F_prio = 37_037 - 5_000 = 32_037 L.
+        let prio_t2 = compute_ev_prio_cap(100_000, 17_000);
+        assert_eq!(prio_t2, 32_037);
+
+        // Dead-zone: when floor(beta * G) <= 5_000 L (e.g. G = 10_000 L => 4_651 L < 5_000 L), returns 0 (No-shoot).
+        assert_eq!(compute_ev_prio_cap(10_000, 11_500), 0);
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn all_pay_swqos_onchain_min_gross_delta_excludes_sunk_tx_fee_while_preserving_ex_ante_filter() {
+        use arb_executor::pinocchio_router::decode_wire_bytes;
+        use arb_network::ShredDirtySet;
+        use arb_quote_exact::store::AccountStore;
+        use solana_sdk::{
+            hash::Hash, message::VersionedMessage, signature::Signer,
+            transaction::VersionedTransaction,
+        };
+
+        let wsol = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+        let usdc = Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let meme = Pubkey::new_unique();
+        let spl_tok = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let router_pk = Pubkey::new_unique();
+        let payer = solana_sdk::signer::keypair::keypair_from_seed(&[0x55u8; 32]).unwrap();
+
+        let mk_v4_low = |pool_pk: Pubkey, va: Pubkey, vb: Pubkey, ra: u64, rb: u64| {
+            let mut raw = vec![0u8; 752];
+            raw[0..8].copy_from_slice(&1u64.to_le_bytes());
+            raw[176..184].copy_from_slice(&1u64.to_le_bytes());
+            raw[184..192].copy_from_slice(&10_000u64.to_le_bytes());
+            raw[336..368].copy_from_slice(va.as_ref());
+            raw[368..400].copy_from_slice(vb.as_ref());
+            raw[400..432].copy_from_slice(wsol.as_ref());
+            raw[432..464].copy_from_slice(meme.as_ref());
+            let mut sa = vec![0u8; 72];
+            sa[64..72].copy_from_slice(&ra.to_le_bytes());
+            let mut sb = vec![0u8; 72];
+            sb[64..72].copy_from_slice(&rb.to_le_bytes());
+            let meta = CuratedPoolMeta {
+                pool_pk,
+                pool_b58: pool_pk.to_string(),
+                dex: ExecutableDex::RaydiumV4,
+                program_id: ExecutableDex::RaydiumV4.program_id_str().parse().unwrap(),
+                token_a_mint: wsol,
+                token_b_mint: meme,
+                token_a_program: spl_tok,
+                token_b_program: spl_tok,
+                decimals_a: 9,
+                decimals_b: 6,
+                vault_a: Some(va),
+                vault_b: Some(vb),
+                amm_config: None,
+                prewarmed_arrays: Vec::new(),
+                base_fee_ppm: 100,
+                empirical_leg_cu_p99: 36_000,
+                mev_score_scaled: 1,
+            };
+            (meta, raw, sa, sb)
+        };
+
+        let mk_kamino = |mint: Pubkey| arb_executor::KaminoFlashAccounts {
+            user_authority: payer.pubkey().to_string(),
+            lending_market_authority: Pubkey::new_unique().to_string(),
+            lending_market: Pubkey::new_unique().to_string(),
+            reserve: Pubkey::new_unique().to_string(),
+            reserve_liquidity_mint: mint.to_string(),
+            reserve_source_liquidity: Pubkey::new_unique().to_string(),
+            user_destination_liquidity: Pubkey::new_unique().to_string(),
+            reserve_liquidity_fee_receiver: Pubkey::new_unique().to_string(),
+        };
+        let reserves = arb_executor::KaminoReservePair {
+            wsol: mk_kamino(wsol),
+            usdc: mk_kamino(usdc),
+        };
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
+            rev_recv_address: payer.pubkey(),
+            priority_micro_lamports: 0,
+        });
+        let warm = arb_executor::WarmAltSnapshot::default();
+
+        // 1. Tight ~65k L spread: passes Own-WSOL floor (45k L) with ex-post min_gross_delta == 1,
+        //    but fails Kamino floor (80k L) when Own-WSOL is disabled.
+        let (p1, p2) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let (va1, vb1, va2, vb2) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let (m1, r1, bva1, bvb1) = mk_v4_low(p1, va1, vb1, 200_000_000, 200_000_000);
+        let (m2, r2, bva2, bvb2) = mk_v4_low(p2, va2, vb2, 210_500_000, 200_000_000);
+        let uni = PoolUniverse::from_curated_pools(
+            1, 1, vec![m1, m2], wsol, usdc, DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let mut store = AccountStore::with_max_slot_lag(2);
+        for (pk, d) in [(p1, r1), (va1, bva1), (vb1, bvb1), (p2, r2), (va2, bva2), (vb2, bvb2)] {
+            store.track(pk.to_bytes());
+            store.upsert(pk.to_bytes(), 100, &d);
+        }
+        store.advance_watermark(100);
+
+        let s2b_policy = Stage2aExecutionPolicy {
+            min_gross_profit_lamports: 80_000,
+            min_gross_profit_own_wsol_lamports: 45_000,
+            whale_trap_gross_lamports: 0,
+            whale_trap_max_prio_lamports: 0,
+            defer_swqos_sign: false,
+        };
+        let own_cfg = SolverConfigInt {
+            own_wsol_balance_raw: 500_000_000,
+            kamino_fee_ppm: 100,
+            min_net_profit_wsol_raw: 1_000,
+            max_borrow_wsol_raw: 500_000_000,
+            ..SolverConfigInt::default()
+        };
+        let sw_cfg = SwqosBuildConfig {
+            enabled: true,
+            tip_account: None,
+            min_tip_lamports: 0,
+            policy_override: Some(Some((11_500, 45_000))),
+            max_priority_fee_lamports: Some(45_000),
+        };
+        let own_res = solve_and_build_v0_multi_rail_stage2a(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &own_cfg,
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(sw_cfg),
+            Some(router_pk),
+            s2b_policy,
+        )
+        .expect("Own-WSOL 65k L spread must pass dedicated 45k L floor");
+        let tx_sw = own_res.tx_swqos.expect("tx_swqos must build");
+        assert!(tx_sw.opportunity.use_own_wsol);
+        assert!(tx_sw.opportunity.gross_profit_raw >= 45_000 && tx_sw.opportunity.gross_profit_raw < 80_000);
+        let VersionedMessage::V0(msg) = bincode::deserialize::<VersionedTransaction>(&tx_sw.raw_tx_bytes)
+            .unwrap()
+            .message
+        else {
+            panic!("V0");
+        };
+        let r_ix = msg
+            .instructions
+            .iter()
+            .find(|ix| msg.account_keys[usize::from(ix.program_id_index)] == router_pk)
+            .unwrap();
+        let wire = decode_wire_bytes(&r_ix.data).unwrap();
+        assert_eq!(
+            wire.min_gross_delta,
+            tx_sw.opportunity.kamino_fee_raw + tx_sw.opportunity.partner_rebate_lamports + 1,
+            "All-Pay SWQoS on-chain min_gross_delta must exclude sunk tx fee (1 L on Own-WSOL)"
+        );
+
+        // Same ~65k L spread with Own-WSOL disabled falls below Kamino 80k L floor.
+        let kamino_blocked = solve_and_build_v0_multi_rail_stage2a(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &SolverConfigInt { own_wsol_balance_raw: 0, ..own_cfg },
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(sw_cfg),
+            Some(router_pk),
+            s2b_policy,
+        );
+        assert!(kamino_blocked.is_none(), "Kamino below 80k L gross must still reject");
+
+        // 2. Ex-ante negative EV must fail even though ex-post floor excludes tx fee.
+        let neg_ev = solve_and_build_v0_multi_rail_stage2a(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &SolverConfigInt { min_net_profit_wsol_raw: 500_000, ..own_cfg },
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(sw_cfg),
+            Some(router_pk),
+            s2b_policy,
+        );
+        assert!(
+            neg_ev.is_none_or(|d| d.tx_swqos.is_none()),
+            "Ex-ante EV check must still drop negative EV tx_swqos"
         );
     }
 }

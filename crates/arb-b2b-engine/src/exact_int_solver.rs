@@ -1054,6 +1054,7 @@ fn optimize_route_exact_int_impl<'a>(
                 kamino_fee_ppm: 0,
                 ..*cfg
             };
+            let own_prune_floor = best_net_lamports_so_far.map(|b| (b * 100) / 135);
             let own_cand = optimize_route_exact_int_inner(
                 universe,
                 route,
@@ -1063,16 +1064,20 @@ fn optimize_route_exact_int_impl<'a>(
                 policy,
                 leg_states,
                 fast_monotone_prune,
-                best_net_lamports_so_far,
+                own_prune_floor,
                 spot_ratio_override,
                 leg_memo,
             );
             return match (kamino_cand, own_cand) {
                 (Some(k), Some(o)) => {
-                    if o.net_profit_raw >= k.net_profit_raw {
-                        Some(o)
-                    } else {
+                    // Own-WSOL avoids global Kamino Reserve write-lock contention AND saves ~80k CU
+                    // (~+80% higher ComputeUnitPrice score in leader PrioGraph at equal lamports).
+                    // Require Kamino to beat Own-WSOL by >= max(25_000 L, 35% of own_wsol net).
+                    let req_kamino_edge = (o.net_profit_raw.saturating_mul(35) / 100).max(25_000);
+                    if k.net_profit_raw >= o.net_profit_raw.saturating_add(req_kamino_edge) {
                         Some(k)
+                    } else {
+                        Some(o)
                     }
                 }
                 (None, Some(o)) => Some(o),

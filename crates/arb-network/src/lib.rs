@@ -30,9 +30,9 @@ pub use erpc_swqos::{
     erpc_tip_recipient_bytes, precheck_signed_tx, swqos_region_from_str, ErpcSwqosRail,
 };
 pub use leader_schedule::{
-    parse_erpc_leader_slots, run_erpc_leader_slots_poller, run_leader_schedule_poller,
-    ErpcLeaderSlot, LeaderGeoFallback, LeaderScheduleSnapshot, LeaderScheduleTracker,
-    DEFAULT_JITO_VALIDATORS_URL,
+    extract_routable_cluster_node_addrs, parse_erpc_leader_slots, run_erpc_leader_slots_poller,
+    run_leader_schedule_poller, ErpcLeaderSlot, LeaderGeoFallback, LeaderScheduleSnapshot,
+    LeaderScheduleTracker, DEFAULT_JITO_VALIDATORS_URL,
 };
 pub use grpc_stream::{
     run_yellowstone_stream, run_yellowstone_stream_with_control, ExactAccountUpdate,
@@ -58,7 +58,8 @@ pub use pallas::{
 pub use pool_update::PoolUpdate;
 pub use shred_dirty::{
     extract_tx_writable_static_keys, global_blockhash_cache, global_confirmed_blockhash_cache,
-    read_compact_u16, BlockhashStamp, LockFreeBlockhashCache, ShredDirtySet, SHRED_DIRTY_BUCKETS,
+    global_slot_elapsed_ms, observe_slot_first_seen_global, read_compact_u16, BlockhashStamp,
+    LockFreeBlockhashCache, ShredDirtySet, SHRED_DIRTY_BUCKETS,
 };
 pub use shred_entries::{
     decode_probe_offset, decode_tx_account_keys, dex_program_filter, for_each_shred_tx,

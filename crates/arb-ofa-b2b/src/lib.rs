@@ -175,7 +175,22 @@ mod tests {
         assert_eq!(body_signal["params"][0], b58_tx);
         assert_eq!(body_signal["params"][1]["encoding"], "base58");
 
-        // 3. Authenticated Kolibrio modes (`tips_rebate`, `subsidy`) fail closed in live mode without GUID/api_key.
+        // 3. Authenticated Kolibrio modes (`jito`, `tips_rebate`, `subsidy`) fail closed in live mode without GUID/api_key.
+        let unauth_jito = OfaDualModeHttpTransport::new(
+            OfaProviderFlavor::KolibrioFrankfurt,
+            KOLIBRIO_SOL_RPC_FRA,
+            None,
+            atomic,
+            200,
+        )
+        .unwrap()
+        .with_kolibrio_options(KolibrioQueryOptions {
+            atomic_broadcast_mode: Some(KolibrioBroadcastMode::Jito),
+            delay_ms: Some(0),
+            frontrun_protection: Some(true),
+        });
+        assert!(unauth_jito.prepare_wire_request(&signed, &atomic).is_err());
+
         let unauth_tips_rebate = OfaDualModeHttpTransport::new(
             OfaProviderFlavor::KolibrioFrankfurt,
             KOLIBRIO_SOL_RPC_FRA,

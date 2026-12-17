@@ -283,6 +283,7 @@ pub struct PinaxTokenApiSource {
     pub expand_mints_max: usize,
     pub max_candidates: usize,
     pub geyser_live_pools: Option<SharedGeyserDiscoveredPools>,
+    fast_boot_epoch_done: std::sync::atomic::AtomicBool,
     cached_jwt: RwLock<Option<(String, u64)>>,
     prefetched_accounts: std::sync::Mutex<Vec<(String, String, Vec<u8>, u64, u64)>>,
 }
@@ -307,6 +308,7 @@ impl PinaxTokenApiSource {
             expand_mints_max: DEFAULT_STAGE1C_EXPAND_MINTS,
             max_candidates: 16_384,
             geyser_live_pools: None,
+            fast_boot_epoch_done: std::sync::atomic::AtomicBool::new(false),
             cached_jwt: RwLock::new(None),
             prefetched_accounts: std::sync::Mutex::new(Vec::new()),
         })
@@ -1100,6 +1102,9 @@ async fn fetch_pumpswap_dexscreener_hints(
 /// Stage 1C long-tail expansion width (mints queried on DexScreener `/token-pairs`).
 /// Paced at 4 requests / 850 ms by `expand_dexscreener_token_pairs`.
 pub const DEFAULT_STAGE1C_EXPAND_MINTS: usize = 600;
+/// Fast-Boot Epoch-1 Stage-1C width (`4` batches of `4` = `2.55 s` max sleep instead of `126.65 s`)
+/// so Epoch 1 publishes `> 1,100` pools in `< 12 s`, followed asynchronously by full `600`-mint Epoch 2.
+pub const FAST_BOOT_STAGE1C_EXPAND_MINTS: usize = 16;
 
 fn rank_expand_mints(
     mut ranked_mints: Vec<(String, u32, f64)>,
@@ -1126,7 +1131,7 @@ async fn expand_dexscreener_token_pairs(
 ) {
     for (idx, chunk) in mints.chunks(4).enumerate() {
         if idx > 0 {
-            tokio::time::sleep(Duration::from_millis(850)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
         let mut join_set = tokio::task::JoinSet::new();
         for m in chunk {
@@ -1819,8 +1824,16 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
             .into_iter()
             .map(|(m, (cnt, vol))| (m, cnt, vol))
             .collect();
+        let is_first_boot_epoch = !self
+            .fast_boot_epoch_done
+            .swap(true, std::sync::atomic::Ordering::AcqRel);
+        let eff_expand_max = if is_first_boot_epoch {
+            self.expand_mints_max.min(FAST_BOOT_STAGE1C_EXPAND_MINTS)
+        } else {
+            self.expand_mints_max
+        };
         let expand_mints =
-            rank_expand_mints(ranked_mints, &pumpswap_priority_mints, self.expand_mints_max);
+            rank_expand_mints(ranked_mints, &pumpswap_priority_mints, eff_expand_max);
         expand_dexscreener_token_pairs(&self.client, &expand_mints, &mut stats_by_pool).await;
 
         let now_after_expand = SystemTime::now()
@@ -1947,7 +1960,7 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
         let wsol_pk: Pubkey = WSOL_MINT_STR.parse()?;
         let usdc_pk: Pubkey = USDC_MINT_STR.parse()?;
 
-        let mut aux_keys: Vec<Pubkey> = Vec::with_capacity(pool_accts.len() * 3);
+        let mut aux_keys: Vec<Pubkey> = Vec::with_capacity(pool_accts.len() * 4);
         let mut decoded_topos = FxHashMap::default();
         for (&pool_pk, (owner, raw)) in &pool_accts {
             let Some(dex) = ExecutableDex::from_program_id_str(owner)
@@ -1958,14 +1971,21 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
             };
             if let Some(topo) = decode_onchain_pool_topology(dex, raw) {
                 aux_keys.extend(collect_stage2_aux_keys_for_pool(&topo, wsol_pk, usdc_pk));
-                let non_contig = extract_non_contiguous_bitmap_array_indices(
-                    dex,
-                    raw,
-                    topo.5,
-                    topo.6,
-                    arb_quote_exact::MAX_TX_ARRAYS,
-                );
-                decoded_topos.insert(pool_pk, (dex, topo, non_contig));
+                let ext_pk = match dex {
+                    ExecutableDex::RaydiumClmm => {
+                        arb_quote_exact::pda::clmm_bitmap_extension(&pool_pk.to_bytes())
+                            .map(Pubkey::from)
+                    }
+                    ExecutableDex::MeteoraDlmm => {
+                        arb_quote_exact::pda::dlmm_bitmap_extension(&pool_pk.to_bytes())
+                            .map(Pubkey::from)
+                    }
+                    _ => None,
+                };
+                if let Some(epk) = ext_pk {
+                    aux_keys.push(epk);
+                }
+                decoded_topos.insert(pool_pk, (dex, topo, ext_pk));
             }
         }
         aux_keys.sort_unstable();
@@ -1975,9 +1995,23 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
         let spl_prog: Pubkey = crate::token2022_shield::SPL_TOKEN_PROGRAM_STR.parse()?;
         let mut out = Vec::with_capacity(decoded_topos.len());
 
-        for (pool_pk, (dex, (ma, mb, va, vb, amm_cfg, active_tb, spacing, base_fee_fallback), non_contig)) in
+        for (pool_pk, (dex, (ma, mb, va, vb, amm_cfg, active_tb, spacing, base_fee_fallback), ext_pk)) in
             decoded_topos
         {
+            let ext_bytes_opt = ext_pk
+                .and_then(|k| aux_accts.get(&k))
+                .map(|(_, b)| b.as_slice());
+            let non_contig = extract_non_contiguous_bitmap_array_indices_with_ext(
+                dex,
+                pool_accts
+                    .get(&pool_pk)
+                    .map(|(_, b)| b.as_slice())
+                    .unwrap_or(&[]),
+                ext_bytes_opt,
+                active_tb,
+                spacing,
+                6,
+            );
             let fee_ppm = amm_cfg
                 .and_then(|ck| aux_accts.get(&ck))
                 .and_then(|(_, b)| extract_amm_config_fee_ppm(dex, b))
@@ -2242,6 +2276,24 @@ pub fn extract_non_contiguous_bitmap_array_indices(
     spacing: Option<u16>,
     max_per_side: usize,
 ) -> Vec<i64> {
+    extract_non_contiguous_bitmap_array_indices_with_ext(
+        dex,
+        pool_bytes,
+        None,
+        active_tick_or_bin,
+        spacing,
+        max_per_side,
+    )
+}
+
+pub fn extract_non_contiguous_bitmap_array_indices_with_ext(
+    dex: ExecutableDex,
+    pool_bytes: &[u8],
+    ext_bytes: Option<&[u8]>,
+    active_tick_or_bin: Option<i32>,
+    spacing: Option<u16>,
+    max_per_side: usize,
+) -> Vec<i64> {
     let Some(active) = active_tick_or_bin else {
         return Vec::new();
     };
@@ -2266,29 +2318,65 @@ pub fn extract_non_contiguous_bitmap_array_indices(
         ExecutableDex::MeteoraDlmm => i64::from(active).div_euclid(70),
         _ => return Vec::new(),
     };
-    let mut below: Vec<i64> = Vec::new();
-    let mut above: Vec<i64> = Vec::new();
-    for w_i in 0..16 {
-        let mut bits = u64::from_le_bytes(
-            pool_bytes[bitmap_off + w_i * 8..bitmap_off + (w_i + 1) * 8]
-                .try_into()
-                .unwrap_or([0u8; 8]),
-        );
-        while bits != 0 {
-            let bit = bits.trailing_zeros() as i64;
-            let slot_idx = (w_i as i64) * 64 + bit - 512;
-            if slot_idx < cur_slot {
-                below.push(slot_idx);
-            } else if slot_idx > cur_slot && above.len() < max_per_side {
-                above.push(slot_idx);
-            }
-            bits &= bits - 1;
+
+    let clmm_ext = if dex == ExecutableDex::RaydiumClmm {
+        ext_bytes.and_then(|b| arb_quote_exact::raydium_clmm::parse_bitmap_extension(b).ok())
+    } else {
+        None
+    };
+    let dlmm_ext = if dex == ExecutableDex::MeteoraDlmm {
+        ext_bytes.and_then(|b| arb_quote_exact::dlmm::parse_bitmap_extension(b).ok())
+    } else {
+        None
+    };
+
+    let is_slot_set = |slot_idx: i64| -> bool {
+        if (-512..512).contains(&slot_idx) {
+            let bit_pos = (slot_idx + 512) as usize;
+            let word = u64::from_le_bytes(
+                pool_bytes[bitmap_off + (bit_pos / 64) * 8..bitmap_off + (bit_pos / 64 + 1) * 8]
+                    .try_into()
+                    .unwrap_or([0u8; 8]),
+            );
+            ((word >> (bit_pos % 64)) & 1) != 0
+        } else if let Some(ref c_ext) = clmm_ext {
+            i32::try_from(slot_idx)
+                .ok()
+                .is_some_and(|s| c_ext.is_slot_set(s))
+        } else if let Some(ref d_ext) = dlmm_ext {
+            i32::try_from(slot_idx).ok().is_some_and(|s| d_ext.bit(s))
+        } else {
+            false
         }
+    };
+
+    let (min_slot, max_slot) = match (&clmm_ext, &dlmm_ext) {
+        (Some(_), _) => (-7680i64, 7679i64),
+        (_, Some(_)) => (
+            i64::from(arb_quote_exact::dlmm::BinArrayBitmapExtension::MIN_EXT_INDEX),
+            i64::from(arb_quote_exact::dlmm::BinArrayBitmapExtension::MAX_EXT_INDEX),
+        ),
+        (None, None) => (-512i64, 511i64),
+    };
+
+    let mut below: Vec<i64> = Vec::with_capacity(max_per_side);
+    let mut s = cur_slot.saturating_sub(1).min(max_slot);
+    while s >= min_slot && below.len() < max_per_side {
+        if is_slot_set(s) {
+            below.push(s);
+        }
+        s -= 1;
     }
-    if below.len() > max_per_side {
-        below.drain(..below.len() - max_per_side);
+
+    let mut above: Vec<i64> = Vec::with_capacity(max_per_side);
+    let mut s_up = cur_slot.saturating_add(1).max(min_slot);
+    while s_up <= max_slot && above.len() < max_per_side {
+        if is_slot_set(s_up) {
+            above.push(s_up);
+        }
+        s_up += 1;
     }
-    below.reverse();
+
     let slots = below.into_iter().chain(above);
     match dex {
         ExecutableDex::RaydiumClmm => {

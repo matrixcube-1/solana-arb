@@ -173,6 +173,10 @@ impl AppConfig {
 
         self.erpc_swqos.validate()?;
 
+        if self.b2b.enabled {
+            self.b2b.ofa.validate_ready(self.execution.dry_run)?;
+        }
+
         if !self.execution.dry_run && self.blockrazor.enabled {
             if self.blockrazor.resolve_api_key().trim().is_empty() {
                 anyhow::bail!(
@@ -295,6 +299,14 @@ impl AppConfig {
         }
         if self.execution.preblock_skip_window_ms > 0 {
             // Enforced via `ShredDirtySet` pre-block write-lock collision guard in `arb-b2b-engine`.
+        }
+        if (self.fees.priority_fee_profit_share_pct - default_priority_fee_profit_share_pct()).abs()
+            > 1e-9
+        {
+            w.push(format!(
+                "fees.priority_fee_profit_share_pct={} is set but frankfurt_b2b_engine uses RTT-tier EV k instead",
+                self.fees.priority_fee_profit_share_pct
+            ));
         }
         w
     }
@@ -793,6 +805,75 @@ pub struct ExecutionConfig {
     /// Local filesystem path to `arb_pinocchio_router.so` ELF loaded into `InRamSvmSimulator`.
     #[serde(default = "default_pinocchio_router_elf_path")]
     pub pinocchio_router_elf_path: String,
+    /// Minimum gross profit (lamports, after flash fee, before priority fee / tip) required to dispatch (`0` = disabled).
+    #[serde(default)]
+    pub min_gross_profit_lamports: u64,
+    /// Gross profit threshold (lamports) above which Geyser all-pay SWQoS priority fees are clamped to `whale_trap_max_prio_lamports` (`0` = disabled).
+    #[serde(default)]
+    pub whale_trap_gross_lamports: u64,
+    /// Maximum Geyser all-pay SWQoS priority fee (lamports) when `gross_profit >= whale_trap_gross_lamports`.
+    #[serde(default = "default_whale_trap_max_prio_lamports")]
+    pub whale_trap_max_prio_lamports: u64,
+    /// Maximum all-pay SWQoS transactions dispatched per detection slot (`0` = unlimited, `1` = strict 1 TX/slot write-lock guard).
+    #[serde(default)]
+    pub max_inflight_tx_per_slot: u32,
+    /// Per-pool-pair cooldown in slots before re-dispatching SWQoS on the same pool pair (`0` = disabled).
+    #[serde(default)]
+    pub route_cooldown_slots: u64,
+    /// Block Geyser all-pay SWQoS sends when target leader RTT is unknown (`None`) instead of failing open.
+    #[serde(default)]
+    pub fail_closed_on_unknown_rtt: bool,
+    /// Maximum allowed leader RTT (ms) from Frankfurt for Geyser all-pay SWQoS sends (`25` ms default EU horizon).
+    #[serde(default = "default_max_leader_rtt_ms")]
+    pub max_leader_rtt_ms: u64,
+    /// On `detect_slot % 4 == 3` (last slot of 4-slot rotation), require `leader(detect_slot + 1)` to also satisfy `max_leader_rtt_ms` for Geyser SWQoS sends.
+    #[serde(default)]
+    pub enforce_next_leader_on_last_slot: bool,
+    /// Maximum projected Mainnet `SetComputeUnitLimit` allowed after 2-stage InRAM-SVM CU calibration (`0` = uncapped).
+    #[serde(default = "default_max_outbound_cu_limit")]
+    pub max_outbound_cu_limit: u32,
+    /// Minimum gross profit (lamports, after flash fee, before priority fee / tip) required on the
+    /// fast `Own-WSOL` path (`0` = fall back to `min_gross_profit_lamports`).
+    #[serde(default = "default_min_gross_profit_own_wsol_lamports")]
+    pub min_gross_profit_own_wsol_lamports: u64,
+    /// Maximum Geyser all-pay ERPC SWQoS priority fee (lamports) for spreads below `geyser_jito_only_gross_lamports`.
+    #[serde(default = "default_geyser_swqos_max_prio_lamports")]
+    pub geyser_swqos_max_prio_lamports: u64,
+    /// Gross profit threshold (lamports) at or above which Geyser bypasses all-pay SWQoS and
+    /// routes strictly to zero-revert-cost `BlockRazor` / `Jito` rails (`0` = disabled).
+    #[serde(default = "default_geyser_jito_only_gross_lamports")]
+    pub geyser_jito_only_gross_lamports: u64,
+    /// Maximum ShredStream pre-block ERPC SWQoS priority fee (lamports).
+    #[serde(default = "default_shred_swqos_max_prio_lamports")]
+    pub shred_swqos_max_prio_lamports: u64,
+}
+
+fn default_min_gross_profit_own_wsol_lamports() -> u64 {
+    45_000
+}
+
+fn default_geyser_swqos_max_prio_lamports() -> u64 {
+    45_000
+}
+
+fn default_geyser_jito_only_gross_lamports() -> u64 {
+    800_000
+}
+
+fn default_shred_swqos_max_prio_lamports() -> u64 {
+    95_000
+}
+
+fn default_whale_trap_max_prio_lamports() -> u64 {
+    0
+}
+
+fn default_max_leader_rtt_ms() -> u64 {
+    25
+}
+
+fn default_max_outbound_cu_limit() -> u32 {
+    280_000
 }
 
 fn default_pinocchio_router_elf_path() -> String {
@@ -1331,6 +1412,9 @@ pub struct RiskConfig {
     /// Optional cumulative realized loss breaker in SOL (`0.0` = disabled).
     #[serde(default)]
     pub max_daily_loss_sol: f64,
+    /// Optional per-session in-memory realized loss stop in lamports (`0` = disabled; e.g. `3_000_000` = `0.003 SOL`).
+    #[serde(default)]
+    pub max_session_loss_lamports: u64,
     /// Trip a permanent automatic circuit-breaker (`CIRCUIT_BREAKER_TRIPPED`) after
     /// `max_consecutive_failures` consecutive failed/losing executions.
     #[serde(default)]
@@ -2009,7 +2093,7 @@ impl B2bOfaConfig {
         }
         if !dry_run
             && self.is_kolibrio()
-            && matches!(mode.as_str(), "subsidy" | "tips_rebate")
+            && matches!(mode.as_str(), "jito" | "subsidy" | "tips_rebate")
             && self.resolve_auth_header().is_none()
             && !url.contains("api_key=")
         {
@@ -2469,6 +2553,19 @@ mod tests {
             pinocchio_router_enabled: false,
             pinocchio_router_program_id: String::new(),
             pinocchio_router_elf_path: default_pinocchio_router_elf_path(),
+            min_gross_profit_lamports: 0,
+            whale_trap_gross_lamports: 0,
+            whale_trap_max_prio_lamports: default_whale_trap_max_prio_lamports(),
+            max_inflight_tx_per_slot: 0,
+            route_cooldown_slots: 0,
+            fail_closed_on_unknown_rtt: false,
+            max_leader_rtt_ms: default_max_leader_rtt_ms(),
+            enforce_next_leader_on_last_slot: false,
+            max_outbound_cu_limit: default_max_outbound_cu_limit(),
+            min_gross_profit_own_wsol_lamports: default_min_gross_profit_own_wsol_lamports(),
+            geyser_swqos_max_prio_lamports: default_geyser_swqos_max_prio_lamports(),
+            geyser_jito_only_gross_lamports: default_geyser_jito_only_gross_lamports(),
+            shred_swqos_max_prio_lamports: default_shred_swqos_max_prio_lamports(),
         }
     }
 
@@ -2736,6 +2833,7 @@ stale_pool_ttl_ms=0"#,
         app.network.okx_router_url = "https://okx".into();
         app.scanner.mode = "other".into();
         app.network.rpc_ws_url = "ws://x".into();
+        app.fees.priority_fee_profit_share_pct = 45.0;
         let w = app.unwired_field_warnings();
         for needle in [
             "pallas",
@@ -2745,6 +2843,7 @@ stale_pool_ttl_ms=0"#,
             "okx_router_url",
             "scanner.mode",
             "rpc_ws_url",
+            "priority_fee_profit_share_pct=45",
         ] {
             assert!(w.iter().any(|m| m.contains(needle)), "missing warning for {needle}: {w:?}");
         }
@@ -2764,6 +2863,7 @@ stale_pool_ttl_ms=0"#,
         quiet.scanner.mode = default_scanner_mode();
         quiet.network.rpc_ws_url = String::new();
         quiet.execution.preblock_skip_window_ms = 0;
+        quiet.fees.priority_fee_profit_share_pct = default_priority_fee_profit_share_pct();
         assert!(quiet.unwired_field_warnings().is_empty());
     }
 
@@ -2931,12 +3031,19 @@ stale_pool_ttl_ms=0"#,
         assert!(unexpanded_live.validate_ready(true).is_ok());
         assert!(unexpanded_live.validate_ready(false).is_err());
 
-        let jito_mode_ok = B2bOfaConfig {
+        let jito_mode_no_auth = B2bOfaConfig {
             enabled: true,
             broadcast_mode: "jito".into(),
+            auth_header: String::new(),
             delay_ms: Some(0),
             frontrun_protection: Some(true),
             ..B2bOfaConfig::default()
+        };
+        assert!(jito_mode_no_auth.validate_ready(false).is_err());
+
+        let jito_mode_ok = B2bOfaConfig {
+            auth_header: "550e8400-e29b-41d4-a716-446655440000".into(),
+            ..jito_mode_no_auth
         };
         assert!(jito_mode_ok.validate_ready(false).is_ok());
 
@@ -3046,6 +3153,40 @@ stale_pool_ttl_ms=0"#,
         cfg.execution.dry_run = false;
         cfg.execution.pinocchio_router_elf_path = "/nonexistent/arb_pinocchio_router.so".into();
         assert!(cfg.validate_live_ready().is_err());
+    }
+
+    #[test]
+    fn stage2a_execution_and_risk_guards_parse_from_live_025sol_profile() {
+        let cfg: AppConfig = toml::from_str(include_str!(
+            "../../../config.kolibrio.frankfurt.live_025sol.example.toml"
+        ))
+        .expect("live_025sol example profile must parse strictly under deny_unknown_fields");
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.fees.max_priority_fee_lamports, 300_000);
+        assert_eq!(cfg.execution.exact_max_slot_lag, 1);
+        assert_eq!(cfg.execution.min_gross_profit_lamports, 80_000);
+        assert_eq!(cfg.execution.min_gross_profit_own_wsol_lamports, 45_000);
+        assert_eq!(cfg.execution.geyser_swqos_max_prio_lamports, 45_000);
+        assert_eq!(cfg.execution.geyser_jito_only_gross_lamports, 800_000);
+        assert_eq!(cfg.execution.shred_swqos_max_prio_lamports, 95_000);
+        assert_eq!(cfg.execution.whale_trap_gross_lamports, 5_000_000);
+        assert_eq!(cfg.execution.whale_trap_max_prio_lamports, 0);
+        assert_eq!(cfg.execution.max_inflight_tx_per_slot, 1);
+        assert_eq!(cfg.execution.route_cooldown_slots, 2);
+        assert!(cfg.execution.fail_closed_on_unknown_rtt);
+        assert_eq!(cfg.execution.max_leader_rtt_ms, 25);
+        assert!(cfg.execution.enforce_next_leader_on_last_slot);
+        assert_eq!(cfg.execution.max_outbound_cu_limit, 280_000);
+        assert_eq!(cfg.risk.max_consecutive_failures, 6);
+        assert!((cfg.risk.max_revert_rate_pct - 100.0).abs() < 1e-12);
+        assert!(!cfg.risk.circuit_breaker_on_max_failures);
+        assert!((cfg.risk.max_daily_loss_sol - 0.015).abs() < 1e-12);
+        assert_eq!(cfg.risk.max_session_loss_lamports, 3_000_000);
+        assert!(!cfg.b2b.ofa.enabled);
+        assert!(cfg.blockrazor.enabled);
+        assert_eq!(cfg.blockrazor.mode, "sandwichMitigation");
+        assert!(cfg.blockrazor.revert_protection);
+        assert!(cfg.erpc_swqos.send_on_shred);
     }
 }
 

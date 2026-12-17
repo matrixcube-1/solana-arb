@@ -23,6 +23,9 @@ use crate::{cp, dlmm, pumpswap, raydium_clmm, spl_token_amount, whirlpool, Exact
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+static NEXT_ACCOUNT_STORE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Arrays fetched / considered on each side of the current one.
 pub const DEFAULT_ARRAY_RADIUS: i32 = 3;
@@ -52,6 +55,8 @@ impl Venue {
 
 #[derive(Debug, Clone)]
 struct AccountEntry {
+    /// Monotonic per-store mutation sequence number incremented on every byte/header write.
+    mutation_seq: u64,
     /// Slot at which the account's on-chain bytes last mutated (or RPC snapshot slot).
     last_write_slot: u64,
     /// Yellowstone Geyser intra-slot write ordering counter (`0` on RPC/legacy writes).
@@ -97,8 +102,10 @@ impl StreamScope {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AccountStore {
+    instance_id: u64,
+    next_mutation_seq: u64,
     accounts: FxHashMap<Pubkey, AccountEntry>,
     absent: FxHashSet<Pubkey>,
     /// Keys the live feed may write (pools in play + their deps); the
@@ -145,9 +152,39 @@ pub struct AccountStore {
     stream_scope: Option<StreamScope>,
 }
 
+impl Default for AccountStore {
+    fn default() -> Self {
+        Self {
+            instance_id: NEXT_ACCOUNT_STORE_INSTANCE_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            next_mutation_seq: 0,
+            accounts: FxHashMap::default(),
+            absent: FxHashSet::default(),
+            tracked: FxHashSet::default(),
+            tracked_since: FxHashMap::default(),
+            shared_tracked: std::sync::Arc::default(),
+            tracked_b58: FxHashMap::default(),
+            max_slot: 0,
+            watermark_slot: 0,
+            pda_cache: parking_lot::RwLock::default(),
+            ext_pda_cache: parking_lot::RwLock::default(),
+            scoped_static_pks: FxHashSet::default(),
+            scoped_dynamic_pks: None,
+            max_slot_lag: 0,
+            bitmap_depth: 0,
+            stream_scope: None,
+        }
+    }
+}
+
 impl AccountStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Unique process-wide identifier for this `AccountStore` instance (`>= 1`).
+    #[inline]
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     /// Map a config-level `exact_max_slot_lag` (`0 = disabled`) into the
@@ -529,8 +566,11 @@ impl AccountStore {
         if self.max_slot == 0 {
             self.max_slot = rpc_slot;
         }
+        self.next_mutation_seq = self.next_mutation_seq.wrapping_add(1);
+        let seq = self.next_mutation_seq;
         match self.accounts.get_mut(&key) {
             Some(entry) if entry.last_write_slot < rpc_slot => {
+                entry.mutation_seq = seq;
                 entry.last_write_slot = rpc_slot;
                 entry.write_version = 0;
                 entry.last_txn_sig = None;
@@ -546,6 +586,7 @@ impl AccountStore {
                 // Backfill missing SVM header if a legacy byte-only write arrived earlier at this slot.
                 if entry.owner == [0u8; 32] {
                     if let Some((owner, lamports)) = svm_meta {
+                        entry.mutation_seq = seq;
                         entry.owner = owner;
                         entry.lamports = lamports;
                     }
@@ -556,6 +597,7 @@ impl AccountStore {
                 self.accounts.insert(
                     key,
                     AccountEntry {
+                        mutation_seq: seq,
                         last_write_slot: rpc_slot,
                         write_version: 0,
                         last_txn_sig: None,
@@ -635,12 +677,15 @@ impl AccountStore {
     ) {
         self.absent.remove(&key);
         self.max_slot = self.max_slot.max(slot);
+        self.next_mutation_seq = self.next_mutation_seq.wrapping_add(1);
+        let seq = self.next_mutation_seq;
         match self.accounts.get_mut(&key) {
             Some(entry)
                 if slot > entry.last_write_slot
                     || (slot == entry.last_write_slot
                         && write_version >= entry.write_version) =>
             {
+                entry.mutation_seq = seq;
                 entry.last_write_slot = slot;
                 entry.write_version = write_version;
                 entry.last_txn_sig = txn_sig_prefix;
@@ -658,6 +703,7 @@ impl AccountStore {
                 self.accounts.insert(
                     key,
                     AccountEntry {
+                        mutation_seq: seq,
                         last_write_slot: slot,
                         write_version,
                         last_txn_sig: txn_sig_prefix,
@@ -706,6 +752,14 @@ impl AccountStore {
         self.accounts
             .get(key)
             .map(|e| (e.owner, e.lamports, e.data.as_slice()))
+    }
+
+    /// Zero-copy read of `(mutation_seq, owner, lamports, data)` for differential in-RAM SVM sync.
+    #[inline]
+    pub fn get_account_for_svm_stamped(&self, key: &Pubkey) -> Option<(u64, [u8; 32], u64, &[u8])> {
+        self.accounts
+            .get(key)
+            .map(|e| (e.mutation_seq, e.owner, e.lamports, e.data.as_slice()))
     }
 
     /// [issue #5 / SYN-F04] Slot-pinned read: returns the bytes for `key` ONLY

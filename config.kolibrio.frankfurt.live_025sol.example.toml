@@ -70,8 +70,8 @@ default_pool_fee_rate = 0.003
 kamino_flash_fee_bps = 0.1
 tip_profit_share_pct = 85.0
 max_tip_lamports = 500000000
-priority_fee_profit_share_pct = 5.0
-max_priority_fee_lamports = 35000
+priority_fee_profit_share_pct = 45.0
+max_priority_fee_lamports = 300000
 min_profit_margin_lamports = 15000
 
 [execution]
@@ -81,13 +81,13 @@ live_enabled = false
 
 exact_quotes = true
 exact_array_radius = 4
-exact_max_slot_lag = 2
+exact_max_slot_lag = 1
 skip_cold_start_cycles = true
 max_slippage_bps = 50
 timeout_ms = 250
 bundle_rate_limit_ms = 50
 jito_bundle_min_interval_ms = 1100
-compute_unit_limit = 600000
+compute_unit_limit = 400000
 simulate_before_send = false
 simulate_in_dry_run = true
 jitodontfront_enabled = false
@@ -98,6 +98,19 @@ own_wsol_enabled = true
 inline_close_wsol_ata = false
 in_ram_svm_sim_enabled = true
 leader_schedule_enabled = true
+min_gross_profit_lamports = 160000
+min_gross_profit_own_wsol_lamports = 110000
+geyser_swqos_max_prio_lamports = 145000
+geyser_jito_only_gross_lamports = 0
+shred_swqos_max_prio_lamports = 150000
+whale_trap_gross_lamports = 5000000
+whale_trap_max_prio_lamports = 0
+max_inflight_tx_per_slot = 1
+route_cooldown_slots = 2
+fail_closed_on_unknown_rtt = true
+max_leader_rtt_ms = 12
+enforce_next_leader_on_last_slot = true
+max_outbound_cu_limit = 280000
 kill_switch_path = "/opt/solana-arb/stop.txt"
 decimals_store_path = "/var/lib/solana-arb/decimals_store.tsv"
 # Hard stop at 0.105 SOL so 0.25 SOL test budget creates at most ~1 compact ALT and preserves >= 0.075 SOL fee cushion.
@@ -111,11 +124,12 @@ alt_table_pubkeys = []
 
 [risk]
 min_hub_balance_sol = 0.030
-max_consecutive_failures = 5
+max_consecutive_failures = 6
 failure_cooldown_ms = 15000
-max_revert_rate_pct = 20.0
-max_daily_loss_sol = 0.025
-circuit_breaker_on_max_failures = true
+max_revert_rate_pct = 100.0
+max_daily_loss_sol = 0.015
+max_session_loss_lamports = 3000000
+circuit_breaker_on_max_failures = false
 state_path = "/var/lib/solana-arb/risk_state_kolibrio_fra.json"
 
 [solver]
@@ -177,11 +191,11 @@ leader_slots_refresh_secs = 20
 leader_slots_region = "frankfurt"
 
 [blockrazor]
-# Optional secondary rail (kept off by default when focusing on 0.25 SOL + ERPC SWQoS 0-tip + Kolibrio).
+# Disabled: BlockRazor discontinued `revertProtection` (`HTTP 403 PermissionDenied`).
 enabled = false
 endpoint = "https://frankfurt.solana.blockrazor.io"
 api_key_env = "BLOCKRAZOR_API_KEY"
-mode = "fast"
+mode = "sandwichMitigation"
 safe_window = 3
 revert_protection = true
 max_tps = 3
@@ -193,8 +207,8 @@ enabled = true
 identity_path = "/etc/solana-arb/erpc-swqos-identity.json"
 region = "frankfurt"
 max_rps = 50
-# Protected default on 0.25 SOL budget (unsimulated ShredStream reverts burn fee); if flipped to true, `tx_swqos` priority fee remains strictly capped by `fees.max_priority_fee_lamports` (35000 L).
-send_on_shred = false
+# Protected Stage-2B default: ShredStream direct pre-block swaps fire over SWQoS capped at `shred_swqos_max_prio_lamports` (95000 L).
+send_on_shred = true
 tip_enabled = false
 min_tip_lamports = 1000000
 
@@ -213,7 +227,7 @@ max_borrow_usdc = 5000.0
 min_net_profit_usdc = 0.05
 
 [b2b.ofa]
-enabled = true
+enabled = false
 provider = "kolibrio"
 endpoint_url = "https://fra-sol-rpc.kolibr.io/"
 auth_header = ""

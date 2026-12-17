@@ -14,6 +14,11 @@ use arc_swap::ArcSwap;
 use serde_json::json;
 use tokio::sync::watch;
 
+/// Minimum wait/timeout sentinel stored in `rtt_us_by_identity` when all active probes
+/// (`TCP`, `UDP QUIC-VN`, `ICMP`) time out at 250 ms. Exceeds any EU `max_leader_rtt_ms`
+/// so routing always fails closed while distinguishing probed-unreachable from unprobed nodes.
+pub const LEADER_PROBE_TIMEOUT_SENTINEL_US: u64 = 250_001;
+
 /// Default Jito Kobe mainnet validators endpoint.
 pub const DEFAULT_JITO_VALIDATORS_URL: &str =
     "https://kobe.mainnet.jito.network/api/v1/validators";
@@ -361,6 +366,118 @@ impl LeaderScheduleTracker {
                 }
             }
         }
+    }
+
+    /// Number of unique validator identities with measured RTTs currently cached in RAM.
+    #[inline]
+    pub fn measured_rtt_count(&self) -> usize {
+        self.rtt_us_by_identity.load().len()
+    }
+
+    /// Stage-2A Fail-Closed arrival-slot leader Geo/RTT policy for ERPC SWQoS QUIC (`k_bps` basis points):
+    /// - Tier 1 (`rtt <= 12 ms`): returns `Some(11_500)` (`k = 1.15` -> ~`46.5%` of surplus), max age `250 ms` on `slot % 4 == 3` (`340 ms` intra-rotation).
+    /// - Tier 2 (`12 ms < rtt <= max_leader_rtt_ms`, default `25 ms`): returns `Some(17_000)` (`k = 1.70` -> ~`37.0%` of surplus), max age `180 ms` on `slot % 4 == 3` (`260 ms` intra-rotation).
+    /// - `rtt > max_leader_rtt_ms` or unknown (`None` when `fail_closed_on_unknown_rtt = true`): returns `None` (SWQoS blocked!).
+    /// - Rotation guard (`enforce_next_leader_on_last_slot = true` on `!is_shred`): when `slot % 4 == 3`
+    ///   (last slot of 4-slot leader rotation), `leader(slot + 1)` MUST also satisfy `rtt <= max_leader_rtt_ms`.
+    #[inline]
+    pub fn arrival_leader_swqos_stage2a_policy(
+        &self,
+        slot: u64,
+        slot_elapsed_ms: u64,
+        is_shred: bool,
+        fail_closed_on_unknown_rtt: bool,
+        max_leader_rtt_ms: u64,
+        enforce_next_leader_on_last_slot: bool,
+    ) -> Option<u64> {
+        let max_rtt_us = max_leader_rtt_ms.max(1).saturating_mul(1_000);
+        let snap = self.inner.load();
+        if slot < snap.start_slot || snap.slot_leaders.is_empty() {
+            return if fail_closed_on_unknown_rtt {
+                None
+            } else {
+                Some(if is_shred { 15_000 } else { 17_000 })
+            };
+        }
+        let rtts = self.rtt_us_by_identity.load();
+        let geos = self.geo_fallback_by_identity.load();
+
+        let eval_slot_rtt_us = |target_slot: u64| -> Option<u64> {
+            if target_slot < snap.start_slot {
+                return None;
+            }
+            let idx = (target_slot - snap.start_slot) as usize;
+            let Some(leader) = snap.slot_leaders.get(idx).filter(|l| !l.is_empty()) else {
+                return if fail_closed_on_unknown_rtt {
+                    None
+                } else {
+                    Some(if is_shred { 15_000 } else { 17_000 })
+                };
+            };
+            if let Some(&rtt_us) = rtts.get(leader) {
+                return (rtt_us < LEADER_PROBE_TIMEOUT_SENTINEL_US && rtt_us <= max_rtt_us)
+                    .then_some(rtt_us);
+            }
+            match geos.get(leader).copied() {
+                // Explicit EU geo classification from ERPC `getLeaderSlots` when validator blocks ICMP/TCP/UDP.
+                Some(LeaderGeoFallback::Local) => (20_000 <= max_rtt_us).then_some(20_000),
+                Some(LeaderGeoFallback::Mid) | Some(LeaderGeoFallback::Far) => None,
+                None => {
+                    if fail_closed_on_unknown_rtt {
+                        None
+                    } else {
+                        Some(if is_shred { 15_000 } else { 17_000 })
+                    }
+                }
+            }
+        };
+
+        let cur_rtt_us = eval_slot_rtt_us(slot)?;
+        let is_last_rotation_slot = (slot % 4) == 3;
+        let handoff_check_ms: u64 = if is_shred { 190 } else { 150 };
+        let eff_rtt_us = if is_last_rotation_slot && enforce_next_leader_on_last_slot {
+            let next_rtt_us = eval_slot_rtt_us(slot.saturating_add(1))?;
+            if slot_elapsed_ms >= handoff_check_ms {
+                cur_rtt_us.max(next_rtt_us)
+            } else {
+                cur_rtt_us
+            }
+        } else {
+            cur_rtt_us
+        };
+
+        let is_tier1 = eff_rtt_us <= 12_000;
+        // One-way propagation delay (`RTT / 2`, rounded up to ms) in continuous `T_marge` budget.
+        let one_way_rtt_ms = eff_rtt_us.div_ceil(2_000);
+        let pipeline_ms: u64 = if is_shred { 8 } else { 25 };
+        let slot_budget_ms: u64 = if is_shred {
+            match (is_tier1, is_last_rotation_slot) {
+                (true, false) => 380,
+                (true, true) => 290,
+                (false, false) => 320,
+                (false, true) => 245,
+            }
+        } else {
+            match (is_tier1, is_last_rotation_slot) {
+                (true, false) => 365,
+                (true, true) => 275,
+                (false, false) => 305,
+                (false, true) => 230,
+            }
+        };
+        let total_inflight_ms = slot_elapsed_ms
+            .saturating_add(one_way_rtt_ms)
+            .saturating_add(pipeline_ms);
+        if total_inflight_ms > slot_budget_ms {
+            return None;
+        }
+        Some(if is_shred {
+            if is_tier1 { 10_000 } else { 15_000 }
+        } else if is_tier1 {
+            11_500
+        } else {
+            17_000
+        })
     }
 }
 
@@ -888,13 +1005,18 @@ async fn poll_erpc_leader_slots_once_with_gate(
     }
 }
 
-/// Background poller refreshing Jito validator identities (~60s) and `getSlotLeaders` (~2s).
+/// Background poller refreshing `getSlotLeaders` (`512` slots every `4s`, `T_poll << N*T_slot/2`),
+/// decoupled Jito validator identities (`60s`), and cached + negative-TTL TCP leader RTT probes (`120s`).
 pub async fn run_leader_schedule_poller(
     rpc_url: String,
     jito_validators_url: String,
     tracker: Arc<LeaderScheduleTracker>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    const LEADER_LOOKAHEAD_SLOTS: u64 = 512;
+    const CLUSTER_NODES_CACHE_TTL: Duration = Duration::from_secs(120);
+    const NEGATIVE_RTT_TTL: Duration = Duration::from_secs(120);
+
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
         .build()
@@ -906,10 +1028,18 @@ pub async fn run_leader_schedule_poller(
         }
     };
 
-    let mut cached_jito_ids: HashSet<String> = HashSet::new();
+    let cached_jito_ids: Arc<std::sync::RwLock<HashSet<String>>> =
+        Arc::new(std::sync::RwLock::new(HashSet::new()));
+    let jito_refresh_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut last_jito_refresh: Option<Instant> = None;
     let mut last_rtt_refresh: Option<Instant> = None;
-    let mut interval = tokio::time::interval(Duration::from_millis(800));
+    let rtt_probe_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cluster_addrs_cache: Arc<
+        tokio::sync::Mutex<Option<(Instant, HashMap<String, ClusterProbeTargets>)>>,
+    > = Arc::new(tokio::sync::Mutex::new(None));
+    let negative_rtt_cache: Arc<std::sync::Mutex<HashMap<String, Instant>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let mut interval = tokio::time::interval(Duration::from_secs(4));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -925,62 +1055,177 @@ pub async fn run_leader_schedule_poller(
             break;
         }
 
-        let need_jito = cached_jito_ids.is_empty()
-            || last_jito_refresh
-                .map(|t| t.elapsed() >= Duration::from_secs(60))
-                .unwrap_or(true);
-        if need_jito && !jito_validators_url.trim().is_empty() {
-            match fetch_jito_validators(&client, &jito_validators_url).await {
-                Ok(ids) if !ids.is_empty() => {
-                    tracing::debug!(count = ids.len(), "Refreshed Jito validator identities");
-                    cached_jito_ids = ids;
-                    last_jito_refresh = Some(Instant::now());
+        let jito_empty = cached_jito_ids.read().map(|g| g.is_empty()).unwrap_or(true);
+        let need_jito = !jito_validators_url.trim().is_empty()
+            && (jito_empty
+                || last_jito_refresh
+                    .map(|t| t.elapsed() >= Duration::from_secs(60))
+                    .unwrap_or(true));
+        if need_jito && !jito_refresh_busy.swap(true, Ordering::AcqRel) {
+            last_jito_refresh = Some(Instant::now());
+            let cl_j = client.clone();
+            let url_j = jito_validators_url.clone();
+            let ids_j = Arc::clone(&cached_jito_ids);
+            let busy_j = Arc::clone(&jito_refresh_busy);
+            tokio::spawn(async move {
+                match fetch_jito_validators(&cl_j, &url_j).await {
+                    Ok(ids) if !ids.is_empty() => {
+                        tracing::debug!(count = ids.len(), "Refreshed Jito validator identities");
+                        if let Ok(mut guard) = ids_j.write() {
+                            *guard = ids;
+                        }
+                    }
+                    Ok(_) => {
+                        tracing::debug!("Jito validators response yielded 0 active identities");
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "Failed refreshing Jito validator list");
+                    }
                 }
-                Ok(_) => {
-                    tracing::debug!("Jito validators response yielded 0 active identities");
-                }
-                Err(e) => {
-                    tracing::debug!(error = %e, "Failed refreshing Jito validator list");
-                }
-            }
+                busy_j.store(false, Ordering::Release);
+            });
         }
 
         if rpc_url.trim().is_empty() {
             continue;
         }
-        if let Ok((start_slot, leaders)) = fetch_slot_leaders(&client, &rpc_url, 256).await {
+        if let Ok((start_slot, leaders)) = fetch_slot_leaders_with_hint(
+            &client,
+            &rpc_url,
+            LEADER_LOOKAHEAD_SLOTS,
+            tracker.live_slot(),
+        )
+        .await
+        {
             if !leaders.is_empty() {
                 let uniq_leaders: HashSet<String> = leaders.iter().cloned().collect();
                 let now_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
+                let jito_snap = cached_jito_ids
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
                 tracker.update(LeaderScheduleSnapshot {
                     start_slot,
                     slot_leaders: leaders,
-                    jito_identities: cached_jito_ids.clone(),
+                    jito_identities: jito_snap,
                     updated_at_ms: now_ms,
                 });
-                let need_rtt = last_rtt_refresh
+                let now_inst = Instant::now();
+                let missing_leaders: HashSet<String> = {
+                    let known = tracker.rtt_us_by_identity.load();
+                    let neg_guard = negative_rtt_cache.lock().ok();
+                    uniq_leaders
+                        .iter()
+                        .filter(|id| {
+                            !known.contains_key(*id)
+                                && !neg_guard.as_ref().is_some_and(|ng| {
+                                    ng.get(*id)
+                                        .is_some_and(|ts| now_inst.duration_since(*ts) < NEGATIVE_RTT_TTL)
+                                })
+                        })
+                        .cloned()
+                        .collect()
+                };
+                let periodic_due = last_rtt_refresh
                     .map(|t| t.elapsed() >= Duration::from_secs(60))
                     .unwrap_or(true);
+                let need_rtt = (!missing_leaders.is_empty() || periodic_due)
+                    && !rtt_probe_busy.swap(true, std::sync::atomic::Ordering::AcqRel);
                 if need_rtt {
-                    last_rtt_refresh = Some(Instant::now());
+                    if periodic_due {
+                        last_rtt_refresh = Some(Instant::now());
+                    }
+                    let probe_targets = if periodic_due {
+                        uniq_leaders.clone()
+                    } else {
+                        missing_leaders
+                    };
+                    let window_all = uniq_leaders.clone();
                     let cl_rtt = client.clone();
                     let url_rtt = rpc_url.clone();
                     let tr_rtt = Arc::clone(&tracker);
+                    let busy_cl = Arc::clone(&rtt_probe_busy);
+                    let addrs_cache_cl = Arc::clone(&cluster_addrs_cache);
+                    let neg_cache_cl = Arc::clone(&negative_rtt_cache);
                     tokio::spawn(async move {
-                        if let Ok(new_rtts) =
-                            probe_upcoming_leader_rtts_us(&cl_rtt, &url_rtt, &uniq_leaders).await
-                        {
+                        let res = probe_upcoming_leader_rtts_cached(
+                            &cl_rtt,
+                            &url_rtt,
+                            &probe_targets,
+                            &addrs_cache_cl,
+                            CLUSTER_NODES_CACHE_TTL,
+                        )
+                        .await;
+                        busy_cl.store(false, std::sync::atomic::Ordering::Release);
+                        if let Ok(new_rtts) = res {
+                            let failed_ts = Instant::now();
+                            if let Ok(mut ng) = neg_cache_cl.lock() {
+                                ng.retain(|_, ts| failed_ts.duration_since(*ts) < NEGATIVE_RTT_TTL);
+                                for id in &probe_targets {
+                                    if new_rtts
+                                        .get(id)
+                                        .is_some_and(|&r| r < LEADER_PROBE_TIMEOUT_SENTINEL_US)
+                                    {
+                                        ng.remove(id);
+                                    } else {
+                                        ng.insert(id.clone(), failed_ts);
+                                    }
+                                }
+                            }
                             if !new_rtts.is_empty() {
                                 let mut merged = (*tr_rtt.rtt_us_by_identity.load_full()).clone();
                                 for (pk, rtt_us) in new_rtts {
-                                    merged.entry(pk).or_insert(rtt_us);
+                                    merged
+                                        .entry(pk)
+                                        .and_modify(|prev| *prev = (*prev).min(rtt_us))
+                                        .or_insert(rtt_us);
                                 }
-                                if merged.len() > 2_048 {
-                                    merged.retain(|k, _| uniq_leaders.contains(k));
+                                if merged.len() > 4_096 {
+                                    merged.retain(|k, _| window_all.contains(k));
                                 }
+                                let covered = window_all
+                                    .iter()
+                                    .filter(|id| merged.contains_key(*id))
+                                    .count();
+                                let reachable = window_all
+                                    .iter()
+                                    .filter(|id| {
+                                        merged
+                                            .get(*id)
+                                            .is_some_and(|&r| r < LEADER_PROBE_TIMEOUT_SENTINEL_US)
+                                    })
+                                    .count();
+                                let timed_out = window_all
+                                    .iter()
+                                    .filter(|id| {
+                                        merged
+                                            .get(*id)
+                                            .is_some_and(|&r| r >= LEADER_PROBE_TIMEOUT_SENTINEL_US)
+                                    })
+                                    .count();
+                                let eu_tier1 = window_all
+                                    .iter()
+                                    .filter(|id| merged.get(*id).is_some_and(|&r| r <= 12_000))
+                                    .count();
+                                let eu_tier2 = window_all
+                                    .iter()
+                                    .filter(|id| {
+                                        merged.get(*id).is_some_and(|&r| r > 12_000 && r <= 25_000)
+                                    })
+                                    .count();
+                                tracing::info!(
+                                    covered,
+                                    reachable,
+                                    timed_out,
+                                    window_unique = window_all.len(),
+                                    total_cached = merged.len(),
+                                    eu_tier1_le_12ms = eu_tier1,
+                                    eu_tier2_12_25ms = eu_tier2,
+                                    "[LEADER-RTT] Updated autonomous Multi-Protocol (TCP+QUIC-VN+ICMP) leader RTT table"
+                                );
                                 tr_rtt.update_leader_rtts(merged);
                             }
                         }
@@ -991,14 +1236,259 @@ pub async fn run_leader_schedule_poller(
     }
 }
 
-async fn probe_upcoming_leader_rtts_us(
+#[inline]
+fn is_publicly_routable_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_unspecified()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+        }
+        std::net::IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
+    }
+}
+
+/// Per-validator multi-protocol probe endpoints extracted from `getClusterNodes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClusterProbeTargets {
+    pub tcp_addrs: Vec<SocketAddr>,
+    pub quic_addrs: Vec<SocketAddr>,
+}
+
+/// Extract TCP (`gossip`, `rpc`, `serveRepair`) and UDP QUIC (`tpuQuic`, `tpu`) probe targets.
+pub fn extract_cluster_probe_targets(node: &serde_json::Value) -> ClusterProbeTargets {
+    let mut out = ClusterProbeTargets::default();
+    for field in ["gossip", "rpc", "serveRepair"] {
+        if let Some(addr) = node
+            .get(field)
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<SocketAddr>().ok())
+            .filter(|a| is_publicly_routable_ip(a.ip()))
+        {
+            if !out.tcp_addrs.contains(&addr) {
+                out.tcp_addrs.push(addr);
+                if out.tcp_addrs.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    for field in ["tpuQuic", "tpu"] {
+        if let Some(addr) = node
+            .get(field)
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<SocketAddr>().ok())
+            .filter(|a| is_publicly_routable_ip(a.ip()))
+        {
+            if !out.quic_addrs.contains(&addr) {
+                out.quic_addrs.push(addr);
+                if out.quic_addrs.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Construct a 1200-byte RFC 9000 stateless QUIC Initial packet carrying reserved version
+/// `0x0a0a0a0a`, forcing any Agave/Firedancer QUIC listener to reply immediately with a
+/// Version Negotiation packet (`version == 0x00000000`) in 1 RTT with zero session state.
+pub fn build_quic_version_negotiation_probe(dcid: [u8; 8], scid: [u8; 8]) -> [u8; 1200] {
+    let mut pkt = [0u8; 1200];
+    pkt[0] = 0xC3; // Long Header + Fixed Bit + Initial
+    pkt[1..5].copy_from_slice(&0x0a0a_0a0au32.to_be_bytes());
+    pkt[5] = 8; // DCID len
+    pkt[6..14].copy_from_slice(&dcid);
+    pkt[14] = 8; // SCID len
+    pkt[15..23].copy_from_slice(&scid);
+    pkt[23] = 0; // Token len
+    pkt[24] = 0x44; // QUIC varint payload len ~1024 bytes
+    pkt[25] = 0x00;
+    pkt
+}
+
+/// Return `true` when `pkt` looks like an RFC 9000 QUIC Version Negotiation response.
+#[inline]
+pub fn is_quic_version_negotiation_reply(pkt: &[u8]) -> bool {
+    pkt.len() >= 7 && (pkt[0] & 0x80) != 0 && pkt[1..5] == [0, 0, 0, 0]
+}
+
+async fn probe_tcp_rtt_us(addrs: &[SocketAddr], timeout: Duration) -> Option<u64> {
+    for &addr in addrs.iter().take(2) {
+        let t0 = Instant::now();
+        match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(_)) => return Some((t0.elapsed().as_micros() as u64).max(1)),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                return Some((t0.elapsed().as_micros() as u64).max(1));
+            }
+            _ => continue,
+        }
+    }
+    None
+}
+
+async fn probe_quic_vn_rtt_us(
+    addrs: &[SocketAddr],
+    probe_seq: u64,
+    timeout: Duration,
+) -> Option<u64> {
+    for &addr in addrs.iter().take(2) {
+        let bind_addr: SocketAddr = if addr.is_ipv6() {
+            "[::]:0".parse().ok()?
+        } else {
+            "0.0.0.0:0".parse().ok()?
+        };
+        let Ok(sock) = tokio::net::UdpSocket::bind(bind_addr).await else {
+            return None;
+        };
+        let mut dcid = [0x51u8; 8];
+        dcid.copy_from_slice(&probe_seq.to_be_bytes());
+        let scid = [0x53u8; 8];
+        let probe = build_quic_version_negotiation_probe(dcid, scid);
+        let t0 = Instant::now();
+        if sock.send_to(&probe, addr).await.is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 1500];
+        if let Ok(Ok((n, _from))) = tokio::time::timeout(timeout, sock.recv_from(&mut buf)).await {
+            if n > 0 && (is_quic_version_negotiation_reply(&buf[..n]) || (buf[0] & 0x80) != 0) {
+                return Some((t0.elapsed().as_micros() as u64).max(1));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn icmp_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u32::from(u16::from_be_bytes([data[i], data[i + 1]]));
+        i += 2;
+    }
+    if i < data.len() {
+        sum += u32::from(u16::from(data[i]) << 8);
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+#[cfg(target_os = "linux")]
+async fn probe_icmp_rtt_us(ip: std::net::Ipv4Addr, seq: u16, timeout: Duration) -> Option<u64> {
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    use tokio::io::unix::AsyncFd;
+
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_INET,
+            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            libc::IPPROTO_ICMP,
+        )
+    };
+    if raw_fd < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    #[allow(deprecated)]
+    let Ok(afd) = AsyncFd::new(fd) else {
+        return None;
+    };
+    let mut req = [0u8; 16];
+    req[0] = 8; // ICMP Echo Request
+    req[4..6].copy_from_slice(&0x4152u16.to_be_bytes());
+    req[6..8].copy_from_slice(&seq.to_be_bytes());
+    req[8..16].copy_from_slice(b"SOLARB01");
+    let csum = icmp_checksum(&req);
+    req[2..4].copy_from_slice(&csum.to_be_bytes());
+
+    let sa = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: 0,
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_be_bytes(ip.octets()).to_be(),
+        },
+        sin_zero: [0; 8],
+    };
+
+    let t0 = Instant::now();
+    let sent = unsafe {
+        libc::sendto(
+            raw_fd,
+            req.as_ptr().cast(),
+            req.len(),
+            0,
+            (&sa as *const libc::sockaddr_in).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        return None;
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut buf = [0u8; 128];
+    loop {
+        let Ok(Ok(mut guard)) = tokio::time::timeout_at(deadline, afd.readable()).await else {
+            return None;
+        };
+        let n = unsafe { libc::recv(raw_fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                guard.clear_ready();
+                continue;
+            }
+            return None;
+        }
+        let n = n as usize;
+        if n >= 8 && buf[0] == 0 {
+            let r_seq = u16::from_be_bytes([buf[6], buf[7]]);
+            if r_seq == seq {
+                return Some((t0.elapsed().as_micros() as u64).max(1));
+            }
+        }
+        guard.clear_ready();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn probe_icmp_rtt_us(_ip: std::net::Ipv4Addr, _seq: u16, _timeout: Duration) -> Option<u64> {
+    None
+}
+
+/// Extract up to 2 publicly routable TCP probe `SocketAddr`s for a `getClusterNodes` entry,
+/// prioritizing `"gossip"` (which runs Agave's TCP `ip_echo_server`) -> `"rpc"` -> `"serveRepair"` -> `"tpu"` -> `"tpuQuic"`.
+pub fn extract_routable_cluster_node_addrs(node: &serde_json::Value) -> Vec<SocketAddr> {
+    let mut addrs: Vec<SocketAddr> = Vec::with_capacity(2);
+    for field in ["gossip", "rpc", "serveRepair", "tpu", "tpuQuic"] {
+        if let Some(addr) = node
+            .get(field)
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<SocketAddr>().ok())
+            .filter(|a| is_publicly_routable_ip(a.ip()))
+        {
+            if !addrs.contains(&addr) {
+                addrs.push(addr);
+                if addrs.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    addrs
+}
+
+async fn fetch_cluster_node_addrs_map(
     client: &reqwest::Client,
     rpc_url: &str,
-    target_identities: &HashSet<String>,
-) -> std::result::Result<HashMap<String, u64>, String> {
-    if target_identities.is_empty() {
-        return Ok(HashMap::new());
-    }
+) -> std::result::Result<HashMap<String, ClusterProbeTargets>, String> {
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -1018,42 +1508,80 @@ async fn probe_upcoming_leader_rtts_us(
     let Some(nodes) = val.get("result").and_then(|r| r.as_array()) else {
         return Ok(HashMap::new());
     };
-    let mut handles = Vec::new();
+    let mut map = HashMap::with_capacity(nodes.len());
     for node in nodes {
         let Some(pk) = node.get("pubkey").and_then(|v| v.as_str()) else {
             continue;
         };
-        if !target_identities.contains(pk) {
+        let targets = extract_cluster_probe_targets(node);
+        if !targets.tcp_addrs.is_empty() || !targets.quic_addrs.is_empty() {
+            map.insert(pk.to_string(), targets);
+        }
+    }
+    Ok(map)
+}
+
+async fn probe_upcoming_leader_rtts_cached(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    target_identities: &HashSet<String>,
+    addrs_cache: &tokio::sync::Mutex<Option<(Instant, HashMap<String, ClusterProbeTargets>)>>,
+    cache_ttl: Duration,
+) -> std::result::Result<HashMap<String, u64>, String> {
+    if target_identities.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let addr_map = {
+        let mut guard = addrs_cache.lock().await;
+        let needs_refresh = guard
+            .as_ref()
+            .map(|(ts, m)| ts.elapsed() >= cache_ttl || m.is_empty())
+            .unwrap_or(true);
+        if needs_refresh {
+            let fresh = fetch_cluster_node_addrs_map(client, rpc_url).await?;
+            *guard = Some((Instant::now(), fresh.clone()));
+            fresh
+        } else {
+            guard.as_ref().unwrap().1.clone()
+        }
+    };
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut handles = Vec::with_capacity(target_identities.len());
+    for (idx, pk) in target_identities.iter().enumerate() {
+        let Some(targets) = addr_map.get(pk).cloned() else {
             continue;
-        }
-        let addr_opt = node
-            .get("rpc")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse::<SocketAddr>().ok());
-        if let Some(addr) = addr_opt {
-            let pk_owned = pk.to_string();
-            handles.push(tokio::spawn(async move {
-                let t0 = Instant::now();
-                match tokio::time::timeout(
-                    Duration::from_millis(110),
-                    tokio::net::TcpStream::connect(addr),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => Some((pk_owned, t0.elapsed().as_micros() as u64)),
-                    Ok(Err(e))
-                        if e.kind() == std::io::ErrorKind::ConnectionRefused
-                            && t0.elapsed() >= Duration::from_micros(300) =>
-                    {
-                        Some((pk_owned, t0.elapsed().as_micros() as u64))
-                    }
+        };
+        let pk_owned = pk.clone();
+        let sem_cl = Arc::clone(&sem);
+        let probe_seq = (idx as u64).wrapping_add(1);
+        handles.push(tokio::spawn(async move {
+            let _permit = sem_cl.acquire_owned().await.ok()?;
+            let timeout = Duration::from_millis(250);
+            let ipv4_opt = targets
+                .quic_addrs
+                .iter()
+                .chain(targets.tcp_addrs.iter())
+                .find_map(|a| match a.ip() {
+                    std::net::IpAddr::V4(v4) => Some(v4),
                     _ => None,
+                });
+            let (tcp_rtt, quic_rtt, icmp_rtt) = tokio::join!(
+                probe_tcp_rtt_us(&targets.tcp_addrs, timeout),
+                probe_quic_vn_rtt_us(&targets.quic_addrs, probe_seq, timeout),
+                async {
+                    match ipv4_opt {
+                        Some(v4) => probe_icmp_rtt_us(v4, (probe_seq as u16).max(1), timeout).await,
+                        None => None,
+                    }
                 }
-            }));
-            if handles.len() >= 48 {
-                break;
-            }
-        }
+            );
+            let best_us = [tcp_rtt, quic_rtt, icmp_rtt]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(LEADER_PROBE_TIMEOUT_SENTINEL_US);
+            Some((pk_owned, best_us))
+        }));
     }
     let mut out = HashMap::with_capacity(handles.len());
     for h in handles {
@@ -1141,12 +1669,18 @@ async fn fetch_current_slot(
         .ok_or_else(|| "missing getSlot result".to_string())
 }
 
-async fn fetch_slot_leaders(
+async fn fetch_slot_leaders_with_hint(
     client: &reqwest::Client,
     rpc_url: &str,
     limit: u64,
+    ram_slot_hint: u64,
 ) -> std::result::Result<(u64, Vec<String>), String> {
-    let slot = fetch_current_slot(client, rpc_url).await?;
+    let slot = match fetch_current_slot(client, rpc_url).await {
+        Ok(s) if s > 0 => s.max(ram_slot_hint),
+        Err(_) if ram_slot_hint > 0 => ram_slot_hint,
+        Err(e) => return Err(e),
+        Ok(_) => return Err("zero slot".to_string()),
+    };
 
     let leaders_req = json!({
         "jsonrpc": "2.0",
@@ -1719,5 +2253,140 @@ mod tests {
         assert_eq!(tracker.arrival_leader_swqos_ev_k(303, 140, 400, true), None);
         assert_eq!(tracker.arrival_leader_swqos_ev_k(303, 100, 400, false), None);
         assert_eq!(tracker.arrival_leader_swqos_ev_k(303, 300, 400, false), Some(5));
+    }
+
+    #[test]
+    fn stage2a_fail_closed_leader_policy_and_mod4_handoff_guard_and_cluster_node_addrs() {
+        let tracker = LeaderScheduleTracker::new();
+        // Empty schedule: Fail-Closed returns None; non-Fail-Closed returns Tier-2 fallback (17_000).
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_221, 50, false, true, 25, true),
+            None
+        );
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_221, 50, false, false, 25, true),
+            Some(17_000)
+        );
+
+        // Populate slots 482_303_264..=482_303_271:
+        // - 264..=267 (`267 % 4 == 3`): Frankfurt leader (`rtt = 85 us`, Tier 1 <= 12ms -> k_bps = 11_500)
+        // - 268..=271 (`268 % 4 == 0`): Tokyo leader (`rtt = 212_000 us` > 25ms -> blocked!)
+        // - 272..=275: Dublin leader (`rtt = 18_438 us`, Tier 2 12..=25ms -> k_bps = 17_000)
+        // - 276..=279: Unknown RTT leader -> blocked when fail_closed_on_unknown_rtt = true!
+        let mut leaders = Vec::new();
+        leaders.extend(std::iter::repeat_n("FRA_COLO".to_string(), 4));
+        leaders.extend(std::iter::repeat_n("TYO_FAR".to_string(), 4));
+        leaders.extend(std::iter::repeat_n("DUB_EU".to_string(), 4));
+        leaders.extend(std::iter::repeat_n("UNKNOWN_ID".to_string(), 4));
+        tracker.update(LeaderScheduleSnapshot {
+            start_slot: 482_303_264,
+            slot_leaders: leaders,
+            jito_identities: HashSet::new(),
+            updated_at_ms: 1,
+        });
+        let mut rtts = HashMap::new();
+        rtts.insert("FRA_COLO".to_string(), 85); // 0.085 ms colocation (< 300 us!)
+        rtts.insert("TYO_FAR".to_string(), 212_000);
+        rtts.insert("DUB_EU".to_string(), 18_438);
+        tracker.update_leader_rtts(rtts);
+
+        // Slot 265 (`265 % 4 == 1`, Frankfurt): Tier 1 (`11_500`)
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_265, 90, false, true, 25, true),
+            Some(11_500)
+        );
+        // Slot 267 (`267 % 4 == 3`, handoff to Tokyo at 268!): MUST be blocked when enforce_next_leader_on_last_slot=true!
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_267, 40, false, true, 25, true),
+            None
+        );
+        // Slot 268 (Tokyo): blocked!
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_268, 20, false, true, 25, true),
+            None
+        );
+        // Slot 273 (Dublin, 18.4ms): Tier 2 (`17_000`)
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_273, 120, false, true, 25, true),
+            Some(17_000)
+        );
+        // Slot 275 (`275 % 4 == 3`, handoff to UNKNOWN_ID at 276): blocked under Fail-Closed!
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_275, 50, false, true, 25, true),
+            None
+        );
+        // Slot 276 (UNKNOWN_ID): blocked under Fail-Closed!
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_276, 30, false, true, 25, true),
+            None
+        );
+
+        // Verify `getClusterNodes` parser extracts `gossip` + `tpu` even when `rpc` is null, and rejects loopback/private IPs!
+        let node = json!({
+            "pubkey": "FRA_COLO",
+            "gossip": "185.191.118.11:8000",
+            "rpc": null,
+            "tpu": "185.191.118.11:8004",
+            "serveRepair": "127.0.0.1:8008"
+        });
+        let addrs = extract_routable_cluster_node_addrs(&node);
+        assert_eq!(addrs.len(), 2);
+        assert_eq!(addrs[0].to_string(), "185.191.118.11:8000");
+        assert_eq!(addrs[1].to_string(), "185.191.118.11:8004");
+
+        // Continuous T_marge(RTT / 2) check:
+        // Dublin (`18.438 ms` -> one-way `ceil(18.438 / 2) = 10 ms`):
+        // Geyser budget `305 ms` -> `10 + 25 = 35 ms` overhead => max age `270 ms`:
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_273, 270, false, true, 25, true),
+            Some(17_000)
+        );
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_273, 271, false, true, 25, true),
+            None
+        );
+
+        // ShredStream Fail-Closed EU parity check (no fail-open bypass!)
+        // Tier 1 Frankfurt (`k_bps = 10_000`), handoff to Tokyo blocked even for ShredStream,
+        // and timeout sentinel (`250_001`) fails closed:
+        let mut rtts2 = tracker.rtt_us_by_identity.load_full().as_ref().clone();
+        rtts2.insert("UNKNOWN_ID".to_string(), LEADER_PROBE_TIMEOUT_SENTINEL_US);
+        tracker.update_leader_rtts(rtts2);
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_265, 100, true, true, 25, true),
+            Some(10_000)
+        );
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_267, 40, true, true, 25, true),
+            None
+        );
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_268, 20, true, true, 25, true),
+            None
+        );
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_273, 50, true, true, 25, true),
+            Some(15_000)
+        );
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_276, 10, true, true, 25, true),
+            None
+        );
+    }
+
+    #[test]
+    fn quic_version_negotiation_probe_packet_layout() {
+        let dcid = [1, 2, 3, 4, 5, 6, 7, 8];
+        let scid = [9, 8, 7, 6, 5, 4, 3, 2];
+        let pkt = build_quic_version_negotiation_probe(dcid, scid);
+        assert_eq!(pkt.len(), 1200);
+        assert_eq!(pkt[0] & 0xC0, 0xC0);
+        assert_eq!(&pkt[1..5], &0x0a0a_0a0au32.to_be_bytes());
+        assert_eq!(pkt[5], 8);
+        assert_eq!(&pkt[6..14], &dcid);
+        assert_eq!(pkt[14], 8);
+        assert_eq!(&pkt[15..23], &scid);
+        assert!(is_quic_version_negotiation_reply(&[0x80, 0, 0, 0, 0, 8, 1]));
+        assert!(!is_quic_version_negotiation_reply(&[0xC0, 0, 0, 0, 1, 8, 1]));
     }
 }

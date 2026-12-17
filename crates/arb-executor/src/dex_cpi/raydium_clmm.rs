@@ -354,31 +354,64 @@ pub mod real {
             .ok_or_else(|| DexCpiError::InvalidPoolData(format!("clmm: u16 @{offset}")))
     }
 
-    /// PDA `["tick_array", pool, start_index.to_be_bytes()]` — i32 big-endian.
+    /// PDA `["tick_array", pool, start_index.to_be_bytes()]` — i32 big-endian (memoized).
     pub fn tick_array_pda(pool: &Pubkey, start_index: i32) -> Pubkey {
-        let program = parse_pk(CLMM_PROGRAM).expect("clmm const");
-        Pubkey::find_program_address(
+        use std::collections::HashMap;
+        use std::sync::{OnceLock, RwLock};
+        static CACHE: OnceLock<RwLock<HashMap<(Pubkey, i32), Pubkey>>> = OnceLock::new();
+        let lock = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        let key = (*pool, start_index);
+        if let Ok(r) = lock.read() {
+            if let Some(&pk) = r.get(&key) {
+                return pk;
+            }
+        }
+        const PROG: Pubkey = Pubkey::from_str_const(CLMM_PROGRAM);
+        let derived = Pubkey::find_program_address(
             &[b"tick_array", pool.as_ref(), &start_index.to_be_bytes()],
-            &program,
+            &PROG,
         )
-        .0
+        .0;
+        if let Ok(mut w) = lock.write() {
+            if w.len() >= 32_768 {
+                w.clear();
+            }
+            w.insert(key, derived);
+        }
+        derived
     }
 
     /// For legacy PDA comparison tests ONLY — never pass to CLMM swap instructions;
     /// read `PoolState[201..233]` (`off::OBSERVATION_KEY`) directly instead.
     pub fn observation_pda(pool: &Pubkey) -> Pubkey {
-        let program = parse_pk(CLMM_PROGRAM).expect("clmm const");
-        Pubkey::find_program_address(&[b"observation", pool.as_ref()], &program).0
+        const PROG: Pubkey = Pubkey::from_str_const(CLMM_PROGRAM);
+        Pubkey::find_program_address(&[b"observation", pool.as_ref()], &PROG).0
     }
 
-    /// PDA `["pool_tick_array_bitmap_extension", pool]`.
+    /// PDA `["pool_tick_array_bitmap_extension", pool]` (memoized).
     pub fn bitmap_extension_pda(pool: &Pubkey) -> Pubkey {
-        let program = parse_pk(CLMM_PROGRAM).expect("clmm const");
-        Pubkey::find_program_address(
+        use std::collections::HashMap;
+        use std::sync::{OnceLock, RwLock};
+        static CACHE: OnceLock<RwLock<HashMap<Pubkey, Pubkey>>> = OnceLock::new();
+        let lock = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Ok(r) = lock.read() {
+            if let Some(&pk) = r.get(pool) {
+                return pk;
+            }
+        }
+        const PROG: Pubkey = Pubkey::from_str_const(CLMM_PROGRAM);
+        let derived = Pubkey::find_program_address(
             &[b"pool_tick_array_bitmap_extension", pool.as_ref()],
-            &program,
+            &PROG,
         )
-        .0
+        .0;
+        if let Ok(mut w) = lock.write() {
+            if w.len() >= 8_192 {
+                w.clear();
+            }
+            w.insert(*pool, derived);
+        }
+        derived
     }
 
     /// Monta a `Instruction` de `swap` CLMM.
@@ -585,14 +618,16 @@ pub mod real {
             (pk_at(pool_data, off::VAULT_1)?, pk_at(pool_data, off::VAULT_0)?)
         };
 
-        let mut starts = resolve_initialized_array_starts_with_ext_max(
+        let mut starts: Vec<i32> = resolve_initialized_array_starts_with_ext_max(
             pool_data,
             bitmap_ext_data,
             tick_current,
             tick_spacing,
             zero_for_one,
             6,
-        );
+        )
+        .into_iter()
+        .collect();
         if starts.is_empty()
             && bitmap_ext.is_some()
             && bitmap_ext_data.is_none()
@@ -640,6 +675,64 @@ pub mod real {
             accounts,
             data: swap_data(amount_in, minimum_amount_out, sqrt_price_limit, true),
         })
+    }
+
+    /// Monta `swap` CLMM usando os `start_tick_index` exatos percorridos pelo quoter (+ margem hidratada).
+    #[allow(clippy::too_many_arguments)]
+    pub fn swap_ix_with_tick_arrays(
+        pool: &Pubkey,
+        pool_data: &[u8],
+        payer: &Pubkey,
+        input_mint: &Pubkey,
+        output_mint: &Pubkey,
+        input_ata: &Pubkey,
+        output_ata: &Pubkey,
+        amount_in: u64,
+        minimum_amount_out: u64,
+        bitmap_ext: Option<Pubkey>,
+        bitmap_ext_data: Option<&[u8]>,
+        explicit_starts: &[i32],
+    ) -> Result<Instruction, DexCpiError> {
+        if explicit_starts.is_empty() {
+            return swap_ix_with_ext_data(
+                pool,
+                pool_data,
+                payer,
+                input_mint,
+                output_mint,
+                input_ata,
+                output_ata,
+                amount_in,
+                minimum_amount_out,
+                bitmap_ext,
+                bitmap_ext_data,
+            );
+        }
+        let mut ix = swap_ix_with_ext_data(
+            pool,
+            pool_data,
+            payer,
+            input_mint,
+            output_mint,
+            input_ata,
+            output_ata,
+            amount_in,
+            minimum_amount_out,
+            bitmap_ext,
+            bitmap_ext_data,
+        )?;
+        // Layout of `swap` v1 accounts: 9 fixed accounts, `[9] = starts[0]`, optional `[10] = bitmap_ext`, then `starts[1..]`.
+        ix.accounts.truncate(9);
+        ix.accounts
+            .push(AccountMeta::new(tick_array_pda(pool, explicit_starts[0]), false));
+        if let Some(ext) = bitmap_ext {
+            ix.accounts.push(AccountMeta::new_readonly(ext, false));
+        }
+        for &s in explicit_starts.iter().skip(1).take(5) {
+            ix.accounts
+                .push(AccountMeta::new(tick_array_pda(pool, s), false));
+        }
+        Ok(ix)
     }
 
     /// Monta `swap_v2` CLMM (13 contas fixas + bitmap_ext opcional + tick_arrays inicializados)
@@ -740,14 +833,16 @@ pub mod real {
             (pk_at(pool_data, off::VAULT_1)?, pk_at(pool_data, off::VAULT_0)?)
         };
 
-        let mut starts = resolve_initialized_array_starts_with_ext_max(
+        let mut starts: Vec<i32> = resolve_initialized_array_starts_with_ext_max(
             pool_data,
             bitmap_ext_data,
             tick_current,
             tick_spacing,
             zero_for_one,
             6,
-        );
+        )
+        .into_iter()
+        .collect();
         if starts.is_empty()
             && bitmap_ext.is_some()
             && bitmap_ext_data.is_none()
@@ -795,6 +890,62 @@ pub mod real {
             accounts,
             data: swap_v2_data(amount_in, minimum_amount_out, 0u128, true),
         })
+    }
+
+    /// Monta `swap_v2` CLMM usando os `start_tick_index` exatos percorridos pelo quoter (+ margem hidratada).
+    #[allow(clippy::too_many_arguments)]
+    pub fn swap_v2_ix_with_tick_arrays(
+        pool: &Pubkey,
+        pool_data: &[u8],
+        payer: &Pubkey,
+        input_mint: &Pubkey,
+        output_mint: &Pubkey,
+        input_ata: &Pubkey,
+        output_ata: &Pubkey,
+        amount_in: u64,
+        minimum_amount_out: u64,
+        bitmap_ext: Option<Pubkey>,
+        bitmap_ext_data: Option<&[u8]>,
+        explicit_starts: &[i32],
+    ) -> Result<Instruction, DexCpiError> {
+        if explicit_starts.is_empty() {
+            return swap_v2_ix_with_ext_data(
+                pool,
+                pool_data,
+                payer,
+                input_mint,
+                output_mint,
+                input_ata,
+                output_ata,
+                amount_in,
+                minimum_amount_out,
+                bitmap_ext,
+                bitmap_ext_data,
+            );
+        }
+        let mut ix = swap_v2_ix_with_ext_data(
+            pool,
+            pool_data,
+            payer,
+            input_mint,
+            output_mint,
+            input_ata,
+            output_ata,
+            amount_in,
+            minimum_amount_out,
+            bitmap_ext,
+            bitmap_ext_data,
+        )?;
+        // Layout of `swap_v2` accounts: 13 fixed accounts, optional `bitmap_ext`, then `tick_arrays[0..]`.
+        ix.accounts.truncate(13);
+        if let Some(ext) = bitmap_ext {
+            ix.accounts.push(AccountMeta::new_readonly(ext, false));
+        }
+        for &s in explicit_starts.iter().take(6) {
+            ix.accounts
+                .push(AccountMeta::new(tick_array_pda(pool, s), false));
+        }
+        Ok(ix)
     }
 }
 
