@@ -171,7 +171,7 @@ fi
 
 if [[ -n "${ALT_PUBKEY}" ]]; then
     echo "[SWEEP] Closing / deactivating V0 ALT ${ALT_PUBKEY}..."
-    if ! solana address-lookup-table close "${ALT_PUBKEY}" --authority "${KEYPAIR_PATH}" -k "${KEYPAIR_PATH}" --recipient "${REPATRIATE_TO}" --bypass-warning --url "${RPC_URL}" 2>/dev/null; then
+    if ! solana address-lookup-table close "${ALT_PUBKEY}" --authority "${KEYPAIR_PATH}" -k "${KEYPAIR_PATH}" --recipient "${REPATRIATE_TO}" --url "${RPC_URL}" 2>/dev/null; then
         echo "[SWEEP] ALT not cooled down yet -> issuing deactivate (re-run --alt after 513 slots)..."
         solana address-lookup-table deactivate "${ALT_PUBKEY}" --authority "${KEYPAIR_PATH}" -k "${KEYPAIR_PATH}" --bypass-warning --url "${RPC_URL}" || true
     fi
