@@ -1413,7 +1413,7 @@ fn compile_v0_message_with_cache(
         opp.priority_micro_lamports,
     ));
     ixs.push(ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-        8 * 1024 * 1024,
+        40 * 1024 * 1024,
     ));
 
     // 1. In Kamino flash-loan mode, emit `CreateIdempotent` for `opp.borrow_mint` unless

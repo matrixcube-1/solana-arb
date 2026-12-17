@@ -4,7 +4,12 @@
 //! transaction). One connection is opened at boot and reused for every send; the SDK
 //! re-opens it on loss within the provider's reconnect budget.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
 
 use arb_config::ErpcSwqosConfig;
 use erpc_sdk::swqos::{check_transaction, Swqos, SwqosRegion, TIP_RECIPIENTS};
@@ -49,18 +54,75 @@ pub fn effective_swqos_endpoint_override(
         .map(ToString::to_string)
 }
 
+/// Parse `time=<num> ms` from Linux `ping -n -c 1` output into integer microseconds (`0` floats).
+pub fn parse_ping_rtt_us(stdout: &str) -> Option<u64> {
+    let idx = stdout.find("time=")?;
+    let rest = &stdout[idx + 5..];
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if token.is_empty() {
+        return None;
+    }
+    let mut parts = token.splitn(2, '.');
+    let whole: u64 = parts.next()?.parse().ok()?;
+    let frac_str = parts.next().unwrap_or("");
+    let mut frac_us: u64 = 0;
+    for i in 0..3 {
+        let d = frac_str
+            .as_bytes()
+            .get(i)
+            .and_then(|b| b.is_ascii_digit().then_some((*b - b'0') as u64))
+            .unwrap_or(0);
+        frac_us = frac_us * 10 + d;
+    }
+    whole.checked_mul(1_000)?.checked_add(frac_us)
+}
+
+async fn probe_icmp_rtt_us(ip: IpAddr) -> Option<u64> {
+    let fut = tokio::process::Command::new("ping")
+        .args(["-n", "-c", "1", "-W", "1", &ip.to_string()])
+        .output();
+    let out = tokio::time::timeout(Duration::from_millis(1500), fut)
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_ping_rtt_us(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[inline]
+fn monotonic_ms(boot: Instant) -> u64 {
+    u64::try_from(boot.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Persistent SWQoS QUIC connection to one ERPC region.
 pub struct ErpcSwqosRail {
     client: Swqos,
     region: SwqosRegion,
+    boot: Instant,
+    live_rtt_us: Arc<AtomicU64>,
+    live_rtt_updated_ms: Arc<AtomicU64>,
 }
 
 impl ErpcSwqosRail {
     /// Default hard ceiling on ERPC SWQoS QUIC tunnel RTT (`#H5`): 5 ms in Frankfurt colocation.
     pub const DEFAULT_MAX_SWQOS_RTT_MS: u64 = 5;
 
-    /// Current active QUIC connection RTT in milliseconds (`None` if no connection is active).
+    /// Current active SWQoS endpoint RTT in milliseconds (`None` if no connection is active).
+    /// Prefers fresh periodic ICMP probes (avoiding stale boot-handshake QUIC snapshots from
+    /// `erpc-sdk::ConnectionInfo::rtt`), falling back to the SDK snapshot if stale (> 30s).
     pub fn current_rtt_ms(&self) -> Option<u64> {
+        let us = self.live_rtt_us.load(Ordering::Relaxed);
+        if us != u64::MAX {
+            let updated_ms = self.live_rtt_updated_ms.load(Ordering::Relaxed);
+            if monotonic_ms(self.boot).saturating_sub(updated_ms) <= 30_000 {
+                return Some(us.saturating_add(999) / 1_000);
+            }
+        }
         self.client
             .connections()
             .into_iter()
@@ -104,7 +166,36 @@ impl ErpcSwqosRail {
             .connect()
             .await
             .map_err(|e| format!("erpc_swqos connect: {e}"))?;
-        Ok(Self { client, region })
+        let boot = Instant::now();
+        let live_rtt_us = Arc::new(AtomicU64::new(u64::MAX));
+        let live_rtt_updated_ms = Arc::new(AtomicU64::new(0));
+        if let Some(ip) = client.connections().into_iter().next().map(|c| c.address.ip()) {
+            if let Some(us) = probe_icmp_rtt_us(ip).await {
+                live_rtt_us.store(us, Ordering::Relaxed);
+                live_rtt_updated_ms.store(monotonic_ms(boot), Ordering::Relaxed);
+            }
+            let rtt_w = Arc::downgrade(&live_rtt_us);
+            let ts_w = Arc::downgrade(&live_rtt_updated_ms);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let (Some(rtt_a), Some(ts_a)) = (rtt_w.upgrade(), ts_w.upgrade()) else {
+                        break;
+                    };
+                    if let Some(us) = probe_icmp_rtt_us(ip).await {
+                        rtt_a.store(us, Ordering::Relaxed);
+                        ts_a.store(monotonic_ms(boot), Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        Ok(Self {
+            client,
+            region,
+            boot,
+            live_rtt_us,
+            live_rtt_updated_ms,
+        })
     }
 
     /// Public key of the QUIC identity (the one registered in the ERPC dashboard).
@@ -223,5 +314,22 @@ mod tests {
             ..missing_file
         };
         assert!(ErpcSwqosRail::connect(&bad_region).await.is_err());
+    }
+
+    #[test]
+    fn parse_ping_rtt_us_extracts_subms_and_ms_without_floats() {
+        assert_eq!(
+            parse_ping_rtt_us("64 bytes from 64.130.57.62: icmp_seq=1 ttl=59 time=0.128 ms\n"),
+            Some(128)
+        );
+        assert_eq!(
+            parse_ping_rtt_us("64 bytes from 64.130.57.62: icmp_seq=1 ttl=59 time=1.95 ms"),
+            Some(1950)
+        );
+        assert_eq!(
+            parse_ping_rtt_us("64 bytes from 64.130.57.62: icmp_seq=1 ttl=59 time=12 ms"),
+            Some(12_000)
+        );
+        assert_eq!(parse_ping_rtt_us("100% packet loss"), None);
     }
 }
