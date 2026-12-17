@@ -10,11 +10,15 @@ use arb_executor::dex_cpi::{
 };
 use arb_network::read_compact_u16;
 use arb_quote_exact::cp::CPMM_FEE_DENOMINATOR;
+use arb_quote_exact::store::AccountStore;
 use arb_quote_exact::{ExactPool, ExactQuote};
 use smallvec::SmallVec;
 use solana_sdk::message::AddressLookupTableAccount;
 use solana_sdk::pubkey::Pubkey;
 use std::sync::Arc;
+
+/// Sentinel address filled into temporary unknown V0 ALTs so non-blocking multi-ALT swaps decode.
+pub const COLD_CLIENT_ALT_SENTINEL: Pubkey = Pubkey::new_from_array([0xFE; 32]);
 
 const ATA_PROGRAM_BYTES: [u8; 32] = [
     140, 151, 37, 143, 78, 36, 137, 241, 187, 61, 16, 41, 20, 142, 13, 131, 11, 90, 19, 153, 218,
@@ -48,6 +52,12 @@ fn is_benign_aux_program(pk: &Pubkey) -> bool {
         solana_sdk::pubkey!("L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95");
     const ALT_PROGRAM: Pubkey =
         solana_sdk::pubkey!("AddressLookupTab1e1111111111111111111111111");
+    const PHANTOM_FEES_PROGRAM: Pubkey =
+        solana_sdk::pubkey!("PFeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ");
+    const ED25519_PROGRAM: Pubkey =
+        solana_sdk::pubkey!("Ed25519SigVerify111111111111111111111111111");
+    const SECP256K1_PROGRAM: Pubkey =
+        solana_sdk::pubkey!("KeccakSecp256k11111111111111111111111111111");
 
     *pk == SYSTEM_PROGRAM
         || *pk == COMPUTE_BUDGET
@@ -58,6 +68,9 @@ fn is_benign_aux_program(pk: &Pubkey) -> bool {
         || *pk == MEMO_V1
         || *pk == LIGHTHOUSE_PROGRAM
         || *pk == ALT_PROGRAM
+        || *pk == PHANTOM_FEES_PROGRAM
+        || *pk == ED25519_PROGRAM
+        || *pk == SECP256K1_PROGRAM
 }
 
 /// Decode a pre-block client transaction (full signed `VersionedTransaction` OR unsigned
@@ -80,10 +93,38 @@ pub fn decode_client_swap_bytes_with_alts(
     usdc_mint: &Pubkey,
     known_alts: &[AddressLookupTableAccount],
 ) -> Option<DecodedClientSwap> {
+    decode_client_swap_bytes_with_alts_and_store(
+        raw_bytes,
+        universe,
+        wsol_mint,
+        usdc_mint,
+        known_alts,
+        None,
+    )
+}
+
+/// Decode a pre-block client transaction resolving static keys, V0 `address_table_lookups`,
+/// and optional cached SPL token account states in `AccountStore` (Tier A pre-block decode).
+pub fn decode_client_swap_bytes_with_alts_and_store(
+    raw_bytes: &[u8],
+    universe: &PoolUniverse,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    known_alts: &[AddressLookupTableAccount],
+    store_opt: Option<&AccountStore>,
+) -> Option<DecodedClientSwap> {
     if raw_bytes.first() == Some(&0x81) {
-        return decode_tx_v1_simd0385(raw_bytes, universe, wsol_mint, usdc_mint);
+        return decode_tx_v1_simd0385(raw_bytes, universe, wsol_mint, usdc_mint, store_opt);
     }
-    decode_as_message(raw_bytes, universe, wsol_mint, usdc_mint, known_alts).or_else(|| {
+    decode_as_message(
+        raw_bytes,
+        universe,
+        wsol_mint,
+        usdc_mint,
+        known_alts,
+        store_opt,
+    )
+    .or_else(|| {
         let mut c = 0usize;
         let num_sigs = read_compact_u16(raw_bytes, &mut c)?;
         if num_sigs == 0 || num_sigs > 16 {
@@ -91,7 +132,14 @@ pub fn decode_client_swap_bytes_with_alts(
         }
         let msg_start = c.checked_add(num_sigs.checked_mul(64)?)?;
         let msg_slice = raw_bytes.get(msg_start..)?;
-        decode_as_message(msg_slice, universe, wsol_mint, usdc_mint, known_alts)
+        decode_as_message(
+            msg_slice,
+            universe,
+            wsol_mint,
+            usdc_mint,
+            known_alts,
+            store_opt,
+        )
     })
 }
 
@@ -100,6 +148,7 @@ fn decode_tx_v1_simd0385(
     universe: &PoolUniverse,
     wsol_mint: &Pubkey,
     usdc_mint: &Pubkey,
+    store_opt: Option<&AccountStore>,
 ) -> Option<DecodedClientSwap> {
     if raw_bytes.first() != Some(&0x81) {
         return None;
@@ -153,7 +202,14 @@ fn decode_tx_v1_simd0385(
         Some(Pubkey::from(b))
     };
 
-    scan_wire_ixs_for_client_swap(&wire_ixs, &resolve_key_at, universe, wsol_mint, usdc_mint)
+    scan_wire_ixs_for_client_swap(
+        &wire_ixs,
+        &resolve_key_at,
+        universe,
+        wsol_mint,
+        usdc_mint,
+        store_opt,
+    )
 }
 
 fn collect_ephemeral_token_account_mints<F>(
@@ -164,13 +220,19 @@ fn collect_ephemeral_token_account_mints<F>(
 where
     F: Fn(usize) -> Option<Pubkey>,
 {
+    const SYSTEM_PROGRAM: Pubkey = solana_sdk::pubkey!("11111111111111111111111111111111");
     const SPL_TOKEN: Pubkey = solana_sdk::pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
     const TOKEN_2022: Pubkey = solana_sdk::pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
     const ATA_PROGRAM: Pubkey =
         solana_sdk::pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 
     let mut out: SmallVec<[(Pubkey, Pubkey); 4]> = SmallVec::new();
+    let mut sys_transfer_dests: SmallVec<[Pubkey; 4]> = SmallVec::new();
+    let mut spl_closed_accts: SmallVec<[Pubkey; 4]> = SmallVec::new();
     let mut record = |acct: Pubkey, mint: Pubkey| {
+        if acct == COLD_CLIENT_ALT_SENTINEL || mint == COLD_CLIENT_ALT_SENTINEL {
+            return;
+        }
         if let Some((_, existing_mint)) = out.iter_mut().find(|(a, _)| *a == acct) {
             if *existing_mint != mint {
                 // Contradictory mint binding in same TX -> invalidate to fail closed.
@@ -185,7 +247,20 @@ where
         let Some(prog_pk) = resolve_key_at(wix.prog_idx) else {
             continue;
         };
-        if prog_pk == SPL_TOKEN || prog_pk == TOKEN_2022 {
+        if prog_pk == SYSTEM_PROGRAM
+            && wix.ix_data.len() >= 12
+            && wix.ix_data[..4] == 2u32.to_le_bytes()
+            && wix.acct_indices.len() >= 2
+        {
+            if let Some(dest) = resolve_key_at(usize::from(wix.acct_indices[1])) {
+                if dest != COLD_CLIENT_ALT_SENTINEL
+                    && !sys_transfer_dests.contains(&dest)
+                    && sys_transfer_dests.len() < 8
+                {
+                    sys_transfer_dests.push(dest);
+                }
+            }
+        } else if prog_pk == SPL_TOKEN || prog_pk == TOKEN_2022 {
             match wix.ix_data.first().copied() {
                 // InitializeAccount (1), InitializeAccount2 (16), InitializeAccount3 (18): acct[0]=account, acct[1]=mint
                 Some(1) | Some(16) | Some(18) if wix.acct_indices.len() >= 2 => {
@@ -196,10 +271,32 @@ where
                         record(acct, mint);
                     }
                 }
+                // TransferChecked (12): acct[0]=src, acct[1]=mint, acct[2]=dst
+                Some(12) if wix.acct_indices.len() >= 3 => {
+                    if let Some(mint) = resolve_key_at(usize::from(wix.acct_indices[1])) {
+                        if let Some(src) = resolve_key_at(usize::from(wix.acct_indices[0])) {
+                            record(src, mint);
+                        }
+                        if let Some(dst) = resolve_key_at(usize::from(wix.acct_indices[2])) {
+                            record(dst, mint);
+                        }
+                    }
+                }
                 // SyncNative (17): only valid on native WSOL SPL Token accounts!
                 Some(17) if prog_pk == SPL_TOKEN && !wix.acct_indices.is_empty() => {
                     if let Some(acct) = resolve_key_at(usize::from(wix.acct_indices[0])) {
                         record(acct, *wsol_mint);
+                    }
+                }
+                // CloseAccount (9) on SPL_TOKEN when paired with SystemTransfer -> temporary WSOL account
+                Some(9) if prog_pk == SPL_TOKEN && !wix.acct_indices.is_empty() => {
+                    if let Some(acct) = resolve_key_at(usize::from(wix.acct_indices[0])) {
+                        if acct != COLD_CLIENT_ALT_SENTINEL
+                            && !spl_closed_accts.contains(&acct)
+                            && spl_closed_accts.len() < 8
+                        {
+                            spl_closed_accts.push(acct);
+                        }
                     }
                 }
                 _ => {}
@@ -216,6 +313,11 @@ where
             }
         }
     }
+    for acct in spl_closed_accts {
+        if sys_transfer_dests.contains(&acct) {
+            record(acct, *wsol_mint);
+        }
+    }
     out.retain(|(_, m)| *m != Pubkey::default());
     out
 }
@@ -226,10 +328,12 @@ fn scan_wire_ixs_for_client_swap<F>(
     universe: &PoolUniverse,
     wsol_mint: &Pubkey,
     usdc_mint: &Pubkey,
+    store_opt: Option<&AccountStore>,
 ) -> Option<DecodedClientSwap>
 where
     F: Fn(usize) -> Option<Pubkey>,
 {
+    let fee_payer_opt = resolve_key_at(0).filter(|pk| *pk != COLD_CLIENT_ALT_SENTINEL);
     let ephemeral_mints =
         collect_ephemeral_token_account_mints(wire_ixs, resolve_key_at, wsol_mint);
     let mut matched: Option<DecodedClientSwap> = None;
@@ -266,6 +370,8 @@ where
                 meta,
                 wix.ix_data,
                 &ephemeral_mints,
+                fee_payer_opt,
+                store_opt,
             )
         else {
             if !is_benign_aux_program(&prog_pk) {
@@ -328,6 +434,7 @@ fn decode_as_message(
     wsol_mint: &Pubkey,
     usdc_mint: &Pubkey,
     known_alts: &[AddressLookupTableAccount],
+    store_opt: Option<&AccountStore>,
 ) -> Option<DecodedClientSwap> {
     let mut c = 0usize;
     let first = *msg.get(c)?;
@@ -487,8 +594,8 @@ fn derive_ata(owner: &Pubkey, tok_prog: &Pubkey, mint: &Pubkey) -> Pubkey {
 }
 
 /// Infer direction from user source/destination token accounts vs canonical ATAs for `user_owner`
-/// OR intra-transaction proven ephemeral token account mints (`InitializeAccount*` / `SyncNative`).
-/// Used on `RaydiumV4` and `MeteoraDlmm` where pool vault account positions are fixed in the IDL!
+/// (or `fee_payer` when a PDA delegate signs), intra-transaction ephemeral mints (`InitializeAccount*` /
+/// `TransferChecked` / `SyncNative` / `SystemTransfer+Close`), or cached SPL token account bytes in `AccountStore`.
 fn infer_direction_from_user_atas<F>(
     acct_indices: &[u8],
     src_pos: usize,
@@ -497,6 +604,8 @@ fn infer_direction_from_user_atas<F>(
     key_at: &F,
     meta: &CuratedPoolMeta,
     ephemeral_mints: &[(Pubkey, Pubkey)],
+    fee_payer_opt: Option<Pubkey>,
+    store_opt: Option<&AccountStore>,
 ) -> Option<bool>
 where
     F: Fn(usize) -> Option<Pubkey>,
@@ -504,29 +613,66 @@ where
     if meta.token_a_mint == meta.token_b_mint {
         return None;
     }
-    let user_owner = key_at(usize::from(*acct_indices.get(owner_pos)?))?;
+    let user_owner = key_at(usize::from(*acct_indices.get(owner_pos)?))
+        .filter(|pk| *pk != COLD_CLIENT_ALT_SENTINEL);
     let user_src = acct_indices
         .get(src_pos)
-        .and_then(|&i| key_at(usize::from(i)));
+        .and_then(|&i| key_at(usize::from(i)))
+        .filter(|pk| *pk != COLD_CLIENT_ALT_SENTINEL);
     let user_dst = acct_indices
         .get(dst_pos)
-        .and_then(|&i| key_at(usize::from(i)));
+        .and_then(|&i| key_at(usize::from(i)))
+        .filter(|pk| *pk != COLD_CLIENT_ALT_SENTINEL);
 
-    let ata_a = derive_ata(&user_owner, &meta.token_a_program, &meta.token_a_mint);
-    let ata_b = derive_ata(&user_owner, &meta.token_b_program, &meta.token_b_mint);
+    let owner_atas = user_owner.map(|uo| {
+        (
+            derive_ata(&uo, &meta.token_a_program, &meta.token_a_mint),
+            derive_ata(&uo, &meta.token_b_program, &meta.token_b_mint),
+        )
+    });
+    let payer_atas = fee_payer_opt
+        .filter(|fp| Some(*fp) != user_owner)
+        .map(|fp| {
+            (
+                derive_ata(&fp, &meta.token_a_program, &meta.token_a_mint),
+                derive_ata(&fp, &meta.token_b_program, &meta.token_b_mint),
+            )
+        });
 
     let lookup_mint = |acct_opt: Option<Pubkey>| -> Option<Pubkey> {
         let acct = acct_opt?;
-        if acct == ata_a {
-            return Some(meta.token_a_mint);
+        if let Some((ata_a, ata_b)) = owner_atas {
+            if acct == ata_a {
+                return Some(meta.token_a_mint);
+            }
+            if acct == ata_b {
+                return Some(meta.token_b_mint);
+            }
         }
-        if acct == ata_b {
-            return Some(meta.token_b_mint);
+        if let Some((p_ata_a, p_ata_b)) = payer_atas {
+            if acct == p_ata_a {
+                return Some(meta.token_a_mint);
+            }
+            if acct == p_ata_b {
+                return Some(meta.token_b_mint);
+            }
         }
-        ephemeral_mints
-            .iter()
-            .find(|(a, _)| *a == acct)
-            .map(|(_, m)| *m)
+        if let Some((_, m)) = ephemeral_mints.iter().find(|(a, _)| *a == acct) {
+            return Some(*m);
+        }
+        if let Some(st) = store_opt {
+            if let Some(raw) = st.get(&acct.to_bytes()) {
+                if raw.len() >= 64 {
+                    if let Ok(arr) = <[u8; 32]>::try_from(&raw[0..32]) {
+                        let m = Pubkey::new_from_array(arr);
+                        if m == meta.token_a_mint || m == meta.token_b_mint {
+                            return Some(m);
+                        }
+                    }
+                }
+            }
+        }
+        None
     };
 
     let src_mint = lookup_mint(user_src);
@@ -682,6 +828,8 @@ fn decode_dex_ix_payload<F>(
     meta: &CuratedPoolMeta,
     data: &[u8],
     ephemeral_mints: &[(Pubkey, Pubkey)],
+    fee_payer_opt: Option<Pubkey>,
+    store_opt: Option<&AccountStore>,
 ) -> Option<(u64, u64, u128, bool)>
 where
     F: Fn(usize) -> Option<Pubkey>,
@@ -708,6 +856,8 @@ where
                         key_at,
                         meta,
                         ephemeral_mints,
+                        fee_payer_opt,
+                        store_opt,
                     )?,
                     (9, 17) => infer_direction_from_user_atas(
                         acct_indices,
@@ -717,6 +867,8 @@ where
                         key_at,
                         meta,
                         ephemeral_mints,
+                        fee_payer_opt,
+                        store_opt,
                     )?,
                     (9, n) if n >= 18 => infer_direction_from_user_atas(
                         acct_indices,
@@ -726,6 +878,8 @@ where
                         key_at,
                         meta,
                         ephemeral_mints,
+                        fee_payer_opt,
+                        store_opt,
                     )?,
                     _ => return None,
                 };
@@ -833,6 +987,8 @@ where
                     key_at,
                     meta,
                     ephemeral_mints,
+                    fee_payer_opt,
+                    store_opt,
                 )?;
                 return Some((amt, min_out, 0, a_to_b));
             }
@@ -1869,5 +2025,316 @@ mod tests {
             decode_client_swap_bytes_with_alts(&guard_tx, &uni, &wsol, &usdc, &[]).is_none(),
             "Unknown guard/flashloan instruction must still fail closed"
         );
+    }
+
+    #[test]
+    fn client_tx_decoder_accepts_phantom_fee_program_and_still_rejects_unknown_guard() {
+        use solana_sdk::signature::keypair::keypair_from_seed;
+        use solana_sdk::signer::Signer;
+
+        let wsol = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+        let usdc = Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let meme = Pubkey::new_unique();
+        let spl_tok = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let phantom_fee = Pubkey::from_str_const("PFeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ");
+        let unknown_prog = Pubkey::new_unique();
+        let pool_pk = Pubkey::new_unique();
+        let va = Pubkey::new_unique();
+        let vb = Pubkey::new_unique();
+        let cpmm_prog: Pubkey = ExecutableDex::RaydiumCpmm.program_id_str().parse().unwrap();
+        let payer = keypair_from_seed(&[0x55u8; 32]).unwrap().pubkey();
+
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            1,
+            vec![CuratedPoolMeta {
+                pool_pk,
+                pool_b58: pool_pk.to_string(),
+                dex: ExecutableDex::RaydiumCpmm,
+                program_id: cpmm_prog,
+                token_a_mint: wsol,
+                token_b_mint: meme,
+                token_a_program: spl_tok,
+                token_b_program: spl_tok,
+                decimals_a: 9,
+                decimals_b: 6,
+                vault_a: Some(va),
+                vault_b: Some(vb),
+                amm_config: Some(Pubkey::new_unique()),
+                prewarmed_arrays: Vec::new(),
+                base_fee_ppm: 2_500,
+                empirical_leg_cu_p99: 40_000,
+                mev_score_scaled: 1,
+            }],
+            wsol,
+            usdc,
+            crate::types::DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+
+        let build_msg = |aux_prog: Pubkey| -> Vec<u8> {
+            let keys = [
+                payer,
+                cpmm_prog,
+                pool_pk,
+                Pubkey::new_unique(),
+                Pubkey::new_unique(),
+                va,
+                vb,
+                Pubkey::new_unique(),
+                spl_tok,
+                wsol,
+                meme,
+                Pubkey::new_unique(),
+                Pubkey::new_unique(),
+                aux_prog,
+            ];
+            let mut m = vec![0x80, 1, 0, 5, keys.len() as u8];
+            for k in keys {
+                m.extend_from_slice(k.as_ref());
+            }
+            m.extend_from_slice(&[0u8; 32]);
+            m.push(2);
+            let mut cpmm_data = raydium_cpmm::SWAP_BASE_INPUT_DISC.to_vec();
+            cpmm_data.extend_from_slice(&75_000_000u64.to_le_bytes());
+            cpmm_data.extend_from_slice(&1u64.to_le_bytes());
+            let cpmm_accts: [u8; 13] = [0, 4, 3, 2, 11, 12, 5, 6, 8, 8, 9, 10, 7];
+            m.push(1);
+            m.push(cpmm_accts.len() as u8);
+            m.extend_from_slice(&cpmm_accts);
+            m.push(cpmm_data.len() as u8);
+            m.extend_from_slice(&cpmm_data);
+            m.push(13);
+            m.push(1);
+            m.push(0);
+            m.push(2);
+            m.extend_from_slice(&[0xAA, 0xBB]);
+            m.push(0);
+            m
+        };
+
+        let dec = decode_client_swap_bytes_with_alts(&build_msg(phantom_fee), &uni, &wsol, &usdc, &[])
+            .expect("Phantom PFee program must be allowed as benign aux");
+        assert_eq!(dec.amount_in_raw, 75_000_000);
+        assert!(decode_client_swap_bytes_with_alts(&build_msg(unknown_prog), &uni, &wsol, &usdc, &[]).is_none());
+    }
+
+    #[test]
+    fn client_tx_decoder_resolves_dlmm_non_canonical_accounts_via_transfer_checked_payer_ata_and_store() {
+        use solana_sdk::signature::keypair::keypair_from_seed;
+        use solana_sdk::signer::Signer;
+
+        let wsol = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+        let usdc = Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let meme = Pubkey::new_unique();
+        let spl_tok = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let dlmm_prog: Pubkey = ExecutableDex::MeteoraDlmm.program_id_str().parse().unwrap();
+        let pool_pk = Pubkey::new_unique();
+        let fee_payer = keypair_from_seed(&[0x66u8; 32]).unwrap().pubkey();
+        let delegate_owner = Pubkey::new_unique();
+        let custom_src_tok = Pubkey::new_unique();
+        let custom_dst_tok = Pubkey::new_unique();
+        let payer_meme_ata = derive_ata(&fee_payer, &spl_tok, &meme);
+
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            1,
+            vec![CuratedPoolMeta {
+                pool_pk,
+                pool_b58: pool_pk.to_string(),
+                dex: ExecutableDex::MeteoraDlmm,
+                program_id: dlmm_prog,
+                token_a_mint: meme,
+                token_b_mint: wsol,
+                token_a_program: spl_tok,
+                token_b_program: spl_tok,
+                decimals_a: 6,
+                decimals_b: 9,
+                vault_a: Some(Pubkey::new_unique()),
+                vault_b: Some(Pubkey::new_unique()),
+                amm_config: None,
+                prewarmed_arrays: Vec::new(),
+                base_fee_ppm: 2_500,
+                empirical_leg_cu_p99: 80_000,
+                mev_score_scaled: 1,
+            }],
+            wsol,
+            usdc,
+            crate::types::DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+
+        let build_dlmm_msg = |user_src: Pubkey, user_dst: Pubkey, with_transfer_checked: bool| -> Vec<u8> {
+            let keys = [
+                fee_payer,            // 0
+                dlmm_prog,            // 1
+                pool_pk,              // 2
+                spl_tok,              // 3
+                user_src,             // 4
+                user_dst,             // 5
+                delegate_owner,       // 6
+                meme,                 // 7
+                wsol,                 // 8
+                Pubkey::new_unique(), // 9 (pad)
+            ];
+            let mut m = vec![0x80, 1, 0, 5, keys.len() as u8];
+            for k in keys {
+                m.extend_from_slice(k.as_ref());
+            }
+            m.extend_from_slice(&[0u8; 32]);
+            m.push(if with_transfer_checked { 2 } else { 1 });
+
+            let mut dlmm_data = meteora_dlmm::SWAP2_DISC.to_vec();
+            dlmm_data.extend_from_slice(&250_000u64.to_le_bytes());
+            dlmm_data.extend_from_slice(&1_000u64.to_le_bytes());
+            let dlmm_accts: [u8; 11] = [2, 9, 9, 9, 4, 5, 7, 8, 9, 9, 6];
+            m.push(1);
+            m.push(dlmm_accts.len() as u8);
+            m.extend_from_slice(&dlmm_accts);
+            m.push(dlmm_data.len() as u8);
+            m.extend_from_slice(&dlmm_data);
+
+            if with_transfer_checked {
+                // SPL TransferChecked (tag 12): src=4, mint=7 (meme), dst=5
+                m.push(3);
+                m.push(4);
+                m.extend_from_slice(&[4, 7, 5, 6]);
+                m.push(10);
+                m.push(12);
+                m.extend_from_slice(&250_000u64.to_le_bytes());
+                m.push(6);
+            }
+            m.push(0);
+            m
+        };
+
+        // 1. TransferChecked proves meme -> wsol (`a_to_b == true`) even with non-canonical `custom_*_tok` + PDA `delegate_owner`.
+        let tc_dec = decode_client_swap_bytes_with_alts_and_store(
+            &build_dlmm_msg(custom_src_tok, custom_dst_tok, true),
+            &uni,
+            &wsol,
+            &usdc,
+            &[],
+            None,
+        )
+        .expect("TransferChecked must prove DLMM direction");
+        assert!(tc_dec.client_a_to_b);
+
+        // 2. Canonical ATA of `fee_payer` resolves when `owner_pos` is PDA `delegate_owner`.
+        let payer_ata_dec = decode_client_swap_bytes_with_alts_and_store(
+            &build_dlmm_msg(payer_meme_ata, custom_dst_tok, false),
+            &uni,
+            &wsol,
+            &usdc,
+            &[],
+            None,
+        )
+        .expect("fee_payer canonical ATA must prove DLMM direction");
+        assert!(payer_ata_dec.client_a_to_b);
+
+        // 3. AccountStore SPL token account lookup proves mint (`b_to_a`: wsol -> meme).
+        let mut store = AccountStore::new();
+        let mut tok_bytes = vec![0u8; 165];
+        tok_bytes[0..32].copy_from_slice(wsol.as_ref());
+        store.upsert_with_full_meta(custom_src_tok.to_bytes(), 100, 1, None, spl_tok.to_bytes(), 1, &tok_bytes);
+        let store_dec = decode_client_swap_bytes_with_alts_and_store(
+            &build_dlmm_msg(custom_src_tok, custom_dst_tok, false),
+            &uni,
+            &wsol,
+            &usdc,
+            &[],
+            Some(&store),
+        )
+        .expect("AccountStore mint lookup must prove DLMM direction");
+        assert!(!store_dec.client_a_to_b);
+    }
+
+    #[test]
+    fn client_tx_decoder_tolerates_cold_secondary_alt_when_pool_and_mint_resolve() {
+        use solana_sdk::signature::keypair::keypair_from_seed;
+        use solana_sdk::signer::Signer;
+
+        let wsol = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+        let usdc = Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let meme = Pubkey::new_unique();
+        let spl_tok = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let cpmm_prog: Pubkey = ExecutableDex::RaydiumCpmm.program_id_str().parse().unwrap();
+        let pool_pk = Pubkey::new_unique();
+        let va = Pubkey::new_unique();
+        let vb = Pubkey::new_unique();
+        let payer = keypair_from_seed(&[0x77u8; 32]).unwrap().pubkey();
+
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            1,
+            vec![CuratedPoolMeta {
+                pool_pk,
+                pool_b58: pool_pk.to_string(),
+                dex: ExecutableDex::RaydiumCpmm,
+                program_id: cpmm_prog,
+                token_a_mint: wsol,
+                token_b_mint: meme,
+                token_a_program: spl_tok,
+                token_b_program: spl_tok,
+                decimals_a: 9,
+                decimals_b: 6,
+                vault_a: Some(va),
+                vault_b: Some(vb),
+                amm_config: Some(Pubkey::new_unique()),
+                prewarmed_arrays: Vec::new(),
+                base_fee_ppm: 2_500,
+                empirical_leg_cu_p99: 40_000,
+                mev_score_scaled: 1,
+            }],
+            wsol,
+            usdc,
+            crate::types::DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+
+        let hot_alt_pk = Pubkey::new_unique();
+        let cold_alt_pk = Pubkey::new_unique();
+        let alts = vec![
+            AddressLookupTableAccount {
+                key: hot_alt_pk,
+                addresses: vec![pool_pk, va, vb, wsol],
+            },
+            AddressLookupTableAccount {
+                key: cold_alt_pk,
+                addresses: vec![COLD_CLIENT_ALT_SENTINEL; 16],
+            },
+        ];
+
+        // Static keys: [0]=payer, [1]=cpmm_prog; ALT writable: [2]=pool_pk, [3]=va, [4]=vb, [5]=cold_ata; ALT readonly: [6]=wsol
+        let mut m = vec![0x80, 1, 0, 1, 2];
+        m.extend_from_slice(payer.as_ref());
+        m.extend_from_slice(cpmm_prog.as_ref());
+        m.extend_from_slice(&[0u8; 32]);
+        m.push(1); // 1 ix
+        let mut cpmm_data = raydium_cpmm::SWAP_BASE_INPUT_DISC.to_vec();
+        cpmm_data.extend_from_slice(&90_000_000u64.to_le_bytes());
+        cpmm_data.extend_from_slice(&1u64.to_le_bytes());
+        let cpmm_accts: [u8; 11] = [0, 5, 5, 2, 5, 5, 3, 4, 5, 5, 6];
+        m.push(1);
+        m.push(cpmm_accts.len() as u8);
+        m.extend_from_slice(&cpmm_accts);
+        m.push(cpmm_data.len() as u8);
+        m.extend_from_slice(&cpmm_data);
+
+        // 2 ALT lookup tables
+        m.push(2);
+        // Table 0 (hot): writable=[0,1,2] -> idx 2,3,4 ; readonly=[3] -> idx 6
+        m.extend_from_slice(hot_alt_pk.as_ref());
+        m.push(3);
+        m.extend_from_slice(&[0, 1, 2]);
+        m.push(1);
+        m.push(3);
+        // Table 1 (cold sentinel): writable=[0] -> idx 5 ; readonly=[]
+        m.extend_from_slice(cold_alt_pk.as_ref());
+        m.push(1);
+        m.push(0);
+        m.push(0);
+
+        let dec = decode_client_swap_bytes_with_alts(&m, &uni, &wsol, &usdc, &alts)
+            .expect("Cold secondary ALT must not block decode when hot ALT resolves pool + direction");
+        assert_eq!(dec.amount_in_raw, 90_000_000);
+        assert!(dec.client_a_to_b);
     }
 }

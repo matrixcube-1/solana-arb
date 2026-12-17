@@ -27,6 +27,9 @@ use solana_sdk::{
     transaction::VersionedTransaction,
 };
 
+/// Synthetic fee-payer pubkey used exclusively for isolated pre-block CoW replay in RAM.
+pub const SYNTH_PREBLOCK_VICTIM_PK: Pubkey = Pubkey::new_from_array([0xA7; 32]);
+
 /// Wide measurement CU ceiling used during Stage-1 in-RAM simulation so legacy bundled
 /// `spl_token-3.5.0.so` (`~5,100` CU/CPI vs `~76` CU Mainnet `p-token`) never triggers a false
 /// `ComputationalBudgetExceeded` before Stage-2 structural CU projection.
@@ -161,9 +164,9 @@ pub struct InRamSvmSimulator {
     synced_accounts: Mutex<FxHashMap<Pubkey, (u64, u64, u64)>>,
     /// Differential ALT sync cache `(addresses.len(), last_address)`.
     synced_alts: Mutex<FxHashMap<Pubkey, (usize, Pubkey)>>,
-    /// `(unix_timestamp, epoch)` of the last `Clock` written into `LiteSVM` (avoids per-slot
-    /// `AccountsDb` full-HashMap clone inside `LiteSVM::set_sysvar(&Clock)`).
-    last_clock: Mutex<(i64, u64)>,
+    /// `(slot, unix_timestamp, epoch)` of the last `Clock` written into `LiteSVM` (ensures
+    /// `Clock.slot` updates every slot even across consecutive slots sharing `unix_timestamp`).
+    last_clock: Mutex<(u64, i64, u64)>,
     boot_ready: AtomicBool,
     mainnet_tokenkeg_loaded: AtomicBool,
     mainnet_ata_loaded: AtomicBool,
@@ -207,6 +210,13 @@ impl InRamSvmSimulator {
         stateless.insert(
             Pubkey::find_program_address(&[b"vault_and_lp_mint_auth_seed"], &cpmm_pid).0,
         );
+        stateless.insert(
+            Pubkey::find_program_address(
+                &[b"user_volume_accumulator", SYNTH_PREBLOCK_VICTIM_PK.as_ref()],
+                &pumpswap_pid,
+            )
+            .0,
+        );
         Self {
             svm: Mutex::new(svm),
             loaded_programs: RwLock::new(FxHashSet::default()),
@@ -214,7 +224,7 @@ impl InRamSvmSimulator {
             verified_absent_pks: RwLock::new(FxHashSet::default()),
             synced_accounts: Mutex::new(FxHashMap::default()),
             synced_alts: Mutex::new(FxHashMap::default()),
-            last_clock: Mutex::new((0, 0)),
+            last_clock: Mutex::new((0, 0, 0)),
             boot_ready: AtomicBool::new(true),
             mainnet_tokenkeg_loaded: AtomicBool::new(false),
             mainnet_ata_loaded: AtomicBool::new(false),
@@ -509,29 +519,62 @@ impl InRamSvmSimulator {
         cu_limit: u64,
         payer_lamports_hint: u64,
     ) -> InRamSvmOutcome {
-        let t0 = std::time::Instant::now();
-        let el_us = || t0.elapsed().as_micros() as u64;
+        self.simulate_v0_internal(tx, None, store, alt_tables, cu_limit, payer_lamports_hint)
+    }
 
+    /// Execute `victim_tx` onto a Copy-on-Write (`CoW`) overlay inside `LiteSVM` (injecting
+    /// `ephemeral_overrides` only for that simulation), apply `post_accounts` to `svm`, simulate
+    /// `our_tx` against that mutated post-swap state, and immediately roll back all `ephemeral_overrides`
+    /// and dirty sync stamps so `AccountStore` and `LiteSVM` stay 100% isolated from third-party accounts.
+    pub fn simulate_v0_with_preblock_victim_from_store(
+        &self,
+        victim_tx: &VersionedTransaction,
+        ephemeral_overrides: &[(Pubkey, Account)],
+        our_tx: &VersionedTransaction,
+        store: &AccountStore,
+        alt_tables: &[AddressLookupTableAccount],
+        cu_limit: u64,
+        payer_lamports_hint: u64,
+    ) -> InRamSvmOutcome {
+        self.simulate_v0_internal(
+            our_tx,
+            Some((victim_tx, ephemeral_overrides)),
+            store,
+            alt_tables,
+            cu_limit,
+            payer_lamports_hint,
+        )
+    }
+
+    fn collect_tx_keys_and_hints(
+        tx: &VersionedTransaction,
+        alt_tables: &[AddressLookupTableAccount],
+        loaded_progs: &FxHashSet<Pubkey>,
+        all_keys: &mut Vec<Pubkey>,
+        alt_updates: &mut Vec<(Pubkey, (usize, Pubkey), Account)>,
+        synced_alts_snapshot: &FxHashMap<Pubkey, (usize, Pubkey)>,
+        transfer_dests: &mut FxHashSet<Pubkey>,
+        ata_targets: &mut FxHashSet<Pubkey>,
+        el_us: &dyn Fn() -> u64,
+    ) -> std::result::Result<(), InRamSvmOutcome> {
         let static_keys = tx.message.static_account_keys();
-        let mut all_keys: Vec<Pubkey> = Vec::with_capacity(static_keys.len() + 64);
-        all_keys.extend_from_slice(static_keys);
+        let mut tx_keys: Vec<Pubkey> = Vec::with_capacity(static_keys.len() + 32);
+        tx_keys.extend_from_slice(static_keys);
 
-        let mut alt_updates: Vec<(Pubkey, (usize, Pubkey), Account)> = Vec::new();
         if let VersionedMessage::V0(v0) = &tx.message {
             let mut writable_keys = Vec::with_capacity(32);
             let mut readonly_keys = Vec::with_capacity(32);
-            let synced_alts_snapshot = self.synced_alts.lock();
             for lookup in &v0.address_table_lookups {
                 let Some(table) = alt_tables.iter().find(|t| t.key == lookup.account_key) else {
-                    return InRamSvmOutcome::IncompleteState {
+                    return Err(InRamSvmOutcome::IncompleteState {
                         reason: format!("missing ALT {}", lookup.account_key),
                         missing_keys: vec![lookup.account_key],
                         sim_us: el_us(),
-                    };
+                    });
                 };
                 for &idx in &lookup.writable_indexes {
                     let Some(&pk) = table.addresses.get(usize::from(idx)) else {
-                        return InRamSvmOutcome::IncompleteState {
+                        return Err(InRamSvmOutcome::IncompleteState {
                             reason: format!(
                                 "ALT {} writable index {} out of range ({})",
                                 lookup.account_key,
@@ -540,13 +583,13 @@ impl InRamSvmSimulator {
                             ),
                             missing_keys: Vec::new(),
                             sim_us: el_us(),
-                        };
+                        });
                     };
                     writable_keys.push(pk);
                 }
                 for &idx in &lookup.readonly_indexes {
                     let Some(&pk) = table.addresses.get(usize::from(idx)) else {
-                        return InRamSvmOutcome::IncompleteState {
+                        return Err(InRamSvmOutcome::IncompleteState {
                             reason: format!(
                                 "ALT {} readonly index {} out of range ({})",
                                 lookup.account_key,
@@ -555,7 +598,7 @@ impl InRamSvmSimulator {
                             ),
                             missing_keys: Vec::new(),
                             sim_us: el_us(),
-                        };
+                        });
                     };
                     readonly_keys.push(pk);
                 }
@@ -563,7 +606,9 @@ impl InRamSvmSimulator {
                     table.addresses.len(),
                     table.addresses.last().copied().unwrap_or_default(),
                 );
-                if synced_alts_snapshot.get(&table.key) != Some(&alt_stamp) {
+                if synced_alts_snapshot.get(&table.key) != Some(&alt_stamp)
+                    && !alt_updates.iter().any(|(k, _, _)| *k == table.key)
+                {
                     let alt_bytes = serialize_alt_account_bytes(&table.addresses);
                     alt_updates.push((
                         table.key,
@@ -578,36 +623,25 @@ impl InRamSvmSimulator {
                     ));
                 }
             }
-            drop(synced_alts_snapshot);
-            all_keys.extend_from_slice(&writable_keys);
-            all_keys.extend_from_slice(&readonly_keys);
+            tx_keys.extend_from_slice(&writable_keys);
+            tx_keys.extend_from_slice(&readonly_keys);
         }
-
-        let loaded_progs = self.loaded_programs.read();
-        let stateless_pks = self.stateless_zero_data_pks.read();
-        let verified_absent = self.verified_absent_pks.read();
-        let fee_payer_pk = static_keys.first().copied();
-
-        // Collect transient destinations so missing tip accounts / newly-created ATAs do not
-        // spuriously force IncompleteState fallbacks.
-        let mut transfer_dests: FxHashSet<Pubkey> = FxHashSet::default();
-        let mut ata_targets: FxHashSet<Pubkey> = FxHashSet::default();
 
         for ix in tx.message.instructions() {
             let pid_idx = ix.program_id_index as usize;
-            let Some(&pid) = all_keys.get(pid_idx) else {
-                return InRamSvmOutcome::IncompleteState {
+            let Some(&pid) = tx_keys.get(pid_idx) else {
+                return Err(InRamSvmOutcome::IncompleteState {
                     reason: format!("missing top-level program index {pid_idx}"),
                     missing_keys: Vec::new(),
                     sim_us: el_us(),
-                };
+                });
             };
             if !is_builtin_or_sysvar(&pid) && !loaded_progs.contains(&pid) {
-                return InRamSvmOutcome::IncompleteState {
+                return Err(InRamSvmOutcome::IncompleteState {
                     reason: format!("unloaded program {pid}"),
                     missing_keys: Vec::new(),
                     sim_us: el_us(),
-                };
+                });
             }
             // SystemProgram::Transfer discriminant is 2u32 LE (`data[0..4] == [2,0,0,0]`).
             if pid == system_program::ID
@@ -615,21 +649,88 @@ impl InRamSvmSimulator {
                 && ix.data[..4] == 2u32.to_le_bytes()
                 && ix.accounts.len() >= 2
             {
-                if let Some(&dest_pk) = all_keys.get(usize::from(ix.accounts[1])) {
+                if let Some(&dest_pk) = tx_keys.get(usize::from(ix.accounts[1])) {
                     transfer_dests.insert(dest_pk);
                 }
             }
             // AssociatedToken Create / CreateIdempotent target ATA is account index 1.
             if pid == ATA_PROGRAM_ID && ix.accounts.len() >= 2 {
-                if let Some(&ata_pk) = all_keys.get(usize::from(ix.accounts[1])) {
+                if let Some(&ata_pk) = tx_keys.get(usize::from(ix.accounts[1])) {
                     ata_targets.insert(ata_pk);
                 }
             }
         }
 
+        all_keys.extend_from_slice(&tx_keys);
+        Ok(())
+    }
+
+    fn simulate_v0_internal(
+        &self,
+        tx: &VersionedTransaction,
+        preblock_victim: Option<(&VersionedTransaction, &[(Pubkey, Account)])>,
+        store: &AccountStore,
+        alt_tables: &[AddressLookupTableAccount],
+        cu_limit: u64,
+        payer_lamports_hint: u64,
+    ) -> InRamSvmOutcome {
+        let t0 = std::time::Instant::now();
+        let el_us = || t0.elapsed().as_micros() as u64;
+
+        let loaded_progs = self.loaded_programs.read();
+        let stateless_pks = self.stateless_zero_data_pks.read();
+        let verified_absent = self.verified_absent_pks.read();
+
+        let static_keys = tx.message.static_account_keys();
+        let mut all_keys: Vec<Pubkey> = Vec::with_capacity(static_keys.len() + 96);
+        let mut alt_updates: Vec<(Pubkey, (usize, Pubkey), Account)> = Vec::new();
+        let mut transfer_dests: FxHashSet<Pubkey> = FxHashSet::default();
+        let mut ata_targets: FxHashSet<Pubkey> = FxHashSet::default();
+        {
+            let synced_alts_snapshot = self.synced_alts.lock();
+            if let Err(outcome) = Self::collect_tx_keys_and_hints(
+                tx,
+                alt_tables,
+                &loaded_progs,
+                &mut all_keys,
+                &mut alt_updates,
+                &synced_alts_snapshot,
+                &mut transfer_dests,
+                &mut ata_targets,
+                &el_us,
+            ) {
+                return outcome;
+            }
+            if let Some((victim_tx, _)) = preblock_victim {
+                if let Err(outcome) = Self::collect_tx_keys_and_hints(
+                    victim_tx,
+                    alt_tables,
+                    &loaded_progs,
+                    &mut all_keys,
+                    &mut alt_updates,
+                    &synced_alts_snapshot,
+                    &mut transfer_dests,
+                    &mut ata_targets,
+                    &el_us,
+                ) {
+                    return outcome;
+                }
+            }
+        }
+
+        let mut ephemeral_set: FxHashSet<Pubkey> = FxHashSet::default();
+        if let Some((_, overrides)) = preblock_victim {
+            ephemeral_set.reserve(overrides.len());
+            for (pk, _) in overrides {
+                ephemeral_set.insert(*pk);
+            }
+        }
+
+        let fee_payer_pk = static_keys.first().copied();
         let store_id = store.instance_id();
         let mut updates: Vec<(Pubkey, (u64, u64, u64), Account)> =
             Vec::with_capacity(all_keys.len());
+        let mut store_backed_pks: FxHashSet<Pubkey> = FxHashSet::default();
         let mut missing_keys: Vec<Pubkey> = Vec::new();
         let mut seen: FxHashSet<Pubkey> = FxHashSet::default();
         seen.reserve(all_keys.len());
@@ -662,7 +763,7 @@ impl InRamSvmSimulator {
                 if !seen.insert(pk) {
                     continue;
                 }
-                if pk == CLOCK_SYSVAR_ID {
+                if pk == CLOCK_SYSVAR_ID || ephemeral_set.contains(&pk) {
                     continue;
                 }
                 if (is_builtin_or_sysvar(&pk) && !loaded_progs.contains(&pk))
@@ -699,6 +800,7 @@ impl InRamSvmSimulator {
                             sim_us: el_us(),
                         };
                     }
+                    store_backed_pks.insert(pk);
                     let eff_lamports = if fee_payer_pk == Some(pk) {
                         lamports.max(payer_lamports_hint)
                     } else {
@@ -771,9 +873,6 @@ impl InRamSvmSimulator {
                 }
             }
         }
-        drop(loaded_progs);
-        drop(stateless_pks);
-        drop(verified_absent);
 
         if !missing_keys.is_empty() {
             let reason = if missing_keys.len() == 1 {
@@ -795,7 +894,7 @@ impl InRamSvmSimulator {
         let mut svm = self.svm.lock();
         if let Some(mut clk) = clock_override {
             clk.slot = clk.slot.max(1);
-            let stamp = (clk.unix_timestamp, clk.epoch);
+            let stamp = (clk.slot, clk.unix_timestamp, clk.epoch);
             let mut last_clk = self.last_clock.lock();
             if *last_clk != stamp {
                 svm.set_sysvar(&clk);
@@ -832,7 +931,62 @@ impl InRamSvmSimulator {
             }
         }
 
-        match svm.simulate_transaction(tx.clone()) {
+        let mut touched_overlay_pks: Vec<Pubkey> = Vec::new();
+        if let Some((victim_tx, overrides)) = preblock_victim {
+            for (pk, acc) in overrides {
+                if let Err(e) = svm.set_account(*pk, acc.clone()) {
+                    for (clean_pk, _) in overrides {
+                        let _ = svm.set_account(*clean_pk, Account::default());
+                    }
+                    return InRamSvmOutcome::IncompleteState {
+                        reason: format!("set_account(ephemeral {pk}) failed: {e:?}"),
+                        missing_keys: Vec::new(),
+                        sim_us: el_us(),
+                    };
+                }
+            }
+            match svm.simulate_transaction(victim_tx.clone()) {
+                Ok(victim_info) => {
+                    for (pk, post_shared) in victim_info.post_accounts {
+                        if is_builtin_or_sysvar(&pk) || loaded_progs.contains(&pk) {
+                            continue;
+                        }
+                        if svm.set_account(pk, Account::from(post_shared)).is_ok() {
+                            touched_overlay_pks.push(pk);
+                        }
+                    }
+                }
+                Err(failed) => {
+                    let mut synced_guard = self.synced_accounts.lock();
+                    for (pk, _) in overrides {
+                        let _ = svm.set_account(*pk, Account::default());
+                        synced_guard.remove(pk);
+                    }
+                    return InRamSvmOutcome::RuntimeError {
+                        err: format!("preblock_victim_reverted: {:?}", failed.err),
+                        sim_us: el_us(),
+                    };
+                }
+            }
+        }
+
+        let sim_result = svm.simulate_transaction(tx.clone());
+
+        if let Some((_, overrides)) = preblock_victim {
+            let mut synced_guard = self.synced_accounts.lock();
+            for (pk, _) in overrides {
+                let _ = svm.set_account(*pk, Account::default());
+                synced_guard.remove(pk);
+            }
+            for pk in touched_overlay_pks {
+                if !store_backed_pks.contains(&pk) {
+                    let _ = svm.set_account(pk, Account::default());
+                }
+                synced_guard.remove(&pk);
+            }
+        }
+
+        match sim_result {
             Ok(info) => {
                 let units_consumed = info.meta.compute_units_consumed;
                 if cu_limit > 0 && units_consumed > cu_limit {
@@ -1343,5 +1497,126 @@ mod tests {
             }
             other => panic!("expected Ok under SIM_MEASURE_CU_CAP, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn clock_slot_updates_even_at_identical_unix_timestamp() {
+        let sim = InRamSvmSimulator::new_empty();
+        let payer = deterministic_kp(31);
+        let recipient = deterministic_kp(32).pubkey();
+        let mut store = AccountStore::new();
+        let sys_owner = solana_sdk::system_program::ID.to_bytes();
+        store.upsert_with_full_meta(payer.pubkey().to_bytes(), 100, 1, None, sys_owner, 1_000_000_000, &[]);
+        store.upsert_with_full_meta(recipient.to_bytes(), 100, 1, None, sys_owner, 0, &[]);
+
+        let write_clock = |st: &mut AccountStore, slot: u64, uts: i64| {
+            let mut clk = vec![0u8; 40];
+            clk[0..8].copy_from_slice(&slot.to_le_bytes());
+            clk[32..40].copy_from_slice(&uts.to_le_bytes());
+            st.upsert_with_full_meta(
+                CLOCK_SYSVAR_ID.to_bytes(),
+                slot,
+                slot,
+                None,
+                solana_sdk::sysvar::ID.to_bytes(),
+                1,
+                &clk,
+            );
+        };
+        let ix = system_instruction::transfer(&payer.pubkey(), &recipient, 10_000);
+        let msg = V0Message::try_compile(&payer.pubkey(), &[ix], &[], Hash::new_unique()).unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&payer]).unwrap();
+
+        write_clock(&mut store, 482_417_000, 1_797_200_000);
+        assert!(matches!(
+            sim.simulate_v0_from_store(&tx, &store, &[], SIM_MEASURE_CU_CAP),
+            InRamSvmOutcome::Ok { .. }
+        ));
+        assert_eq!(*sim.last_clock.lock(), (482_417_000, 1_797_200_000, 0));
+
+        // Same `unix_timestamp`, next slot -> `Clock.slot` MUST advance in LiteSVM!
+        write_clock(&mut store, 482_417_001, 1_797_200_000);
+        assert!(matches!(
+            sim.simulate_v0_from_store(&tx, &store, &[], SIM_MEASURE_CU_CAP),
+            InRamSvmOutcome::Ok { .. }
+        ));
+        assert_eq!(*sim.last_clock.lock(), (482_417_001, 1_797_200_000, 0));
+    }
+
+    #[test]
+    fn preblock_cow_overlay_exposes_victim_post_state_and_rolls_back_cleanly() {
+        let sim = InRamSvmSimulator::new_empty();
+        let victim_payer = SYNTH_PREBLOCK_VICTIM_PK;
+        let our_payer = deterministic_kp(41);
+        let shared_acct = deterministic_kp(42).pubkey();
+        let mut store = AccountStore::new();
+        let sys_owner = solana_sdk::system_program::ID.to_bytes();
+        // Store holds 0 lamports for `shared_acct` initially, and `our_payer` starts at 100k.
+        store.upsert_with_full_meta(our_payer.pubkey().to_bytes(), 100, 1, None, sys_owner, 500_000, &[]);
+        store.upsert_with_full_meta(shared_acct.to_bytes(), 100, 1, None, sys_owner, 0, &[]);
+
+        // Victim funds `shared_acct` with 2_000_000 lamports (`ephemeral_overrides` gives victim SOL).
+        let v_ix = system_instruction::transfer(&victim_payer, &shared_acct, 2_000_000);
+        let v_msg = V0Message::try_compile(&victim_payer, &[v_ix], &[], Hash::new_unique()).unwrap();
+        let victim_tx = VersionedTransaction {
+            signatures: vec![solana_sdk::signature::Signature::default()],
+            message: VersionedMessage::V0(v_msg),
+        };
+        let overrides = vec![(
+            victim_payer,
+            Account {
+                lamports: 10_000_000,
+                data: Vec::new(),
+                owner: solana_sdk::system_program::ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )];
+
+        // Test transaction verifying rollback: `our_payer` pays `shared_acct`, while `victim_tx` funded it.
+        // Better: `victim_tx` sends from `victim_payer` -> `our_payer.pubkey()`!
+        // Because `store` only has 1_000_000 lamports on `our_payer`, transferring 2_500_000 from `our_payer`
+        // SUCCEEDS ONLY when CoW overlay exposes `victim_tx` post-accounts, then FAILS once rolled back!
+        let v_fund_ix = system_instruction::transfer(&victim_payer, &our_payer.pubkey(), 2_000_000);
+        let v_fund_msg =
+            V0Message::try_compile(&victim_payer, &[v_fund_ix], &[], Hash::new_unique()).unwrap();
+        let v_fund_tx = VersionedTransaction {
+            signatures: vec![solana_sdk::signature::Signature::default()],
+            message: VersionedMessage::V0(v_fund_msg),
+        };
+        let _ = victim_tx;
+
+        let our_ix = system_instruction::transfer(&our_payer.pubkey(), &shared_acct, 1_500_000);
+        let our_msg =
+            V0Message::try_compile(&our_payer.pubkey(), &[our_ix], &[], Hash::new_unique()).unwrap();
+        let our_tx =
+            VersionedTransaction::try_new(VersionedMessage::V0(our_msg), &[&our_payer]).unwrap();
+
+        // 1. Without victim overlay (payer hint = 500_000): insufficient funds.
+        assert!(matches!(
+            sim.simulate_v0_from_store_with_payer_lamports(&our_tx, &store, &[], SIM_MEASURE_CU_CAP, 500_000),
+            InRamSvmOutcome::RuntimeError { .. }
+        ));
+
+        // 2. With CoW victim overlay funding `our_payer` (+2_000_000 L): MUST PASS!
+        assert!(matches!(
+            sim.simulate_v0_with_preblock_victim_from_store(
+                &v_fund_tx,
+                &overrides,
+                &our_tx,
+                &store,
+                &[],
+                SIM_MEASURE_CU_CAP,
+                500_000,
+            ),
+            InRamSvmOutcome::Ok { .. }
+        ));
+
+        // 3. Immediately afterward, normal simulation MUST roll back and revert again!
+        assert!(matches!(
+            sim.simulate_v0_from_store_with_payer_lamports(&our_tx, &store, &[], SIM_MEASURE_CU_CAP, 500_000),
+            InRamSvmOutcome::RuntimeError { .. }
+        ));
+        assert!(sim.svm.lock().get_account(&victim_payer).is_none_or(|a| a.lamports == 0));
     }
 }

@@ -191,6 +191,10 @@ pub struct SolverConfigInt {
     /// When `true` (default in Kamino mode), closes the temporary WSOL ATA inline at tx end;
     /// set `false` when reusing a persistent Own-WSOL ATA so Kamino fallbacks never close it.
     pub inline_close_wsol_ata: bool,
+    /// Optional Stage-2 minimum gross profit floor (lamports) for flash-loan routes (`0` = disabled).
+    pub min_gross_profit_lamports: u64,
+    /// Optional Stage-2 minimum gross profit floor (lamports) for Own-WSOL routes (`0` = fallback to `min_gross_profit_lamports`).
+    pub min_gross_profit_own_wsol_lamports: u64,
 }
 
 impl Default for SolverConfigInt {
@@ -218,6 +222,8 @@ impl Default for SolverConfigInt {
             whale_relay_tip_share_cap_bps: 0,
             pinocchio_router_enabled: false,
             inline_close_wsol_ata: true,
+            min_gross_profit_lamports: 0,
+            min_gross_profit_own_wsol_lamports: 0,
         }
     }
 }
@@ -1014,6 +1020,30 @@ where
     )
 }
 
+#[inline]
+fn opp_meets_min_gross_floor(
+    opp: &ArbOpportunity,
+    is_wsol: bool,
+    cfg: &SolverConfigInt,
+) -> bool {
+    let eff_min = if opp.use_own_wsol && cfg.min_gross_profit_own_wsol_lamports > 0 {
+        cfg.min_gross_profit_own_wsol_lamports
+    } else {
+        cfg.min_gross_profit_lamports
+    };
+    if eff_min == 0 {
+        return true;
+    }
+    let gross_lamports: u64 = if is_wsol {
+        opp.gross_profit_raw
+    } else {
+        ((u128::from(opp.gross_profit_raw) * u128::from(cfg.usdc_to_lamports_num))
+            / u128::from(cfg.usdc_to_lamports_den.max(1)))
+        .min(u128::from(u64::MAX)) as u64
+    };
+    gross_lamports >= eff_min
+}
+
 #[allow(clippy::too_many_arguments)]
 fn optimize_route_exact_int_impl<'a>(
     universe: &PoolUniverse,
@@ -1028,6 +1058,7 @@ fn optimize_route_exact_int_impl<'a>(
     spot_ratio_override: Option<Option<(u128, u128)>>,
     mut leg_memo: Option<&mut FxHashMap<(u16, bool, u64), Result<u64, QuoteError>>>,
 ) -> Option<ArbOpportunity> {
+    let is_wsol = &route.borrow_mint == wsol_mint;
     let kamino_cand = optimize_route_exact_int_inner(
         universe,
         route,
@@ -1040,8 +1071,8 @@ fn optimize_route_exact_int_impl<'a>(
         best_net_lamports_so_far,
         spot_ratio_override,
         leg_memo.as_deref_mut(),
-    );
-    let is_wsol = &route.borrow_mint == wsol_mint;
+    )
+    .filter(|k| opp_meets_min_gross_floor(k, is_wsol, cfg));
     if is_wsol
         && cfg.own_wsol_balance_raw > 0
         && cfg.kamino_fee_ppm > 0
@@ -1067,7 +1098,8 @@ fn optimize_route_exact_int_impl<'a>(
                 own_prune_floor,
                 spot_ratio_override,
                 leg_memo,
-            );
+            )
+            .filter(|o| opp_meets_min_gross_floor(o, true, &own_cfg));
             return match (kamino_cand, own_cand) {
                 (Some(k), Some(o)) => {
                     // Own-WSOL avoids global Kamino Reserve write-lock contention AND saves ~80k CU

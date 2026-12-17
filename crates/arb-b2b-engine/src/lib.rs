@@ -18,23 +18,25 @@ pub use blackbox_v0::{
 };
 #[cfg(feature = "solana")]
 pub use blackbox_v0::{
-    compile_v0_message_for_opportunity, compile_v0_message_for_opportunity_with_relay,
-    compile_v0_message_for_opportunity_with_router, count_legacy_tokenkeg_cpis,
-    encode_unsigned_sim_v0_base64, recalibrate_and_sign_v0_payload,
+    build_synthetic_preblock_victim_v0, compile_v0_message_for_opportunity,
+    compile_v0_message_for_opportunity_with_relay, compile_v0_message_for_opportunity_with_router,
+    count_legacy_tokenkeg_cpis, encode_unsigned_sim_v0_base64, recalibrate_and_sign_v0_payload,
     solve_and_build_v0, solve_and_build_v0_dual_jito_and_blockrazor,
     solve_and_build_v0_dual_jito_and_blockrazor_with_policy,
     solve_and_build_v0_dual_jito_and_blockrazor_with_router,
     solve_and_build_v0_multi_rail_stage2a, solve_and_build_v0_multi_rail_with_router,
-    solve_and_build_v0_with_relay,
-    solve_and_build_v0_with_relay_and_client_alts, solve_and_build_v0_with_relay_and_router,
+    solve_and_build_v0_with_relay, solve_and_build_v0_with_relay_and_client_alts,
+    solve_and_build_v0_with_relay_and_router,
     solve_and_build_v0_with_relay_and_router_with_client_alts,
     solve_and_build_v0_with_tiered_relay_and_client_alts,
     solve_and_build_v0_with_tiered_relay_and_jito_fallback, DualSignedV0Payloads,
     SwqosBuildConfig,
 };
 pub use client_tx_decoder::{
-    decode_client_swap_bytes, decode_client_swap_bytes_with_alts, extract_v0_alt_table_keys,
+    decode_client_swap_bytes, decode_client_swap_bytes_with_alts,
+    decode_client_swap_bytes_with_alts_and_store, extract_v0_alt_table_keys,
     for_each_v0_alt_resolved_key, simulate_virtual_post_client_swap, DecodedClientSwap,
+    COLD_CLIENT_ALT_SENTINEL,
 };
 pub use exact_int_solver::{
     calibrate_route_cu_limit, calibrate_route_cu_limit_for_mode,

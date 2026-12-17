@@ -822,17 +822,26 @@ async fn connect_and_stream(
                         if let Some(ts) = arb_dex_parsers::tick_array::whirlpool_tick_spacing(
                             &account_info.data,
                         ) {
-                            if orca_tick_spacing.len() < MAX_ORCA_TICK_SPACING_CACHE
-                                || orca_tick_spacing.contains_key(&pubkey)
+                            if orca_tick_spacing.len() >= MAX_ORCA_TICK_SPACING_CACHE
+                                && !orca_tick_spacing.contains_key(&pubkey)
                             {
-                                orca_tick_spacing.insert(pubkey.clone(), ts);
-                            } else if !orca_cache_cap_warned {
-                                warn!(
-                                    "[GRPC] orca_tick_spacing cache reached cap ({}) — skipping new entries",
-                                    MAX_ORCA_TICK_SPACING_CACHE
-                                );
-                                orca_cache_cap_warned = true;
+                                if let Some(ref vf) = vault_feed {
+                                    if let Ok(w) = vf.watch.read() {
+                                        orca_tick_spacing.retain(|k, _| w.contains(k));
+                                    }
+                                }
+                                if orca_tick_spacing.len() >= MAX_ORCA_TICK_SPACING_CACHE {
+                                    orca_tick_spacing.clear();
+                                }
+                                if !orca_cache_cap_warned {
+                                    warn!(
+                                        "[GRPC] orca_tick_spacing cache reached cap ({}) — pruned inactive pools for 24/7 continuity",
+                                        MAX_ORCA_TICK_SPACING_CACHE
+                                    );
+                                    orca_cache_cap_warned = true;
+                                }
                             }
+                            orca_tick_spacing.insert(pubkey.clone(), ts);
                         }
                     }
                     let tick_spacing = if owner == arb_dex_parsers::ORCA_WHIRLPOOL_PROGRAM {
