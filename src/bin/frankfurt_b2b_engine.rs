@@ -6917,15 +6917,6 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 } else {
                                                     None
                                                 };
-                                                if let Some(s_ref) = dual
-                                                    .tx_jito
-                                                    .as_ref()
-                                                    .or(dual.tx_br.as_ref())
-                                                    .or(dual.tx_swqos.as_ref())
-                                                {
-                                                    let lock_keys = traded_pool_and_vault_keys(&snap, s_ref);
-                                                    record_intra_slot_shred_locks(shred_slot, &lock_keys);
-                                                }
                                                 if !decoded_ok {
                                                     shred_dec_ing.fetch_add(1, Ordering::Relaxed);
                                                 }
@@ -7430,6 +7421,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         }
 
                                                         if shred_rail_sent || jito_rail_sent {
+                                                            let lock_keys = traded_pool_and_vault_keys(&snap, &dry_primary);
+                                                            record_intra_slot_shred_locks(shred_slot, &lock_keys);
                                                             if pair_slot_dedup.len() > 2_048 {
                                                                 pair_slot_dedup.clear();
                                                             }
@@ -7455,7 +7448,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             shred_slot,
                                                             %route,
                                                             borrow_raw = dry_primary.opportunity.flash_borrow_raw,
+                                                            gross_raw = dry_primary.opportunity.gross_profit_raw,
                                                             expected_net_raw = dry_primary.opportunity.net_profit_raw,
+                                                            own_wsol = dry_primary.opportunity.use_own_wsol,
                                                             wire_bytes = dry_primary.raw_tx_bytes.len(),
                                                             solve_us,
                                                             sig = %dry_primary.signature_b58,
