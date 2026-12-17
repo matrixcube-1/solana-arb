@@ -6654,9 +6654,14 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             };
                                             if !has_intra_slot_shred_lock(shred_slot, &writable_watched) {
                                             let shred_elapsed_ms = global_slot_elapsed_ms(shred_slot);
+                                            let shred_tail_guard_ms = if preblock_skip_window_ms >= 400 {
+                                                80
+                                            } else {
+                                                preblock_skip_window_ms
+                                            };
                                             if !dry_run
-                                                && preblock_skip_window_ms > 0
-                                                && shred_elapsed_ms > 400u64.saturating_sub(preblock_skip_window_ms)
+                                                && shred_tail_guard_ms > 0
+                                                && shred_elapsed_ms > 400u64.saturating_sub(shred_tail_guard_ms)
                                             {
                                                 shred_gate_ing.fetch_add(1, Ordering::Relaxed);
                                             } else {

@@ -94,6 +94,7 @@ jitodontfront_enabled = false
 simgate_min_slot_retry_ms = 0
 inter_leg_safety_bps = 0.0
 shredstream_preblock_live_send = true
+preblock_skip_window_ms = 80
 own_wsol_enabled = true
 inline_close_wsol_ata = false
 in_ram_svm_sim_enabled = true
