@@ -24,7 +24,8 @@ pub use blackbox_v0::{
     solve_and_build_v0, solve_and_build_v0_dual_jito_and_blockrazor,
     solve_and_build_v0_dual_jito_and_blockrazor_with_policy,
     solve_and_build_v0_dual_jito_and_blockrazor_with_router,
-    solve_and_build_v0_multi_rail_stage2a, solve_and_build_v0_multi_rail_with_router,
+    solve_and_build_v0_multi_rail_stage2a, solve_and_build_v0_multi_rail_stage2a_with_metrics,
+    solve_and_build_v0_multi_rail_with_router,
     solve_and_build_v0_with_relay, solve_and_build_v0_with_relay_and_client_alts,
     solve_and_build_v0_with_relay_and_router,
     solve_and_build_v0_with_relay_and_router_with_client_alts,
@@ -34,9 +35,9 @@ pub use blackbox_v0::{
 };
 pub use client_tx_decoder::{
     decode_client_swap_bytes, decode_client_swap_bytes_with_alts,
-    decode_client_swap_bytes_with_alts_and_store, extract_v0_alt_table_keys,
-    for_each_v0_alt_resolved_key, simulate_virtual_post_client_swap, DecodedClientSwap,
-    COLD_CLIENT_ALT_SENTINEL,
+    decode_client_swap_bytes_with_alts_and_store, decode_client_swaps_option_b_with_alts_and_store,
+    extract_v0_alt_table_keys, for_each_v0_alt_resolved_key, simulate_virtual_post_client_swap,
+    ClientSwapSource, DecodedClientSwap, DecodedClientSwapBatch, COLD_CLIENT_ALT_SENTINEL,
 };
 pub use exact_int_solver::{
     calibrate_route_cu_limit, calibrate_route_cu_limit_for_mode,
@@ -4736,6 +4737,7 @@ mod tests {
             whale_trap_gross_lamports: 0,
             whale_trap_max_prio_lamports: 0,
             defer_swqos_sign: false,
+            ..Default::default()
         };
         let own_cfg = SolverConfigInt {
             own_wsol_balance_raw: 500_000_000,
@@ -4853,5 +4855,292 @@ mod tests {
             neg_ev.is_none_or(|d| d.tx_swqos.is_none()),
             "Ex-ante EV check must still drop negative EV tx_swqos"
         );
+    }
+
+    #[test]
+    fn option_b_shred_tier1_tier2_rtt_and_jito_anti_dust_trap() {
+        use arb_executor::pinocchio_router::decode_wire_bytes;
+        use arb_network::ShredDirtySet;
+        use arb_quote_exact::store::AccountStore;
+        use solana_sdk::{
+            hash::Hash,
+            instruction::{AccountMeta, Instruction},
+            message::{v0, VersionedMessage},
+            signature::Signer,
+            transaction::VersionedTransaction,
+        };
+
+        let wsol = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+        let usdc = Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let meme = Pubkey::new_unique();
+        let spl_tok = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let ata_prog = Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+        let v4_prog: Pubkey = ExecutableDex::RaydiumV4.program_id_str().parse().unwrap();
+        let router_pk = Pubkey::new_unique();
+        let jito_tip_pk = Pubkey::new_unique();
+        let payer = solana_sdk::signer::keypair::keypair_from_seed(&[0x77u8; 32]).unwrap();
+        let victim = solana_sdk::signer::keypair::keypair_from_seed(&[0x88u8; 32]).unwrap();
+
+        let mk_v4_pool = |pool_pk: Pubkey, va: Pubkey, vb: Pubkey, ra: u64, rb: u64| {
+            let mut raw = vec![0u8; 752];
+            raw[0..8].copy_from_slice(&1u64.to_le_bytes());
+            raw[176..184].copy_from_slice(&1u64.to_le_bytes());
+            raw[184..192].copy_from_slice(&10_000u64.to_le_bytes());
+            raw[336..368].copy_from_slice(va.as_ref());
+            raw[368..400].copy_from_slice(vb.as_ref());
+            raw[400..432].copy_from_slice(wsol.as_ref());
+            raw[432..464].copy_from_slice(meme.as_ref());
+            let mut sa = vec![0u8; 72];
+            sa[64..72].copy_from_slice(&ra.to_le_bytes());
+            let mut sb = vec![0u8; 72];
+            sb[64..72].copy_from_slice(&rb.to_le_bytes());
+            let meta = CuratedPoolMeta {
+                pool_pk,
+                pool_b58: pool_pk.to_string(),
+                dex: ExecutableDex::RaydiumV4,
+                program_id: v4_prog,
+                token_a_mint: wsol,
+                token_b_mint: meme,
+                token_a_program: spl_tok,
+                token_b_program: spl_tok,
+                decimals_a: 9,
+                decimals_b: 6,
+                vault_a: Some(va),
+                vault_b: Some(vb),
+                amm_config: None,
+                prewarmed_arrays: Vec::new(),
+                base_fee_ppm: 100,
+                empirical_leg_cu_p99: 36_000,
+                mev_score_scaled: 1,
+            };
+            (meta, raw, sa, sb)
+        };
+
+        let mk_kamino = |mint: Pubkey| arb_executor::KaminoFlashAccounts {
+            user_authority: payer.pubkey().to_string(),
+            lending_market_authority: Pubkey::new_unique().to_string(),
+            lending_market: Pubkey::new_unique().to_string(),
+            reserve: Pubkey::new_unique().to_string(),
+            reserve_liquidity_mint: mint.to_string(),
+            reserve_source_liquidity: Pubkey::new_unique().to_string(),
+            user_destination_liquidity: Pubkey::new_unique().to_string(),
+            reserve_liquidity_fee_receiver: Pubkey::new_unique().to_string(),
+        };
+        let reserves = arb_executor::KaminoReservePair {
+            wsol: mk_kamino(wsol),
+            usdc: mk_kamino(usdc),
+        };
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
+            rev_recv_address: payer.pubkey(),
+            priority_micro_lamports: 0,
+        });
+        let warm = arb_executor::WarmAltSnapshot::default();
+
+        let (p1, p2) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let (va1, vb1, va2, vb2) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let (m1, r1, bva1, bvb1) = mk_v4_pool(p1, va1, vb1, 1_000_000_000, 1_000_000_000);
+        let (m2, r2, bva2, bvb2) = mk_v4_pool(p2, va2, vb2, 1_000_000_000, 1_000_000_000);
+        let uni = PoolUniverse::from_curated_pools(
+            1, 1, vec![m1, m2], wsol, usdc, DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let mut store = AccountStore::with_max_slot_lag(2);
+        for (pk, d) in [(p1, r1), (va1, bva1), (vb1, bvb1), (p2, r2), (va2, bva2), (vb2, bvb2)] {
+            store.track(pk.to_bytes());
+            store.upsert(pk.to_bytes(), 100, &d);
+        }
+        store.advance_watermark(100);
+
+        let victim_wsol =
+            Pubkey::find_program_address(&[victim.pubkey().as_ref(), spl_tok.as_ref(), wsol.as_ref()], &ata_prog).0;
+        let victim_meme =
+            Pubkey::find_program_address(&[victim.pubkey().as_ref(), spl_tok.as_ref(), meme.as_ref()], &ata_prog).0;
+        let mut ix_data = Vec::with_capacity(17);
+        ix_data.push(16u8); // swapBaseInV2
+        ix_data.extend_from_slice(&100_000_000u64.to_le_bytes()); // creates ~4.5M L dislocation
+        ix_data.extend_from_slice(&1u64.to_le_bytes());
+        let swap_ix = Instruction {
+            program_id: v4_prog,
+            accounts: vec![
+                AccountMeta::new_readonly(spl_tok, false),
+                AccountMeta::new(p1, false),
+                AccountMeta::new_readonly(Pubkey::new_unique(), false),
+                AccountMeta::new(va1, false),
+                AccountMeta::new(vb1, false),
+                AccountMeta::new(victim_wsol, false),
+                AccountMeta::new(victim_meme, false),
+                AccountMeta::new_readonly(victim.pubkey(), true),
+            ],
+            data: ix_data,
+        };
+        let msg = v0::Message::try_compile(&victim.pubkey(), &[swap_ix], &[], Hash::new_unique()).unwrap();
+        let vtx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&victim]).unwrap();
+        let client_tx_bytes = bincode::serialize(&vtx).unwrap();
+
+        let option_b_policy = Stage2aExecutionPolicy {
+            min_gross_profit_lamports: 160_000,
+            min_gross_profit_own_wsol_lamports: 110_000,
+            whale_trap_gross_lamports: 0,
+            whale_trap_max_prio_lamports: 0,
+            defer_swqos_sign: false,
+            shred_option_b_bidding: true,
+            shred_tier2_max_prio_lamports: 120_000,
+            shred_tier2_min_gross_lamports: 200_000,
+            jito_min_gross_lamports: 500_000,
+            jito_option_b_prio_lamports: 7_500,
+            jito_tip_share_bps: 5_500,
+        };
+        let cfg = SolverConfigInt {
+            kamino_fee_ppm: 100,
+            min_net_profit_wsol_raw: 2_000,
+            max_borrow_wsol_raw: 2_000_000_000,
+            ..SolverConfigInt::default()
+        };
+
+        // 1. Tier-1 EU (`10_000`): clamps 12% * ~4.5M to `200_000 L` AND co-sends Jito `bundleOnly`
+        //    with Pinocchio anti-dust-trap floor == kamino + rebate + tip + base_fee + prio_fee + min_net!
+        let tier1_sw = SwqosBuildConfig {
+            enabled: true,
+            tip_account: None,
+            min_tip_lamports: 0,
+            policy_override: Some(Some((10_000, 200_000))),
+            max_priority_fee_lamports: Some(200_000),
+        };
+        let t1 = solve_and_build_v0_multi_rail_stage2a_with_metrics(
+            &EvalTrigger::PreBlockClientSwap {
+                client_tx_bytes: &client_tx_bytes,
+                policy,
+            },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            Some(jito_tip_pk),
+            None,
+            true,
+            Some(None),
+            Some(tier1_sw),
+            Some(router_pk),
+            option_b_policy,
+            None,
+        )
+        .expect("Tier-1 EU + Jito co-send must build");
+        assert_eq!(t1.swqos_prio_budget_lamports, 200_000);
+        let jito_tx = t1.tx_jito.expect("tx_jito must co-send when G >= 500k");
+        assert!(jito_tx.opportunity.relay_tip_lamports >= 25_000);
+        let VersionedMessage::V0(j_msg) = bincode::deserialize::<VersionedTransaction>(&jito_tx.raw_tx_bytes)
+            .unwrap()
+            .message
+        else {
+            panic!("V0");
+        };
+        let j_ix = j_msg
+            .instructions
+            .iter()
+            .find(|ix| j_msg.account_keys[usize::from(ix.program_id_index)] == router_pk)
+            .unwrap();
+        let j_wire = decode_wire_bytes(&j_ix.data).unwrap();
+        assert_eq!(
+            j_wire.min_gross_delta,
+            jito_tx.opportunity.kamino_fee_raw
+                + jito_tx.opportunity.partner_rebate_lamports
+                + jito_tx.opportunity.relay_tip_lamports
+                + jito_tx.opportunity.base_tx_fee_lamports
+                + cfg.min_net_profit_wsol_raw,
+            "Jito bundleOnly min_gross_delta must cover full costs + min_net_margin (anti-dust-trap)"
+        );
+
+        // 2. Tier-2 EU (`15_000`): clamps 10% * ~4.5M to `120_000 L`
+        let tier2_sw = SwqosBuildConfig {
+            enabled: true,
+            tip_account: None,
+            min_tip_lamports: 0,
+            policy_override: Some(Some((15_000, 200_000))),
+            max_priority_fee_lamports: Some(200_000),
+        };
+        let t2 = solve_and_build_v0_multi_rail_stage2a_with_metrics(
+            &EvalTrigger::PreBlockClientSwap {
+                client_tx_bytes: &client_tx_bytes,
+                policy,
+            },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            Some(jito_tip_pk),
+            None,
+            true,
+            Some(None),
+            Some(tier2_sw),
+            Some(router_pk),
+            option_b_policy,
+            None,
+        )
+        .expect("Tier-2 EU must build");
+        assert_eq!(t2.swqos_prio_budget_lamports, 120_000);
+
+        // 3. RTT > 25 ms (`policy_override = Some(None)`): `tx_swqos` blocked, `tx_jito` still builds!
+        let slow_sw = SwqosBuildConfig {
+            enabled: true,
+            tip_account: None,
+            min_tip_lamports: 0,
+            policy_override: Some(None),
+            max_priority_fee_lamports: Some(200_000),
+        };
+        let slow = solve_and_build_v0_multi_rail_stage2a_with_metrics(
+            &EvalTrigger::PreBlockClientSwap {
+                client_tx_bytes: &client_tx_bytes,
+                policy,
+            },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            Some(jito_tip_pk),
+            None,
+            true,
+            Some(None),
+            Some(slow_sw),
+            Some(router_pk),
+            option_b_policy,
+            None,
+        )
+        .expect("Jito bundleOnly must still build when RTT > 25 ms disables SWQoS");
+        assert!(slow.tx_swqos.is_none());
+        assert!(slow.tx_jito.is_some());
     }
 }

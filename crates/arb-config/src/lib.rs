@@ -844,9 +844,30 @@ pub struct ExecutionConfig {
     /// routes strictly to zero-revert-cost `BlockRazor` / `Jito` rails (`0` = disabled).
     #[serde(default = "default_geyser_jito_only_gross_lamports")]
     pub geyser_jito_only_gross_lamports: u64,
-    /// Maximum ShredStream pre-block ERPC SWQoS priority fee (lamports).
+    /// Maximum ShredStream pre-block ERPC SWQoS priority fee (lamports) on Tier-1 EU leaders (`RTT <= 12 ms`).
     #[serde(default = "default_shred_swqos_max_prio_lamports")]
     pub shred_swqos_max_prio_lamports: u64,
+    /// Maximum ShredStream pre-block ERPC SWQoS priority fee (lamports) on Tier-2 EU leaders (`12 < RTT <= max_leader_rtt_ms`).
+    #[serde(default = "default_shred_swqos_tier2_max_prio_lamports")]
+    pub shred_swqos_tier2_max_prio_lamports: u64,
+    /// When `false`, Geyser still updates `AccountStore`/balances/backfill in RAM,
+    /// but skips outbound `+1` slot Geyser arbitrage evaluation & dispatch.
+    #[serde(default = "default_true")]
+    pub geyser_send_enabled: bool,
+    /// Minimum gross profit (lamports) required to co-send on public Jito (`0` = disabled).
+    #[serde(default = "default_jito_min_gross_lamports")]
+    pub jito_min_gross_lamports: u64,
+    /// Send Jito public transactions via `/api/v1/transactions?bundleOnly=true` (`0`-cost revert protection).
+    #[serde(default = "default_true")]
+    pub jito_bundle_only: bool,
+}
+
+fn default_shred_swqos_tier2_max_prio_lamports() -> u64 {
+    120_000
+}
+
+fn default_jito_min_gross_lamports() -> u64 {
+    500_000
 }
 
 fn default_min_gross_profit_own_wsol_lamports() -> u64 {
@@ -2567,6 +2588,10 @@ mod tests {
             geyser_swqos_max_prio_lamports: default_geyser_swqos_max_prio_lamports(),
             geyser_jito_only_gross_lamports: default_geyser_jito_only_gross_lamports(),
             shred_swqos_max_prio_lamports: default_shred_swqos_max_prio_lamports(),
+            shred_swqos_tier2_max_prio_lamports: default_shred_swqos_tier2_max_prio_lamports(),
+            geyser_send_enabled: true,
+            jito_min_gross_lamports: default_jito_min_gross_lamports(),
+            jito_bundle_only: true,
         }
     }
 
@@ -3168,14 +3193,20 @@ stale_pool_ttl_ms=0"#,
         assert_eq!(cfg.execution.min_gross_profit_lamports, 160_000);
         assert_eq!(cfg.execution.min_gross_profit_own_wsol_lamports, 110_000);
         assert_eq!(cfg.execution.geyser_swqos_max_prio_lamports, 145_000);
+        assert!(!cfg.execution.geyser_send_enabled);
         assert_eq!(cfg.execution.geyser_jito_only_gross_lamports, 0);
-        assert_eq!(cfg.execution.shred_swqos_max_prio_lamports, 150_000);
+        assert_eq!(cfg.execution.shred_swqos_max_prio_lamports, 200_000);
+        assert_eq!(cfg.execution.shred_swqos_tier2_max_prio_lamports, 120_000);
+        assert!(cfg.execution.jito_bundle_enabled);
+        assert!(cfg.execution.jito_bundle_only);
+        assert_eq!(cfg.execution.jito_min_gross_lamports, 500_000);
+        assert_eq!(cfg.execution.jito_bundle_min_interval_ms, 1_100);
         assert_eq!(cfg.execution.whale_trap_gross_lamports, 5_000_000);
         assert_eq!(cfg.execution.whale_trap_max_prio_lamports, 0);
         assert_eq!(cfg.execution.max_inflight_tx_per_slot, 1);
         assert_eq!(cfg.execution.route_cooldown_slots, 2);
         assert!(cfg.execution.fail_closed_on_unknown_rtt);
-        assert_eq!(cfg.execution.max_leader_rtt_ms, 12);
+        assert_eq!(cfg.execution.max_leader_rtt_ms, 25);
         assert!(cfg.execution.enforce_next_leader_on_last_slot);
         assert_eq!(cfg.execution.max_outbound_cu_limit, 280_000);
         assert_eq!(cfg.risk.max_consecutive_failures, 6);

@@ -35,16 +35,53 @@ ShredStream était actif et continu sur toute la fenêtre (`shred_cands = 0` sur
 
 ---
 
-## 3. Prochaine étape technique prioritaire à la reprise
+## 3. Verdict Pre-Flight Check, Audit `PoolUniverse` & Implémentation Option B (Canary #4)
 
-1. **Débloquer le pipeline `send_on_shred` sans dépendre d'un décodeur par routeur** :
-   - Aujourd'hui, `decode_client_swap_bytes_with_alts_and_store` n'accepte que les swaps 6-DEX top-level et ignore les >95 % de flux passant via CPI (`Bucket B`).
-   - Piste prioritaire à concevoir en `/plan` avant la prochaine session live : **exécuter spéculativement dans LiteSVM en RAM (`CoW` sur l'`AccountStore`) les transactions ShredStream `Bucket B` / `Bucket A` touchant `>= 2` comptes wrappés de pools suivis** (en `v0` comme en `v1` SIMD-0385), pour capturer l'état post-TX réel sans coder un parseur propriétaire par routeur/terminal, tout en conservant nos routes d'arbitrage strictement **6-DEX via le routeur Pinocchio**.
-2. Conserver le garde-fou `geyser_swqos_max_prio_lamports = 145_000` tant que les atterrissages `+0` via `send_on_shred` ne sont pas validés en réel.
+### A. Pre-Flight Check & Audit Lecture Seule `PoolUniverse`
+- **Verdict Check 1 (`NO-GO` sur LiteSVM CoW externe)** : `AccountStore` en RAM ne contient que `PoolUniverse`, les comptes bot et les ALTs — pas les wallets/ATAs des clients externes ni les binaires BPF des routeurs (`JUP6`, `6Vo3245e`, `DFlow`, etc.).
+- **Verdict Check 2 (`shred_worker` & Bucket A/B)** : suppression du faux dispatch ALT (`COLD_CLIENT_ALT_SENTINEL`), exclusion zero-alloc des `15` programmes MEV/flashloan/gardes de `should_mark_undecoded_dirty` (dont `Prism8hs...` vérifié on-chain comme bot MEV), et complétion `PumpSwap` (`2b644913` multi-hop, `b817ee61` `buy_v2`, `66063d12` `buy`).
+- **Verdict Check 3 (`bundleOnly=true` + Anti-Dust-Trap)** : co-send `Jito Public` (`sendTransaction?bundleOnly=true`, `0 L` de coût en cas de revert) avec plancher Pinocchio WSOL `min_gross_delta = kamino_fee + rebate + tip + base_fee + prio_fee + min_net_margin`.
+- **Verdict Audit `PoolUniverse` / Scanner** : `GraphCurator` tourne déjà en live (Epoch 1 `+25 s`, rafraîchissement toutes les `180 s`). **Décision Canary #4 : conserver `PoolUniverse` et le scanner figés** (les `41` TXs PumpSwap + `69` TXs MeteoraDlmm hors `PoolUniverse` ne représentent que `0,25 %` du flux Bucket A/rejeté vs `95,32 %` pour Bucket B, et Câble A/D comportent une petite race condition d'ordre à ne pas élargir avant validation Option B).
+
+### B. Résumé technique implémenté (Option B — `0` nouvelle dépendance, routeur/SVM/Kamino inchangés)
+1. **Décodeurs calldata zero-alloc (`crates/arb-b2b-engine/src/client_tx_decoder.rs`)** :
+   - Compatibilité `v1` SIMD-0385 (`0x81`), `v0` (résolution ALT en RAM) et `Legacy`.
+   - Support des `5` routeurs retail : `Jupiter V6` (`route_v2` `bb64facc`, `shared_accounts_route_v2` `d1985393`, `route_v2`+attestation `a0752c34`/`252ef97e`, `route` `e517cb97`, `shared_accounts_route` `c1209b33`, `exact_out_route*`), `Pump App` (`6Vo3245e`: `e034828d`, `3c5e474a`, `34213c1e`, `cfa2f612`, `af051981`), `DFlow V4` (`f8c69e91` + footer), `OKX` (`0ebf2cf6`/`aa2955b1`) et `Titan` (`0x2a`).
+   - Cas dernier hop `USDC`/`USDT` : estimation `WSOL` par prix spot `USDC/SOL` en RAM bornée et recoupée par inversion de courbe constante (rejet si divergence `> 5 %` sur hop non splitté).
+   - Assouplissement Bucket A (isolation par comptes `writable` sur `PoolUniverse`) & collecte séquentielle multi-leg (`DecodedClientSwapBatch`).
+2. **Enchères Option B, Anti-Dust-Trap & Multi-Leg Solver (`crates/arb-b2b-engine/src/blackbox_v0.rs`)** :
+   - SWQoS Shred EU Tier-1 (`RTT <= 12 ms`, `G >= 160k L` Kamino / `110k L` Own-WSOL) : `clamp(12% * G, 15_000, 200_000)` L.
+   - SWQoS Shred EU Tier-2 (`12 < RTT <= 25 ms`, `G >= 200k L`) : `clamp(10% * G, 10_000, 120_000)` L.
+   - `RTT > 25 ms` ou inconnu : SWQoS bloqué (`None`), Jito `bundleOnly` reste armé sur `G >= 500_000 L` (`prio 5_000-10_000 L` + tip conditionnel `45%-65%`, min `25_000 L`, plancher anti-dust-trap WSOL recalculé).
+   - Compteur `shred_dirty_collided` + rejeu multi-leg dans `solve_best_opportunity_int_with_cache_and_dirty_counter` et `build_synthetic_preblock_victim_v0`.
+3. **Orchestrateur ShredStream & Config (`src/bin/frankfurt_b2b_engine.rs`, `config.kolibrio.frankfurt.live_025sol.example.toml`)** :
+   - `geyser_send_enabled = false` (Geyser dédié à la resynchronisation d'`AccountStore`).
+   - Exclusion des `15` programmes MEV de `should_mark_undecoded_dirty`, suppression du dispatch sur faux `COLD_CLIENT_ALT_SENTINEL`, dédup intra-slot `(pool_pair, detect_slot)`, plancher `Kamino flash_repay` (`>= 225_000 CU`), co-send `SWQoS` + `Jito ?bundleOnly=true` (`jito_bundle_min_interval_ms = 1100`), métriques `[STREAM PULSE]` par routeur et disjoncteur dur `max_session_loss_lamports = 3_000_000` (`0,003 SOL`).
 
 ---
 
-## 4. Procédure clé en main de réinstallation sur un nouveau serveur Ubuntu 24.04
+## 4. Protocole de validation Canary #4 sur nouveau serveur Linux Francfort
+
+1. **Étape 0 — Kernel UDP (incluse dans `install_ubuntu_frankfurt.sh`)** :
+   ```bash
+   sudo sysctl -w net.core.rmem_max=134217728 net.core.rmem_default=134217728
+   ```
+2. **Étape A — Tests unitaires offline (`0 SOL`)** :
+   ```bash
+   cargo test -p arb-b2b-engine --features solana decodes_real_canary3_cases_4_5_6_and_matches_onchain_post_reserves_within_3pct -- --nocapture
+   cargo test -p arb-b2b-engine --features solana option_b_ -- --nocapture
+   cargo test -p arb-config stage2a_execution_and_risk_guards_parse_from_live_025sol_profile
+   ```
+   Critère GO Étape A : les `3` TXs Canary #3 (`#4` `BUMh6Yeb`, `#5` `DFlow`, `#6` `Fe7bpDYC`) décodent sans erreur et les réserves post-swap estimées reproduisent le post-state on-chain à `< 3 %` d'écart.
+3. **Étape B — Dry-Run Mainnet 5 minutes (`0 SOL`, `dry_run = true`, `live_enabled = false`)** :
+   - Observer `shred_txs`, `shred_dec` ventilé (`shred_dec_direct`, `shred_dec_jup`, `shred_dec_pumpapp`, `shred_dec_dflow`, `shred_dec_okx`, `shred_dec_titan`), `shred_cands`, `shred_dirty_collided`, latence `p50`/`p95` en µs (SLA `p50 < 1 000 µs` / `p95 < 1 500 µs`) et auditer a posteriori `5` candidats via `getTransaction`.
+4. **STOP OBLIGATOIRE après l'Étape B** :
+   - **NE PAS activer de tir live Canary #4 sans GO explicite.**
+   - Juste avant d'ouvrir le tir, **vérifier votre quota horaire ERPC SWQoS sur `https://dashboard.erpc.global/en/user/swqos`**.
+
+---
+
+## 5. Procédure clé en main de réinstallation sur un nouveau serveur Ubuntu 24.04
 
 ### A. Provisionnement et compilation (script automatisé)
 

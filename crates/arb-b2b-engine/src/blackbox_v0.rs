@@ -85,6 +85,18 @@ pub struct Stage2aExecutionPolicy {
     /// When `true` on Geyser (`!is_shred`), defer Ed25519 signing + Base64 encoding of `tx_swqos`
     /// until Stage-1 `InRamSvmSimulator` succeeds and Stage-2 patches `ComputeBudget` in-place.
     pub defer_swqos_sign: bool,
+    /// Option B (Canary #4): use explicit Tier-1/Tier-2 Shred SWQoS caps (`12%` `[15k,200k]` / `10%` `[10k,120k]`).
+    pub shred_option_b_bidding: bool,
+    /// Tier-2 EU (`12 ms < RTT <= 25 ms`) SWQoS priority-fee ceiling in lamports (`0` = 120_000).
+    pub shred_tier2_max_prio_lamports: u64,
+    /// Tier-2 EU (`12 ms < RTT <= 25 ms`) minimum gross profit in lamports (`0` = 200_000).
+    pub shred_tier2_min_gross_lamports: u64,
+    /// Minimum gross profit (lamports) required for co-sent Jito `bundleOnly` (`0` = disabled threshold).
+    pub jito_min_gross_lamports: u64,
+    /// Option B Jito `bundleOnly` priority fee target in lamports (`5_000..=10_000`, `0` = legacy split).
+    pub jito_option_b_prio_lamports: u64,
+    /// Option B Jito `bundleOnly` tip share in bps (`4_500..=6_500`, `0` = 5_500).
+    pub jito_tip_share_bps: u64,
 }
 
 #[cfg(feature = "solana")]
@@ -499,55 +511,113 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
     array_radius: i32,
     hydrated_cache: &mut rustc_hash::FxHashMap<u16, PoolStateEnum>,
 ) -> Option<ArbOpportunity> {
+    solve_best_opportunity_int_with_cache_and_dirty_counter(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        known_alts,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        hydrated_cache,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_best_opportunity_int_with_cache_and_dirty_counter(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    known_alts: &[AddressLookupTableAccount],
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    hydrated_cache: &mut rustc_hash::FxHashMap<u16, PoolStateEnum>,
+    dirty_collided_counter: Option<&std::sync::atomic::AtomicU64>,
+) -> Option<ArbOpportunity> {
     let detect_slot = exact_store.watermark_slot().max(exact_store.max_slot());
     let eff_lag = AccountStore::effective_live_max_lag(max_slot_lag);
     let now_ts_opt = read_passive_sysvar_clock_ts_at_slot(exact_store, detect_slot, eff_lag);
 
     let mut live_cfg = *solver_cfg;
+    let mut overlays: smallvec::SmallVec<[(u16, PoolStateEnum); 4]> = smallvec::SmallVec::new();
+    let mut target_mints: smallvec::SmallVec<[Pubkey; 4]> = smallvec::SmallVec::new();
 
-    let (target_mint, policy, overlay_opt): (Pubkey, B2bBidPolicy, Option<(u16, PoolStateEnum)>) =
-        match trigger {
-            EvalTrigger::MintUpdated { mint, policy } => (*mint, *policy, None),
-            EvalTrigger::PreBlockClientSwap {
+    let policy: B2bBidPolicy = match trigger {
+        EvalTrigger::MintUpdated { mint, policy } => {
+            target_mints.push(*mint);
+            *policy
+        }
+        EvalTrigger::PreBlockClientSwap {
+            client_tx_bytes,
+            policy,
+        } => {
+            let batch = decode_client_swaps_option_b_with_alts_and_store(
                 client_tx_bytes,
-                policy,
-            } => {
-                let decoded = decode_client_swap_bytes_with_alts_and_store(
-                    client_tx_bytes,
-                    universe,
-                    wsol_mint,
-                    usdc_mint,
-                    known_alts,
-                    Some(exact_store),
-                )?;
-                let meta = universe.pools.get(usize::from(decoded.pool_id))?;
-                let pre = hydrate_pool_state_ro(
-                    meta,
-                    exact_store,
-                    now_ts_opt,
-                    detect_slot,
-                    eff_lag,
-                    array_radius,
-                );
-                let post = simulate_virtual_post_client_swap_with_constraints(
+                universe,
+                wsol_mint,
+                usdc_mint,
+                known_alts,
+                Some(exact_store),
+            )?;
+            for decoded in &batch.legs {
+                let Some(meta) = universe.pools.get(usize::from(decoded.pool_id)) else {
+                    continue;
+                };
+                let pre = if let Some(prev) = hydrated_cache.get(&decoded.pool_id) {
+                    prev.clone()
+                } else {
+                    hydrate_pool_state_ro(
+                        meta,
+                        exact_store,
+                        now_ts_opt,
+                        detect_slot,
+                        eff_lag,
+                        array_radius,
+                    )
+                };
+                let Some(post) = simulate_virtual_post_client_swap_with_constraints(
                     &pre,
                     decoded.amount_in_raw,
                     decoded.min_out_raw,
                     decoded.sqrt_price_limit_x64,
                     decoded.client_a_to_b,
-                )?;
+                ) else {
+                    continue;
+                };
                 hydrated_cache.insert(decoded.pool_id, post.clone());
-                (decoded.non_hub_mint, *policy, Some((decoded.pool_id, post)))
+                if let Some(existing) = overlays.iter_mut().find(|(id, _)| *id == decoded.pool_id) {
+                    existing.1 = post;
+                } else {
+                    overlays.push((decoded.pool_id, post));
+                }
+                if !target_mints.contains(&decoded.non_hub_mint) {
+                    target_mints.push(decoded.non_hub_mint);
+                }
             }
-        };
+            if overlays.is_empty() || target_mints.is_empty() {
+                return None;
+            }
+            *policy
+        }
+    };
 
-    let primary_routes = universe.routes_by_mint.get(&target_mint);
     let needs_usdc_fx = live_cfg.allow_usdc_borrow
-        && (target_mint == *wsol_mint
-            || target_mint == *usdc_mint
-            || primary_routes
-                .as_ref()
-                .is_some_and(|rs| rs.iter().any(|r| &r.borrow_mint != wsol_mint)));
+        && target_mints.iter().any(|tm| {
+            *tm == *wsol_mint
+                || *tm == *usdc_mint
+                || universe
+                    .routes_by_mint
+                    .get(tm)
+                    .is_some_and(|rs| rs.iter().any(|r| &r.borrow_mint != wsol_mint))
+        });
     if needs_usdc_fx {
         if let Some((num, den)) = derive_live_usdc_to_lamports_ratio(
             universe,
@@ -569,26 +639,50 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
         live_cfg.allow_usdc_borrow = false;
     }
 
-    let extra_usdc_bridge = if target_mint == *wsol_mint && live_cfg.allow_usdc_borrow {
-        universe.routes_by_mint.get(usdc_mint)
-    } else {
-        None
-    };
-    let merged_bridge_routes: Vec<crate::types::PrecomputedRoute>;
-    let routes: &[crate::types::PrecomputedRoute] = match (primary_routes, extra_usdc_bridge) {
-        (Some(p), None) => p.as_ref(),
-        (None, Some(u)) => u.as_ref(),
-        (Some(p), Some(u)) => {
-            merged_bridge_routes = p.iter().chain(u.iter()).cloned().collect();
-            merged_bridge_routes.as_slice()
+    let mut single_slice: Option<&[crate::types::PrecomputedRoute]> = None;
+    let mut merged_routes: Vec<crate::types::PrecomputedRoute> = Vec::new();
+    if target_mints.len() == 1 {
+        let tm = target_mints[0];
+        let primary_routes = universe.routes_by_mint.get(&tm);
+        let extra_usdc_bridge = if tm == *wsol_mint && live_cfg.allow_usdc_borrow {
+            universe.routes_by_mint.get(usdc_mint)
+        } else {
+            None
+        };
+        match (primary_routes, extra_usdc_bridge) {
+            (Some(p), None) => single_slice = Some(p.as_ref()),
+            (None, Some(u)) => single_slice = Some(u.as_ref()),
+            (Some(p), Some(u)) => {
+                merged_routes.extend(p.iter().cloned());
+                merged_routes.extend(u.iter().cloned());
+            }
+            (None, None) => return None,
         }
-        (None, None) => return None,
+    } else {
+        for &tm in &target_mints {
+            if let Some(p) = universe.routes_by_mint.get(&tm) {
+                merged_routes.extend(p.iter().cloned());
+            }
+            if tm == *wsol_mint && live_cfg.allow_usdc_borrow {
+                if let Some(u) = universe.routes_by_mint.get(usdc_mint) {
+                    merged_routes.extend(u.iter().cloned());
+                }
+            }
+        }
+        if merged_routes.is_empty() {
+            return None;
+        }
+    }
+    let routes: &[crate::types::PrecomputedRoute] = match single_slice {
+        Some(s) => s,
+        None => merged_routes.as_slice(),
     };
     let mut leg_spot_cache: rustc_hash::FxHashMap<(u16, bool), Option<(u128, u128)>> =
         rustc_hash::FxHashMap::default();
     let mut candidates: smallvec::SmallVec<[(usize, Option<(u128, u128)>); 64]> =
         smallvec::SmallVec::new();
 
+    let is_shred_trigger = matches!(trigger, EvalTrigger::PreBlockClientSwap { .. });
     let dirty_min_slot = match trigger {
         // For post-execution Geyser `MintUpdated` at `detect_slot`, ignore ShredStream
         // write-locks from the exact same `detect_slot` (or older) because Geyser is already
@@ -604,10 +698,7 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
         }
         let mut collided = false;
         for leg in &route.legs {
-            if overlay_opt
-                .as_ref()
-                .is_some_and(|(ov_id, _)| *ov_id == leg.pool_id)
-            {
+            if overlays.iter().any(|(ov_id, _)| *ov_id == leg.pool_id) {
                 continue;
             }
             if let Some(meta) = universe.pools.get(usize::from(leg.pool_id)) {
@@ -625,25 +716,19 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
             }
         }
         if collided {
+            if is_shred_trigger {
+                if let Some(cnt) = dirty_collided_counter {
+                    cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             continue;
         }
 
         let mut all_ready = true;
         for leg in &route.legs {
-            if overlay_opt
-                .as_ref()
-                .is_some_and(|(ov_id, ref ov_state)| {
-                    if *ov_id == leg.pool_id {
-                        if matches!(ov_state, PoolStateEnum::Unready) {
-                            all_ready = false;
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                })
-            {
-                if !all_ready {
+            if let Some((_, ov_state)) = overlays.iter().find(|(ov_id, _)| *ov_id == leg.pool_id) {
+                if matches!(ov_state, PoolStateEnum::Unready) {
+                    all_ready = false;
                     break;
                 }
                 continue;
@@ -677,10 +762,8 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
                 let keep = PPM_DENOM.saturating_sub(live_cfg.inter_leg_safety_ppm as u128);
                 spot_acc = spot_acc.and_then(|r| mul_ceil_ratio(r, (keep, PPM_DENOM)));
             }
-            let leg_ratio = if overlay_opt.as_ref().is_some_and(|(ov_id, _)| *ov_id == leg.pool_id) {
-                overlay_opt
-                    .as_ref()
-                    .and_then(|(_, st)| leg_spot_ceiling_ratio(st, leg.a_to_b))
+            let leg_ratio = if let Some((_, st)) = overlays.iter().find(|(ov_id, _)| *ov_id == leg.pool_id) {
+                leg_spot_ceiling_ratio(st, leg.a_to_b)
             } else {
                 *leg_spot_cache
                     .entry((leg.pool_id, leg.a_to_b))
@@ -790,15 +873,8 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
             smallvec::SmallVec::with_capacity(route.legs.len());
         let mut refs_ok = true;
         for leg in &route.legs {
-            let st_ref = if let Some((ov_id, ref ov_state)) = overlay_opt {
-                if ov_id == leg.pool_id {
-                    ov_state
-                } else if let Some(cached) = hydrated_cache.get(&leg.pool_id) {
-                    cached
-                } else {
-                    refs_ok = false;
-                    break;
-                }
+            let st_ref = if let Some((_, ov_state)) = overlays.iter().find(|(ov_id, _)| *ov_id == leg.pool_id) {
+                ov_state
             } else if let Some(cached) = hydrated_cache.get(&leg.pool_id) {
                 cached
             } else {
@@ -2584,6 +2660,60 @@ pub fn solve_and_build_v0_multi_rail_stage2a(
     router_program_id_opt: Option<Pubkey>,
     stage2a: Stage2aExecutionPolicy,
 ) -> Option<DualSignedV0Payloads> {
+    solve_and_build_v0_multi_rail_stage2a_with_metrics(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        warm_alts,
+        client_decode_alts,
+        recent_blockhash,
+        kamino_reserves,
+        payer,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        jito_tip_account,
+        br_tip_account,
+        jitodontfront,
+        br_policy_override,
+        swqos_cfg,
+        router_program_id_opt,
+        stage2a,
+        None,
+    )
+}
+
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn solve_and_build_v0_multi_rail_stage2a_with_metrics(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    client_decode_alts: &[AddressLookupTableAccount],
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    jito_tip_account: Option<Pubkey>,
+    br_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
+    br_policy_override: Option<Option<(u64, u64)>>,
+    swqos_cfg: Option<SwqosBuildConfig>,
+    router_program_id_opt: Option<Pubkey>,
+    stage2a: Stage2aExecutionPolicy,
+    shred_dirty_collided_counter: Option<&std::sync::atomic::AtomicU64>,
+) -> Option<DualSignedV0Payloads> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use solana_sdk::{
         message::VersionedMessage,
@@ -2627,7 +2757,7 @@ pub fn solve_and_build_v0_multi_rail_stage2a(
         ..*solver_cfg
     };
 
-    let opp = solve_best_opportunity_int_with_cache(
+    let opp = solve_best_opportunity_int_with_cache_and_dirty_counter(
         trigger,
         universe,
         exact_store,
@@ -2639,6 +2769,7 @@ pub fn solve_and_build_v0_multi_rail_stage2a(
         max_slot_lag,
         array_radius,
         &mut hydrated_cache,
+        shred_dirty_collided_counter,
     )?;
 
     let (jito_split, br_split) = compute_dual_rail_fee_split(
@@ -2646,7 +2777,8 @@ pub fn solve_and_build_v0_multi_rail_stage2a(
         opp.priority_micro_lamports,
         opp.relay_tip_lamports,
     );
-    if jito_split.is_none() && br_split.is_none() && !swqos_enabled {
+    let jito_option_b_active = jito_tip_account.is_some() && stage2a.jito_option_b_prio_lamports > 0;
+    if jito_split.is_none() && br_split.is_none() && !swqos_enabled && !jito_option_b_active {
         return None;
     }
 
@@ -2773,17 +2905,90 @@ pub fn solve_and_build_v0_multi_rail_stage2a(
         solver_cfg.inline_close_wsol_ata,
     );
 
-    let (tx_jito, tx_jito_vtx) = match (jito_tip_account, jito_split) {
+    let is_shred = matches!(trigger, EvalTrigger::PreBlockClientSwap { .. });
+    let eff_cu = opp.calibrated_cu_limit.max(1);
+    let orig_prio = priority_fee_lamports_int(eff_cu, opp.priority_micro_lamports);
+    let total_mev_budget = opp.relay_tip_lamports.saturating_add(orig_prio);
+    let orig_retained_l = net_profit_in_lamports_int(&opp, wsol_mint, &fx_cfg)
+        .min(u128::from(u64::MAX)) as u64;
+    let min_net_lamports = if &opp.borrow_mint == wsol_mint {
+        solver_cfg.min_net_profit_wsol_raw.max(1)
+    } else {
+        let den = u128::from(fx_cfg.usdc_to_lamports_den.max(1));
+        let num = u128::from(fx_cfg.usdc_to_lamports_num.max(1));
+        ((u128::from(fx_cfg.min_net_profit_usdc_raw.max(1)) * num) / den)
+            .min(u128::from(u64::MAX)) as u64
+    };
+    let total_surplus_l = orig_retained_l.saturating_add(total_mev_budget);
+
+    let effective_jito_split: Option<(u64, u64)> = if jito_tip_account.is_none()
+        || (stage2a.jito_min_gross_lamports > 0
+            && opp_gross_lamports < stage2a.jito_min_gross_lamports)
+    {
+        None
+    } else if stage2a.jito_option_b_prio_lamports > 0 {
+        let jito_prio_target = stage2a.jito_option_b_prio_lamports.clamp(5_000, 10_000);
+        let cu_price_micro = floor_cu_price_for_lamport_budget(eff_cu, jito_prio_target);
+        let actual_jito_prio = priority_fee_lamports_int(eff_cu, cu_price_micro);
+        let surplus_for_tip = total_surplus_l.saturating_sub(
+            BASE_SIGNATURE_FEE_LAMPORTS
+                .saturating_add(actual_jito_prio)
+                .saturating_add(min_net_lamports),
+        );
+        let tip_bps = if stage2a.jito_tip_share_bps == 0 {
+            5_500
+        } else {
+            stage2a.jito_tip_share_bps.clamp(4_500, 6_500)
+        };
+        if cu_price_micro > 0 && surplus_for_tip >= JITO_MIN_TIP_LAMPORTS {
+            let jito_tip = (((u128::from(surplus_for_tip) * u128::from(tip_bps)) / 10_000) as u64)
+                .max(JITO_MIN_TIP_LAMPORTS)
+                .min(surplus_for_tip);
+            Some((cu_price_micro, jito_tip))
+        } else {
+            None
+        }
+    } else {
+        jito_split
+    };
+
+    let (tx_jito, tx_jito_vtx) = match (jito_tip_account, effective_jito_split) {
         (Some(jito_pk), Some((cu_price_micro, tip_lamports))) => {
             let jito_opp = if &opp.borrow_mint != wsol_mint {
                 apply_jito_usdc_cost_guard(&opp, &fx_cfg, cu_price_micro, tip_lamports)
             } else {
-                let mut o = opp.clone();
-                o.priority_micro_lamports = cu_price_micro;
-                o.relay_tip_lamports = tip_lamports;
-                o.base_tx_fee_lamports = BASE_SIGNATURE_FEE_LAMPORTS
-                    .saturating_add(priority_fee_lamports_int(o.calibrated_cu_limit, cu_price_micro));
-                Some(o)
+                let actual_jito_prio = priority_fee_lamports_int(eff_cu, cu_price_micro);
+                let new_base_tx_fee = BASE_SIGNATURE_FEE_LAMPORTS.saturating_add(actual_jito_prio);
+                let min_net_wsol = solver_cfg.min_net_profit_wsol_raw.max(1);
+                let cost_before_net = opp
+                    .flash_borrow_raw
+                    .checked_add(opp.kamino_fee_raw)
+                    .and_then(|v| v.checked_add(new_base_tx_fee))
+                    .and_then(|v| v.checked_add(opp.partner_rebate_lamports))
+                    .and_then(|v| v.checked_add(tip_lamports));
+                match cost_before_net {
+                    Some(costs)
+                        if costs.saturating_add(min_net_wsol) <= opp.expected_out_raw =>
+                    {
+                        let mut o = opp.clone();
+                        o.priority_micro_lamports = cu_price_micro;
+                        o.relay_tip_lamports = tip_lamports;
+                        o.base_tx_fee_lamports = new_base_tx_fee;
+                        o.net_profit_raw = o.expected_out_raw - costs;
+                        if let Some(last_leg) = o.legs.last_mut() {
+                            let req_floor = costs.saturating_add(min_net_wsol);
+                            if req_floor > last_leg.expected_out_raw {
+                                None
+                            } else {
+                                last_leg.min_out_raw = req_floor;
+                                Some(o)
+                            }
+                        } else {
+                            Some(o)
+                        }
+                    }
+                    _ => None,
+                }
             };
             match jito_opp.and_then(|o| {
                 compile_variant(o, Some(jito_pk), jitodontfront, false, &hydrated_cache)
@@ -2795,7 +3000,6 @@ pub fn solve_and_build_v0_multi_rail_stage2a(
         _ => (None, None),
     };
 
-    let is_shred = matches!(trigger, EvalTrigger::PreBlockClientSwap { .. });
     let resolved_br_policy: Option<(u64, u64)> = match br_policy_override {
         Some(explicit) => explicit,
         None => Some(if is_shred {
@@ -2804,12 +3008,6 @@ pub fn solve_and_build_v0_multi_rail_stage2a(
             (3, BLOCKRAZOR_GEYSER_MAX_PRIORITY_FEE_LAMPORTS)
         }),
     };
-
-    let eff_cu = opp.calibrated_cu_limit.max(1);
-    let orig_prio = priority_fee_lamports_int(eff_cu, opp.priority_micro_lamports);
-    let total_mev_budget = opp.relay_tip_lamports.saturating_add(orig_prio);
-    let orig_retained_l = net_profit_in_lamports_int(&opp, wsol_mint, &fx_cfg)
-        .min(u128::from(u64::MAX)) as u64;
 
     let (tx_br, tx_br_vtx) = match (br_tip_account, br_split, resolved_br_policy) {
         (Some(br_pk), Some((_raw_cu_micro, br_fixed_tip)), Some((k_ev_raw, mode_cap))) => {
@@ -2929,15 +3127,6 @@ pub fn solve_and_build_v0_multi_rail_stage2a(
             {
                 effective_mode_cap = effective_mode_cap.min(stage2a.whale_trap_max_prio_lamports);
             }
-            let min_net_lamports = if &opp.borrow_mint == wsol_mint {
-                solver_cfg.min_net_profit_wsol_raw.max(1)
-            } else {
-                let den = u128::from(fx_cfg.usdc_to_lamports_den.max(1));
-                let num = u128::from(fx_cfg.usdc_to_lamports_num.max(1));
-                ((u128::from(fx_cfg.min_net_profit_usdc_raw.max(1)) * num) / den)
-                    .min(u128::from(u64::MAX)) as u64
-            };
-            let total_surplus_l = orig_retained_l.saturating_add(total_mev_budget);
             let max_total_mev = total_surplus_l.saturating_sub(min_net_lamports);
             let (swqos_tip, swqos_tip_acct) = match (sc.tip_account, sc.min_tip_lamports) {
                 (Some(tip_pk), req_tip) if req_tip > 0 && max_total_mev > req_tip => {
@@ -2947,14 +3136,49 @@ pub fn solve_and_build_v0_multi_rail_stage2a(
             };
             let surplus_after_tip = total_surplus_l.saturating_sub(swqos_tip);
             let max_budget_prio = max_total_mev.saturating_sub(swqos_tip);
-            let ev_prio_cap = compute_ev_prio_cap(surplus_after_tip, k_ev_raw);
-            let final_prio_budget = ev_prio_cap.min(effective_mode_cap).min(max_budget_prio);
+            let final_prio_budget = if is_shred && stage2a.shred_option_b_bidding {
+                if k_ev_raw == 10_000 {
+                    let tier1_min_prio = 15_000u64;
+                    if effective_mode_cap < tier1_min_prio || max_budget_prio < tier1_min_prio {
+                        0
+                    } else {
+                        let raw_12pct = ((u128::from(opp_gross_lamports) * 12) / 100) as u64;
+                        raw_12pct.clamp(tier1_min_prio, effective_mode_cap).min(max_budget_prio)
+                    }
+                } else if k_ev_raw == 15_000 {
+                    let tier2_min_g = if stage2a.shred_tier2_min_gross_lamports > 0 {
+                        stage2a.shred_tier2_min_gross_lamports
+                    } else {
+                        200_000
+                    };
+                    let tier2_cap = effective_mode_cap.min(if stage2a.shred_tier2_max_prio_lamports > 0 {
+                        stage2a.shred_tier2_max_prio_lamports
+                    } else {
+                        120_000
+                    });
+                    let tier2_min_prio = 10_000u64;
+                    if opp_gross_lamports < tier2_min_g
+                        || tier2_cap < tier2_min_prio
+                        || max_budget_prio < tier2_min_prio
+                    {
+                        0
+                    } else {
+                        let raw_10pct = ((u128::from(opp_gross_lamports) * 10) / 100) as u64;
+                        raw_10pct.clamp(tier2_min_prio, tier2_cap).min(max_budget_prio)
+                    }
+                } else {
+                    0
+                }
+            } else {
+                let ev_prio_cap = compute_ev_prio_cap(surplus_after_tip, k_ev_raw);
+                ev_prio_cap.min(effective_mode_cap).min(max_budget_prio)
+            };
             swqos_prio_budget_lamports = final_prio_budget;
             let final_micro = floor_cu_price_for_lamport_budget(eff_cu, final_prio_budget);
             let actual_prio = priority_fee_lamports_int(eff_cu, final_micro);
             let new_base_tx_fee = BASE_SIGNATURE_FEE_LAMPORTS.saturating_add(actual_prio);
             let defer_swqos = stage2a.defer_swqos_sign;
-            if final_micro == 0 {
+            if final_prio_budget == 0 || final_micro == 0 {
                 (None, None)
             } else if &opp.borrow_mint == wsol_mint {
                 let min_net_wsol = solver_cfg.min_net_profit_wsol_raw.max(1);
@@ -3105,7 +3329,7 @@ pub fn build_synthetic_preblock_victim_v0(
     const SPL_TOK_PROG: Pubkey =
         Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 
-    let decoded = decode_client_swap_bytes_with_alts_and_store(
+    let batch = decode_client_swaps_option_b_with_alts_and_store(
         client_tx_bytes,
         universe,
         wsol_mint,
@@ -3113,50 +3337,11 @@ pub fn build_synthetic_preblock_victim_v0(
         decode_alts,
         Some(exact_store),
     )?;
-    if decoded.amount_in_raw == 0 || recent_blockhash == Hash::default() {
-        return None;
-    }
-    let meta = universe.pools.get(usize::from(decoded.pool_id))?;
-    if !meta.dex.is_quoter_and_cpi_ready() {
+    if recent_blockhash == Hash::default() {
         return None;
     }
     let detect_slot = exact_store.watermark_slot().max(exact_store.max_slot());
     let eff_lag = AccountStore::effective_live_max_lag(max_slot_lag);
-    let pool_raw = exact_store.get_at_slot(&meta.pool_pk.to_bytes(), detect_slot, eff_lag)?;
-    let va_pk = meta.vault_a?;
-    let vb_pk = meta.vault_b?;
-    let va_raw = exact_store.get_at_slot(&va_pk.to_bytes(), detect_slot, eff_lag)?;
-    let vb_raw = exact_store.get_at_slot(&vb_pk.to_bytes(), detect_slot, eff_lag)?;
-    if va_raw.len() < 165 || vb_raw.len() < 165 {
-        return None;
-    }
-
-    let (in_mint, out_mint, in_prog, out_prog, in_vault_raw, out_vault_raw) =
-        if decoded.client_a_to_b {
-            (
-                meta.token_a_mint,
-                meta.token_b_mint,
-                meta.token_a_program,
-                meta.token_b_program,
-                va_raw,
-                vb_raw,
-            )
-        } else {
-            (
-                meta.token_b_mint,
-                meta.token_a_mint,
-                meta.token_b_program,
-                meta.token_a_program,
-                vb_raw,
-                va_raw,
-            )
-        };
-    if in_mint == out_mint {
-        return None;
-    }
-
-    let in_ata = cached_derive_ata(synth_payer_pk, in_prog, in_mint, &ATA_PROG);
-    let out_ata = cached_derive_ata(synth_payer_pk, out_prog, out_mint, &ATA_PROG);
 
     let patch_synth_token_account =
         |vault_raw: &[u8], tok_prog: Pubkey, mint: Pubkey, amount: u64| -> Account {
@@ -3185,49 +3370,117 @@ pub fn build_synthetic_preblock_victim_v0(
         };
 
     let mut now_ts_cached: Option<Option<i64>> = None;
-    let (_, swap_ix) = build_single_dex_swap_ix(
-        meta,
-        pool_raw,
-        synth_payer_pk,
-        decoded.client_a_to_b,
-        in_mint,
-        out_mint,
-        decoded.amount_in_raw,
-        decoded.min_out_raw,
-        decoded.sqrt_price_limit_x64,
-        detect_slot,
-        eff_lag,
-        array_radius,
-        exact_store,
-        None,
-        &mut now_ts_cached,
-    )?;
+    let mut swap_ixs: smallvec::SmallVec<[Instruction; 4]> = smallvec::SmallVec::new();
+    let mut override_map: rustc_hash::FxHashMap<Pubkey, Account> = rustc_hash::FxHashMap::default();
+    let mut seeded_in_amounts: rustc_hash::FxHashMap<Pubkey, u64> = rustc_hash::FxHashMap::default();
 
-    let msg = v0::Message::try_compile(&synth_payer_pk, &[swap_ix], active_alts, recent_blockhash)
+    for decoded in &batch.legs {
+        if decoded.amount_in_raw == 0 {
+            continue;
+        }
+        let Some(meta) = universe.pools.get(usize::from(decoded.pool_id)) else {
+            continue;
+        };
+        if !meta.dex.is_quoter_and_cpi_ready() {
+            continue;
+        }
+        let Some(pool_raw) = exact_store.get_at_slot(&meta.pool_pk.to_bytes(), detect_slot, eff_lag) else {
+            continue;
+        };
+        let (Some(va_pk), Some(vb_pk)) = (meta.vault_a, meta.vault_b) else {
+            continue;
+        };
+        let Some(va_raw) = exact_store.get_at_slot(&va_pk.to_bytes(), detect_slot, eff_lag) else {
+            continue;
+        };
+        let Some(vb_raw) = exact_store.get_at_slot(&vb_pk.to_bytes(), detect_slot, eff_lag) else {
+            continue;
+        };
+        if va_raw.len() < 165 || vb_raw.len() < 165 {
+            continue;
+        }
+
+        let (in_mint, out_mint, in_prog, out_prog, in_vault_raw, out_vault_raw) =
+            if decoded.client_a_to_b {
+                (
+                    meta.token_a_mint,
+                    meta.token_b_mint,
+                    meta.token_a_program,
+                    meta.token_b_program,
+                    va_raw,
+                    vb_raw,
+                )
+            } else {
+                (
+                    meta.token_b_mint,
+                    meta.token_a_mint,
+                    meta.token_b_program,
+                    meta.token_a_program,
+                    vb_raw,
+                    va_raw,
+                )
+            };
+        if in_mint == out_mint {
+            continue;
+        }
+
+        let Some((_, swap_ix)) = build_single_dex_swap_ix(
+            meta,
+            pool_raw,
+            synth_payer_pk,
+            decoded.client_a_to_b,
+            in_mint,
+            out_mint,
+            decoded.amount_in_raw,
+            decoded.min_out_raw,
+            decoded.sqrt_price_limit_x64,
+            detect_slot,
+            eff_lag,
+            array_radius,
+            exact_store,
+            None,
+            &mut now_ts_cached,
+        ) else {
+            continue;
+        };
+
+        let in_ata = cached_derive_ata(synth_payer_pk, in_prog, in_mint, &ATA_PROG);
+        let out_ata = cached_derive_ata(synth_payer_pk, out_prog, out_mint, &ATA_PROG);
+        let new_in_amt = seeded_in_amounts
+            .entry(in_ata)
+            .and_modify(|v| *v = v.saturating_add(decoded.amount_in_raw))
+            .or_insert(decoded.amount_in_raw);
+        override_map.insert(
+            in_ata,
+            patch_synth_token_account(in_vault_raw, in_prog, in_mint, *new_in_amt),
+        );
+        override_map.entry(out_ata).or_insert_with(|| {
+            patch_synth_token_account(out_vault_raw, out_prog, out_mint, 0)
+        });
+        swap_ixs.push(swap_ix);
+    }
+
+    if swap_ixs.is_empty() {
+        return None;
+    }
+
+    let msg = v0::Message::try_compile(&synth_payer_pk, &swap_ixs, active_alts, recent_blockhash)
         .ok()?;
     let victim_vtx = VersionedTransaction {
         signatures: vec![Signature::default()],
         message: VersionedMessage::V0(msg),
     };
-    let overrides = vec![
-        (
-            synth_payer_pk,
-            Account {
-                lamports: 10_000_000_000,
-                data: Vec::new(),
-                owner: system_program::id(),
-                executable: false,
-                rent_epoch: 0,
-            },
-        ),
-        (
-            in_ata,
-            patch_synth_token_account(in_vault_raw, in_prog, in_mint, decoded.amount_in_raw),
-        ),
-        (
-            out_ata,
-            patch_synth_token_account(out_vault_raw, out_prog, out_mint, 0),
-        ),
-    ];
+    let mut overrides = Vec::with_capacity(1 + override_map.len());
+    overrides.push((
+        synth_payer_pk,
+        Account {
+            lamports: 10_000_000_000,
+            data: Vec::new(),
+            owner: system_program::id(),
+            executable: false,
+            rent_epoch: 0,
+        },
+    ));
+    overrides.extend(override_map);
     Some((victim_vtx, overrides))
 }

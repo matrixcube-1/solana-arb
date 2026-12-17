@@ -12,6 +12,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
+echo "[0/8] Tuning Linux UDP receive buffers (128 MiB for ShredStream burst protection)..."
+sudo tee /etc/sysctl.d/99-solana-arb-udp.conf >/dev/null <<'EOF'
+net.core.rmem_max=134217728
+net.core.rmem_default=134217728
+EOF
+sudo sysctl -w net.core.rmem_max=134217728
+sudo sysctl -w net.core.rmem_default=134217728
+echo "  -> Verified UDP buffers: rmem_max=$(sysctl -n net.core.rmem_max), rmem_default=$(sysctl -n net.core.rmem_default)"
+
 echo "[1/8] Installing Ubuntu build dependencies..."
 sudo apt-get update -qq
 sudo apt-get install -y -qq \
