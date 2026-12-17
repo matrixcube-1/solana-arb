@@ -56,6 +56,26 @@ pub struct ErpcSwqosRail {
 }
 
 impl ErpcSwqosRail {
+    /// Default hard ceiling on ERPC SWQoS QUIC tunnel RTT (`#H5`): 5 ms in Frankfurt colocation.
+    pub const DEFAULT_MAX_SWQOS_RTT_MS: u64 = 5;
+
+    /// Current active QUIC connection RTT in milliseconds (`None` if no connection is active).
+    pub fn current_rtt_ms(&self) -> Option<u64> {
+        self.client
+            .connections()
+            .into_iter()
+            .map(|c| u64::try_from(c.rtt.as_millis()).unwrap_or(u64::MAX))
+            .min()
+    }
+
+    /// Runtime `#H5` watchdog: returns `true` when active QUIC tunnel RTT exceeds `max_rtt_ms`.
+    pub fn rtt_exceeds_ms(&self, max_rtt_ms: u64) -> bool {
+        if max_rtt_ms == 0 {
+            return false;
+        }
+        self.current_rtt_ms().is_some_and(|rtt| rtt > max_rtt_ms)
+    }
+
     /// Open the single persistent connection. Any configuration or handshake failure is
     /// returned to the caller, which keeps running on its other rails.
     pub async fn connect(cfg: &ErpcSwqosConfig) -> Result<Self, String> {

@@ -76,7 +76,6 @@ pub fn dex_program_filter() -> AccountFilter {
         arb_dex_parsers::RAYDIUM_CPMM_PROGRAM,
         arb_dex_parsers::ORCA_WHIRLPOOL_PROGRAM,
         arb_dex_parsers::METEORA_DLMM_PROGRAM,
-        arb_dex_parsers::METEORA_POOLS_PROGRAM,
         arb_dex_parsers::PUMPSWAP_PROGRAM,
     ]
     .iter()
@@ -447,7 +446,7 @@ mod tests {
     #[test]
     fn dex_program_filter_and_touches_work() {
         let f = dex_program_filter();
-        assert_eq!(f.len(), 7);
+        assert_eq!(f.len(), 6);
         let wp = account_from_base58(arb_dex_parsers::ORCA_WHIRLPOOL_PROGRAM).unwrap();
         assert!(f.contains(&wp));
         // Aggregator routers are out of scope: only wired DEX programs are matched.

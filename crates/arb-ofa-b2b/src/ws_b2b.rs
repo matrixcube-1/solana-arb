@@ -468,11 +468,27 @@ where
 pub async fn run_b2b_websocket_session_with_dry_run<F>(
     cfg: B2bWsSessionConfig,
     dry_run: bool,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
     solve_fn: F,
 ) -> Result<u64>
 where
     F: Fn(&ParsedB2bOrder) -> Option<SignedV0Payload> + Send + Sync,
+{
+    run_b2b_websocket_session_with_hooks(cfg, dry_run, shutdown_rx, solve_fn, |_, _| {}).await
+}
+
+/// Hooked B2B WebSocket session: invokes `on_sent` strictly after `sink.send(...)` succeeds
+/// (`Ok(Ok(()))`) so `inflight_txs` and `reconcile_tx` never increment on dropped/timed-out writes.
+pub async fn run_b2b_websocket_session_with_hooks<F, S>(
+    cfg: B2bWsSessionConfig,
+    dry_run: bool,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    solve_fn: F,
+    on_sent: S,
+) -> Result<u64>
+where
+    F: Fn(&ParsedB2bOrder) -> Option<SignedV0Payload> + Send + Sync,
+    S: Fn(&ParsedB2bOrder, &SignedV0Payload) + Send + Sync,
 {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -627,6 +643,7 @@ where
                     {
                         Ok(Ok(())) => {
                             replies_sent = replies_sent.saturating_add(1);
+                            on_sent(&parsed, &signed_v0);
                         }
                         Ok(Err(e)) => {
                             let clean_err = arb_config::redact_err_str(&e.to_string());
@@ -667,11 +684,26 @@ where
 pub async fn run_b2b_websocket_supervisor_with_dry_run<F>(
     cfg: B2bWsSessionConfig,
     dry_run: bool,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
     solve_fn: F,
 ) -> u64
 where
     F: Fn(&ParsedB2bOrder) -> Option<SignedV0Payload> + Send + Sync,
+{
+    run_b2b_websocket_supervisor_with_hooks(cfg, dry_run, shutdown_rx, solve_fn, |_, _| {}).await
+}
+
+/// Resilient supervisor loop with post-send `on_sent` hook (`Ok(Ok(()))` only).
+pub async fn run_b2b_websocket_supervisor_with_hooks<F, S>(
+    cfg: B2bWsSessionConfig,
+    dry_run: bool,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    solve_fn: F,
+    on_sent: S,
+) -> u64
+where
+    F: Fn(&ParsedB2bOrder) -> Option<SignedV0Payload> + Send + Sync,
+    S: Fn(&ParsedB2bOrder, &SignedV0Payload) + Send + Sync,
 {
     let mut total_replies: u64 = 0;
     let mut backoff_ms: u64 = 100;
@@ -683,11 +715,12 @@ where
             url = %arb_config::redact_url(&cfg.ws_url),
             "connecting B2B pre-block WebSocket (TCP_NODELAY)"
         );
-        match run_b2b_websocket_session_with_dry_run(
+        match run_b2b_websocket_session_with_hooks(
             cfg.clone(),
             dry_run,
             shutdown_rx.clone(),
             &solve_fn,
+            &on_sent,
         )
         .await
         {

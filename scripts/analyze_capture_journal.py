@@ -44,6 +44,54 @@ def analyze(path: Path, as_json: bool = False) -> dict:
                 print(f"[WARN] Skipping malformed line {line_no}: {exc}", file=sys.stderr)
 
     total = len(records)
+    # Support both legacy flat capture_journal schema and `frankfurt_b2b_engine` WAL schema
+    # (`TelemetryEvent::V0Dispatched` / `TelemetryEvent::ExecutionReconciled`).
+    normalized: list[dict] = []
+    dispatched_by_sig: dict[str, dict] = {}
+    reconciled_by_sig: dict[str, dict] = {}
+    for r in records:
+        if "V0Dispatched" in r or "ExecutionReconciled" in r:
+            if isinstance(r.get("V0Dispatched"), dict):
+                ev = r["V0Dispatched"]
+                sig = str(ev.get("signature_b58") or "")
+                dispatched_by_sig[sig] = ev
+            elif isinstance(r.get("ExecutionReconciled"), dict):
+                ev = r["ExecutionReconciled"]
+                sig = str(ev.get("signature_b58") or "")
+                reconciled_by_sig[sig] = ev
+        elif str(r.get("event") or r.get("type") or "") in ("V0Dispatched", "ExecutionReconciled"):
+            ev_kind = str(r.get("event") or r.get("type"))
+            sig = str(r.get("signature_b58") or "")
+            if ev_kind == "V0Dispatched":
+                dispatched_by_sig[sig] = r
+            else:
+                reconciled_by_sig[sig] = r
+        else:
+            normalized.append(r)
+
+    if dispatched_by_sig or reconciled_by_sig:
+        for sig, ev in dispatched_by_sig.items():
+            rec = reconciled_by_sig.get(sig, {})
+            landed = bool(rec.get("landed"))
+            reverted = bool(rec.get("reverted"))
+            exp_sol = float(ev.get("expected_net_profit_raw") or 0) / 1e9
+            realized_sol = float(rec.get("realized_net_wsol_lamports") or 0) / 1e9
+            normalized.append(
+                {
+                    "signature_b58": sig,
+                    "channel": ev.get("channel", "unknown"),
+                    "sent": ev.get("channel") not in ("dry_run", "shred_shadow"),
+                    "landed_slot": rec.get("landed_slot") if landed else None,
+                    "success": landed and not reverted,
+                    "outcome": "landed" if (landed and not reverted) else ("reverted" if reverted else "dispatched"),
+                    "sim_result": "PASS",
+                    "expected_pnl_sol": exp_sol,
+                    "realized_pnl_sol": realized_sol,
+                }
+            )
+        records = normalized
+        total = len(records)
+
     outcomes = Counter(r.get("outcome", "unknown") for r in records)
     channels = Counter(r.get("channel", "unknown") for r in records)
     sim_results = Counter(r.get("sim_result", "unknown") for r in records)

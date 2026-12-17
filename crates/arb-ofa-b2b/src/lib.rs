@@ -25,8 +25,9 @@ pub use ofa_dual::{
 pub use ws_b2b::{
     build_outbound_b2b_reply, format_ws_authorization_header, parse_inbound_b2b_frame,
     prepare_outbound_b2b_reply, run_b2b_websocket_session,
-    run_b2b_websocket_session_with_dry_run, run_b2b_websocket_supervisor,
-    run_b2b_websocket_supervisor_with_dry_run, B2bPartnerKind, B2bWsSessionConfig, ParsedB2bOrder,
+    run_b2b_websocket_session_with_dry_run, run_b2b_websocket_session_with_hooks,
+    run_b2b_websocket_supervisor, run_b2b_websocket_supervisor_with_dry_run,
+    run_b2b_websocket_supervisor_with_hooks, B2bPartnerKind, B2bWsSessionConfig, ParsedB2bOrder,
 };
 
 /// Receipt returned after dispatching (or Stage-1 `dry_run` validating) a verified `<= 1232 B` signed V0 transaction.

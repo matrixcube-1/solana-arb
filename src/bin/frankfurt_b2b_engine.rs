@@ -174,6 +174,7 @@ struct DispatchedPending {
     sig: Signature,
     sig_b58: String,
     slot: u64,
+    dispatched_at: Instant,
     opp_group_key: (u64, u64),
     is_wsol: bool,
     use_own_wsol: bool,
@@ -185,6 +186,48 @@ struct DispatchedPending {
     lamports_per_1m_usdc: u64,
     get_tx_retries: u8,
     out_atas: Vec<Pubkey>,
+}
+
+struct F3FeeOracle {
+    samples: std::collections::VecDeque<u64>,
+    cap: usize,
+}
+
+impl F3FeeOracle {
+    fn new(cap: usize) -> Self {
+        Self {
+            samples: std::collections::VecDeque::with_capacity(cap.max(8)),
+            cap: cap.max(8),
+        }
+    }
+
+    fn record_sample(&mut self, fee_lamports: u64) {
+        if fee_lamports == 0 {
+            return;
+        }
+        if self.samples.len() >= self.cap {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(fee_lamports);
+    }
+
+    /// Winsorized p90 fee estimate resisting single-sample spoofing spikes (`> 3x` median).
+    fn winsorized_p90_lamports(&self) -> u64 {
+        if self.samples.is_empty() {
+            return 0;
+        }
+        let mut sorted: Vec<u64> = self.samples.iter().copied().collect();
+        sorted.sort_unstable();
+        let median = sorted[sorted.len() / 2];
+        let ceil = median.saturating_mul(3).max(median);
+        for v in &mut sorted {
+            if *v > ceil {
+                *v = ceil;
+            }
+        }
+        let idx = (sorted.len().saturating_sub(1) * 9) / 10;
+        sorted[idx]
+    }
 }
 
 struct ShutdownSignals {
@@ -2225,13 +2268,14 @@ fn apply_reconciled_revert_to_risk(
     new_wal_lamports: u64,
     penalize_risk: bool,
 ) {
-    let loss_sol = loss_lamports as f64 / 1_000_000_000.0;
-    let new_wal_sol = new_wal_lamports as f64 / 1_000_000_000.0;
     if penalize_risk {
-        rm.record_cycle(-loss_sol, new_wal_sol);
+        rm.record_cycle_lamports(
+            -(loss_lamports.min(i64::MAX as u64) as i64),
+            new_wal_lamports,
+        );
         rm.record_revert_outcome(true);
     } else {
-        rm.record_collateral_fee_loss(loss_sol, new_wal_sol);
+        rm.record_collateral_fee_loss_lamports(loss_lamports, new_wal_lamports);
     }
 }
 
@@ -2314,7 +2358,10 @@ fn try_claim_slot_tx_budget(packed: &AtomicU64, slot: u64, max_per_slot: u32) ->
     let mut cur = packed.load(Ordering::Acquire);
     loop {
         let (cur_slot, cur_cnt) = (cur >> 16, cur & 0xFFFF);
-        let next = if cur_slot != slot {
+        let next = if cur_slot > slot {
+            // Strictly monotonic across Shred (S+1) vs Geyser (S): never let an older slot reset a newer slot's budget.
+            return false;
+        } else if cur_slot < slot {
             (slot << 16) | 1
         } else if cur_cnt >= max_cnt {
             return false;
@@ -3490,7 +3537,6 @@ async fn submit_jito_and_kolibrio_and_record(
         }
         ofa_sent_cl.fetch_add(1, Ordering::Relaxed);
         arb_metrics::METRICS.record_tx_submitted(arb_metrics::RelayType::Jito);
-        infl_cl.fetch_add(1, Ordering::Relaxed);
         let used_chan = if kol_ok {
             ofa_cl
                 .map(|c| c.channel_name())
@@ -3501,6 +3547,7 @@ async fn submit_jito_and_kolibrio_and_record(
         record_dispatch_and_maybe_queue_reconcile(
             tel_cl,
             Some(rec_cl),
+            Some(infl_cl),
             used_chan,
             signed,
             solve_us,
@@ -3601,10 +3648,10 @@ async fn submit_blockrazor_and_record(
                 src_cnt.fetch_add(1, Ordering::Relaxed);
             }
             arb_metrics::METRICS.record_tx_submitted(arb_metrics::RelayType::Blockrazor);
-            infl_cl.fetch_add(1, Ordering::Relaxed);
             record_dispatch_and_maybe_queue_reconcile(
                 tel_cl,
                 Some(rec_cl),
+                Some(infl_cl),
                 "blockrazor_swqos",
                 signed,
                 solve_us,
@@ -3676,6 +3723,19 @@ async fn submit_erpc_swqos_and_record(
     out_atas: Vec<Pubkey>,
 ) {
     let t0 = Instant::now();
+    let max_swqos_rtt_ms = ErpcSwqosRail::DEFAULT_MAX_SWQOS_RTT_MS;
+    if rail.rtt_exceeds_ms(max_swqos_rtt_ms) {
+        let cur_rtt = rail.current_rtt_ms().unwrap_or(u64::MAX);
+        warn!(
+            source,
+            slot = detect_slot,
+            cur_rtt_ms = cur_rtt,
+            max_swqos_rtt_ms,
+            sig = %signed.signature_b58,
+            "[ERPC SWQOS RTT WATCHDOG #H5] Active QUIC tunnel RTT exceeds ceiling; aborting send"
+        );
+        return;
+    }
     match rail.send(signed.raw_tx_bytes.clone()).await {
         Ok(()) => {
             let quic_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -3684,10 +3744,10 @@ async fn submit_erpc_swqos_and_record(
             if let Some(src_cnt) = swqos_sent_src_cl {
                 src_cnt.fetch_add(1, Ordering::Relaxed);
             }
-            infl_cl.fetch_add(1, Ordering::Relaxed);
             record_dispatch_and_maybe_queue_reconcile(
                 tel_cl,
                 Some(rec_cl),
+                Some(infl_cl),
                 "erpc_swqos",
                 signed,
                 solve_us,
@@ -4398,8 +4458,27 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     );
 
     let min_sol_lamports = (config.risk.min_hub_balance_sol.max(0.0) * 1_000_000_000.0) as u64;
-    let initial_bal_lamports: u64 = match rpc_client.get_balance(&payer_pk).await {
-        Ok(bal) if bal < min_sol_lamports => {
+    let mut initial_bal_opt: Option<u64> = None;
+    for attempt in 1..=3u8 {
+        match rpc_client.get_balance(&payer_pk).await {
+            Ok(bal) => {
+                initial_bal_opt = Some(bal);
+                break;
+            }
+            Err(e) => {
+                warn!(
+                    attempt,
+                    "[WALLET] Boot RPC get_balance attempt failed: {}",
+                    arb_config::redact_url(&e.to_string())
+                );
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+    }
+    let initial_bal_lamports: u64 = match initial_bal_opt {
+        Some(bal) if bal < min_sol_lamports => {
             warn!(
                 "[WALLET] Native SOL balance {} lamports ({:.6} SOL) is below risk.min_hub_balance_sol ({:.6} SOL) — fund wallet for ATAs/ALTs/fees before Stage-2",
                 bal,
@@ -4408,7 +4487,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             );
             bal
         }
-        Ok(bal) => {
+        Some(bal) => {
             info!(
                 "[WALLET] Confirmed SOL balance: {} lamports ({:.6} SOL)",
                 bal,
@@ -4416,12 +4495,16 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             );
             bal
         }
-        Err(e) => {
+        None if dry_run => {
             warn!(
-                "[WALLET] Initial SOL balance check skipped: {}",
-                arb_config::redact_url(&e.to_string())
+                "[WALLET] Boot RPC get_balance failed after 3 attempts in dry_run; defaulting tracker to 0"
             );
             0
+        }
+        None => {
+            bail!(
+                "[WALLET] Fail-CLOSED: initial RPC get_balance failed after 3 attempts in live mode"
+            );
         }
     };
     let wallet_lamports = Arc::new(AtomicU64::new(initial_bal_lamports));
@@ -4429,22 +4512,29 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     let initial_bal_sol = initial_bal_lamports as f64 / 1_000_000_000.0;
 
     let risk_state_path = PathBuf::from(&config.risk.state_path);
-    let mut rm = RiskManager::load_state(
+    let mut rm = match RiskManager::load_state_strict(
         &risk_state_path,
         config.risk.min_hub_balance_sol,
         config.risk.max_consecutive_failures,
         config.risk.failure_cooldown_ms,
-    )
-    .unwrap_or_else(|| {
-        RiskManager::new(
+    ) {
+        Ok(Some(loaded)) => loaded,
+        Ok(None) => RiskManager::new(
             initial_bal_sol,
             config.risk.min_hub_balance_sol,
             config.risk.max_consecutive_failures,
             config.risk.failure_cooldown_ms,
-        )
-    });
-    rm.set_hub_balance(initial_bal_sol);
+        ),
+        Err(e) => {
+            bail!(
+                "[RISK] Fail-CLOSED: corrupt or unreadable RiskManager state at {}: {}",
+                risk_state_path.display(),
+                e
+            );
+        }
+    };
     rm.set_hard_circuit_breaker(config.risk.circuit_breaker_on_max_failures);
+    rm.set_hub_balance_lamports(initial_bal_lamports);
     rm.set_max_daily_loss(config.risk.max_daily_loss_sol);
     rm.set_max_revert_rate_pct(config.risk.max_revert_rate_pct);
     let (rm_ok, rm_reason) = rm.can_trade();
@@ -4703,6 +4793,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             "[SIM-GATE] Enforcing 0-retry local RPC pre-sim (overriding simgate_min_slot_retry_ms to 0)"
         );
     }
+    let preblock_skip_window_ms = config.execution.preblock_skip_window_ms;
+    let fee_oracle = Arc::new(PlRwLock::new(F3FeeOracle::new(64)));
     let shredstream_live_send = config.execution.shredstream_preblock_live_send;
     let shred_endpoint = config.erpc.shredstream_endpoint.trim().to_string();
     let shred_x_token = {
@@ -5485,13 +5577,59 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     // Start off-core Prometheus /metrics HTTP server when enabled in TOML (`[metrics]`).
     if config.metrics.enabled && !config.metrics.bind.trim().is_empty() {
         let metrics_bind = config.metrics.bind.trim().to_string();
-        let mut s_rx = shutdown_rx.clone();
+        let s_rx = shutdown_rx.clone();
         bg_tasks.push(tokio::spawn(async move {
-            tokio::select! {
-                _ = s_rx.changed() => {}
-                res = arb_metrics::serve(&metrics_bind) => {
-                    if let Err(e) = res {
-                        warn!("[METRICS] Prometheus endpoint {} stopped: {}", metrics_bind, e);
+            if let Err(e) = arb_metrics::serve_with_shutdown(&metrics_bind, s_rx).await {
+                warn!("[METRICS] Prometheus endpoint {} stopped: {}", metrics_bind, e);
+            }
+        }));
+    }
+
+    // Off-core 24/7 Treasury WSOL->SOL Rebalancer (#E8) + Zero-Balance ATA Reaper (#E2).
+    if !dry_run {
+        let rpc_hyg = Arc::clone(&rpc_client);
+        let payer_hyg = Arc::clone(&payer);
+        let wal_hyg = Arc::clone(&wallet_lamports);
+        let mut s_rx_hyg = shutdown_rx.clone();
+        let min_native_sol_hyg = config.risk.min_hub_balance_sol.max(0.05);
+        let target_native_sol_hyg = (min_native_sol_hyg * 2.0).max(0.10);
+        bg_tasks.push(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(120));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = s_rx_hyg.changed() => {
+                        if *s_rx_hyg.borrow() { break; }
+                    }
+                    _ = ticker.tick() => {
+                        match arb_executor::confirmation::real::reclaim_dust_intermediate_atas(
+                            &rpc_hyg,
+                            &payer_hyg,
+                            &wsol_mint,
+                            1_000,
+                        ).await {
+                            Ok((closed, reclaimed)) if closed > 0 => {
+                                info!(closed, reclaimed, "[HYGIENE #E2] Reclaimed zero/dust intermediate ATAs");
+                            }
+                            Ok(_) => {}
+                            Err(e) => debug!("[HYGIENE #E2] ATA reaper skipped: {}", e),
+                        }
+                        match arb_executor::confirmation::real::maybe_rebalance_wsol_to_native_ephemeral(
+                            &rpc_hyg,
+                            &payer_hyg,
+                            min_native_sol_hyg,
+                            target_native_sol_hyg,
+                            5_000_000,
+                        ).await {
+                            Ok(Some(sig)) => {
+                                info!(sig = %sig, "[HYGIENE #E8] Ephemeral WSOL -> Native SOL rebalance landed");
+                                if let Ok(fresh_bal) = rpc_hyg.get_balance(&payer_hyg.pubkey()).await {
+                                    wal_hyg.store(fresh_bal, Ordering::Relaxed);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => debug!("[HYGIENE #E8] WSOL->SOL rebalance skipped: {}", e),
+                        }
                     }
                 }
             }
@@ -6150,6 +6288,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let enforce_next_leader_on_last_slot = config.execution.enforce_next_leader_on_last_slot;
         let max_outbound_cu_limit = config.execution.max_outbound_cu_limit;
         let max_session_loss_lamports = config.risk.max_session_loss_lamports;
+        let fee_oracle_ing = Arc::clone(&fee_oracle);
         let mut s_rx = shutdown_rx.clone();
         let mut preblock_rx_closed = shred_endpoint.is_empty();
         let mut last_dry_inram_ms: u64 = 0;
@@ -6515,10 +6654,18 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             } else {
                                                 None
                                             };
-                                            if has_intra_slot_shred_lock(shred_slot, &writable_watched) {
-                                                continue;
-                                            }
+                                            if !has_intra_slot_shred_lock(shred_slot, &writable_watched) {
                                             let shred_elapsed_ms = global_slot_elapsed_ms(shred_slot);
+                                            if !dry_run
+                                                && preblock_skip_window_ms > 0
+                                                && shred_elapsed_ms > 400u64.saturating_sub(preblock_skip_window_ms)
+                                            {
+                                                shred_gate_ing.fetch_add(1, Ordering::Relaxed);
+                                            } else {
+                                            let _f3_winsor_floor = fee_oracle_ing
+                                                .try_read()
+                                                .map(|o| o.winsorized_p90_lamports())
+                                                .unwrap_or(0);
                                             let shred_jito_confirmed = leader_tracker_ing
                                                 .as_deref()
                                                 .and_then(|t| t.is_jito_arrival_slot(shred_slot, shred_elapsed_ms, 400))
@@ -6711,6 +6858,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 {
                                                     shred_cands_ing.fetch_add(1, Ordering::Relaxed);
                                                     if !dry_run && shredstream_live_send {
+                                                        if !shred_inram_ready {
+                                                            dual.tx_swqos = None;
+                                                            dual.tx_swqos_vtx = None;
+                                                        }
                                                         let cur_wal =
                                                             wal_lamports_ing.load(Ordering::Relaxed);
                                                         if shred_inram_ready && swqos_on_shred {
@@ -7010,7 +7161,17 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                 (dual.tx_br, &br_cl_ing)
                                                             {
                                                                 if let Some((out_atas, _)) = can_fund(&tx_br) {
-                                                                    if try_claim_jito_interval(&last_br_ing, shred_br_interval_ms) {
+                                                                    if !slot_tx_budget_exhausted(
+                                                                        &slot_tx_packed_ing,
+                                                                        shred_slot,
+                                                                        max_inflight_tx_per_slot,
+                                                                    ) && try_claim_jito_interval(&last_br_ing, shred_br_interval_ms)
+                                                                        && try_claim_slot_tx_budget(
+                                                                            &slot_tx_packed_ing,
+                                                                            shred_slot,
+                                                                            max_inflight_tx_per_slot,
+                                                                        )
+                                                                    {
                                                                         shred_rail_sent = true;
                                                                         record_dispatch_cooldowns(
                                                                             &route_cooldown_ing,
@@ -7084,7 +7245,17 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                     if !jito_slot_ok {
                                                                         jito_leader_skips_ing.fetch_add(1, Ordering::Relaxed);
                                                                     } else if jito_or_kol_armed
+                                                                        && !slot_tx_budget_exhausted(
+                                                                            &slot_tx_packed_ing,
+                                                                            shred_slot,
+                                                                            max_inflight_tx_per_slot,
+                                                                        )
                                                                         && try_claim_jito_interval(&last_disp_ing, effective_rate_limit_ms)
+                                                                        && try_claim_slot_tx_budget(
+                                                                            &slot_tx_packed_ing,
+                                                                            shred_slot,
+                                                                            max_inflight_tx_per_slot,
+                                                                        )
                                                                     {
                                                                         record_dispatch_cooldowns(
                                                                             &route_cooldown_ing,
@@ -7160,6 +7331,19 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             sig = %dry_primary.signature_b58,
                                                             "[SHRED PRE-BLOCK SHADOW] Solved 0-ULP pre-block backrun (0 HTTP sent)"
                                                         );
+                                                        let dry_out_atas = collect_non_wsol_output_atas(
+                                                            &snap, &dry_primary, &payer_pk, &wsol_mint,
+                                                        );
+                                                        record_dispatch_and_maybe_queue_reconcile(
+                                                            &tel_ing,
+                                                            None,
+                                                            None,
+                                                            "shred_shadow",
+                                                            &dry_primary,
+                                                            solve_us,
+                                                            wsol_mint,
+                                                            dry_out_atas,
+                                                        );
                                                         let _ = run_dry_run_inram_svm_check(
                                                             inram_svm_ing.as_ref(),
                                                             &store_ing,
@@ -7179,6 +7363,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         );
                                                     }
                                                 }
+                                            }
+                                            }
                                             }
                                         }
                                     }
@@ -7518,6 +7704,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         );
                                         record_dispatch_and_maybe_queue_reconcile(
                                             &tel_ing,
+                                            None,
                                             None,
                                             ofa_client_opt
                                                 .map(|c| c.channel_name())
@@ -7975,12 +8162,22 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     if cur_wal >= min_needed_sol
                                                         && shred_q_ing.load(Ordering::Acquire) == 0
                                                         && shred_br_prio_ing.load(Ordering::Acquire) == 0
+                                                        && !slot_tx_budget_exhausted(
+                                                            &slot_tx_packed_ing,
+                                                            detect_slot,
+                                                            max_inflight_tx_per_slot,
+                                                        )
                                                         && try_claim_blockrazor_for_geyser(
                                                             &geyser_br_ing,
                                                             &shred_br_prio_ing,
                                                             &shred_q_ing,
                                                             br_min_interval_ms,
                                                             GEYSER_BR_PRIORITY_YIELD_MS,
+                                                        )
+                                                        && try_claim_slot_tx_budget(
+                                                            &slot_tx_packed_ing,
+                                                            detect_slot,
+                                                            max_inflight_tx_per_slot,
                                                         )
                                                     {
                                                         geyser_br_sent = true;
@@ -8093,11 +8290,29 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     jito_leader_skips_ing
                                                         .fetch_add(1, Ordering::Relaxed);
                                                 } else if jito_or_kol_armed
+                                                    && !slot_tx_budget_exhausted(
+                                                        &slot_tx_packed_ing,
+                                                        detect_slot,
+                                                        max_inflight_tx_per_slot,
+                                                    )
                                                     && try_claim_jito_interval(
                                                         &last_disp_ing,
                                                         effective_rate_limit_ms,
                                                     )
+                                                    && try_claim_slot_tx_budget(
+                                                        &slot_tx_packed_ing,
+                                                        detect_slot,
+                                                        max_inflight_tx_per_slot,
+                                                    )
                                                 {
+                                                    record_dispatch_cooldowns(
+                                                        &route_cooldown_ing,
+                                                        None,
+                                                        route_pair_key,
+                                                        None,
+                                                        detect_slot,
+                                                        route_cooldown_slots,
+                                                    );
                                                     let client_cl = ofa_client_opt.map(Arc::clone);
                                                     let jito_http_opt = jito_http_ing.clone();
                                                     let jito_pool_cl = Arc::clone(&jito_pool_ing);
@@ -8270,21 +8485,39 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     let wire_bytes = tx_br.raw_tx_bytes.len();
                                                     let pre_validated = geyser_inram_passed_units_br;
                                                     let already_tried_inram = geyser_inram_attempted_br;
+                                                    let slot_packed_br_cl = Arc::clone(&slot_tx_packed_ing);
+                                                    let cooldown_br_cl = Arc::clone(&route_cooldown_ing);
                                                     io_handle.spawn(async move {
                                                         let _presim_guard = presim_guard;
                                                         if let Some((units_consumed, sim_us)) = pre_validated {
                                                             geyser_presim_ok_cl.fetch_add(1, Ordering::Relaxed);
                                                             sg_pass_cl.fetch_add(1, Ordering::Relaxed);
-                                                            if !try_claim_blockrazor_for_geyser(
+                                                            if slot_tx_budget_exhausted(
+                                                                &slot_packed_br_cl,
+                                                                detect_slot,
+                                                                max_inflight_tx_per_slot,
+                                                            ) || !try_claim_blockrazor_for_geyser(
                                                                 &last_br_cl,
                                                                 &shred_br_prio_cl,
                                                                 &shred_q_cl,
                                                                 br_min_interval_ms,
                                                                 GEYSER_BR_PRIORITY_YIELD_MS,
+                                                            ) || !try_claim_slot_tx_budget(
+                                                                &slot_packed_br_cl,
+                                                                detect_slot,
+                                                                max_inflight_tx_per_slot,
                                                             ) {
                                                                 geyser_br_yield_cl.fetch_add(1, Ordering::Relaxed);
                                                                 return;
                                                             }
+                                                            record_dispatch_cooldowns(
+                                                                &cooldown_br_cl,
+                                                                None,
+                                                                route_pair_key,
+                                                                None,
+                                                                detect_slot,
+                                                                route_cooldown_slots,
+                                                            );
                                                             info!(
                                                                 slot = detect_slot,
                                                                 route = %route_lbl,
@@ -8460,16 +8693,32 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             }
                                                         }
                                                         if br_zero_revert_fast {
-                                                            if !try_claim_blockrazor_for_geyser(
+                                                            if slot_tx_budget_exhausted(
+                                                                &slot_packed_br_cl,
+                                                                detect_slot,
+                                                                max_inflight_tx_per_slot,
+                                                            ) || !try_claim_blockrazor_for_geyser(
                                                                 &last_br_cl,
                                                                 &shred_br_prio_cl,
                                                                 &shred_q_cl,
                                                                 br_min_interval_ms,
                                                                 GEYSER_BR_PRIORITY_YIELD_MS,
+                                                            ) || !try_claim_slot_tx_budget(
+                                                                &slot_packed_br_cl,
+                                                                detect_slot,
+                                                                max_inflight_tx_per_slot,
                                                             ) {
                                                                 geyser_br_yield_cl.fetch_add(1, Ordering::Relaxed);
                                                                 return;
                                                             }
+                                                            record_dispatch_cooldowns(
+                                                                &cooldown_br_cl,
+                                                                None,
+                                                                route_pair_key,
+                                                                None,
+                                                                detect_slot,
+                                                                route_cooldown_slots,
+                                                            );
                                                             submit_blockrazor_and_record(
                                                                 &br_cl,
                                                                 &tel_cl,
@@ -8526,12 +8775,20 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                     .fetch_add(1, Ordering::Relaxed);
                                                                 sg_pass_cl
                                                                     .fetch_add(1, Ordering::Relaxed);
-                                                                if !try_claim_blockrazor_for_geyser(
+                                                                if slot_tx_budget_exhausted(
+                                                                    &slot_packed_br_cl,
+                                                                    detect_slot,
+                                                                    max_inflight_tx_per_slot,
+                                                                ) || !try_claim_blockrazor_for_geyser(
                                                                     &last_br_cl,
                                                                     &shred_br_prio_cl,
                                                                     &shred_q_cl,
                                                                     br_min_interval_ms,
                                                                     GEYSER_BR_PRIORITY_YIELD_MS,
+                                                                ) || !try_claim_slot_tx_budget(
+                                                                    &slot_packed_br_cl,
+                                                                    detect_slot,
+                                                                    max_inflight_tx_per_slot,
                                                                 ) {
                                                                     geyser_br_yield_cl
                                                                         .fetch_add(1, Ordering::Relaxed);
@@ -8542,6 +8799,14 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                     );
                                                                     return;
                                                                 }
+                                                                record_dispatch_cooldowns(
+                                                                    &cooldown_br_cl,
+                                                                    None,
+                                                                    route_pair_key,
+                                                                    None,
+                                                                    detect_slot,
+                                                                    route_cooldown_slots,
+                                                                );
                                                                 info!(
                                                                     slot = detect_slot,
                                                                     route = %route_lbl,
@@ -9674,6 +9939,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     )?;
     for ws_cfg in ws_sessions {
         let uni_ws = Arc::clone(&shared_universe);
+        let uni_ws_sent = Arc::clone(&shared_universe);
         let store_ws = Arc::clone(&exact_store);
         let dirty_ws = Arc::clone(&dirty_set);
         let alts_ws = Arc::clone(&warm_alt_cache);
@@ -9681,12 +9947,16 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let payer_ws = Arc::clone(&payer);
         let alt_miss_ws = alt_miss_tx.clone();
         let tel_ws = telemetry.clone();
-        let rec_ws = reconcile_tx.clone();
+        let tel_ws_sent = telemetry.clone();
+        let rec_ws_sent = reconcile_tx.clone();
         let risk_ws = Arc::clone(&risk_mgr);
         let infl_ws = Arc::clone(&inflight_txs);
+        let infl_ws_sent = Arc::clone(&inflight_txs);
+        let slot_tx_packed_ws = Arc::clone(&slot_tx_packed);
         let http_submits_ws = Arc::clone(&http_submits_inflight);
         let atas_ws = Arc::clone(&known_open_atas);
         let last_d_ws = Arc::clone(&last_dispatch_ms);
+        let last_d_ws_sent = Arc::clone(&last_dispatch_ms);
         let wal_l_ws = Arc::clone(&wallet_lamports);
         let own_wsol_ws = Arc::clone(&own_wsol_balance_raw);
         let own_wsol_enabled_ws = config.execution.own_wsol_enabled;
@@ -9701,7 +9971,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let chan_label = ws_cfg.partner.label();
 
         bg_tasks.push(tokio::spawn(async move {
-            run_b2b_websocket_supervisor_with_dry_run(ws_cfg, dry_run, s_rx, move |order| {
+            arb_ofa_b2b::run_b2b_websocket_supervisor_with_hooks(
+                ws_cfg,
+                dry_run,
+                s_rx,
+                move |order| {
                 if !dry_run {
                     let rec_credits = session_rec_cred_ws
                         .load(Ordering::Relaxed)
@@ -9808,6 +10082,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     record_dispatch_and_maybe_queue_reconcile(
                         &tel_ws,
                         None,
+                        None,
                         chan_label,
                         &signed,
                         solve_us,
@@ -9842,19 +10117,37 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     if cur_wal < min_needed_sol {
                         return None;
                     }
-                    infl_ws.fetch_add(1, Ordering::Relaxed);
-                    last_d_ws.store(now_mono_ms(), Ordering::Relaxed);
-                    record_dispatch_and_maybe_queue_reconcile(
-                        &tel_ws,
-                        Some(&rec_ws),
-                        chan_label,
-                        &signed,
-                        solve_us,
-                        wsol_mint,
-                        out_atas,
-                    );
+                    if slot_tx_budget_exhausted(
+                        &slot_tx_packed_ws,
+                        signed.opportunity.detect_slot,
+                        max_inflight_tx_per_slot,
+                    ) || !try_claim_slot_tx_budget(
+                        &slot_tx_packed_ws,
+                        signed.opportunity.detect_slot,
+                        max_inflight_tx_per_slot,
+                    ) {
+                        return None;
+                    }
                     Some(signed)
                 }
+            },
+            move |_order, signed| {
+                if dry_run {
+                    return;
+                }
+                last_d_ws_sent.store(now_mono_ms(), Ordering::Relaxed);
+                let snap_s = uni_ws_sent.load();
+                let out_atas = collect_non_wsol_output_atas(&snap_s, signed, &payer_pk, &wsol_mint);
+                record_dispatch_and_maybe_queue_reconcile(
+                    &tel_ws_sent,
+                    Some(&rec_ws_sent),
+                    Some(&infl_ws_sent),
+                    chan_label,
+                    signed,
+                    0,
+                    wsol_mint,
+                    out_atas,
+                );
             })
             .await;
         }));
@@ -10098,23 +10391,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 nw,
                                             )
                                         } else {
-                                            let est = if item.is_wsol {
-                                                item.expected_net_raw as i64
-                                            } else {
-                                                0
-                                            };
-                                            let nw = if est >= 0 {
-                                                prev_wal.saturating_add(est as u64)
-                                            } else {
-                                                prev_wal.saturating_sub(est.unsigned_abs())
-                                            };
-                                            let nw = update_native_wal_monotonic(
-                                                &wal_l_rec,
-                                                &wal_slot_rec,
-                                                st.slot,
-                                                nw,
-                                            );
-                                            (est, 0, est, nw)
+                                            // Do NOT credit speculative expected_net_raw when both getTransaction and get_balance fail.
+                                            let est: i64 = 0;
+                                            (est, 0, est, prev_wal)
                                         };
                                     if !item.out_atas.is_empty() {
                                         if let Ok(mut open) = atas_rec.write() {
@@ -10154,10 +10433,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             .fetch_add(gross_captured_lamports, Ordering::Relaxed);
                                     }
                                     let snap_to_save = risk_rec.lock().ok().map(|mut rm| {
-                                        rm.record_cycle(
-                                            total_pnl_lamports as f64 / 1_000_000_000.0,
-                                            new_wal as f64 / 1_000_000_000.0,
-                                        );
+                                        rm.record_cycle_lamports(total_pnl_lamports, new_wal);
                                         rm.record_revert_outcome(false);
                                         rm.snapshot()
                                     });
@@ -10166,6 +10442,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     }
                                     arb_metrics::METRICS.record_tx_confirmed(false);
                                     arb_metrics::record_profit(total_pnl_lamports);
+                                    if let Ok(mut fo) = fee_oracle.try_write() {
+                                        fo.record_sample(tx_cost_lamports);
+                                    }
                                     if item.is_swqos {
                                         landed_swqos_rec.fetch_add(1, Ordering::Relaxed);
                                     } else if item.is_blockrazor {
@@ -10203,7 +10482,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         realized_net_usdc_micro: if item.is_wsol {
                                             0
                                         } else {
-                                            usdc_delta_opt.unwrap_or(item.expected_net_raw as i64)
+                                            usdc_delta_opt.unwrap_or(0)
                                         },
                                         realized_rebate_lamports: item.rebate_lamports,
                                     });
@@ -10319,34 +10598,38 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             }
                         }
                         let cur_slot = store_rec.read().max_slot();
-                        if cur_slot > 150 {
-                            let expired_sigs: Vec<Signature> = inflight
-                                .iter()
-                                .filter_map(|(&s, it)| (it.slot + 150 < cur_slot).then_some(s))
-                                .collect();
-                            for s in expired_sigs {
-                                if let Some(it) = inflight.remove(&s) {
-                                    infl_rec.fetch_sub(1, Ordering::Relaxed);
-                                    info!(
-                                        detect_slot = it.slot,
-                                        cur_slot,
-                                        sig = %it.sig_b58,
-                                        "[OFA EXPIRED] Unlanded TX exceeded 150-slot TTL"
-                                    );
-                                    tel_rec.try_record(TelemetryEvent::ExecutionReconciled {
-                                        signature_b58: it.sig_b58,
-                                        landed: false,
-                                        reverted: false,
-                                        landed_slot: None,
-                                        realized_net_wsol_lamports: 0,
-                                        realized_net_usdc_micro: 0,
-                                        realized_rebate_lamports: 0,
-                                    });
-                                }
+                        let expired_sigs: Vec<Signature> = inflight
+                            .iter()
+                            .filter_map(|(&s, it)| {
+                                let slot_expired = cur_slot > 150 && it.slot + 150 < cur_slot;
+                                let wall_expired =
+                                    it.dispatched_at.elapsed() >= Duration::from_secs(65);
+                                (slot_expired || wall_expired).then_some(s)
+                            })
+                            .collect();
+                        for s in expired_sigs {
+                            if let Some(it) = inflight.remove(&s) {
+                                infl_rec.fetch_sub(1, Ordering::Relaxed);
+                                info!(
+                                    detect_slot = it.slot,
+                                    cur_slot,
+                                    elapsed_ms = it.dispatched_at.elapsed().as_millis() as u64,
+                                    sig = %it.sig_b58,
+                                    "[OFA EXPIRED] Unlanded TX exceeded 150-slot / 65s monotonic TTL"
+                                );
+                                tel_rec.try_record(TelemetryEvent::ExecutionReconciled {
+                                    signature_b58: it.sig_b58,
+                                    landed: false,
+                                    reverted: false,
+                                    landed_slot: None,
+                                    realized_net_wsol_lamports: 0,
+                                    realized_net_usdc_micro: 0,
+                                    realized_rebate_lamports: 0,
+                                });
                             }
-                            if inflight.is_empty() {
-                                inflight_fifo.clear();
-                            }
+                        }
+                        if inflight.is_empty() {
+                            inflight_fifo.clear();
                         }
                     }
                 }
@@ -10392,7 +10675,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 snap.warm_alts = snap.warm_alts.max(warm_alt_cache.load().tables.len() as u64);
                 let frame = render_hft_tui_frame(&snap);
                 info!("\n{}", frame);
-                let eff_lag = AccountStore::effective_max_lag(max_slot_lag);
+                let eff_lag = AccountStore::effective_live_max_lag(max_slot_lag);
                 let uni_snap = shared_universe.load();
                 let routes_total: usize = uni_snap.routes_by_mint.values().map(|v| v.len()).sum();
                 let bh_ok = global_confirmed_blockhash_cache()
@@ -10544,6 +10827,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
 fn record_dispatch_and_maybe_queue_reconcile(
     telemetry: &TelemetryHandle,
     reconcile_tx: Option<&mpsc::Sender<DispatchedPending>>,
+    inflight_txs: Option<&AtomicUsize>,
     channel: &str,
     signed: &SignedV0Payload,
     solve_us: u64,
@@ -10569,10 +10853,11 @@ fn record_dispatch_and_maybe_queue_reconcile(
     });
     if let Some(tx) = reconcile_tx {
         if let Ok(sig) = Signature::from_str(&signed.signature_b58) {
-            let _ = tx.try_send(DispatchedPending {
+            match tx.try_send(DispatchedPending {
                 sig,
                 sig_b58: signed.signature_b58.clone(),
                 slot: signed.opportunity.detect_slot,
+                dispatched_at: Instant::now(),
                 opp_group_key: (
                     signed.opportunity.detect_slot,
                     signed.opportunity.opportunity_id,
@@ -10588,7 +10873,21 @@ fn record_dispatch_and_maybe_queue_reconcile(
                     arb_b2b_engine::blackbox_v0::latest_live_lamports_per_1m_usdc(),
                 get_tx_retries: 0,
                 out_atas,
-            });
+            }) {
+                Ok(()) => {
+                    if let Some(infl) = inflight_txs {
+                        infl.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        sig = %signed.signature_b58,
+                        %channel,
+                        err = %e,
+                        "[RECONCILE QUEUE FULL/CLOSED] Skipped inflight_txs increment on dropped reconcile enqueue"
+                    );
+                }
+            }
         }
     }
 }

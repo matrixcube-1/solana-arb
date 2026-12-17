@@ -735,6 +735,22 @@ pub mod real {
         ))
     }
 
+    /// `#E5` Build `DeactivateLookupTable` instruction so a full retired ALT enters the
+    /// cooldown slot window before [`close_lookup_table_ix`] reclaims its rent.
+    pub fn deactivate_lookup_table_ix(table: &Pubkey, authority: &Pubkey) -> Instruction {
+        alt_ix::deactivate_lookup_table(*table, *authority)
+    }
+
+    /// `#E5` Build `CloseLookupTable` instruction to permanently reclaim `~0.019 SOL` rent
+    /// from a deactivated ALT into `recipient`.
+    pub fn close_lookup_table_ix(
+        table: &Pubkey,
+        authority: &Pubkey,
+        recipient: &Pubkey,
+    ) -> Instruction {
+        alt_ix::close_lookup_table(*table, *authority, *recipient)
+    }
+
     /// Parse the base-58 program id into a real `Pubkey`, intended for
     /// code paths that need the ALT program pubkey in `AccountMeta` lists.
     pub fn alt_program_id() -> Result<Pubkey, AltError> {

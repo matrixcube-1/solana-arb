@@ -566,7 +566,7 @@ fn decode_as_message(
         alt_readonly.get(ro_rel).copied().flatten()
     };
 
-    scan_wire_ixs_for_client_swap(&wire_ixs, &resolve_key_at, universe, wsol_mint, usdc_mint)
+    scan_wire_ixs_for_client_swap(&wire_ixs, &resolve_key_at, universe, wsol_mint, usdc_mint, store_opt)
 }
 
 #[inline]

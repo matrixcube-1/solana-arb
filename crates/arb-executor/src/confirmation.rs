@@ -514,24 +514,40 @@ pub mod real {
         Ok((total_closed, total_reclaimed))
     }
 
-    /// Auto-unwrap accumulated wSOL back to Native SOL whenever Native SOL drops
-    /// below `min_native_sol` and `user_wsol_ata` holds at least 0.05 SOL,
-    /// preventing Native SOL starvation while flashloan profits compound in wSOL.
-    pub async fn maybe_unwrap_wsol_if_native_low(
+    /// `#E8` Ephemeral WSOL -> Native SOL treasury rebalancer: opens a temporary 165-byte WSOL
+    /// token account, transfers `unwrap_lamports` from the canonical `wsol_ata`, and closes
+    /// **only the ephemeral account** into `payer` — keeping canonical `wsol_ata` open and lock-free
+    /// so active Own-WSOL arbitrages never hit `AccountNotInitialized`.
+    pub async fn maybe_rebalance_wsol_to_native_ephemeral(
         rpc: &RpcClient,
         payer_kp: &solana_sdk::signer::keypair::Keypair,
         min_native_sol: f64,
+        target_native_sol: f64,
+        min_wsol_reserve_lamports: u64,
     ) -> Result<Option<String>, String> {
-        use solana_sdk::signer::Signer;
+        use solana_sdk::instruction::{AccountMeta, Instruction};
+        use solana_sdk::signer::{keypair::Keypair, Signer};
         let payer = payer_kp.pubkey();
         arb_metrics::count_rpc(arb_metrics::RpcMethod::GetBalance);
         let native_lamports = rpc
             .get_balance(&payer)
             .await
-            .map_err(|e| format!("getBalance (unwrap): {}", arb_config::redact_url(&e.to_string())))?;
-        if (native_lamports as f64 / 1e9) >= min_native_sol {
+            .map_err(|e| format!("getBalance (rebalance): {}", arb_config::redact_url(&e.to_string())))?;
+        let min_native_l = if min_native_sol.is_finite() && min_native_sol > 0.0 {
+            (min_native_sol * 1e9).round() as u64
+        } else {
+            0
+        };
+        if native_lamports >= min_native_l {
             return Ok(None);
         }
+        let target_native_l = if target_native_sol.is_finite() && target_native_sol > min_native_sol {
+            (target_native_sol * 1e9).round() as u64
+        } else {
+            min_native_l.saturating_mul(2)
+        };
+        let deficit_l = target_native_l.saturating_sub(native_lamports).max(5_000_000);
+
         let wsol_ata: Pubkey = crate::account_resolver::real::derive_ata_real(
             &payer.to_string(),
             crate::solana_tx::WSOL_MINT,
@@ -539,34 +555,98 @@ pub mod real {
         .map_err(|e| format!("derive wsol ata: {e}"))?
         .parse()
         .map_err(|e| format!("parse wsol ata: {e}"))?;
+        let wsol_mint_pk: Pubkey = crate::solana_tx::WSOL_MINT
+            .parse()
+            .map_err(|e| format!("parse wsol mint: {e}"))?;
+        let token_program: Pubkey = crate::solana_tx::TOKEN_PROGRAM
+            .parse()
+            .map_err(|e| format!("parse token program: {e}"))?;
 
         arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
         let Ok(bal) = rpc.get_token_account_balance(&wsol_ata).await else {
             return Ok(None);
         };
         let raw_wsol = bal.amount.trim().parse::<u64>().unwrap_or(0);
-        if raw_wsol < 5_000_000 {
+        let excess_wsol = raw_wsol.saturating_sub(min_wsol_reserve_lamports);
+        let unwrap_lamports = excess_wsol.min(deficit_l);
+        if unwrap_lamports < 5_000_000 {
             return Ok(None);
         }
 
+        const SPL_TOKEN_ACCOUNT_LEN: usize = 165;
+        let eph_rent = rpc
+            .get_minimum_balance_for_rent_exemption(SPL_TOKEN_ACCOUNT_LEN)
+            .await
+            .map_err(|e| format!("rent exemption (rebalance): {}", arb_config::redact_url(&e.to_string())))?;
         arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
         let bh = rpc
             .get_latest_blockhash()
             .await
-            .map_err(|e| format!("getLatestBlockhash (unwrap): {}", arb_config::redact_url(&e.to_string())))?;
-        let ix = close_wsol_ata_ix(&payer, &wsol_ata);
+            .map_err(|e| format!("getLatestBlockhash (rebalance): {}", arb_config::redact_url(&e.to_string())))?;
+
+        let eph_kp = Keypair::new();
+        let eph_pk = eph_kp.pubkey();
+        let create_eph_ix = solana_sdk::system_instruction::create_account(
+            &payer,
+            &eph_pk,
+            eph_rent,
+            SPL_TOKEN_ACCOUNT_LEN as u64,
+            &token_program,
+        );
+        let mut init_data = Vec::with_capacity(33);
+        init_data.push(18u8); // SPL Token InitializeAccount3
+        init_data.extend_from_slice(&payer.to_bytes());
+        let init_eph_ix = Instruction {
+            program_id: token_program,
+            accounts: vec![
+                AccountMeta::new(eph_pk, false),
+                AccountMeta::new_readonly(wsol_mint_pk, false),
+            ],
+            data: init_data,
+        };
+        let mut transfer_data = Vec::with_capacity(9);
+        transfer_data.push(3u8); // SPL Token Transfer
+        transfer_data.extend_from_slice(&unwrap_lamports.to_le_bytes());
+        let transfer_ix = Instruction {
+            program_id: token_program,
+            accounts: vec![
+                AccountMeta::new(wsol_ata, false),
+                AccountMeta::new(eph_pk, false),
+                AccountMeta::new_readonly(payer, true),
+            ],
+            data: transfer_data,
+        };
+        let close_eph_ix = close_wsol_ata_ix(&payer, &eph_pk);
+
         let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
-            &[ix],
+            &[create_eph_ix, init_eph_ix, transfer_ix, close_eph_ix],
             Some(&payer),
-            &[payer_kp],
+            &[payer_kp, &eph_kp],
             bh,
         );
         arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
         let sig = rpc
             .send_and_confirm_transaction(&tx)
             .await
-            .map_err(|e| format!("close wsol ata tx: {}", arb_config::redact_url(&e.to_string())))?;
+            .map_err(|e| format!("ephemeral wsol rebalance tx: {}", arb_config::redact_url(&e.to_string())))?;
         Ok(Some(sig.to_string()))
+    }
+
+    /// Safe wrapper delegating to [`maybe_rebalance_wsol_to_native_ephemeral`]:
+    /// never closes the canonical `wsol_ata` while `Own-WSOL` trading is live.
+    pub async fn maybe_unwrap_wsol_if_native_low(
+        rpc: &RpcClient,
+        payer_kp: &solana_sdk::signer::keypair::Keypair,
+        min_native_sol: f64,
+    ) -> Result<Option<String>, String> {
+        maybe_rebalance_wsol_to_native_ephemeral(
+            rpc,
+            payer_kp,
+            min_native_sol,
+            min_native_sol * 2.0,
+            5_000_000,
+        )
+        .await
     }
 
     /// On-chain hub balance of `payer`: native lamports + every wSOL

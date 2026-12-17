@@ -199,6 +199,19 @@ impl AccountStore {
         }
     }
 
+    /// Conservative live trading lag bound when config sets `max_slot_lag = 0`.
+    pub const DEFAULT_LIVE_MAX_SLOT_LAG: u64 = 4;
+
+    /// Bounded live-trading helper: never silently maps `0 -> u64::MAX` on production hot paths.
+    #[inline]
+    pub fn effective_live_max_lag(config_lag: u64) -> u64 {
+        if config_lag == 0 {
+            Self::DEFAULT_LIVE_MAX_SLOT_LAG
+        } else {
+            config_lag
+        }
+    }
+
     /// [issue #5] Construct with a specific `max_slot_lag`. See the
     /// field doc for the semantics. Production callers should use
     /// `with_max_slot_lag(2)`.
@@ -264,13 +277,15 @@ impl AccountStore {
     }
 
     /// Prune evicted keys from `tracked`, `tracked_since`, `tracked_b58`, `shared_tracked`,
-    /// `accounts`, and `absent` so cross-epoch memory & Geyser filters stay strictly bounded.
+    /// `accounts`, `absent`, `pda_cache`, and `ext_pda_cache` so cross-epoch memory stays bounded.
     pub fn retain_tracked(&mut self, active: &HashSet<Pubkey>) {
         self.tracked.retain(|k| active.contains(k));
         self.tracked_since.retain(|k, _| active.contains(k));
         self.tracked_b58.retain(|k, _| active.contains(k));
         self.accounts.retain(|k, _| active.contains(k));
         self.absent.retain(|k| active.contains(k));
+        self.pda_cache.write().retain(|(_, pool, _), _| active.contains(pool));
+        self.ext_pda_cache.write().retain(|(_, pool), _| active.contains(pool));
         if let Ok(mut w) = self.shared_tracked.write() {
             w.retain(|k| active.contains(k));
         }
@@ -824,13 +839,22 @@ impl AccountStore {
         }
     }
 
+    const MAX_PDA_CACHE_ENTRIES: usize = 65_536;
+    const MAX_EXT_PDA_CACHE_ENTRIES: usize = 32_768;
+
     #[inline]
     fn array_key_ro(&self, venue: Venue, pool: &Pubkey, idx: i64) -> Option<Pubkey> {
         if let Some(k) = self.pda_cache.read().get(&(venue, *pool, idx)).copied() {
             return Some(k);
         }
         let k = Self::compute_array_key(venue, pool, idx)?;
-        self.pda_cache.write().insert((venue, *pool, idx), k);
+        {
+            let mut cache = self.pda_cache.write();
+            if cache.len() >= Self::MAX_PDA_CACHE_ENTRIES {
+                cache.clear();
+            }
+            cache.insert((venue, *pool, idx), k);
+        }
         Some(k)
     }
 
@@ -849,7 +873,13 @@ impl AccountStore {
             Venue::MeteoraDlmm => pda::dlmm_bitmap_extension(pool),
             _ => None,
         };
-        self.ext_pda_cache.write().insert((venue, *pool), computed);
+        {
+            let mut cache = self.ext_pda_cache.write();
+            if cache.len() >= Self::MAX_EXT_PDA_CACHE_ENTRIES {
+                cache.clear();
+            }
+            cache.insert((venue, *pool), computed);
+        }
         computed
     }
 
@@ -1762,7 +1792,7 @@ impl AccountStore {
         let gcfg_pk = pda::from_b58(pumpswap::PUMPSWAP_GLOBAL_CONFIG_STR)
             .ok_or(QuoteError::BadAccount("pumpswap gcfg key"))?;
         let gcfg = if max_lag == u64::MAX {
-            self.get(&gcfg_pk)
+            self.get_at_slot(&gcfg_pk, now_slot, u64::MAX)
         } else {
             Some(
                 self.get_at_slot(&gcfg_pk, now_slot, max_lag)
@@ -1772,9 +1802,10 @@ impl AccountStore {
                     })?,
             )
         };
-        let fcfg = pda::from_b58(pumpswap::PUMPSWAP_FEE_CONFIG_STR).and_then(|pk| self.get(&pk));
+        let fcfg = pda::from_b58(pumpswap::PUMPSWAP_FEE_CONFIG_STR)
+            .and_then(|pk| self.get_at_slot(&pk, now_slot, max_lag));
         let base_mint_supply = key_at(d, pumpswap::OFF_BASE_MINT)
-            .and_then(|pk| self.get(&pk))
+            .and_then(|pk| self.get_at_slot(&pk, now_slot, max_lag))
             .and_then(|m| crate::bytes::u64_at(m, 36));
         if max_lag != u64::MAX && (fcfg.is_none() || base_mint_supply.is_none()) {
             return Err(QuoteError::BadAccount("pumpswap fee_cfg or base_mint missing"));

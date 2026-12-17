@@ -3453,24 +3453,24 @@ mod tests {
         check_msg_limits(&jito_msg);
         check_msg_limits(&br_msg);
 
-        // Verify top-level instructions (OFA): ComputeBudget(x2), CreateIdempotent(wsol),
+        // Verify top-level instructions (OFA): ComputeBudget(x3 incl. 8 MiB LoadedAccountsDataSizeLimit), CreateIdempotent(wsol),
         // CreateIdempotent(meme), flash_borrow, router_ix, flash_repay, CloseAccount(wsol), tip.
         let jito_progs: Vec<Pubkey> = jito_msg
             .instructions
             .iter()
             .map(|ix| jito_msg.account_keys[usize::from(ix.program_id_index)])
             .collect();
-        assert_eq!(jito_progs.len(), 9);
-        assert_eq!(jito_progs[2], ata_prog);
+        assert_eq!(jito_progs.len(), 10);
         assert_eq!(jito_progs[3], ata_prog);
-        assert_eq!(jito_progs[4], klend_prog); // flash_borrow
-        assert_eq!(jito_progs[5], router_pk);  // single router ix!
-        assert_eq!(jito_progs[6], klend_prog); // flash_repay
-        assert_eq!(jito_progs[7], spl_tok);    // CloseAccount
-        assert_eq!(jito_progs[8], sys_prog);   // tip
+        assert_eq!(jito_progs[4], ata_prog);
+        assert_eq!(jito_progs[5], klend_prog); // flash_borrow
+        assert_eq!(jito_progs[6], router_pk);  // single router ix!
+        assert_eq!(jito_progs[7], klend_prog); // flash_repay
+        assert_eq!(jito_progs[8], spl_tok);    // CloseAccount
+        assert_eq!(jito_progs[9], sys_prog);   // tip
 
-        let jito_wire = decode_wire_bytes(&jito_msg.instructions[5].data).unwrap();
-        let br_wire = decode_wire_bytes(&br_msg.instructions[5].data).unwrap();
+        let jito_wire = decode_wire_bytes(&jito_msg.instructions[6].data).unwrap();
+        let br_wire = decode_wire_bytes(&br_msg.instructions[6].data).unwrap();
         assert_eq!(jito_wire.flags, FLAG_KAMINO_MODE);
         assert_eq!(br_wire.flags, FLAG_KAMINO_MODE);
         assert_eq!(jito_wire.n_legs, 2);
@@ -3521,12 +3521,12 @@ mod tests {
             .iter()
             .map(|ix| bilat_msg.account_keys[usize::from(ix.program_id_index)])
             .collect();
-        assert_eq!(bilat_progs.len(), 9);
-        assert_eq!(bilat_progs[4], klend_prog); // flash_borrow
-        assert_eq!(bilat_progs[5], router_pk);  // router_ix
-        assert_eq!(bilat_progs[6], klend_prog); // flash_repay
-        assert_eq!(bilat_progs[7], spl_tok);    // CloseAccount
-        assert_eq!(bilat_progs[8], sys_prog);   // partner_rebate
+        assert_eq!(bilat_progs.len(), 10);
+        assert_eq!(bilat_progs[5], klend_prog); // flash_borrow
+        assert_eq!(bilat_progs[6], router_pk);  // router_ix
+        assert_eq!(bilat_progs[7], klend_prog); // flash_repay
+        assert_eq!(bilat_progs[8], spl_tok);    // CloseAccount
+        assert_eq!(bilat_progs[9], sys_prog);   // partner_rebate
         assert!(bilat_msg.account_keys.contains(&revshare));
 
         // 2. Kamino USDC via Pinocchio Router
@@ -3569,14 +3569,14 @@ mod tests {
             .iter()
             .map(|ix| usdc_msg.account_keys[usize::from(ix.program_id_index)])
             .collect();
-        // USDC mode (OFA): ComputeBudget(x2), CreateIdempotent(usdc), CreateIdempotent(wsol),
+        // USDC mode (OFA): ComputeBudget(x3), CreateIdempotent(usdc), CreateIdempotent(wsol),
         // flash_borrow, router_ix, flash_repay, tip (NO CloseAccount!)
-        assert_eq!(usdc_progs.len(), 8);
-        assert_eq!(usdc_progs[4], klend_prog);
-        assert_eq!(usdc_progs[5], router_pk);
-        assert_eq!(usdc_progs[6], klend_prog);
-        assert_eq!(usdc_progs[7], sys_prog);
-        let usdc_wire = decode_wire_bytes(&usdc_msg.instructions[5].data).unwrap();
+        assert_eq!(usdc_progs.len(), 9);
+        assert_eq!(usdc_progs[5], klend_prog);
+        assert_eq!(usdc_progs[6], router_pk);
+        assert_eq!(usdc_progs[7], klend_prog);
+        assert_eq!(usdc_progs[8], sys_prog);
+        let usdc_wire = decode_wire_bytes(&usdc_msg.instructions[6].data).unwrap();
         assert_eq!(usdc_wire.flags, FLAG_KAMINO_MODE);
 
         // 3. Own-WSOL via Pinocchio Router
@@ -3619,13 +3619,13 @@ mod tests {
             .iter()
             .map(|ix| own_msg.account_keys[usize::from(ix.program_id_index)])
             .collect();
-        // Own-WSOL (OFA): ComputeBudget(x2), CreateIdempotent(meme), router_ix, tip
-        assert_eq!(own_progs.len(), 5);
+        // Own-WSOL (OFA): ComputeBudget(x3), CreateIdempotent(meme), router_ix, tip
+        assert_eq!(own_progs.len(), 6);
         assert!(!own_progs.contains(&klend_prog));
-        assert_eq!(own_progs[2], ata_prog);
-        assert_eq!(own_progs[3], router_pk);
-        assert_eq!(own_progs[4], sys_prog);
-        let own_wire = decode_wire_bytes(&own_msg.instructions[3].data).unwrap();
+        assert_eq!(own_progs[3], ata_prog);
+        assert_eq!(own_progs[4], router_pk);
+        assert_eq!(own_progs[5], sys_prog);
+        let own_wire = decode_wire_bytes(&own_msg.instructions[4].data).unwrap();
         assert_eq!(own_wire.flags, 0);
         assert_eq!(own_wire.repay_total, 0);
         assert_eq!(
@@ -3653,7 +3653,7 @@ mod tests {
             Some(router_pk),
         )
         .expect("direct compile_v0_message_for_opportunity_with_router succeeds");
-        assert_eq!(direct_msg.instructions.len(), 5);
+        assert_eq!(direct_msg.instructions.len(), 6);
     }
 
     #[cfg(feature = "solana")]

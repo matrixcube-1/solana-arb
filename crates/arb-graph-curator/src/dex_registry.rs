@@ -115,11 +115,16 @@ pub struct SubstreamsCursorTracker {
     pub unfinalized_ring: VecDeque<UnfinalizedSlotCursor>,
 }
 
+pub const MAX_UNFINALIZED_RING: usize = 4_096;
+
 impl SubstreamsCursorTracker {
     /// Record a `BlockScopedData` event (`slot`, `final_block_height`, `cursor`).
     pub fn on_block_scoped(&mut self, slot: u64, final_block_height: u64, cursor: String) {
         self.last_valid_slot = slot;
         self.last_valid_cursor = cursor.clone();
+        while self.unfinalized_ring.len() >= MAX_UNFINALIZED_RING {
+            self.unfinalized_ring.pop_front();
+        }
         self.unfinalized_ring
             .push_back(UnfinalizedSlotCursor { slot, cursor });
         while self

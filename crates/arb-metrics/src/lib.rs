@@ -514,20 +514,50 @@ const HTTP_OK_HEADERS: &str =
     "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nConnection: close\r\n";
 
 pub async fn serve(bind: &str) -> std::io::Result<()> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    serve_with_shutdown(bind, rx).await
+}
+
+pub async fn serve_with_shutdown(
+    bind: &str,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    const MAX_CONCURRENT_METRICS_CONNS: usize = 32;
     let listener = TcpListener::bind(bind).await?;
-    tracing::info!("[arb-metrics] HTTP endpoint listening on {}", bind);
+    let conn_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_METRICS_CONNS));
+    tracing::info!(
+        "[arb-metrics] HTTP endpoint listening on {} (max_conns={})",
+        bind,
+        MAX_CONCURRENT_METRICS_CONNS
+    );
     loop {
-        match listener.accept().await {
-            Ok((stream, _addr)) => {
-                tokio::spawn(async move {
-                    if let Err(e) = handle_request(stream).await {
-                        tracing::debug!("[arb-metrics] connection: {}", e);
-                    }
-                });
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return Ok(());
+                }
             }
-            Err(e) => {
-                tracing::warn!("[arb-metrics] accept error: {}", e);
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _addr)) => {
+                        let Ok(permit) = std::sync::Arc::clone(&conn_sem).try_acquire_owned() else {
+                            continue;
+                        };
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            if let Err(e) = handle_request(stream).await {
+                                tracing::debug!("[arb-metrics] connection: {}", e);
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!("[arb-metrics] accept error: {}", e);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
             }
         }
     }

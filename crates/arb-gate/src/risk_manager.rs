@@ -30,11 +30,44 @@ pub struct RiskManager {
     /// When `> 0.0` and `total_pnl_sol <= -max_daily_loss_sol`, `can_trade()`
     /// trips hard `"MAX_DAILY_LOSS_REACHED"` without auto-resetting on cooldown.
     max_daily_loss_sol: f64,
+    max_daily_loss_lamports: u64,
+    min_balance_lamports: u64,
+    total_pnl_lamports: i64,
+    daily_pnl_lamports: i64,
+    hub_balance_lamports: u64,
+    utc_day: u64,
+    rolling_outcomes_lamports: Vec<i64>,
     max_revert_rate_pct: f64,
     reverted_cycles: u64,
     total_submitted_cycles: u64,
     hard_circuit_breaker: bool,
     circuit_breaker_tripped: bool,
+}
+
+fn current_utc_day() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 86_400
+}
+
+fn sol_to_lamports_u64(sol: f64) -> u64 {
+    if sol.is_finite() && sol > 0.0 {
+        (sol * 1_000_000_000.0).round().clamp(0.0, u64::MAX as f64) as u64
+    } else {
+        0
+    }
+}
+
+fn sol_to_lamports_i64(sol: f64) -> i64 {
+    if sol.is_finite() {
+        (sol * 1_000_000_000.0)
+            .round()
+            .clamp(i64::MIN as f64, i64::MAX as f64) as i64
+    } else {
+        0
+    }
 }
 
 /// Serializable view of the live risk state.
@@ -51,6 +84,16 @@ pub struct RiskState {
     #[serde(default)]
     pub total_submitted_cycles: u64,
     #[serde(default)]
+    pub utc_day: u64,
+    #[serde(default)]
+    pub total_pnl_lamports: i64,
+    #[serde(default)]
+    pub daily_pnl_lamports: i64,
+    #[serde(default)]
+    pub hub_balance_lamports: u64,
+    #[serde(default)]
+    pub rolling_outcomes_lamports: Vec<i64>,
+    #[serde(default)]
     pub circuit_breaker_tripped: bool,
 }
 
@@ -61,6 +104,8 @@ impl RiskManager {
         max_failures: u32,
         cooldown_ms: u64,
     ) -> Self {
+        let init_l = sol_to_lamports_u64(initial_balance);
+        let min_l = sol_to_lamports_u64(min_balance);
         Self {
             hub_balance_sol: initial_balance,
             min_balance_sol: min_balance,
@@ -74,12 +119,60 @@ impl RiskManager {
             sim_pnl_sol: 0.0,
             sim_cycles: 0,
             max_daily_loss_sol: 0.0,
+            max_daily_loss_lamports: 0,
+            min_balance_lamports: min_l,
+            total_pnl_lamports: 0,
+            daily_pnl_lamports: 0,
+            hub_balance_lamports: init_l,
+            utc_day: current_utc_day(),
+            rolling_outcomes_lamports: Vec::with_capacity(50),
             max_revert_rate_pct: 100.0,
             reverted_cycles: 0,
             total_submitted_cycles: 0,
             hard_circuit_breaker: false,
             circuit_breaker_tripped: false,
         }
+    }
+
+    pub fn rollover_utc_day_if_needed(&mut self, day_now: u64) {
+        if day_now > self.utc_day {
+            self.utc_day = day_now;
+            self.daily_pnl_lamports = 0;
+        }
+    }
+
+    /// Rolling Profit Factor over the last 50 settled trades (`PF_50`).
+    pub fn profit_factor(&self) -> f64 {
+        let mut wins: u128 = 0;
+        let mut losses: u128 = 0;
+        for &pnl in &self.rolling_outcomes_lamports {
+            if pnl > 0 {
+                wins = wins.saturating_add(pnl as u128);
+            } else if pnl < 0 {
+                losses = losses.saturating_add(pnl.unsigned_abs() as u128);
+            }
+        }
+        if losses == 0 {
+            if wins > 0 { f64::INFINITY } else { 1.0 }
+        } else {
+            wins as f64 / losses as f64
+        }
+    }
+
+    pub fn profit_factor_50_x100(&self) -> u64 {
+        let mut wins: u128 = 0;
+        let mut losses: u128 = 0;
+        for &pnl in &self.rolling_outcomes_lamports {
+            if pnl > 0 {
+                wins = wins.saturating_add(pnl as u128);
+            } else if pnl < 0 {
+                losses = losses.saturating_add(pnl.unsigned_abs() as u128);
+            }
+        }
+        if losses == 0 {
+            return if wins > 0 { u64::MAX } else { 100 };
+        }
+        ((wins.saturating_mul(100)) / losses).min(u128::from(u64::MAX)) as u64
     }
 
     pub fn set_hard_circuit_breaker(&mut self, enabled: bool) {
@@ -116,25 +209,38 @@ impl RiskManager {
         self.circuit_breaker_tripped
     }
 
-    /// Configure an optional hard cumulative loss cap in SOL (`<= 0.0` disables).
+    /// Configure an optional hard UTC daily loss cap in SOL (`<= 0.0` disables).
     pub fn set_max_daily_loss(&mut self, max_loss_sol: f64) {
         self.max_daily_loss_sol = if max_loss_sol.is_finite() && max_loss_sol > 0.0 {
             max_loss_sol
         } else {
             0.0
         };
+        self.max_daily_loss_lamports = sol_to_lamports_u64(self.max_daily_loss_sol);
+    }
+
+    /// Deduct real SOL fees burned by an exempted multi-rail sibling collision using exact integer lamports.
+    pub fn record_collateral_fee_loss_lamports(
+        &mut self,
+        loss_lamports: u64,
+        new_balance_lamports: u64,
+    ) {
+        self.rollover_utc_day_if_needed(current_utc_day());
+        let loss_i64 = loss_lamports.min(i64::MAX as u64) as i64;
+        self.total_pnl_lamports = self.total_pnl_lamports.saturating_sub(loss_i64);
+        self.daily_pnl_lamports = self.daily_pnl_lamports.saturating_sub(loss_i64);
+        self.hub_balance_lamports = new_balance_lamports;
+        self.total_pnl_sol = self.total_pnl_lamports as f64 / 1_000_000_000.0;
+        self.hub_balance_sol = new_balance_lamports as f64 / 1_000_000_000.0;
     }
 
     /// Deduct real SOL fees burned by an exempted multi-rail sibling collision
     /// (`total_pnl_sol` and `hub_balance_sol`) without penalizing `consecutive_failures`
     /// or `reverted_cycles` / `total_submitted_cycles`.
     pub fn record_collateral_fee_loss(&mut self, loss_sol: f64, new_balance: f64) {
-        if loss_sol.is_finite() {
-            self.total_pnl_sol -= loss_sol.abs();
-        }
-        if new_balance.is_finite() {
-            self.hub_balance_sol = new_balance;
-        }
+        let loss_l = sol_to_lamports_u64(if loss_sol.is_finite() { loss_sol.abs() } else { 0.0 });
+        let bal_l = sol_to_lamports_u64(new_balance);
+        self.record_collateral_fee_loss_lamports(loss_l, bal_l);
     }
 
     /// Check if we can trade right now.
@@ -142,7 +248,10 @@ impl RiskManager {
         if self.circuit_breaker_tripped {
             return (false, "CIRCUIT_BREAKER_TRIPPED");
         }
-        if self.max_daily_loss_sol > 0.0 && self.total_pnl_sol <= -self.max_daily_loss_sol {
+        if self.max_daily_loss_sol > 0.0
+            && self.max_daily_loss_lamports > 0
+            && self.daily_pnl_lamports <= -(self.max_daily_loss_lamports.min(i64::MAX as u64) as i64)
+        {
             return (false, "MAX_DAILY_LOSS_REACHED");
         }
         if self
@@ -151,23 +260,34 @@ impl RiskManager {
         {
             return (false, "COOLDOWN_ACTIVE");
         }
-        if self.hub_balance_sol < self.min_balance_sol {
+        if self.hub_balance_lamports < self.min_balance_lamports
+            || self.hub_balance_sol < self.min_balance_sol
+        {
             return (false, "INSUFFICIENT_BALANCE");
         }
         (true, "OK")
     }
 
-    /// Record a cycle execution result.
-    pub fn record_cycle(&mut self, pnl_sol: f64, new_balance: f64) {
-        self.cycles_executed += 1;
-        self.total_pnl_sol += pnl_sol;
-        self.hub_balance_sol = new_balance;
+    /// Record a settled cycle using exact `i64`/`u64` integer lamports (`#H6`, zero `f64` drift).
+    pub fn record_cycle_lamports(&mut self, pnl_lamports: i64, new_balance_lamports: u64) {
+        self.rollover_utc_day_if_needed(current_utc_day());
+        self.cycles_executed = self.cycles_executed.saturating_add(1);
+        self.total_pnl_lamports = self.total_pnl_lamports.saturating_add(pnl_lamports);
+        self.daily_pnl_lamports = self.daily_pnl_lamports.saturating_add(pnl_lamports);
+        self.hub_balance_lamports = new_balance_lamports;
+        self.total_pnl_sol = self.total_pnl_lamports as f64 / 1_000_000_000.0;
+        self.hub_balance_sol = new_balance_lamports as f64 / 1_000_000_000.0;
+        if self.rolling_outcomes_lamports.len() >= 50 {
+            self.rolling_outcomes_lamports.remove(0);
+        }
+        self.rolling_outcomes_lamports.push(pnl_lamports);
 
-        if pnl_sol >= 0.0 { // F4 FIX: breakeven (0.0) is NOT a failure
-            self.cycles_won += 1;
+        if pnl_lamports >= 0 {
+            // F4 FIX: breakeven (0) is NOT a failure
+            self.cycles_won = self.cycles_won.saturating_add(1);
             self.consecutive_failures = 0;
         } else {
-            self.consecutive_failures += 1;
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
             if self.consecutive_failures >= self.max_consecutive_failures {
                 if self.hard_circuit_breaker {
                     self.circuit_breaker_tripped = true;
@@ -180,6 +300,11 @@ impl RiskManager {
                 }
             }
         }
+    }
+
+    /// Record a cycle execution result.
+    pub fn record_cycle(&mut self, pnl_sol: f64, new_balance: f64) {
+        self.record_cycle_lamports(sol_to_lamports_i64(pnl_sol), sol_to_lamports_u64(new_balance));
     }
 
     /// Record a *simulated* (dry-run) cycle. Touches only the paper
@@ -213,11 +338,17 @@ impl RiskManager {
         self.hub_balance_sol
     }
 
+    pub fn set_hub_balance_lamports(&mut self, balance_lamports: u64) {
+        self.hub_balance_lamports = balance_lamports;
+        self.hub_balance_sol = balance_lamports as f64 / 1_000_000_000.0;
+    }
+
     /// Sync the tracked hub balance to a value read on-chain. Used at
     /// boot (and optionally by a periodic resync) so the ledger reflects
     /// the wallet's real funds rather than the configured `budget_sol`.
     pub fn set_hub_balance(&mut self, balance_sol: f64) {
         self.hub_balance_sol = balance_sol;
+        self.hub_balance_lamports = sol_to_lamports_u64(balance_sol);
     }
 
     pub fn cycles_executed(&self) -> u64 {
@@ -246,6 +377,11 @@ impl RiskManager {
                 .unwrap_or(0),
             reverted_cycles: self.reverted_cycles,
             total_submitted_cycles: self.total_submitted_cycles,
+            utc_day: self.utc_day,
+            total_pnl_lamports: self.total_pnl_lamports,
+            daily_pnl_lamports: self.daily_pnl_lamports,
+            hub_balance_lamports: self.hub_balance_lamports,
+            rolling_outcomes_lamports: self.rolling_outcomes_lamports.clone(),
             circuit_breaker_tripped: self.circuit_breaker_tripped,
         }
     }
@@ -259,6 +395,31 @@ impl RiskManager {
         max_failures: u32,
         cooldown_ms: u64,
     ) -> Self {
+        let day_now = current_utc_day();
+        let persisted_day = if state.utc_day == 0 { day_now } else { state.utc_day };
+        let rolled = day_now > persisted_day;
+        let total_l = if state.total_pnl_lamports != 0 || state.total_pnl_sol == 0.0 {
+            state.total_pnl_lamports
+        } else {
+            sol_to_lamports_i64(state.total_pnl_sol)
+        };
+        let daily_l = if rolled {
+            0
+        } else if state.daily_pnl_lamports != 0 {
+            state.daily_pnl_lamports
+        } else {
+            total_l
+        };
+        let hub_l = if state.hub_balance_lamports > 0 {
+            state.hub_balance_lamports
+        } else {
+            sol_to_lamports_u64(state.hub_balance_sol)
+        };
+        let mut rolling = state.rolling_outcomes_lamports.clone();
+        if rolling.len() > 50 {
+            let drain_n = rolling.len() - 50;
+            rolling.drain(0..drain_n);
+        }
         Self {
             hub_balance_sol: state.hub_balance_sol,
             min_balance_sol: min_balance,
@@ -275,27 +436,47 @@ impl RiskManager {
             sim_pnl_sol: 0.0,
             sim_cycles: 0,
             max_daily_loss_sol: 0.0,
+            max_daily_loss_lamports: 0,
+            min_balance_lamports: sol_to_lamports_u64(min_balance),
+            total_pnl_lamports: total_l,
+            daily_pnl_lamports: daily_l,
+            hub_balance_lamports: hub_l,
+            utc_day: day_now.max(persisted_day),
+            rolling_outcomes_lamports: rolling,
             max_revert_rate_pct: 100.0,
-            reverted_cycles: state.reverted_cycles,
-            total_submitted_cycles: state.total_submitted_cycles,
+            reverted_cycles: if rolled { 0 } else { state.reverted_cycles },
+            total_submitted_cycles: if rolled { 0 } else { state.total_submitted_cycles },
             hard_circuit_breaker: false,
             circuit_breaker_tripped: state.circuit_breaker_tripped,
         }
     }
 
-    /// Persist a [`RiskState`] snapshot atomically (tmp file + rename) without needing `&self`.
+    /// Persist a [`RiskState`] snapshot atomically (POSIX `fsync` + `rename`) without needing `&self`.
     pub fn save_snapshot(state: &RiskState, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension("json.tmp");
         let body = serde_json::to_vec(state).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, body)?;
-        // Windows refuses rename over an existing target — remove first.
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&body)?;
+            file.sync_all()?;
+        }
+        // Windows refuses rename over an existing target — POSIX atomic rename stays lock-free.
+        #[cfg(windows)]
         if path.exists() {
             std::fs::remove_file(path)?;
         }
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
     }
 
     /// Persist the current state atomically (tmp file + rename).
@@ -303,17 +484,34 @@ impl RiskManager {
         Self::save_snapshot(&self.snapshot(), path)
     }
 
-    /// Load persisted state. `None` on missing/corrupt file — the caller
-    /// falls back to a fresh manager (fail-closed, never panic).
+    /// Fail-CLOSED loader for live boot: returns `Ok(None)` strictly when `path` does not exist,
+    /// and returns `Err` on permission errors or corrupt JSON so restarts never wipe safety locks.
+    pub fn load_state_strict(
+        path: &std::path::Path,
+        min_balance: f64,
+        max_failures: u32,
+        cooldown_ms: u64,
+    ) -> std::io::Result<Option<Self>> {
+        let body = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let state: RiskState = serde_json::from_slice(&body)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok(Some(Self::restore(&state, min_balance, max_failures, cooldown_ms)))
+    }
+
+    /// Legacy lenient helper (used by historical unit tests). Live boot MUST call [`Self::load_state_strict`].
     pub fn load_state(
         path: &std::path::Path,
         min_balance: f64,
         max_failures: u32,
         cooldown_ms: u64,
     ) -> Option<Self> {
-        let body = std::fs::read(path).ok()?;
-        let state: RiskState = serde_json::from_slice(&body).ok()?;
-        Some(Self::restore(&state, min_balance, max_failures, cooldown_ms))
+        Self::load_state_strict(path, min_balance, max_failures, cooldown_ms)
+            .ok()
+            .flatten()
     }
 }
 

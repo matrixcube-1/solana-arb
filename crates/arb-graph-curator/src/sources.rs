@@ -366,10 +366,12 @@ impl PinaxTokenApiSource {
                 }
             }
         }
-        let mut guard = self.cached_jwt.write().await;
-        if let Some((ref tok, exp)) = *guard {
-            if now_unix.saturating_add(300) < exp {
-                return Ok(tok.clone());
+        {
+            let guard = self.cached_jwt.read().await;
+            if let Some((ref tok, exp)) = *guard {
+                if now_unix.saturating_add(300) < exp {
+                    return Ok(tok.clone());
+                }
             }
         }
         let (tok, exp) = exchange_streamingfast_api_key_for_jwt(&self.client, raw).await?;
@@ -377,7 +379,15 @@ impl PinaxTokenApiSource {
             "[CURATOR] Exchanged StreamingFast/Pinax API key for rolling JWT (expires_at={})",
             exp
         );
-        *guard = Some((tok.clone(), exp));
+        {
+            let mut guard = self.cached_jwt.write().await;
+            if let Some((ref existing, existing_exp)) = *guard {
+                if now_unix.saturating_add(300) < existing_exp {
+                    return Ok(existing.clone());
+                }
+            }
+            *guard = Some((tok.clone(), exp));
+        }
         Ok(tok)
     }
 

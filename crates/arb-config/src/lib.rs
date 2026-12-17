@@ -174,6 +174,7 @@ impl AppConfig {
         self.erpc_swqos.validate()?;
 
         if self.b2b.enabled {
+            self.b2b.validate_ready(self.execution.dry_run)?;
             self.b2b.ofa.validate_ready(self.execution.dry_run)?;
         }
 

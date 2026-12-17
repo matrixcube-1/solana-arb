@@ -23,14 +23,14 @@ use crate::{ParsedPool, PoolType};
 
 /// Smallest observed layout covers lp_supply; larger variants share the
 /// same head fields.
-const MIN_LEN: usize = 211;
+pub const MIN_LEN: usize = 211;
 const PUMPSWAP_PROGRAM: &str = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
 /// Pump.fun AMM taker fee: 0.25%.
 const FEE_BPS: u16 = 25;
 /// Anchor discriminator `sha256("account:Pool")[0..8]` — the AMM program
 /// also owns config/fee accounts; without this gate their fields were
 /// read as mints (live "111…" sysvar-looking mints).
-const POOL_DISC: [u8; 8] = [0xf1, 0x9a, 0x6d, 0x04, 0x11, 0xb1, 0x6d, 0xbc];
+pub const POOL_DISC: [u8; 8] = [0xf1, 0x9a, 0x6d, 0x04, 0x11, 0xb1, 0x6d, 0xbc];
 
 /// Parse a PumpSwap `Pool` account.
 pub fn parse(pubkey: &str, data: &[u8], slot: u64) -> Option<ParsedPool> {

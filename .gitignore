@@ -82,7 +82,8 @@ vendor/
 
 # Local cargo config holds the Windows-only protobuf-src [patch]; keeping it
 # out of Cargo.toml means the tracked manifest never carries vendor/ paths.
-.cargo/
+.cargo/*
+!.cargo/mutants.toml
 
 # Server credentials kit — lives in repo dir for convenience, NEVER committable
 access_server_storage.txt

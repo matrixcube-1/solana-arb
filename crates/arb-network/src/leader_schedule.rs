@@ -1531,19 +1531,20 @@ async fn probe_upcoming_leader_rtts_cached(
     if target_identities.is_empty() {
         return Ok(HashMap::new());
     }
-    let addr_map = {
-        let mut guard = addrs_cache.lock().await;
-        let needs_refresh = guard
-            .as_ref()
-            .map(|(ts, m)| ts.elapsed() >= cache_ttl || m.is_empty())
-            .unwrap_or(true);
-        if needs_refresh {
-            let fresh = fetch_cluster_node_addrs_map(client, rpc_url).await?;
-            *guard = Some((Instant::now(), fresh.clone()));
-            fresh
-        } else {
-            guard.as_ref().unwrap().1.clone()
+    let cached_opt = {
+        let guard = addrs_cache.lock().await;
+        match guard.as_ref() {
+            Some((ts, m)) if ts.elapsed() < cache_ttl && !m.is_empty() => Some(m.clone()),
+            _ => None,
         }
+    };
+    let addr_map = if let Some(cached) = cached_opt {
+        cached
+    } else {
+        let fresh = fetch_cluster_node_addrs_map(client, rpc_url).await?;
+        let mut guard = addrs_cache.lock().await;
+        *guard = Some((Instant::now(), fresh.clone()));
+        fresh
     };
     let sem = Arc::new(tokio::sync::Semaphore::new(64));
     let mut handles = Vec::with_capacity(target_identities.len());

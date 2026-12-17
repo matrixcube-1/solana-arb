@@ -330,6 +330,12 @@ pub fn is_deactivated_or_zero_liquidity_pool(owner: &str, data: &[u8]) -> bool {
             let state = helpers::read_u64_le(data, raydium_v4::OFF_STATE).unwrap_or(0);
             state == 0 || (status != 1 && status != 6)
         }
+        PUMPSWAP_PROGRAM => {
+            if data.len() < pumpswap::MIN_LEN || data[..8] != pumpswap::POOL_DISC {
+                return false;
+            }
+            helpers::read_u64_le(data, 203).unwrap_or(0) == 0
+        }
         _ => false,
     }
 }

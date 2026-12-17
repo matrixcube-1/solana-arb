@@ -28,9 +28,17 @@ impl VaultTracker {
         }
     }
 
+    const MAX_TRACKED_VAULTS: usize = 32_768;
+
     /// Update a vault balance (called from gRPC account subscription or RPC poll).
     pub fn update_balance(&self, vault_address: &str, balance: u64) {
         if let Ok(mut map) = self.balances.write() {
+            if map.len() >= Self::MAX_TRACKED_VAULTS && !map.contains_key(vault_address) {
+                map.retain(|_, (_, ts)| ts.is_some());
+                if map.len() >= Self::MAX_TRACKED_VAULTS {
+                    map.clear();
+                }
+            }
             map.insert(vault_address.to_string(), (balance, Some(Instant::now())));
         }
     }

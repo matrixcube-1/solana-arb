@@ -500,7 +500,7 @@ pub(crate) fn solve_best_opportunity_int_with_cache(
     hydrated_cache: &mut rustc_hash::FxHashMap<u16, PoolStateEnum>,
 ) -> Option<ArbOpportunity> {
     let detect_slot = exact_store.watermark_slot().max(exact_store.max_slot());
-    let eff_lag = AccountStore::effective_max_lag(max_slot_lag);
+    let eff_lag = AccountStore::effective_live_max_lag(max_slot_lag);
     let now_ts_opt = read_passive_sysvar_clock_ts_at_slot(exact_store, detect_slot, eff_lag);
 
     let mut live_cfg = *solver_cfg;
@@ -1405,18 +1405,21 @@ fn compile_v0_message_with_cache(
     const T22_TOK_PROG: Pubkey =
         Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 
-    let mut ixs: Vec<Instruction> = Vec::with_capacity(10 + opp.legs.len());
+    let mut ixs: Vec<Instruction> = Vec::with_capacity(11 + opp.legs.len());
     ixs.push(ComputeBudgetInstruction::set_compute_unit_limit(
         opp.calibrated_cu_limit,
     ));
     ixs.push(ComputeBudgetInstruction::set_compute_unit_price(
         opp.priority_micro_lamports,
     ));
+    ixs.push(ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
+        8 * 1024 * 1024,
+    ));
 
     // 1. In Kamino flash-loan mode, emit `CreateIdempotent` for `opp.borrow_mint` unless
     //    `borrow_ata` is our persistent open WSOL ATA (`!inline_close_wsol_ata`) already
     //    verified initialized (`AccountState::Initialized == 1`) in `exact_store`.
-    let eff_lag = AccountStore::effective_max_lag(max_slot_lag);
+    let eff_lag = AccountStore::effective_live_max_lag(max_slot_lag);
     let borrow_ata = cached_derive_ata(payer_pk, SPL_TOK_PROG, opp.borrow_mint, &ATA_PROG);
     let mut created_mints: smallvec::SmallVec<[Pubkey; 4]> = smallvec::SmallVec::new();
     let mut user_atas: smallvec::SmallVec<[Pubkey; 6]> = smallvec::SmallVec::new();
@@ -2094,11 +2097,6 @@ fn solve_and_build_v0_tiered_inner(
     };
     let mut hydrated_cache: rustc_hash::FxHashMap<u16, PoolStateEnum> =
         rustc_hash::FxHashMap::default();
-    let solver_cfg_stage2 = SolverConfigInt {
-        min_gross_profit_lamports: stage2a.min_gross_profit_lamports,
-        min_gross_profit_own_wsol_lamports: stage2a.min_gross_profit_own_wsol_lamports,
-        ..*solver_cfg
-    };
 
     let opp = solve_best_opportunity_int_with_cache(
         trigger,
@@ -2108,7 +2106,7 @@ fn solve_and_build_v0_tiered_inner(
         decode_alt_slice,
         wsol_mint,
         usdc_mint,
-        &solver_cfg_stage2,
+        solver_cfg,
         max_slot_lag,
         array_radius,
         &mut hydrated_cache,
@@ -2731,7 +2729,7 @@ pub fn solve_and_build_v0_multi_rail_stage2a(
             || (br_tip_account.is_some() && br_split.is_some())
             || swqos_enabled)
     {
-        let eff_lag = AccountStore::effective_max_lag(max_slot_lag);
+        let eff_lag = AccountStore::effective_live_max_lag(max_slot_lag);
         let now_ts_opt =
             read_passive_sysvar_clock_ts_at_slot(exact_store, opp.detect_slot, eff_lag);
         if let Some((num, den)) = derive_live_usdc_to_lamports_ratio(
@@ -3123,7 +3121,7 @@ pub fn build_synthetic_preblock_victim_v0(
         return None;
     }
     let detect_slot = exact_store.watermark_slot().max(exact_store.max_slot());
-    let eff_lag = AccountStore::effective_max_lag(max_slot_lag);
+    let eff_lag = AccountStore::effective_live_max_lag(max_slot_lag);
     let pool_raw = exact_store.get_at_slot(&meta.pool_pk.to_bytes(), detect_slot, eff_lag)?;
     let va_pk = meta.vault_a?;
     let vb_pk = meta.vault_b?;

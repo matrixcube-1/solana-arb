@@ -1,0 +1,19 @@
+# Cargo Mutants configuration for Linux Ubuntu 24.04 pre-production audit.
+# Focuses mutation testing on the 24/7 safety-critical integer math, RiskManager,
+# Pinocchio wire/router guards, and zero-float solver crates.
+examine_globs = [
+    "crates/arb-gate/src/risk_manager.rs",
+    "crates/arb-quote-exact/src/store.rs",
+    "crates/arb-b2b-engine/src/exact_int_solver.rs",
+    "crates/arb-b2b-engine/src/blackbox_v0.rs",
+    "crates/arb-pinocchio-router/src/*.rs",
+    "crates/arb-executor/src/pinocchio_router.rs",
+]
+exclude_globs = [
+    "crates/*/src/bin/**",
+    "tests/**",
+    "scripts/**",
+]
+timeout_multiplier = 3.0
+minimum_test_timeout = 30.0
+features = ["solana"]
