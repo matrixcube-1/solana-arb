@@ -59,9 +59,8 @@ use arb_svm_sim::{
     SIM_MEASURE_CU_CAP, SPL_TOKEN_PROGRAM_ID, SYNTH_PREBLOCK_VICTIM_PK, TOKEN_2022_PROGRAM_ID,
 };
 use arb_ofa_b2b::{
-    prepare_outbound_b2b_reply, run_b2b_websocket_supervisor_with_dry_run, B2bPartnerKind,
-    B2bWsSessionConfig, KolibrioBroadcastMode, KolibrioQueryOptions, OfaAndB2bTransport,
-    OfaDualModeHttpTransport, OfaProviderFlavor,
+    prepare_outbound_b2b_reply, B2bPartnerKind, B2bWsSessionConfig, KolibrioBroadcastMode,
+    KolibrioQueryOptions, OfaAndB2bTransport, OfaDualModeHttpTransport, OfaProviderFlavor,
 };
 use arb_quote_exact::pumpswap::{
     PUMPSWAP_FEE_CONFIG_STR, PUMPSWAP_GLOBAL_CONFIG_STR, PUMPSWAP_PROGRAM_STR,
@@ -5788,23 +5787,24 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     }
                                 }
                                 {
-                                    let st_ro = store_cur.read();
                                     let pre_extra_len = sub_keys.len();
-                                    extend_universe_svm_extra_keys(&staged_snap, &st_ro, &mut sub_keys);
-                                    if pumpswap_enabled {
-                                        for pk in derive_pumpswap_fee_accounts(
-                                            Some(&staged_snap),
-                                            &st_ro,
-                                            &payer_pk,
-                                            &wsol_mint,
-                                            &usdc_mint,
-                                        ) {
-                                            if !sub_keys.contains(&pk) {
-                                                sub_keys.push(pk);
+                                    {
+                                        let st_ro = store_cur.read();
+                                        extend_universe_svm_extra_keys(&staged_snap, &st_ro, &mut sub_keys);
+                                        if pumpswap_enabled {
+                                            for pk in derive_pumpswap_fee_accounts(
+                                                Some(&staged_snap),
+                                                &st_ro,
+                                                &payer_pk,
+                                                &wsol_mint,
+                                                &usdc_mint,
+                                            ) {
+                                                if !sub_keys.contains(&pk) {
+                                                    sub_keys.push(pk);
+                                                }
                                             }
                                         }
                                     }
-                                    drop(st_ro);
                                     if sub_keys.len() > pre_extra_len {
                                         for chunk in sub_keys[pre_extra_len..].chunks(256) {
                                             {
@@ -5885,10 +5885,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 }
                                 if let Ok(mut gl) = geyser_live_cur.write() {
                                     if gl.len() > 32_768 {
-                                        gl.retain(|pk_s, _| {
-                                            Pubkey::from_str(pk_s).is_ok_and(|pk| {
-                                                staged_snap.pool_index_by_pk.contains_key(&pk)
-                                            })
+                                        gl.retain(|pk, _| {
+                                            staged_snap.pool_index_by_pk.contains_key(pk)
                                         });
                                         if gl.len() > 32_768 {
                                             gl.clear();
@@ -9953,6 +9951,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let infl_ws = Arc::clone(&inflight_txs);
         let infl_ws_sent = Arc::clone(&inflight_txs);
         let slot_tx_packed_ws = Arc::clone(&slot_tx_packed);
+        let max_inflight_tx_per_slot = config.execution.max_inflight_tx_per_slot;
         let http_submits_ws = Arc::clone(&http_submits_inflight);
         let atas_ws = Arc::clone(&known_open_atas);
         let last_d_ws = Arc::clone(&last_dispatch_ms);
@@ -10442,7 +10441,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     }
                                     arb_metrics::METRICS.record_tx_confirmed(false);
                                     arb_metrics::record_profit(total_pnl_lamports);
-                                    if let Ok(mut fo) = fee_oracle.try_write() {
+                                    if let Some(mut fo) = fee_oracle.try_write() {
                                         fo.record_sample(tx_cost_lamports);
                                     }
                                     if item.is_swqos {
@@ -12065,12 +12064,12 @@ mod tests {
         assert_eq!(cfg.risk.max_daily_loss_sol, 0.015);
         assert_eq!(cfg.risk.max_session_loss_lamports, 3_000_000);
         assert_eq!(cfg.fees.max_priority_fee_lamports, 300_000);
-        assert_eq!(cfg.execution.min_gross_profit_lamports, 80_000);
+        assert_eq!(cfg.execution.min_gross_profit_lamports, 160_000);
         assert_eq!(cfg.execution.whale_trap_gross_lamports, 5_000_000);
         assert_eq!(cfg.execution.whale_trap_max_prio_lamports, 0);
         assert_eq!(cfg.execution.max_inflight_tx_per_slot, 1);
         assert!(cfg.execution.fail_closed_on_unknown_rtt);
-        assert_eq!(cfg.execution.max_leader_rtt_ms, 25);
+        assert_eq!(cfg.execution.max_leader_rtt_ms, 12);
         assert!(cfg.execution.enforce_next_leader_on_last_slot);
         assert!(cfg.erpc_swqos.enabled);
         assert!(!cfg.erpc_swqos.tip_enabled);

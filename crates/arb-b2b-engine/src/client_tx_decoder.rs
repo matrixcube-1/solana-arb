@@ -2193,10 +2193,10 @@ mod tests {
             m.extend_from_slice(&dlmm_data);
 
             if with_transfer_checked {
-                // SPL TransferChecked (tag 12): src=4, mint=7 (meme), dst=5
+                // SPL TransferChecked (tag 12): src=4 (custom_src_tok), mint=7 (meme), dst=9 (aux meme acct)
                 m.push(3);
                 m.push(4);
-                m.extend_from_slice(&[4, 7, 5, 6]);
+                m.extend_from_slice(&[4, 7, 9, 6]);
                 m.push(10);
                 m.push(12);
                 m.extend_from_slice(&250_000u64.to_le_bytes());

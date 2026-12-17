@@ -529,4 +529,61 @@ mod tests {
         assert_eq!(parse_amm_config_fee_ppm(RAYDIUM_CLMM_PROGRAM, &clmm[..50]), None);
         assert_eq!(parse_amm_config_fee_ppm(RAYDIUM_CPMM_PROGRAM, &[]), None);
     }
+
+    #[test]
+    fn test_is_deactivated_or_zero_liquidity_pool_all_6_dexes() {
+        const CLMM_CPMM_DISC: [u8; 8] = [0xf7, 0xed, 0xe3, 0xf5, 0xd7, 0xc3, 0xde, 0x46];
+        const WHIRLPOOL_DISC: [u8; 8] = [0x3f, 0x95, 0xd1, 0x0c, 0xe1, 0x80, 0x63, 0x09];
+        const LBPAIR_DISC: [u8; 8] = [0x21, 0x0b, 0x31, 0x62, 0xb5, 0x65, 0xb1, 0x0d];
+
+        // 1. Raydium CLMM: active vs swap_disabled / liq==0 / sp==0
+        let mut clmm = vec![0u8; 390];
+        clmm[..8].copy_from_slice(&CLMM_CPMM_DISC);
+        clmm[237..253].copy_from_slice(&100u128.to_le_bytes());
+        clmm[253..269].copy_from_slice(&1_000_000u128.to_le_bytes());
+        assert!(!is_deactivated_or_zero_liquidity_pool(RAYDIUM_CLMM_PROGRAM, &clmm));
+        clmm[389] = 1 << 4;
+        assert!(is_deactivated_or_zero_liquidity_pool(RAYDIUM_CLMM_PROGRAM, &clmm));
+        clmm[389] = 0;
+        clmm[237..253].copy_from_slice(&0u128.to_le_bytes());
+        assert!(is_deactivated_or_zero_liquidity_pool(RAYDIUM_CLMM_PROGRAM, &clmm));
+
+        // 2. Orca Whirlpool: active vs liq==0 / sp==0
+        let mut orca = vec![0u8; 245];
+        orca[..8].copy_from_slice(&WHIRLPOOL_DISC);
+        orca[49..65].copy_from_slice(&50u128.to_le_bytes());
+        orca[65..81].copy_from_slice(&1_000u128.to_le_bytes());
+        assert!(!is_deactivated_or_zero_liquidity_pool(ORCA_WHIRLPOOL_PROGRAM, &orca));
+        orca[65..81].copy_from_slice(&0u128.to_le_bytes());
+        assert!(is_deactivated_or_zero_liquidity_pool(ORCA_WHIRLPOOL_PROGRAM, &orca));
+
+        // 3. Meteora DLMM: status @82 != 0
+        let mut dlmm = vec![0u8; 232];
+        dlmm[..8].copy_from_slice(&LBPAIR_DISC);
+        assert!(!is_deactivated_or_zero_liquidity_pool(METEORA_DLMM_PROGRAM, &dlmm));
+        dlmm[82] = 1;
+        assert!(is_deactivated_or_zero_liquidity_pool(METEORA_DLMM_PROGRAM, &dlmm));
+
+        // 4. Raydium CPMM: bit 2 @329
+        let mut cpmm = vec![0u8; 637];
+        cpmm[..8].copy_from_slice(&CLMM_CPMM_DISC);
+        assert!(!is_deactivated_or_zero_liquidity_pool(RAYDIUM_CPMM_PROGRAM, &cpmm));
+        cpmm[329] = 0b0000_0100;
+        assert!(is_deactivated_or_zero_liquidity_pool(RAYDIUM_CPMM_PROGRAM, &cpmm));
+
+        // 5. Raydium V4: state==0 or status not in {1, 6}
+        let mut v4 = vec![0u8; raydium_v4::AMM_INFO_LEN];
+        v4[raydium_v4::OFF_STATUS..raydium_v4::OFF_STATUS + 8].copy_from_slice(&6u64.to_le_bytes());
+        v4[raydium_v4::OFF_STATE..raydium_v4::OFF_STATE + 8].copy_from_slice(&1u64.to_le_bytes());
+        assert!(!is_deactivated_or_zero_liquidity_pool(RAYDIUM_V4_PROGRAM, &v4));
+        v4[raydium_v4::OFF_STATUS..raydium_v4::OFF_STATUS + 8].copy_from_slice(&2u64.to_le_bytes());
+        assert!(is_deactivated_or_zero_liquidity_pool(RAYDIUM_V4_PROGRAM, &v4));
+
+        // 6. PumpSwap: lp_supply @203 == 0
+        let mut ps = vec![0u8; pumpswap::MIN_LEN];
+        ps[..8].copy_from_slice(&pumpswap::POOL_DISC);
+        assert!(is_deactivated_or_zero_liquidity_pool(PUMPSWAP_PROGRAM, &ps));
+        ps[203..211].copy_from_slice(&10_000u64.to_le_bytes());
+        assert!(!is_deactivated_or_zero_liquidity_pool(PUMPSWAP_PROGRAM, &ps));
+    }
 }

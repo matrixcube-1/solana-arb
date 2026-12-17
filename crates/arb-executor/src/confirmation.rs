@@ -584,11 +584,16 @@ pub mod real {
             .await
             .map_err(|e| format!("getLatestBlockhash (rebalance): {}", arb_config::redact_url(&e.to_string())))?;
 
-        let eph_kp = Keypair::new();
-        let eph_pk = eph_kp.pubkey();
-        let create_eph_ix = solana_sdk::system_instruction::create_account(
+        let mut seed_buf = [0u8; 8];
+        seed_buf.copy_from_slice(&bh.to_bytes()[..8]);
+        let seed = format!("reb{:016x}", u64::from_le_bytes(seed_buf));
+        let eph_pk = Pubkey::create_with_seed(&payer, &seed, &token_program)
+            .map_err(|e| format!("create_with_seed (rebalance): {e}"))?;
+        let create_eph_ix = solana_sdk::system_instruction::create_account_with_seed(
             &payer,
             &eph_pk,
+            &payer,
+            &seed,
             eph_rent,
             SPL_TOKEN_ACCOUNT_LEN as u64,
             &token_program,
@@ -621,7 +626,7 @@ pub mod real {
         let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
             &[create_eph_ix, init_eph_ix, transfer_ix, close_eph_ix],
             Some(&payer),
-            &[payer_kp, &eph_kp],
+            &[payer_kp],
             bh,
         );
         arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);

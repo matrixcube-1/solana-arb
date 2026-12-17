@@ -818,6 +818,26 @@ fn rejects_malformed_wire_whitelist_aliasing_owner_and_privilege_escalation() {
             Err(ProgramError::Custom(ERR_INVALID_INPUT))
         );
     }
+
+    // 8. Wrong signer aliasing: an unrelated account signs while `source_owner` is NOT a signer
+    {
+        let mut fix = TwoHopFixture::new(1_000_000, 1_000_000, 50_000, 1_000_010, true, false);
+        fix.mocks[0] = MockAccount::new(addr(1), addr(99), false, false, false, &[]);
+        fix.mocks[3] = MockAccount::new(RAYDIUM_V4_PROGRAM_ID, addr(98), true, false, true, &[]);
+        let views = fix.views();
+        assert_eq!(
+            execute_with_invoker(
+                &router_id,
+                &views,
+                &fix.wire,
+                &MockHopInvoker::new(vec![
+                    MockLegAction::Success { out_delta: 400_000 },
+                    MockLegAction::Success { out_delta: 1_060_000 },
+                ]),
+            ),
+            Err(ProgramError::Custom(ERR_INVALID_INPUT))
+        );
+    }
 }
 
 #[test]

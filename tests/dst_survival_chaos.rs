@@ -42,6 +42,7 @@ fn dst_risk_manager_strict_corrupt_json_atomic_save_and_utc_rollover() {
     assert_eq!(restored.cycles_executed(), 2);
 
     let mut rolled = restored;
+    rolled.set_max_daily_loss(0.015);
     rolled.record_cycle_lamports(-16_000_000, 235_000_000);
     let (ok_before, reason_before) = rolled.can_trade();
     assert!(!ok_before);
