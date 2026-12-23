@@ -55,8 +55,10 @@ pub const BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS: u64 = 350_000;
 pub const BLOCKRAZOR_GEYSER_MAX_PRIORITY_FEE_LAMPORTS: u64 = 35_000;
 pub const BLOCKRAZOR_CANNIBAL_GUARD_MAX_PRIO_LAMPORTS: u64 = 65_000;
 pub const WHALE_CONCENTRATED_MAX_ARRAYS: usize = 6;
-/// Exact 3-hop route evaluations allowed per mint per solve (sorted by spot ratio descending).
-pub const MAX_THREE_HOP_EVALS_PER_MINT: usize = 6;
+/// Exact 2-hop / 3-hop / total route evaluations allowed per mint per solve (spot-sorted).
+pub const MAX_TWO_HOP_EVALS_PER_MINT: usize = 6;
+pub const MAX_THREE_HOP_EVALS_PER_MINT: usize = 4;
+pub const MAX_TOTAL_CANDIDATE_EVALS_PER_MINT: usize = 8;
 
 #[cfg(feature = "solana")]
 #[derive(Debug, Clone, Copy, Default)]
@@ -1044,9 +1046,14 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
     let mut best_net_lamports: Option<u128> = None;
     let mut seen_three_hop_pairs: smallvec::SmallVec<[(bool, u16, bool, u16, bool); 16]> =
         smallvec::SmallVec::new();
+    let mut two_hop_evaluated: usize = 0;
     let mut three_hop_evaluated: usize = 0;
+    let mut total_evaluated: usize = 0;
 
     for (r_idx, spot_opt) in candidates {
+        if total_evaluated >= MAX_TOTAL_CANDIDATE_EVALS_PER_MINT {
+            break;
+        }
         let route = &routes[r_idx];
         if route.legs.len() >= 3 {
             if three_hop_evaluated >= MAX_THREE_HOP_EVALS_PER_MINT {
@@ -1068,6 +1075,13 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
             }
             seen_three_hop_pairs.push(pair_key);
             three_hop_evaluated += 1;
+            total_evaluated += 1;
+        } else {
+            if two_hop_evaluated >= MAX_TWO_HOP_EVALS_PER_MINT {
+                continue;
+            }
+            two_hop_evaluated += 1;
+            total_evaluated += 1;
         }
         let mut leg_refs: smallvec::SmallVec<[&PoolStateEnum; 4]> =
             smallvec::SmallVec::with_capacity(route.legs.len());

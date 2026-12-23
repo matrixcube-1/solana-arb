@@ -612,6 +612,186 @@ fn is_retail_router(pk: &Pubkey) -> bool {
 }
 
 #[inline]
+fn is_hub_mint(m: &Pubkey, wsol_mint: &Pubkey, usdc_mint: &Pubkey) -> bool {
+    m == wsol_mint || m == usdc_mint || *m == USDT_MINT
+}
+
+/// Exact Borsh fixed payload sizes for Jupiter V6 `Swap` enum variants (230 variants,
+/// verified against on-chain Anchor IDL `C88XWfp26heEmDkmfSzeXP7Fd7GQJ2j9dDTUsyiZbUTa`).
+/// `255` marks variable-length variants handled explicitly in `parse_jup6_route_plan`.
+const JUP6_SWAP_FIXED_LEN: [u8; 230] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 16,
+    0, 0, 0, 4, 0, 0, 0, 0, 0, 1, 0, 4, 3, 10, 5, 5, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 255, 0, 0, 0, 0, 0, 8, 8, 0, 0, 1, 2, 9,
+    0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 255, 1, 0, 1, 1, 0, 0, 1, 255, 0, 0, 0, 0, 1,
+    1, 9, 1, 255, 1, 16, 48, 0, 1, 17, 1, 0, 1, 0, 0, 1, 0, 0, 10, 1, 0, 0, 0, 0, 1, 0, 0, 0,
+    1, 255, 0, 0, 0, 0, 1, 1, 1, 0, 2, 0, 9, 0, 8, 1, 5, 1, 0, 1, 1, 1, 2, 1, 0, 1, 1, 1, 0, 1,
+    0, 0, 1, 1, 0, 0, 1, 1, 255, 1, 57, 65, 2, 0, 1, 81, 2, 1, 1, 1, 0, 1, 1, 0, 1, 0, 0, 0, 1,
+    1, 1, 1, 16, 1, 1, 255, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 60, 0, 1,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Jup6DirHint {
+    PumpBuyQuoteToBase,
+    PumpSellBaseToQuote,
+    WhirlpoolAToB(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Jup6RouteStep {
+    variant: u8,
+    dex: Option<ExecutableDex>,
+    dir_hint: Option<Jup6DirHint>,
+    bps: u16,
+    input_index: u8,
+    output_index: u8,
+}
+
+#[inline]
+fn jup6_variant_to_dex(variant: u8) -> Option<ExecutableDex> {
+    match variant {
+        7 | 105 => Some(ExecutableDex::RaydiumV4),
+        26 | 40 => Some(ExecutableDex::RaydiumClmm),
+        46 => Some(ExecutableDex::RaydiumCpmm),
+        17 | 47 => Some(ExecutableDex::OrcaWhirlpool),
+        // Exclude `PumpWrapped*` bonding-curve variants.
+        72 | 73 | 92 | 93 | 99 | 100 | 147 | 148 | 193 | 194 => Some(ExecutableDex::PumpSwap),
+        _ => None,
+    }
+}
+
+#[inline]
+fn skip_jup6_remaining_accounts_info(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    let len_b: [u8; 4] = bytes.get(*pos..pos.checked_add(4)?)?.try_into().ok()?;
+    let slice_cnt = usize::try_from(u32::from_le_bytes(len_b)).ok()?;
+    if slice_cnt > 32 {
+        return None;
+    }
+    let next = pos.checked_add(4)?.checked_add(slice_cnt.checked_mul(2)?)?;
+    if next > bytes.len() {
+        return None;
+    }
+    *pos = next;
+    Some(())
+}
+
+/// Zero-alloc Borsh parser for Jupiter V6 `Vec<RoutePlanStep>` / `Vec<RoutePlanStepV2>`.
+/// Fails closed on `DynamicV1` (111), `DynamicV2` (146), unknown variants (`>= 230`),
+/// malformed variable payloads, or trailing unconsumed bytes.
+fn parse_jup6_route_plan(plan_bytes: &[u8], is_v2: bool) -> Option<SmallVec<[Jup6RouteStep; 8]>> {
+    if plan_bytes.len() < 4 {
+        return None;
+    }
+    let vec_len_b: [u8; 4] = plan_bytes[0..4].try_into().ok()?;
+    let vec_len = usize::try_from(u32::from_le_bytes(vec_len_b)).ok()?;
+    if vec_len == 0 || vec_len > 16 {
+        return None;
+    }
+    let mut pos = 4usize;
+    let mut steps: SmallVec<[Jup6RouteStep; 8]> = SmallVec::new();
+    for _ in 0..vec_len {
+        let variant = *plan_bytes.get(pos)?;
+        pos = pos.checked_add(1)?;
+        if usize::from(variant) >= JUP6_SWAP_FIXED_LEN.len() || variant == 111 || variant == 146 {
+            return None;
+        }
+        let mut dir_hint: Option<Jup6DirHint> = match variant {
+            72 | 92 | 99 | 147 | 193 => Some(Jup6DirHint::PumpBuyQuoteToBase),
+            73 | 93 | 100 | 148 | 194 => Some(Jup6DirHint::PumpSellBaseToQuote),
+            _ => None,
+        };
+        let fixed = JUP6_SWAP_FIXED_LEN[usize::from(variant)];
+        if fixed != 255 {
+            if variant == 17 {
+                let ab = *plan_bytes.get(pos)?;
+                if ab > 1 {
+                    return None;
+                }
+                dir_hint = Some(Jup6DirHint::WhirlpoolAToB(ab == 1));
+            }
+            pos = pos.checked_add(usize::from(fixed))?;
+            if pos > plan_bytes.len() {
+                return None;
+            }
+        } else {
+            match variant {
+                47 | 103 => {
+                    // WhirlpoolSwapV2 / DefiTuna: bool + Option<RemainingAccountsInfo>
+                    let ab = *plan_bytes.get(pos)?;
+                    if ab > 1 {
+                        return None;
+                    }
+                    if variant == 47 {
+                        dir_hint = Some(Jup6DirHint::WhirlpoolAToB(ab == 1));
+                    }
+                    let tag = *plan_bytes.get(pos.checked_add(1)?)?;
+                    pos = pos.checked_add(2)?;
+                    match tag {
+                        0 => {}
+                        1 => skip_jup6_remaining_accounts_info(plan_bytes, &mut pos)?,
+                        _ => return None,
+                    }
+                }
+                75 | 210 => {
+                    // MeteoraDlmmSwapV2 / MeteoraDlmmPro: RemainingAccountsInfo
+                    skip_jup6_remaining_accounts_info(plan_bytes, &mut pos)?;
+                }
+                120 => {
+                    // JupiterRfqV2: Side(u8) + bytes(u32 len + payload)
+                    pos = pos.checked_add(1)?;
+                    let len_b: [u8; 4] = plan_bytes.get(pos..pos.checked_add(4)?)?.try_into().ok()?;
+                    let blen = usize::try_from(u32::from_le_bytes(len_b)).ok()?;
+                    pos = pos.checked_add(4)?.checked_add(blen)?;
+                    if pos > plan_bytes.len() {
+                        return None;
+                    }
+                }
+                183 => {
+                    // PerenaStarV2TrancheWithdrawFromExternal: kind(u8) + Option<u8>
+                    let tag = *plan_bytes.get(pos.checked_add(1)?)?;
+                    pos = pos.checked_add(2)?;
+                    match tag {
+                        0 => {}
+                        1 => {
+                            pos = pos.checked_add(1)?;
+                            if pos > plan_bytes.len() {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let bps = if is_v2 {
+            let b = read_u16_le(plan_bytes, pos)?;
+            pos = pos.checked_add(2)?;
+            b
+        } else {
+            let pct = *plan_bytes.get(pos)?;
+            pos = pos.checked_add(1)?;
+            u16::from(pct.min(100)) * 100
+        };
+        let input_index = *plan_bytes.get(pos)?;
+        let output_index = *plan_bytes.get(pos.checked_add(1)?)?;
+        pos = pos.checked_add(2)?;
+        steps.push(Jup6RouteStep {
+            variant,
+            dex: jup6_variant_to_dex(variant),
+            dir_hint,
+            bps,
+            input_index,
+            output_index,
+        });
+    }
+    if pos != plan_bytes.len() {
+        return None;
+    }
+    Some(steps)
+}
+
+#[inline]
 fn resolve_last_hop_wsol_input(
     meta: &CuratedPoolMeta,
     universe: &PoolUniverse,
@@ -649,18 +829,22 @@ fn resolve_last_hop_wsol_input(
     }
 }
 
-fn find_non_hub_pool_in_ix_prefer_dex<F>(
+/// Fail-closed unique non-hub pool lookup for retail router instructions.
+/// - Excludes hub-hub pools (`WSOL`/`USDC`/`USDT` pairs such as `7Xawhb` and `7TbGqz`).
+/// - When `required_dex` is `Some(d)`, strictly rejects pools of any other DEX (zero fallback).
+/// - Fails closed (`None`) if more than 1 distinct matching pool appears in `acct_indices`.
+fn find_unique_non_hub_pool_in_ix<F>(
     acct_indices: &[u8],
     key_at: &F,
     universe: &PoolUniverse,
     wsol_mint: &Pubkey,
     usdc_mint: &Pubkey,
-    prefer_dex: Option<ExecutableDex>,
+    required_dex: Option<ExecutableDex>,
 ) -> Option<u16>
 where
     F: Fn(usize) -> Option<Pubkey>,
 {
-    let mut fallback: Option<u16> = None;
+    let mut matched: Option<u16> = None;
     for &a_idx in acct_indices {
         let Some(pk) = key_at(usize::from(a_idx)) else {
             continue;
@@ -671,32 +855,21 @@ where
         let Some(meta) = universe.pools.get(usize::from(pid)) else {
             continue;
         };
-        let a_hub = &meta.token_a_mint == wsol_mint || &meta.token_a_mint == usdc_mint;
-        let b_hub = &meta.token_b_mint == wsol_mint || &meta.token_b_mint == usdc_mint;
-        if a_hub && b_hub {
+        if is_hub_mint(&meta.token_a_mint, wsol_mint, usdc_mint)
+            && is_hub_mint(&meta.token_b_mint, wsol_mint, usdc_mint)
+        {
             continue;
         }
-        if prefer_dex.is_some_and(|d| meta.dex == d) {
-            return Some(pid);
+        if required_dex.is_some_and(|d| meta.dex != d) {
+            continue;
         }
-        if fallback.is_none() {
-            fallback = Some(pid);
+        match matched {
+            None => matched = Some(pid),
+            Some(prev) if prev == pid => {}
+            Some(_) => return None, // Ambiguous multi-pool router instruction -> fail closed.
         }
     }
-    fallback
-}
-
-fn find_non_hub_pool_in_ix<F>(
-    acct_indices: &[u8],
-    key_at: &F,
-    universe: &PoolUniverse,
-    wsol_mint: &Pubkey,
-    usdc_mint: &Pubkey,
-) -> Option<u16>
-where
-    F: Fn(usize) -> Option<Pubkey>,
-{
-    find_non_hub_pool_in_ix_prefer_dex(acct_indices, key_at, universe, wsol_mint, usdc_mint, None)
+    matched
 }
 
 fn ix_contains_key<F>(acct_indices: &[u8], key_at: &F, target: &Pubkey) -> bool
@@ -772,18 +945,18 @@ where
         return None;
     }
     let disc: [u8; 8] = data[..8].try_into().ok()?;
-    let (in_amount, quoted_out, slippage_bps, last_bps, src_mint_opt, dst_mint_opt, exact_out_mode) =
+    let (in_amount, quoted_out, slippage_bps, plan_bytes, is_v2, src_mint_opt, dst_mint_opt, exact_out_mode) =
         if disc == JUP6_ROUTE_V2_DISC || disc == JUP6_ROUTE_V2_ATT_DISC {
             let att_tail = if disc == JUP6_ROUTE_V2_ATT_DISC { 74 } else { 0 };
             if data.len() < 34 + att_tail || acct_indices.len() < 10 {
                 return None;
             }
-            let bps_off = data.len().checked_sub(4 + att_tail)?;
             (
                 read_u64_le(data, 8)?,
                 read_u64_le(data, 16)?,
                 read_u16_le(data, 24)?,
-                read_u16_le(data, bps_off)?.min(10_000),
+                data.get(30..data.len().checked_sub(att_tail)?)?,
+                true,
                 key_at(usize::from(acct_indices[3])),
                 key_at(usize::from(acct_indices[4])),
                 false,
@@ -793,12 +966,12 @@ where
             if data.len() < 35 + att_tail || acct_indices.len() < 12 {
                 return None;
             }
-            let bps_off = data.len().checked_sub(4 + att_tail)?;
             (
                 read_u64_le(data, 9)?,
                 read_u64_le(data, 17)?,
                 read_u16_le(data, 25)?,
-                read_u16_le(data, bps_off)?.min(10_000),
+                data.get(31..data.len().checked_sub(att_tail)?)?,
+                true,
                 key_at(usize::from(acct_indices[6])),
                 key_at(usize::from(acct_indices[7])),
                 false,
@@ -808,7 +981,6 @@ where
                 return None;
             }
             let len = data.len();
-            let pct = u16::from(data[len - 22]).min(100);
             let src_m = key_at(usize::from(acct_indices[2])).and_then(|ata| {
                 lookup_token_account_mint(&ata, ephemeral_mints, store_opt)
             });
@@ -816,7 +988,8 @@ where
                 read_u64_le(data, len - 19)?,
                 read_u64_le(data, len - 11)?,
                 read_u16_le(data, len - 3)?,
-                pct * 100,
+                data.get(8..len.checked_sub(19)?)?,
+                false,
                 src_m,
                 key_at(usize::from(acct_indices[5])),
                 false,
@@ -826,58 +999,58 @@ where
                 return None;
             }
             let len = data.len();
-            let pct = u16::from(data[len - 22]).min(100);
             (
                 read_u64_le(data, len - 19)?,
                 read_u64_le(data, len - 11)?,
                 read_u16_le(data, len - 3)?,
-                pct * 100,
+                data.get(9..len.checked_sub(19)?)?,
+                false,
                 key_at(usize::from(acct_indices[7])),
                 key_at(usize::from(acct_indices[8])),
                 false,
             )
         } else if disc == JUP6_EXACT_OUT_V2_DISC && data.len() >= 34 && acct_indices.len() >= 10 {
-            let bps_off = data.len() - 4;
             (
                 read_u64_le(data, 16)?,
                 read_u64_le(data, 8)?,
                 read_u16_le(data, 24)?,
-                read_u16_le(data, bps_off)?.min(10_000),
+                data.get(30..)?,
+                true,
                 key_at(usize::from(acct_indices[3])),
                 key_at(usize::from(acct_indices[4])),
                 true,
             )
         } else if disc == JUP6_SHARED_EXACT_OUT_V2_DISC && data.len() >= 35 && acct_indices.len() >= 12 {
-            let bps_off = data.len() - 4;
             (
                 read_u64_le(data, 17)?,
                 read_u64_le(data, 9)?,
                 read_u16_le(data, 25)?,
-                read_u16_le(data, bps_off)?.min(10_000),
+                data.get(31..)?,
+                true,
                 key_at(usize::from(acct_indices[6])),
                 key_at(usize::from(acct_indices[7])),
                 true,
             )
         } else if disc == JUP6_EXACT_OUT_V1_DISC && data.len() >= 31 && acct_indices.len() >= 11 {
             let len = data.len();
-            let pct = u16::from(data[len - 22]).min(100);
             (
                 read_u64_le(data, len - 11)?,
                 read_u64_le(data, len - 19)?,
                 read_u16_le(data, len - 3)?,
-                pct * 100,
+                data.get(8..len.checked_sub(19)?)?,
+                false,
                 key_at(usize::from(acct_indices[5])),
                 key_at(usize::from(acct_indices[6])),
                 true,
             )
         } else if disc == JUP6_SHARED_EXACT_OUT_V1_DISC && data.len() >= 32 && acct_indices.len() >= 13 {
             let len = data.len();
-            let pct = u16::from(data[len - 22]).min(100);
             (
                 read_u64_le(data, len - 11)?,
                 read_u64_le(data, len - 19)?,
                 read_u16_le(data, len - 3)?,
-                pct * 100,
+                data.get(9..len.checked_sub(19)?)?,
+                false,
                 key_at(usize::from(acct_indices[7])),
                 key_at(usize::from(acct_indices[8])),
                 true,
@@ -886,9 +1059,54 @@ where
             return None;
         };
 
-    let pid = find_non_hub_pool_in_ix(acct_indices, key_at, universe, wsol_mint, usdc_mint)?;
+    // Parse full Borsh `route_plan` and fail closed on `DynamicV1`/`DynamicV2` or unused pools.
+    let steps = parse_jup6_route_plan(plan_bytes, is_v2)?;
+    let pid = find_unique_non_hub_pool_in_ix(acct_indices, key_at, universe, wsol_mint, usdc_mint, None)?;
     let meta = universe.pools.get(usize::from(pid))?;
-    let split = last_bps.max(1).min(10_000);
+
+    let mut matched_step: Option<Jup6RouteStep> = None;
+    let mut matched_idx: usize = 0;
+    for (idx, step) in steps.iter().enumerate() {
+        if step.dex == Some(meta.dex) && step.bps > 0 {
+            if matched_step.is_some() {
+                return None; // Multiple active steps on same DEX -> fail closed.
+            }
+            matched_step = Some(*step);
+            matched_idx = idx;
+        }
+    }
+    let step = matched_step?;
+    let split = step.bps.min(10_000);
+    if split == 0 {
+        return None;
+    }
+
+    let dir_hint_ok = |a_to_b: bool| -> bool {
+        match step.dir_hint {
+            None => true,
+            Some(Jup6DirHint::WhirlpoolAToB(h)) => h == a_to_b,
+            Some(Jup6DirHint::PumpBuyQuoteToBase) => {
+                // Quote (WSOL/USDC/USDT) -> Base token
+                if is_hub_mint(&meta.token_b_mint, wsol_mint, usdc_mint) {
+                    !a_to_b
+                } else if is_hub_mint(&meta.token_a_mint, wsol_mint, usdc_mint) {
+                    a_to_b
+                } else {
+                    true
+                }
+            }
+            Some(Jup6DirHint::PumpSellBaseToQuote) => {
+                if is_hub_mint(&meta.token_b_mint, wsol_mint, usdc_mint) {
+                    a_to_b
+                } else if is_hub_mint(&meta.token_a_mint, wsol_mint, usdc_mint) {
+                    !a_to_b
+                } else {
+                    true
+                }
+            }
+        }
+    };
+
     let min_out_slip = |q: u64| -> u64 {
         if exact_out_mode {
             q
@@ -898,68 +1116,82 @@ where
         }
     };
 
-    // Case 1: Mono-hop or 1st hop starting from a mint of the tracked pool (`source_mint == token_a|token_b`).
-    if let Some(sm) = src_mint_opt {
-        if sm == meta.token_a_mint || sm == meta.token_b_mint {
-            let a_to_b = sm == meta.token_a_mint;
-            let amt = u64::try_from(u128::from(in_amount) * u128::from(split) / 10_000).ok()?;
-            let other = if a_to_b { meta.token_b_mint } else { meta.token_a_mint };
-            let min_o = if dst_mint_opt == Some(other) && split == 10_000 {
-                min_out_slip(quoted_out)
-            } else {
-                0
-            };
-            return build_decoded_for_pool(pid, meta, amt, min_o, a_to_b, wsol_mint, usdc_mint);
-        }
-    }
-
-    // Case 2: Final hop into `dst_mint` (e.g. Cas #6: USDT -> prop-AMMs -> WSOL -> PumpSwap(Token)).
-    if let Some(dm) = dst_mint_opt {
-        if dm == meta.token_a_mint || dm == meta.token_b_mint {
-            let a_to_b = dm == meta.token_b_mint;
-            let in_mint = if a_to_b { meta.token_a_mint } else { meta.token_b_mint };
-            if in_mint == *wsol_mint
-                && matches!(src_mint_opt, Some(m) if m == *usdc_mint || m == USDT_MINT)
-            {
-                let usd_scaled =
-                    u64::try_from(u128::from(in_amount) * u128::from(split) / 10_000).ok()?;
-                let est_in = resolve_last_hop_wsol_input(
-                    meta,
-                    universe,
-                    store_opt,
-                    usd_scaled,
-                    quoted_out,
-                    split,
-                    a_to_b,
-                    wsol_mint,
-                    usdc_mint,
-                )?;
-                let min_o = if split == 10_000 {
+    // Case 1: Mono-hop or 1st hop starting from `input_index == 0` and matching `src_mint`.
+    if step.input_index == 0 {
+        if let Some(sm) = src_mint_opt {
+            if sm == meta.token_a_mint || sm == meta.token_b_mint {
+                let a_to_b = sm == meta.token_a_mint;
+                if !dir_hint_ok(a_to_b) {
+                    return None;
+                }
+                let amt = u64::try_from(u128::from(in_amount) * u128::from(split) / 10_000).ok()?;
+                let other = if a_to_b { meta.token_b_mint } else { meta.token_a_mint };
+                let min_o = if steps.len() == 1 && dst_mint_opt == Some(other) && split == 10_000 {
                     min_out_slip(quoted_out)
                 } else {
                     0
                 };
-                return build_decoded_for_pool(
-                    pid,
-                    meta,
-                    est_in,
-                    min_o,
-                    a_to_b,
-                    wsol_mint,
-                    usdc_mint,
-                );
-            } else if split == 10_000 && quoted_out > 0 {
-                if let Some(st) = hydrate_pool_for_decoder(meta, store_opt) {
-                    if let Some(inv) = invert_pool_input_for_output(&st, quoted_out, a_to_b) {
-                        return build_decoded_for_pool(
-                            pid,
-                            meta,
-                            inv,
-                            min_out_slip(quoted_out),
-                            a_to_b,
-                            wsol_mint,
-                            usdc_mint,
-                        );
+                return build_decoded_for_pool(pid, meta, amt, min_o, a_to_b, wsol_mint, usdc_mint);
+            }
+        }
+    }
+
+    // Case 2: Final hop into `dst_mint` (no subsequent step consumes `step.output_index`).
+    let is_final_hop = !steps
+        .iter()
+        .enumerate()
+        .any(|(i, s)| i > matched_idx && s.input_index == step.output_index);
+    if is_final_hop {
+        if let Some(dm) = dst_mint_opt {
+            if dm == meta.token_a_mint || dm == meta.token_b_mint {
+                let a_to_b = dm == meta.token_b_mint;
+                if !dir_hint_ok(a_to_b) {
+                    return None;
+                }
+                let in_mint = if a_to_b { meta.token_a_mint } else { meta.token_b_mint };
+                if in_mint == *wsol_mint
+                    && matches!(src_mint_opt, Some(m) if m == *usdc_mint || m == USDT_MINT)
+                {
+                    let usd_scaled =
+                        u64::try_from(u128::from(in_amount) * u128::from(split) / 10_000).ok()?;
+                    let est_in = resolve_last_hop_wsol_input(
+                        meta,
+                        universe,
+                        store_opt,
+                        usd_scaled,
+                        quoted_out,
+                        split,
+                        a_to_b,
+                        wsol_mint,
+                        usdc_mint,
+                    )?;
+                    let min_o = if split == 10_000 {
+                        min_out_slip(quoted_out)
+                    } else {
+                        0
+                    };
+                    return build_decoded_for_pool(
+                        pid,
+                        meta,
+                        est_in,
+                        min_o,
+                        a_to_b,
+                        wsol_mint,
+                        usdc_mint,
+                    );
+                } else if split == 10_000 && quoted_out > 0 {
+                    if let Some(st) = hydrate_pool_for_decoder(meta, store_opt) {
+                        if let Some(inv) = invert_pool_input_for_output(&st, quoted_out, a_to_b) {
+                            return build_decoded_for_pool(
+                                pid,
+                                meta,
+                                inv,
+                                min_out_slip(quoted_out),
+                                a_to_b,
+                                wsol_mint,
+                                usdc_mint,
+                            );
+                        }
                     }
                 }
             }
@@ -987,7 +1219,7 @@ where
         return None;
     }
     let disc: [u8; 8] = data[..8].try_into().ok()?;
-    let pid = find_non_hub_pool_in_ix_prefer_dex(
+    let pid = find_unique_non_hub_pool_in_ix(
         acct_indices,
         key_at,
         universe,
@@ -1099,53 +1331,49 @@ where
         return None;
     }
     let len = data.len();
-    let quoted_out = read_u64_le(data, len - 12)?;
-    let prefer_ps = (data[len - 22] == 0x52 || data[len - 22] == 0x53)
-        .then_some(ExecutableDex::PumpSwap);
-    let pid = find_non_hub_pool_in_ix_prefer_dex(
+    let op = data[len - 22];
+    // Strict fail-closed: only proven PumpSwap tail actions (`0x52` buy / `0x53` sell).
+    if op != 0x52 && op != 0x53 {
+        return None;
+    }
+    let pid = find_unique_non_hub_pool_in_ix(
         acct_indices,
         key_at,
         universe,
         wsol_mint,
         usdc_mint,
-        prefer_ps,
+        Some(ExecutableDex::PumpSwap),
     )?;
     let meta = universe.pools.get(usize::from(pid))?;
-
-    // PumpSwap tail action `[0x52|0x53, u64_le amt, u8 flags]` immediately preceding SwapParams footer (`len-12`).
-    if meta.dex == ExecutableDex::PumpSwap && (data[len - 22] == 0x52 || data[len - 22] == 0x53) {
-        let amt = read_u64_le(data, len - 21)?;
-        let wsol_is_b = meta.token_b_mint == *wsol_mint;
-        let wsol_is_a = meta.token_a_mint == *wsol_mint;
-        let non_hub = if wsol_is_b {
-            meta.token_a_mint
-        } else if wsol_is_a {
-            meta.token_b_mint
-        } else {
-            return None;
-        };
-        let a_to_b = if data[len - 22] == 0x52 {
-            // `0x52`: quote -> base (`WSOL -> Token` on Cas #5)
-            wsol_is_a
-        } else {
-            wsol_is_b
-        };
-        let _ = non_hub;
-        return build_decoded_for_pool(pid, meta, amt, 0, a_to_b, wsol_mint, usdc_mint);
-    }
-
-    // Fallback mono-pool inverse quote check if dst mint is the non-hub mint of the touched pool.
+    let amt = read_u64_le(data, len - 21)?;
+    let quoted_out = read_u64_le(data, len - 12)?;
     let wsol_is_b = meta.token_b_mint == *wsol_mint;
     let wsol_is_a = meta.token_a_mint == *wsol_mint;
-    if (wsol_is_a || wsol_is_b) && quoted_out > 0 {
-        let a_to_b = wsol_is_a;
+    if !wsol_is_a && !wsol_is_b {
+        return None;
+    }
+    let a_to_b = if op == 0x52 {
+        // `0x52`: quote -> base (`WSOL -> Token` on Cas #5)
+        wsol_is_a
+    } else {
+        wsol_is_b
+    };
+    // Sanity cross-check against hydrated PumpSwap curve when available (reject wildly wrong output unit).
+    if quoted_out > 0 {
         if let Some(st) = hydrate_pool_for_decoder(meta, store_opt) {
-            if let Some(inv) = invert_pool_input_for_output(&st, quoted_out, a_to_b) {
-                return build_decoded_for_pool(pid, meta, inv, 0, a_to_b, wsol_mint, usdc_mint);
+            if let Ok(q) = crate::exact_int_solver::quote_pool_state_exact(&st, amt, a_to_b) {
+                if q.amount_out == 0 {
+                    return None;
+                }
+                let max_v = q.amount_out.max(quoted_out);
+                let div_bps = u128::from(abs_diff_u64(q.amount_out, quoted_out)) * 10_000 / u128::from(max_v);
+                if div_bps > 5_000 {
+                    return None;
+                }
             }
         }
     }
-    None
+    build_decoded_for_pool(pid, meta, amt, 0, a_to_b, wsol_mint, usdc_mint)
 }
 
 fn decode_okx_or_titan_ix<F>(
@@ -1201,7 +1429,13 @@ where
             return None;
         };
 
-    let pid = find_non_hub_pool_in_ix(acct_indices, key_at, universe, wsol_mint, usdc_mint)?;
+    if src_mint_opt.is_none() && dst_mint_opt.is_none() {
+        return None;
+    }
+    if src_mint_opt.is_some() && src_mint_opt == dst_mint_opt {
+        return None;
+    }
+    let pid = find_unique_non_hub_pool_in_ix(acct_indices, key_at, universe, wsol_mint, usdc_mint, None)?;
     let meta = universe.pools.get(usize::from(pid))?;
     if let Some(sm) = src_mint_opt {
         if sm == meta.token_a_mint || sm == meta.token_b_mint {
@@ -5164,6 +5398,162 @@ mod tests {
         };
         assert!(!v0_tx_has_unresolved_writable_alt(&make_tx(vec![0], vec![]), &[cached.clone()]));
         assert!(v0_tx_has_unresolved_writable_alt(&make_tx(vec![1], vec![]), &[cached]));
+    }
+
+
+    #[test]
+    fn lot0cter_jup6_route_plan_parser_and_strict_dflow_reject_p1b_ghosts() {
+        let wsol = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+        let usdc = Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let usdt = USDT_MINT;
+        let v4_prog = Pubkey::from_str_const("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
+        let dflow_prog = DFLOW_V4_PROGRAM;
+        let jup_prog = JUPITER_V6_PROGRAM;
+        let pool_7xaw = Pubkey::from_str_const("7XawhbbxtsRcQA8KTkHT9f9nc6d69UwqCDh6U5EEbEmX");
+        let pool_7tbg = Pubkey::new_unique();
+        let payer = Pubkey::new_unique();
+        let meme = Pubkey::new_unique();
+
+        let mk_meta = |pk: Pubkey, dex: ExecutableDex, prog: Pubkey, ma: Pubkey, mb: Pubkey| CuratedPoolMeta {
+            pool_pk: pk,
+            pool_b58: pk.to_string(),
+            dex,
+            program_id: prog,
+            token_a_mint: ma,
+            token_b_mint: mb,
+            token_a_program: Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+            token_b_program: Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+            decimals_a: 9,
+            decimals_b: 6,
+            vault_a: Some(Pubkey::new_unique()),
+            vault_b: Some(Pubkey::new_unique()),
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2500,
+            empirical_leg_cu_p99: 40_000,
+            mev_score_scaled: 1,
+        };
+        let mut uni = PoolUniverse::default();
+        uni.pools.push(mk_meta(pool_7xaw, ExecutableDex::RaydiumV4, v4_prog, wsol, usdt));
+        uni.pool_index_by_pk.insert(pool_7xaw, 0);
+        uni.pools.push(mk_meta(pool_7tbg, ExecutableDex::RaydiumV4, v4_prog, usdt, usdc));
+        uni.pool_index_by_pk.insert(pool_7tbg, 1);
+
+        // 1. DFlow `0x52` carrying `7Xawhb` (WSOL/USDT hub-hub) must NEVER match RaydiumV4 fallback!
+        let mut df_data = vec![0u8; 163];
+        df_data[..8].copy_from_slice(&ANCHOR_SWAP_V1_DISC);
+        df_data[163 - 22] = 0x52;
+        df_data[163 - 21..163 - 13].copy_from_slice(&110_789_526u64.to_le_bytes());
+        df_data[163 - 12..163 - 4].copy_from_slice(&188_168_693_541u64.to_le_bytes());
+        let mut msg_df = vec![0x80, 1, 0, 2, 4];
+        for k in [payer, pool_7xaw, meme, dflow_prog] {
+            msg_df.extend_from_slice(k.as_ref());
+        }
+        msg_df.extend_from_slice(&[0u8; 32]);
+        msg_df.push(1);
+        msg_df.push(3);
+        msg_df.push(2);
+        msg_df.extend_from_slice(&[0, 1]);
+        msg_df.push(163u8); // compact-u16 163 = [0xa3, 0x01]
+        msg_df.pop();
+        msg_df.extend_from_slice(&[0xa3, 0x01]);
+        msg_df.extend_from_slice(&df_data);
+        msg_df.push(0);
+        assert!(
+            decode_client_swaps_option_b_with_alts_and_store(&msg_df, &uni, &wsol, &usdc, &[], None).is_none(),
+            "DFlow 0x52 with only WSOL/USDT RaydiumV4 in accounts must fail closed"
+        );
+
+        // 2. DFlow non-0x52/0x53 opcode (P1b #6) must fail closed even on a non-hub PumpSwap pool.
+        let ps_pool = Pubkey::new_unique();
+        let ps_prog = Pubkey::from_str_const(ps_cpi::PUMPSWAP_PROGRAM);
+        uni.pools.push(mk_meta(ps_pool, ExecutableDex::PumpSwap, ps_prog, meme, wsol));
+        uni.pool_index_by_pk.insert(ps_pool, 2);
+        df_data[163 - 22] = 0x44;
+        let mut msg_df2 = vec![0x80, 1, 0, 2, 4];
+        for k in [payer, ps_pool, meme, dflow_prog] {
+            msg_df2.extend_from_slice(k.as_ref());
+        }
+        msg_df2.extend_from_slice(&[0u8; 32]);
+        msg_df2.push(1);
+        msg_df2.push(3);
+        msg_df2.push(2);
+        msg_df2.extend_from_slice(&[0, 1]);
+        msg_df2.extend_from_slice(&[0xa3, 0x01]);
+        msg_df2.extend_from_slice(&df_data);
+        msg_df2.push(0);
+        assert!(
+            decode_client_swaps_option_b_with_alts_and_store(&msg_df2, &uni, &wsol, &usdc, &[], None).is_none(),
+            "DFlow non-0x52/0x53 must fail closed"
+        );
+
+        // 3. `parse_jup6_route_plan` exact checks on CASE6 tail, variable-length variants, DynamicV1/V2 & unknown.
+        let case6_plan: &[u8] = &[
+            0x03, 0x00, 0x00, 0x00,
+            0xae, 0x01, 0x10, 0x27, 0x00, 0x01, // Archer (174), side=1, bps=10000, 0->1
+            0xcd, 0x00, 0x10, 0x27, 0x01, 0x02, // BisonFiMarketBackedV3 (205), a_to_b=0, bps=10000, 1->2
+            0xc1, 0x00, 0x10, 0x27, 0x02, 0x03, // PumpSwapBuyV4 (193), close=0, bps=10000, 2->3
+        ];
+        let steps6 = parse_jup6_route_plan(case6_plan, true).expect("CASE6 route_plan must parse");
+        assert_eq!(steps6.len(), 3);
+        assert_eq!(steps6[0].dex, None);
+        assert_eq!(steps6[1].dex, None);
+        assert_eq!(steps6[2].dex, Some(ExecutableDex::PumpSwap));
+        assert_eq!(steps6[2].dir_hint, Some(Jup6DirHint::PumpBuyQuoteToBase));
+        assert_eq!(steps6[2].bps, 10_000);
+
+        // Variable-length WhirlpoolSwapV2 (47) + MeteoraDlmmSwapV2 (75)
+        let var_plan: &[u8] = &[
+            0x02, 0x00, 0x00, 0x00,
+            47, 1, 1, 0x01, 0x00, 0x00, 0x00, 6, 2, 0x10, 0x27, 0, 1, // WhirlpoolSwapV2(a_to_b=true, 1 slice)
+            75, 0x01, 0x00, 0x00, 0x00, 0, 1, 0x10, 0x27, 1, 2,       // MeteoraDlmmSwapV2(1 slice)
+        ];
+        let steps_var = parse_jup6_route_plan(var_plan, true).expect("variable-length variants must parse");
+        assert_eq!(steps_var.len(), 2);
+        assert_eq!(steps_var[0].dex, Some(ExecutableDex::OrcaWhirlpool));
+        assert_eq!(steps_var[0].dir_hint, Some(Jup6DirHint::WhirlpoolAToB(true)));
+        assert_eq!(steps_var[1].dex, None);
+
+        // P1b #7 DynamicV2 (0x92 = 146) must fail closed.
+        let p1b7_plan: &[u8] = &[
+            0x02, 0x00, 0x00, 0x00, 0xa1, 0x01, 0x01, 0x00, 0x00, 0x00, 0xe2, 0x20, 0x00, 0x02,
+            0x92, 0x03, 0x00, 0x00, 0x00, 0x1a, 0x01, 0x2e, 0x06, 0x00, 0x00, 0x17, 0xd0, 0x6b,
+            0xdf, 0xea, 0xb6, 0x12, 0xab, 0x14, 0xe9, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x04, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x04, 0x2e, 0x06, 0x00, 0x02,
+        ];
+        assert!(parse_jup6_route_plan(p1b7_plan, true).is_none());
+        // DynamicV1 (111) & unknown variant (250) must fail closed.
+        assert!(parse_jup6_route_plan(&[1, 0, 0, 0, 111, 0, 0x10, 0x27, 0, 1], true).is_none());
+        assert!(parse_jup6_route_plan(&[1, 0, 0, 0, 250, 0x10, 0x27, 0, 1], true).is_none());
+
+        // 4. Synthetic JUP6 RouteV2 with only Archer (174) + unused RaydiumV4 pool in accounts -> None!
+        let mut jup_data = Vec::new();
+        jup_data.extend_from_slice(&JUP6_ROUTE_V2_DISC);
+        jup_data.extend_from_slice(&1_000_000u64.to_le_bytes());
+        jup_data.extend_from_slice(&1_000_000u64.to_le_bytes());
+        jup_data.extend_from_slice(&50u16.to_le_bytes());
+        jup_data.extend_from_slice(&0u16.to_le_bytes());
+        jup_data.extend_from_slice(&0u16.to_le_bytes());
+        jup_data.extend_from_slice(&[1, 0, 0, 0, 174, 1, 0x10, 0x27, 0, 1]);
+        let r_pool = Pubkey::new_unique();
+        uni.pools.push(mk_meta(r_pool, ExecutableDex::RaydiumV4, v4_prog, meme, usdc));
+        uni.pool_index_by_pk.insert(r_pool, 3);
+        let mut msg_j = vec![0x80, 1, 0, 2, 11];
+        for k in [payer, r_pool, payer, usdt, usdc, payer, payer, payer, payer, payer, jup_prog] {
+            msg_j.extend_from_slice(k.as_ref());
+        }
+        msg_j.extend_from_slice(&[0u8; 32]);
+        msg_j.push(1);
+        msg_j.push(10);
+        msg_j.push(10);
+        msg_j.extend_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        msg_j.push(jup_data.len() as u8);
+        msg_j.extend_from_slice(&jup_data);
+        msg_j.push(0);
+        assert!(
+            decode_client_swaps_option_b_with_alts_and_store(&msg_j, &uni, &wsol, &usdc, &[], None).is_none(),
+            "JUP6 RouteV2 with only Archer in route_plan must NOT decode unused RaydiumV4"
+        );
     }
 
 }

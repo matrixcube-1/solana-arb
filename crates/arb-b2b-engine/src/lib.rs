@@ -3120,7 +3120,7 @@ mod tests {
         assert_eq!(build(16), 240);
         // Beyond the cap the route table stays bounded.
         assert_eq!(build(18), MAX_ROUTES_PER_MINT);
-        assert_eq!(MAX_THREE_HOP_EVALS_PER_MINT, 6);
+        assert_eq!(MAX_THREE_HOP_EVALS_PER_MINT, 4);
     }
     #[test]
     fn v37_usdc_flashloan_net_covers_all_fees_at_100k_300k_500k_2m() {
