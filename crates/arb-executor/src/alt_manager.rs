@@ -623,6 +623,81 @@ impl AltManager {
         Self::load_table_pubkeys(path).into_iter().last()
     }
 
+    /// Atomically record a derived ALT pubkey + `recent_slot` as `pending` **before** `sendTransaction`
+    /// so transient network errors never trigger orphan-ALT creation loops.
+    pub fn save_pending_alt(
+        path: &std::path::Path,
+        table_pubkey: &str,
+        recent_slot: u64,
+    ) -> std::io::Result<()> {
+        let mut entries = Self::load_pending_alts(path);
+        let pk = table_pubkey.trim().to_string();
+        if pk.is_empty() {
+            return Ok(());
+        }
+        if let Some((_, slot_ref)) = entries.iter_mut().find(|(k, _)| k == &pk) {
+            *slot_ref = (*slot_ref).min(recent_slot);
+        } else {
+            entries.push((pk, recent_slot));
+        }
+        Self::write_pending_alts(path, &entries)
+    }
+
+    /// Load pending `(table_pubkey, recent_slot)` entries written prior to `sendTransaction`.
+    pub fn load_pending_alts(path: &std::path::Path) -> Vec<(String, u64)> {
+        let Ok(s) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for line in s.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let mut it = t.split_whitespace();
+            let Some(pk) = it.next() else { continue };
+            let slot = it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            if !out.iter().any(|(k, _)| k == pk) {
+                out.push((pk.to_string(), slot));
+            }
+        }
+        out
+    }
+
+    /// Remove a confirmed or expired pending ALT entry atomically.
+    pub fn remove_pending_alt(path: &std::path::Path, table_pubkey: &str) -> std::io::Result<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let target = table_pubkey.trim();
+        let entries: Vec<(String, u64)> = Self::load_pending_alts(path)
+            .into_iter()
+            .filter(|(k, _)| k != target)
+            .collect();
+        Self::write_pending_alts(path, &entries)
+    }
+
+    fn write_pending_alts(
+        path: &std::path::Path,
+        entries: &[(String, u64)],
+    ) -> std::io::Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut body = String::new();
+        for (k, slot) in entries {
+            body.push_str(k);
+            body.push(' ');
+            body.push_str(&slot.to_string());
+            body.push('\n');
+        }
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp_os);
+        std::fs::write(&tmp, body)?;
+        std::fs::rename(&tmp, path)
+    }
+
     /// Load all persisted ALT table pubkeys from disk (supports multi-line sidecars).
     pub fn load_table_pubkeys(path: &std::path::Path) -> Vec<String> {
         let Ok(s) = std::fs::read_to_string(path) else {
@@ -886,6 +961,16 @@ pub mod real {
         rpc: &NonblockingRpcClient,
         authority: &Keypair,
     ) -> Result<AltRecord, AltError> {
+        create_new_alt_with_pending_path(rpc, authority, None).await
+    }
+
+    /// Submit a `CreateLookupTable` transaction without `isBlockhashValid`, persisting the
+    /// deterministic derived ALT address in `pending_path` **before** `sendTransaction`.
+    pub async fn create_new_alt_with_pending_path(
+        rpc: &NonblockingRpcClient,
+        authority: &Keypair,
+        pending_path: Option<&std::path::Path>,
+    ) -> Result<AltRecord, AltError> {
         arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
         let slot_hashes_pk = Pubkey::from_str(SYSVAR_SLOT_HASHES_ID)
             .map_err(|_| AltError::InvalidPubkey(SYSVAR_SLOT_HASHES_ID.into()))?;
@@ -918,11 +1003,18 @@ pub mod real {
             create_lookup_table_ix(&authority.pubkey(), &authority.pubkey(), recent_slot);
         let prio_ix = ComputeBudgetInstruction::set_compute_unit_price(25_000);
 
+        let confirmed = solana_sdk::commitment_config::CommitmentConfig::confirmed();
         arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
-        let blockhash = rpc
-            .get_latest_blockhash()
+        let (blockhash, last_valid_bh) = rpc
+            .get_latest_blockhash_with_commitment(confirmed)
             .await
             .map_err(|e| AltError::Rpc(format!("get_latest_blockhash (create): {}", e)))?;
+
+        if let Some(p) = pending_path {
+            if let Err(e) = AltManager::save_pending_alt(p, &table_pk.to_string(), recent_slot) {
+                tracing::warn!("[ALT] Failed persisting pending ALT {}: {}", table_pk, e);
+            }
+        }
 
         let tx = Transaction::new_signed_with_payer(
             &[prio_ix, create_ix],
@@ -931,11 +1023,14 @@ pub mod real {
             blockhash,
         );
 
-        arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
-        let sig = rpc
-            .send_and_confirm_transaction(&tx)
-            .await
-            .map_err(|e| AltError::Rpc(format!("send_and_confirm_transaction (create): {}", e)))?;
+        let sig = crate::confirmation::real::send_and_confirm_via_statuses(
+            rpc,
+            &tx,
+            last_valid_bh,
+            std::time::Duration::from_secs(45),
+        )
+        .await
+        .map_err(|e| AltError::Rpc(format!("send_and_confirm_via_statuses (create): {}", e)))?;
 
         info!(
             "[ALT] Created new ALT: table={} recent_slot={} sig={}",
@@ -982,9 +1077,10 @@ pub mod real {
         // batches sequentially. We re-fetch only on `BlockhashNotFound`
         // failure (handled by send_and_confirm internally), saving N-1
         // RPC roundtrips when more than one batch is needed.
+        let confirmed = solana_sdk::commitment_config::CommitmentConfig::confirmed();
         arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
-        let mut blockhash = rpc
-            .get_latest_blockhash()
+        let (mut blockhash, mut last_valid_bh) = rpc
+            .get_latest_blockhash_with_commitment(confirmed)
             .await
             .map_err(|e| AltError::Rpc(format!("get_latest_blockhash (extend): {}", e)))?;
 
@@ -1001,10 +1097,12 @@ pub mod real {
             // EXTEND_BATCH_LIMIT=30 covers ALT_MAX_ADDRESSES=256.
             if batch_idx > 0 && batch_idx % 100 == 0 {
                 arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
-                blockhash = rpc
-                    .get_latest_blockhash()
+                let (bh_new, lvbh_new) = rpc
+                    .get_latest_blockhash_with_commitment(confirmed)
                     .await
                     .map_err(|e| AltError::Rpc(format!("get_latest_blockhash (refresh): {}", e)))?;
+                blockhash = bh_new;
+                last_valid_bh = lvbh_new;
             }
 
             let prio_ix = ComputeBudgetInstruction::set_compute_unit_price(25_000);
@@ -1015,13 +1113,16 @@ pub mod real {
                 blockhash,
             );
 
-            arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
-            let sig = rpc
-                .send_and_confirm_transaction(&tx)
-                .await
-                .map_err(|e| {
-                    AltError::Rpc(format!("send_and_confirm_transaction (extend): {}", e))
-                })?;
+            let sig = crate::confirmation::real::send_and_confirm_via_statuses(
+                rpc,
+                &tx,
+                last_valid_bh,
+                std::time::Duration::from_secs(45),
+            )
+            .await
+            .map_err(|e| {
+                AltError::Rpc(format!("send_and_confirm_via_statuses (extend): {}", e))
+            })?;
 
             running_len = running_len.saturating_add(batch.len()).min(ALT_MAX_ADDRESSES);
             // JX/M3: append committed batch to the cumulative address
@@ -1862,5 +1963,33 @@ mod wire_formula_tests {
             parse_recent_slot_from_slot_hashes_data(&eight),
             Some(479_279_291)
         );
+    }
+
+    #[test]
+    fn test_pending_alt_journal_idempotent_lifecycle() {
+        use crate::AltManager;
+        let dir = std::env::temp_dir().join(format!(
+            "solana_arb_pending_alt_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("alt_tables.pending");
+        let _ = std::fs::remove_dir_all(&dir);
+        AltManager::save_pending_alt(&path, "AltPk1111", 485_000_100).unwrap();
+        AltManager::save_pending_alt(&path, "AltPk1111", 485_000_120).unwrap();
+        AltManager::save_pending_alt(&path, "AltPk2222", 485_000_200).unwrap();
+        let loaded = AltManager::load_pending_alts(&path);
+        assert_eq!(
+            loaded,
+            vec![
+                ("AltPk1111".to_string(), 485_000_100),
+                ("AltPk2222".to_string(), 485_000_200),
+            ]
+        );
+        AltManager::remove_pending_alt(&path, "AltPk1111").unwrap();
+        assert_eq!(
+            AltManager::load_pending_alts(&path),
+            vec![("AltPk2222".to_string(), 485_000_200)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

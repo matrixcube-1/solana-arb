@@ -8,7 +8,8 @@
 //!   the certified `0-ULP` `AccountStore`.
 
 use arc_swap::ArcSwap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -218,15 +219,59 @@ pub fn global_confirmed_blockhash_cache() -> &'static Arc<LockFreeBlockhashCache
 pub const SHRED_DIRTY_BUCKETS: usize = 131_072;
 const SHRED_DIRTY_MASK: usize = SHRED_DIRTY_BUCKETS - 1;
 
-/// Lock-free ShredStream in-flight write-lock collision detector.
+#[derive(Clone, Copy, Default)]
+struct BucketState {
+    slot: u64,
+    pk_tag: u64,
+    pending_sigs: [u64; 4],
+    pending_len: u8,
+    fail_closed_slot: bool,
+}
+
+#[repr(align(64))]
+struct DirtyBucket {
+    lock: AtomicBool,
+    state: UnsafeCell<BucketState>,
+}
+
+impl DirtyBucket {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            state: UnsafeCell::new(BucketState::default()),
+        }
+    }
+
+    #[inline]
+    fn with_lock<R, F: FnOnce(&mut BucketState) -> R>(&self, f: F) -> R {
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        // SAFETY: guarded exclusively by `self.lock`.
+        let out = unsafe { f(&mut *self.state.get()) };
+        self.lock.store(false, Ordering::Release);
+        out
+    }
+}
+
+/// Lock-free (per-bucket spinlocked, zero-alloc) ShredStream in-flight write-lock detector.
 ///
-/// Each bucket stores the highest `slot` at which an in-flight shred write-locked a pubkey
-/// hashing into that bucket. Read-only to `AccountStore` — false positives at `1 / 16,384`
-/// only make the circuit-breaker slightly more conservative for 1 slot (`400 ms`), never unsafe.
+/// Tracks `(slot, pk_tag, pending_sigs[..4], fail_closed_slot)` per bucket so that:
+/// - Geyser updates `(pk, g_slot, g_sig8)` release exact pending shred signatures without ABA bugs.
+/// - Bucket collisions (`1 / 16,384`) and `> 4` concurrent shreds in one slot fall back fail-closed.
 pub struct ShredDirtySet {
-    slots: Box<[AtomicU64]>,
+    buckets: Box<[DirtyBucket]>,
     marked_events: AtomicU64,
 }
+
+// SAFETY: every bucket's `UnsafeCell<BucketState>` is accessed strictly under `DirtyBucket::lock`.
+unsafe impl Sync for ShredDirtySet {}
+unsafe impl Send for ShredDirtySet {}
 
 impl Default for ShredDirtySet {
     fn default() -> Self {
@@ -238,10 +283,10 @@ impl ShredDirtySet {
     pub fn new() -> Self {
         let mut v = Vec::with_capacity(SHRED_DIRTY_BUCKETS);
         for _ in 0..SHRED_DIRTY_BUCKETS {
-            v.push(AtomicU64::new(0));
+            v.push(DirtyBucket::new());
         }
         Self {
-            slots: v.into_boxed_slice(),
+            buckets: v.into_boxed_slice(),
             marked_events: AtomicU64::new(0),
         }
     }
@@ -269,12 +314,106 @@ impl ShredDirtySet {
         ((h ^ (h >> 32)) as usize) & SHRED_DIRTY_MASK
     }
 
-    /// Record that `pubkey` is write-locked by an in-flight transaction in `slot`.
+    #[inline]
+    fn pk_tag(pubkey: &[u8; 32]) -> u64 {
+        // Independent 64-bit mix guarding against 1/16,384 bucket collisions.
+        let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut i = 0;
+        while i < 32 {
+            let word = u64::from_le_bytes([
+                pubkey[i],
+                pubkey[i + 1],
+                pubkey[i + 2],
+                pubkey[i + 3],
+                pubkey[i + 4],
+                pubkey[i + 5],
+                pubkey[i + 6],
+                pubkey[i + 7],
+            ]);
+            h = h.rotate_left(13) ^ word.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+            i += 8;
+        }
+        h ^ (h >> 31)
+    }
+
+    /// Record that `pubkey` is write-locked by an in-flight transaction in `slot` (signature unknown -> fail-closed).
     #[inline]
     pub fn mark_write_locked(&self, pubkey: &[u8; 32], slot: u64) {
+        self.mark_write_locked_with_sig(pubkey, slot, None);
+    }
+
+    /// Record that `pubkey` is write-locked by `(slot, sig8)`. Keeps up to 4 pending signatures
+    /// per `(bucket, slot)` and degrades to fail-closed for that slot on overflow, collision, or `None`.
+    #[inline]
+    pub fn mark_write_locked_with_sig(&self, pubkey: &[u8; 32], slot: u64, sig8: Option<u64>) {
+        if slot == 0 {
+            return;
+        }
         let idx = Self::bucket_index(pubkey);
-        self.slots[idx].fetch_max(slot, Ordering::AcqRel);
+        let tag = Self::pk_tag(pubkey);
+        self.buckets[idx].with_lock(|st| {
+            if slot < st.slot {
+                return;
+            }
+            if slot > st.slot {
+                *st = BucketState {
+                    slot,
+                    pk_tag: tag,
+                    pending_sigs: [0u64; 4],
+                    pending_len: 0,
+                    fail_closed_slot: false,
+                };
+            } else if st.pk_tag != tag && (st.fail_closed_slot || st.pending_len > 0) {
+                st.fail_closed_slot = true;
+                return;
+            } else {
+                st.pk_tag = tag;
+            }
+            if st.fail_closed_slot {
+                return;
+            }
+            let Some(s) = sig8 else {
+                st.fail_closed_slot = true;
+                return;
+            };
+            let len = st.pending_len as usize;
+            if st.pending_sigs[..len].contains(&s) {
+                return;
+            }
+            if len < 4 {
+                st.pending_sigs[len] = s;
+                st.pending_len += 1;
+            } else {
+                st.fail_closed_slot = true;
+            }
+        });
         self.marked_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Acknowledge a Geyser-committed update `(pubkey, g_slot, g_sig8)` and clear matching pending sig.
+    #[inline]
+    pub fn ack_geyser_tx(&self, pubkey: &[u8; 32], g_slot: u64, g_sig8: Option<u64>) {
+        let Some(s) = g_sig8 else {
+            return;
+        };
+        let idx = Self::bucket_index(pubkey);
+        let tag = Self::pk_tag(pubkey);
+        self.buckets[idx].with_lock(|st| {
+            if st.slot != g_slot || st.fail_closed_slot || st.pk_tag != tag {
+                return;
+            }
+            let len = st.pending_len as usize;
+            for i in 0..len {
+                if st.pending_sigs[i] == s {
+                    let last = len - 1;
+                    st.pending_sigs[i] = st.pending_sigs[last];
+                    st.pending_sigs[last] = 0;
+                    st.pending_len -= 1;
+                    break;
+                }
+            }
+        });
     }
 
     /// `true` if an in-flight transaction write-locked `pubkey` at `>= min_slot`.
@@ -284,7 +423,49 @@ impl ShredDirtySet {
             return false;
         }
         let idx = Self::bucket_index(pubkey);
-        self.slots[idx].load(Ordering::Acquire) >= min_slot
+        let st = self.buckets[idx].with_lock(|s| *s);
+        st.slot >= min_slot && (st.fail_closed_slot || st.pending_len > 0)
+    }
+
+    /// Exact anti-ABA dirty check against `AccountStore`:
+    /// releases `pubkey` iff `st.slot < min_slot`, `last_write_slot > st.slot`, or every pending
+    /// `sig8` in `st.slot` has already been applied (`has_applied(st.slot, sig8)`).
+    #[inline]
+    pub fn is_dirty_checked<F>(
+        &self,
+        pubkey: &[u8; 32],
+        min_slot: u64,
+        last_write_slot: Option<u64>,
+        has_applied: F,
+    ) -> bool
+    where
+        F: Fn(u64, u64) -> bool,
+    {
+        if min_slot == 0 {
+            return false;
+        }
+        let idx = Self::bucket_index(pubkey);
+        let tag = Self::pk_tag(pubkey);
+        let st = self.buckets[idx].with_lock(|s| *s);
+        if st.slot < min_slot {
+            return false;
+        }
+        if last_write_slot.is_some_and(|lws| lws > st.slot) {
+            return false;
+        }
+        if st.fail_closed_slot {
+            return true;
+        }
+        if st.pending_len == 0 {
+            return false;
+        }
+        if st.pk_tag != tag {
+            return true;
+        }
+        let len = (st.pending_len as usize).min(4);
+        st.pending_sigs[..len]
+            .iter()
+            .any(|&s| !has_applied(st.slot, s))
     }
 
     /// Parse a raw Solana wire transaction (Legacy or V0) from a ShredStream entry
@@ -545,5 +726,34 @@ mod tests {
         assert!(dirty.is_dirty_at_or_after(&pool_writable, 777));
         assert!(!dirty.is_dirty_at_or_after(&ro_signed, 777));
         assert!(!dirty.is_dirty_at_or_after(&prog_readonly, 777));
+    }
+
+    #[test]
+    fn dirty_set_tracks_pending_sigs_aba_double_shred_and_overflow_fail_closed() {
+        let dirty = ShredDirtySet::new();
+        let pk = [0x55u8; 32];
+        let s1 = 0x1111_u64;
+        let s2 = 0x2222_u64;
+        let s3 = 0x3333_u64;
+        let s4 = 0x4444_u64;
+        let s5 = 0x5555_u64;
+
+        // Double shred in same slot: stays dirty after s1 is applied, clears only once BOTH s1 and s2 apply.
+        dirty.mark_write_locked_with_sig(&pk, 800, Some(s1));
+        dirty.mark_write_locked_with_sig(&pk, 800, Some(s2));
+        assert!(dirty.is_dirty_checked(&pk, 800, Some(800), |sl, sg| sl == 800 && sg == s1));
+        dirty.ack_geyser_tx(&pk, 800, Some(s1));
+        assert!(dirty.is_dirty_checked(&pk, 800, Some(800), |sl, sg| sl == 800 && sg == s1));
+        assert!(!dirty.is_dirty_checked(&pk, 800, Some(800), |sl, sg| sl == 800 && (sg == s1 || sg == s2)));
+        dirty.ack_geyser_tx(&pk, 800, Some(s2));
+        assert!(!dirty.is_dirty_checked(&pk, 800, Some(800), |_, _| false));
+
+        // 5th concurrent shred in same slot overflows inline [u64; 4] -> fail-closed until slot > 800.
+        for s in [s1, s2, s3, s4, s5] {
+            dirty.mark_write_locked_with_sig(&pk, 800, Some(s));
+        }
+        assert!(dirty.is_dirty_checked(&pk, 800, Some(800), |_, _| true));
+        assert!(!dirty.is_dirty_checked(&pk, 801, Some(801), |_, _| false));
+        assert!(!dirty.is_dirty_checked(&pk, 800, Some(801), |_, _| false));
     }
 }

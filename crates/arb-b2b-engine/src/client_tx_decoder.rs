@@ -2549,6 +2549,32 @@ pub fn for_each_v0_alt_resolved_key<F>(
     }
 }
 
+/// Returns `true` if a V0 transaction references at least one **writable** ALT index whose
+/// lookup table is missing from `resolved_alts` or whose index exceeds the cached table length.
+pub fn v0_tx_has_unresolved_writable_alt(
+    raw_bytes: &[u8],
+    resolved_alts: &[AddressLookupTableAccount],
+) -> bool {
+    let Some((msg, mut c, num_lookups)) = find_v0_alt_lookups_slice(raw_bytes) else {
+        return false;
+    };
+    for _ in 0..num_lookups {
+        let Some((tbl_pk, w_idxs, _r_idxs)) = next_v0_alt_lookup(msg, &mut c) else {
+            return true; // malformed lookup slice -> conservative fail-closed
+        };
+        if w_idxs.is_empty() {
+            continue;
+        }
+        let Some(alt_acc) = resolved_alts.iter().find(|a| a.key == tbl_pk) else {
+            return true;
+        };
+        if w_idxs.iter().any(|&idx| usize::from(idx) >= alt_acc.addresses.len()) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5102,6 +5128,42 @@ mod tests {
         assert_eq!(multi_b.legs.len(), 2);
         assert_eq!(multi_b.legs[0].amount_in_raw, 200_000_000);
         assert_eq!(multi_b.legs[1].amount_in_raw, 300_000_000);
+    }
+
+    #[test]
+    fn v0_tx_has_unresolved_writable_alt_distinguishes_writable_vs_readonly_lookups() {
+        use solana_sdk::{
+            hash::Hash,
+            message::{v0::Message as V0Msg, v0::MessageAddressTableLookup, VersionedMessage},
+            transaction::VersionedTransaction,
+        };
+        let tbl = Pubkey::new_unique();
+        let make_tx = |w_idxs: Vec<u8>, r_idxs: Vec<u8>| -> Vec<u8> {
+            let mut msg = V0Msg::default();
+            msg.header.num_required_signatures = 1;
+            msg.account_keys.push(Pubkey::new_unique());
+            msg.recent_blockhash = Hash::new_unique();
+            msg.address_table_lookups.push(MessageAddressTableLookup {
+                account_key: tbl,
+                writable_indexes: w_idxs,
+                readonly_indexes: r_idxs,
+            });
+            let tx = VersionedTransaction {
+                signatures: vec![solana_sdk::signature::Signature::default()],
+                message: VersionedMessage::V0(msg),
+            };
+            bincode::serialize(&tx).expect("serialize v0 tx")
+        };
+        // Missing ALT with writable lookup -> true; readonly-only -> false.
+        assert!(v0_tx_has_unresolved_writable_alt(&make_tx(vec![0], vec![]), &[]));
+        assert!(!v0_tx_has_unresolved_writable_alt(&make_tx(vec![], vec![0, 1]), &[]));
+        // Cached ALT with in-bounds writable index -> false; OOB writable index -> true.
+        let cached = AddressLookupTableAccount {
+            key: tbl,
+            addresses: vec![Pubkey::new_unique()],
+        };
+        assert!(!v0_tx_has_unresolved_writable_alt(&make_tx(vec![0], vec![]), &[cached.clone()]));
+        assert!(v0_tx_has_unresolved_writable_alt(&make_tx(vec![1], vec![]), &[cached]));
     }
 
 }

@@ -1052,6 +1052,7 @@ pub async fn run_leader_schedule_poller_with_fallback(
     const FALLBACK_LEADERS_MIN_INTERVAL: Duration = Duration::from_secs(16);
     const NEGATIVE_RTT_TTL: Duration = Duration::from_secs(120);
     let mut use_fallback_for_leaders = false;
+    let use_fallback_for_cluster_nodes = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut last_fallback_leaders_at: Option<Instant> = None;
 
     let client = match reqwest::Client::builder()
@@ -1228,32 +1229,47 @@ pub async fn run_leader_schedule_poller_with_fallback(
                     let cl_rtt = client.clone();
                     let url_rtt = rpc_url.clone();
                     let fb_rtt = fb_url_opt.map(str::to_string);
+                    let fb_cn_flag = Arc::clone(&use_fallback_for_cluster_nodes);
                     let tr_rtt = Arc::clone(&tracker);
                     let busy_cl = Arc::clone(&rtt_probe_busy);
                     let addrs_cache_cl = Arc::clone(&cluster_addrs_cache);
                     let neg_cache_cl = Arc::clone(&negative_rtt_cache);
                     tokio::spawn(async move {
-                        let primary_res = probe_upcoming_leader_rtts_cached(
-                            &cl_rtt,
-                            &url_rtt,
-                            &probe_targets,
-                            &addrs_cache_cl,
-                            CLUSTER_NODES_CACHE_TTL,
-                        )
-                        .await;
-                        let res = match (primary_res, fb_rtt.as_deref()) {
-                            (Ok(m), _) if !m.is_empty() => Ok(m),
-                            (_, Some(fb)) => {
-                                probe_upcoming_leader_rtts_cached(
-                                    &cl_rtt,
-                                    fb,
-                                    &probe_targets,
-                                    &addrs_cache_cl,
-                                    Duration::from_secs(180),
-                                )
-                                .await
+                        let sticky_fb = fb_cn_flag.load(std::sync::atomic::Ordering::Acquire)
+                            && fb_rtt.is_some();
+                        let res = if sticky_fb {
+                            probe_upcoming_leader_rtts_cached(
+                                &cl_rtt,
+                                fb_rtt.as_deref().unwrap_or(&url_rtt),
+                                &probe_targets,
+                                &addrs_cache_cl,
+                                Duration::from_secs(180),
+                            )
+                            .await
+                        } else {
+                            let primary_res = probe_upcoming_leader_rtts_cached(
+                                &cl_rtt,
+                                &url_rtt,
+                                &probe_targets,
+                                &addrs_cache_cl,
+                                CLUSTER_NODES_CACHE_TTL,
+                            )
+                            .await;
+                            match (primary_res, fb_rtt.as_deref()) {
+                                (Ok(m), _) if !m.is_empty() => Ok(m),
+                                (_, Some(fb)) => {
+                                    fb_cn_flag.store(true, std::sync::atomic::Ordering::Release);
+                                    probe_upcoming_leader_rtts_cached(
+                                        &cl_rtt,
+                                        fb,
+                                        &probe_targets,
+                                        &addrs_cache_cl,
+                                        Duration::from_secs(180),
+                                    )
+                                    .await
+                                }
+                                (other, None) => other,
                             }
-                            (other, None) => other,
                         };
                         busy_cl.store(false, std::sync::atomic::Ordering::Release);
                         if let Ok(new_rtts) = res {
@@ -1581,6 +1597,45 @@ pub fn extract_routable_cluster_node_addrs(node: &serde_json::Value) -> Vec<Sock
     addrs
 }
 
+async fn post_json_with_429_backoff(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    body: &serde_json::Value,
+) -> std::result::Result<serde_json::Value, String> {
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            let base_ms = 500u64 << (attempt - 1);
+            let jitter_ms = (SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.subsec_millis() as u64)
+                .unwrap_or(0))
+                % 250;
+            tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)).await;
+        }
+        match client.post(rpc_url).json(body).send().await {
+            Ok(resp) if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                last_err = "HTTP 429 Too Many Requests".to_string();
+                continue;
+            }
+            Ok(resp) => {
+                return resp
+                    .error_for_status()
+                    .map_err(|e| e.to_string())?
+                    .json()
+                    .await
+                    .map_err(|e| e.to_string());
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(if last_err.is_empty() {
+        "RPC request failed".to_string()
+    } else {
+        last_err
+    })
+}
+
 async fn fetch_cluster_node_addrs_map(
     client: &reqwest::Client,
     rpc_url: &str,
@@ -1590,17 +1645,7 @@ async fn fetch_cluster_node_addrs_map(
         "id": 1,
         "method": "getClusterNodes"
     });
-    let val: serde_json::Value = client
-        .post(rpc_url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
+    let val: serde_json::Value = post_json_with_429_backoff(client, rpc_url, &body).await?;
     let Some(nodes) = val.get("result").and_then(|r| r.as_array()) else {
         return Ok(HashMap::new());
     };
@@ -1785,17 +1830,8 @@ async fn fetch_slot_leaders_with_hint(
         "method": "getSlotLeaders",
         "params": [slot, limit]
     });
-    let leaders_resp: serde_json::Value = client
-        .post(rpc_url)
-        .json(&leaders_req)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
+    let leaders_resp: serde_json::Value =
+        post_json_with_429_backoff(client, rpc_url, &leaders_req).await?;
     let arr = leaders_resp
         .get("result")
         .and_then(|v| v.as_array())

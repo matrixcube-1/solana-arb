@@ -64,6 +64,11 @@ struct AccountEntry {
     /// First 8 bytes of the Geyser transaction signature (`None` on RPC/legacy writes).
     /// Enables exact cross-account atomic coherence checks across `(vault_a, vault_b)` and `lb_pair`.
     last_txn_sig: Option<[u8; 8]>,
+    /// Fixed zero-alloc circular ring of 8-byte Geyser tx sig prefixes applied in `last_write_slot`.
+    /// Prevents ABA false positives when Geyser applies `sig_A -> sig_B` inside one slot.
+    slot_txn_sigs: [u64; 16],
+    slot_txn_sig_cursor: u8,
+    slot_txn_sig_len: u8,
     /// Highest slot through which the account's held bytes are verified current.
     /// For `tracked` Geyser-subscribed accounts, [`AccountStore::advance_watermark`]
     /// advances `verified_slot` with the unbroken stream watermark even when the
@@ -311,6 +316,21 @@ impl AccountStore {
         self.accounts
             .get(pk)
             .map(|e| (e.last_write_slot, e.last_txn_sig))
+    }
+
+    /// `true` if `pk` has already observed transaction `(slot, sig8)` in Geyser (or advanced past `slot`).
+    #[inline]
+    pub fn has_applied_tx(&self, pk: &Pubkey, slot: u64, sig8: u64) -> bool {
+        self.accounts.get(pk).is_some_and(|e| {
+            if e.last_write_slot > slot {
+                true
+            } else if e.last_write_slot == slot {
+                let n = (e.slot_txn_sig_len as usize).min(16);
+                e.slot_txn_sigs[..n].contains(&sig8)
+            } else {
+                false
+            }
+        })
     }
 
     /// [AUDIT-4 P0.2] Declare which accounts the live stream actually
@@ -589,6 +609,8 @@ impl AccountStore {
                 entry.last_write_slot = rpc_slot;
                 entry.write_version = 0;
                 entry.last_txn_sig = None;
+                entry.slot_txn_sig_cursor = 0;
+                entry.slot_txn_sig_len = 0;
                 entry.verified_slot = entry.verified_slot.max(rpc_slot);
                 if let Some((owner, lamports)) = svm_meta {
                     entry.owner = owner;
@@ -616,6 +638,9 @@ impl AccountStore {
                         last_write_slot: rpc_slot,
                         write_version: 0,
                         last_txn_sig: None,
+                        slot_txn_sigs: [0u64; 16],
+                        slot_txn_sig_cursor: 0,
+                        slot_txn_sig_len: 0,
                         verified_slot: rpc_slot,
                         owner,
                         lamports,
@@ -700,6 +725,22 @@ impl AccountStore {
                     || (slot == entry.last_write_slot
                         && write_version >= entry.write_version) =>
             {
+                if slot > entry.last_write_slot {
+                    entry.slot_txn_sig_cursor = 0;
+                    entry.slot_txn_sig_len = 0;
+                }
+                if let Some(sig_b) = txn_sig_prefix {
+                    let s = u64::from_le_bytes(sig_b);
+                    let n = (entry.slot_txn_sig_len as usize).min(16);
+                    if !entry.slot_txn_sigs[..n].contains(&s) {
+                        let cur = (entry.slot_txn_sig_cursor as usize) & 15;
+                        entry.slot_txn_sigs[cur] = s;
+                        entry.slot_txn_sig_cursor = ((cur + 1) & 15) as u8;
+                        if entry.slot_txn_sig_len < 16 {
+                            entry.slot_txn_sig_len += 1;
+                        }
+                    }
+                }
                 entry.mutation_seq = seq;
                 entry.last_write_slot = slot;
                 entry.write_version = write_version;
@@ -715,6 +756,13 @@ impl AccountStore {
             Some(_) => {}
             None => {
                 let (owner, lamports) = svm_meta.unwrap_or(([0u8; 32], 0));
+                let mut slot_txn_sigs = [0u64; 16];
+                let (slot_txn_sig_cursor, slot_txn_sig_len) = if let Some(sig_b) = txn_sig_prefix {
+                    slot_txn_sigs[0] = u64::from_le_bytes(sig_b);
+                    (1u8, 1u8)
+                } else {
+                    (0u8, 0u8)
+                };
                 self.accounts.insert(
                     key,
                     AccountEntry {
@@ -722,6 +770,9 @@ impl AccountStore {
                         last_write_slot: slot,
                         write_version,
                         last_txn_sig: txn_sig_prefix,
+                        slot_txn_sigs,
+                        slot_txn_sig_cursor,
+                        slot_txn_sig_len,
                         verified_slot: slot,
                         owner,
                         lamports,
@@ -2826,5 +2877,29 @@ mod tests {
             store.build_pumpswap_at_slot_ro(&ppool, 105, 2).is_ok(),
             "PumpSwap fee sweep updating pool + quote_vault together must be accepted"
         );
+    }
+
+    #[test]
+    fn slot_txn_sig_ring_prevents_aba_and_resets_on_next_slot() {
+        let mut store = AccountStore::new();
+        let pk: Pubkey = [0x42u8; 32];
+        let sig_a = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let sig_b = [9u8, 8, 7, 6, 5, 4, 3, 2];
+        let a_u64 = u64::from_le_bytes(sig_a);
+        let b_u64 = u64::from_le_bytes(sig_b);
+        store.upsert_with_meta(pk, 500, 1, Some(sig_a), &[1u8; 8]);
+        store.upsert_with_meta(pk, 500, 2, Some(sig_b), &[2u8; 8]);
+        // Both sig_A and sig_B remain recognized inside slot 500 (anti-ABA).
+        assert!(store.has_applied_tx(&pk, 500, a_u64));
+        assert!(store.has_applied_tx(&pk, 500, b_u64));
+        assert!(!store.has_applied_tx(&pk, 500, 0xDEAD_BEEF));
+        // Earlier slot is trivially already applied.
+        assert!(store.has_applied_tx(&pk, 499, 0xDEAD_BEEF));
+        // Next slot resets ring to slot 501 signatures while treating slot 500 as applied.
+        let sig_c = [0xAA; 8];
+        store.upsert_with_meta(pk, 501, 1, Some(sig_c), &[3u8; 8]);
+        assert!(store.has_applied_tx(&pk, 500, 0xDEAD_BEEF));
+        assert!(store.has_applied_tx(&pk, 501, u64::from_le_bytes(sig_c)));
+        assert!(!store.has_applied_tx(&pk, 501, a_u64));
     }
 }

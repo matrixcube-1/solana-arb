@@ -125,6 +125,7 @@ pub fn realized_delta_sol_with_ata_rent(
 
 #[cfg(feature = "solana")]
 pub mod real {
+    use std::time::Duration;
     use super::{OwnedTokenDelta, CONFIRM_TIMEOUT};
     use solana_client::nonblocking::rpc_client::RpcClient;
     use solana_sdk::{pubkey::Pubkey, signature::Signature};
@@ -388,6 +389,124 @@ pub mod real {
         }
     }
 
+    /// Pure state transition for `send_and_confirm_via_statuses` (zero network I/O, unit-testable).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum StatusPollVerdict {
+        Confirmed,
+        Failed(String),
+        Expired,
+        Pending,
+    }
+
+    /// Evaluate a single `getSignatureStatuses(searchTransactionHistory=false)` + `getBlockHeight(confirmed)` poll.
+    #[inline]
+    pub fn evaluate_status_poll(
+        status_opt: Option<(bool /* satisfies_confirmed */, Option<String> /* err */)>,
+        current_block_height_confirmed: Option<u64>,
+        last_valid_block_height: u64,
+    ) -> StatusPollVerdict {
+        if let Some((is_confirmed, err_opt)) = status_opt {
+            if let Some(e) = err_opt {
+                return StatusPollVerdict::Failed(e);
+            }
+            if is_confirmed {
+                return StatusPollVerdict::Confirmed;
+            }
+        }
+        if let Some(bh) = current_block_height_confirmed {
+            if bh > last_valid_block_height {
+                return StatusPollVerdict::Expired;
+            }
+        }
+        StatusPollVerdict::Pending
+    }
+
+    /// Send and confirm a transaction **without** calling `isBlockhashValid` (`-32601` on ERPC Unlimited RPC).
+    /// Uses `sendTransaction`, `getSignatureStatuses(searchTransactionHistory=false)`, and
+    /// `getBlockHeight(confirmed)` against the matching `confirmed` `last_valid_block_height`.
+    pub async fn send_and_confirm_via_statuses(
+        rpc: &RpcClient,
+        tx: &solana_sdk::transaction::Transaction,
+        last_valid_block_height: u64,
+        timeout: Duration,
+    ) -> Result<Signature, String> {
+        let confirmed = solana_sdk::commitment_config::CommitmentConfig::confirmed();
+        let send_cfg = solana_rpc_client_api::config::RpcSendTransactionConfig {
+            preflight_commitment: Some(confirmed.commitment),
+            ..Default::default()
+        };
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
+        let sig = rpc
+            .send_transaction_with_config(tx, send_cfg)
+            .await
+            .map_err(|e| format!("sendTransaction: {}", arb_config::redact_url(&e.to_string())))?;
+
+        let started = std::time::Instant::now();
+        let mut last_resend = started;
+        loop {
+            if started.elapsed() >= timeout {
+                return Err(format!("confirmation timeout after {}s for sig {}", timeout.as_secs(), sig));
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let status_opt = match rpc.get_signature_statuses(&[sig]).await {
+                Ok(resp) => resp.value.into_iter().next().flatten().map(|st| {
+                    let ok = st.satisfies_commitment(confirmed);
+                    let err_s = st.err.map(|e| format!("{e:?}"));
+                    (ok, err_s)
+                }),
+                Err(_) => None,
+            };
+            let bh_opt = rpc.get_block_height_with_commitment(confirmed).await.ok();
+            match evaluate_status_poll(status_opt, bh_opt, last_valid_block_height) {
+                StatusPollVerdict::Confirmed => return Ok(sig),
+                StatusPollVerdict::Failed(e) => return Err(format!("tx failed on-chain: {e}")),
+                StatusPollVerdict::Expired => {
+                    return Err(format!(
+                        "blockhash expired (confirmed bh > {last_valid_block_height}) for sig {sig}"
+                    ));
+                }
+                StatusPollVerdict::Pending => {
+                    if last_resend.elapsed() >= Duration::from_secs(2) {
+                        let _ = rpc.send_transaction_with_config(tx, send_cfg).await;
+                        last_resend = std::time::Instant::now();
+                    }
+                }
+            }
+        }
+    }
+
+    fn cached_spl_token_rent_slot() -> &'static std::sync::Mutex<Option<(std::time::Instant, u64)>> {
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, u64)>>> =
+            std::sync::OnceLock::new();
+        CACHE.get_or_init(|| std::sync::Mutex::new(None))
+    }
+
+    /// Fetch SPL Token account rent exemption with a 10-minute in-process cache.
+    async fn fetch_spl_token_rent_cached(read_rpc: &RpcClient) -> Result<u64, String> {
+        const SPL_TOKEN_ACCOUNT_LEN: usize = 165;
+        const RENT_CACHE_TTL: Duration = Duration::from_secs(600);
+        if let Ok(guard) = cached_spl_token_rent_slot().lock() {
+            if let Some((ts, lamports)) = *guard {
+                if ts.elapsed() < RENT_CACHE_TTL && lamports > 0 {
+                    return Ok(lamports);
+                }
+            }
+        }
+        let rent = read_rpc
+            .get_minimum_balance_for_rent_exemption(SPL_TOKEN_ACCOUNT_LEN)
+            .await
+            .map_err(|e| {
+                format!(
+                    "rent exemption (rebalance): {}",
+                    arb_config::redact_url(&e.to_string())
+                )
+            })?;
+        if let Ok(mut guard) = cached_spl_token_rent_slot().lock() {
+            *guard = Some((std::time::Instant::now(), rent));
+        }
+        Ok(rent)
+    }
+
     /// Fetch all open non-wSOL SPL Token accounts owned by `payer`:
     /// returns `(ata_pubkey, mint_pubkey, raw_token_amount, lamports)`.
     pub async fn fetch_open_intermediate_atas(
@@ -470,9 +589,19 @@ pub mod real {
         wsol_mint: &Pubkey,
         max_dust_raw_units: u64,
     ) -> Result<(usize, u64), String> {
+        reclaim_dust_intermediate_atas_with_read_rpc(rpc, rpc, payer_kp, wsol_mint, max_dust_raw_units).await
+    }
+
+    pub async fn reclaim_dust_intermediate_atas_with_read_rpc(
+        send_rpc: &RpcClient,
+        read_rpc: &RpcClient,
+        payer_kp: &solana_sdk::signer::keypair::Keypair,
+        wsol_mint: &Pubkey,
+        max_dust_raw_units: u64,
+    ) -> Result<(usize, u64), String> {
         use solana_sdk::signer::Signer;
         let payer = payer_kp.pubkey();
-        let atas = fetch_open_intermediate_atas(rpc, &payer, wsol_mint).await?;
+        let atas = fetch_open_intermediate_atas(read_rpc, &payer, wsol_mint).await?;
         let eligible: Vec<(Pubkey, Pubkey, u64, u64)> = atas
             .into_iter()
             .filter(|(_, _, amt, _)| *amt <= max_dust_raw_units)
@@ -480,7 +609,7 @@ pub mod real {
         if eligible.is_empty() {
             return Ok((0, 0));
         }
-
+        let confirmed = solana_sdk::commitment_config::CommitmentConfig::confirmed();
         let mut total_closed = 0usize;
         let mut total_reclaimed = 0u64;
         for chunk in eligible.chunks(6) {
@@ -494,8 +623,8 @@ pub mod real {
                 chunk_lamports = chunk_lamports.saturating_add(*lamports);
             }
             arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
-            let bh = rpc
-                .get_latest_blockhash()
+            let (bh, last_valid_bh) = send_rpc
+                .get_latest_blockhash_with_commitment(confirmed)
                 .await
                 .map_err(|e| format!("getLatestBlockhash (reclaim): {}", arb_config::redact_url(&e.to_string())))?;
             let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
@@ -504,10 +633,9 @@ pub mod real {
                 &[payer_kp],
                 bh,
             );
-            arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
-            rpc.send_and_confirm_transaction(&tx)
+            send_and_confirm_via_statuses(send_rpc, &tx, last_valid_bh, Duration::from_secs(45))
                 .await
-                .map_err(|e| format!("reclaim dust ATA tx: {}", arb_config::redact_url(&e.to_string())))?;
+                .map_err(|e| format!("reclaim dust ATA tx: {e}"))?;
             total_closed += chunk.len();
             total_reclaimed = total_reclaimed.saturating_add(chunk_lamports);
         }
@@ -525,8 +653,27 @@ pub mod real {
         target_native_sol: f64,
         min_wsol_reserve_lamports: u64,
     ) -> Result<Option<String>, String> {
+        maybe_rebalance_wsol_to_native_ephemeral_with_read_rpc(
+            rpc,
+            rpc,
+            payer_kp,
+            min_native_sol,
+            target_native_sol,
+            min_wsol_reserve_lamports,
+        )
+        .await
+    }
+
+    pub async fn maybe_rebalance_wsol_to_native_ephemeral_with_read_rpc(
+        rpc: &RpcClient,
+        read_rpc: &RpcClient,
+        payer_kp: &solana_sdk::signer::keypair::Keypair,
+        min_native_sol: f64,
+        target_native_sol: f64,
+        min_wsol_reserve_lamports: u64,
+    ) -> Result<Option<String>, String> {
         use solana_sdk::instruction::{AccountMeta, Instruction};
-        use solana_sdk::signer::{keypair::Keypair, Signer};
+        use solana_sdk::signer::Signer;
         let payer = payer_kp.pubkey();
         arb_metrics::count_rpc(arb_metrics::RpcMethod::GetBalance);
         let native_lamports = rpc
@@ -563,10 +710,15 @@ pub mod real {
             .map_err(|e| format!("parse token program: {e}"))?;
 
         arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
-        let Ok(bal) = rpc.get_token_account_balance(&wsol_ata).await else {
+        let Ok(wsol_acc) = rpc.get_account(&wsol_ata).await else {
             return Ok(None);
         };
-        let raw_wsol = bal.amount.trim().parse::<u64>().unwrap_or(0);
+        if wsol_acc.data.len() < 72 {
+            return Ok(None);
+        }
+        let raw_wsol = u64::from_le_bytes(
+            wsol_acc.data[64..72].try_into().unwrap_or([0u8; 8]),
+        );
         let excess_wsol = raw_wsol.saturating_sub(min_wsol_reserve_lamports);
         let unwrap_lamports = excess_wsol.min(deficit_l);
         if unwrap_lamports < 5_000_000 {
@@ -574,13 +726,11 @@ pub mod real {
         }
 
         const SPL_TOKEN_ACCOUNT_LEN: usize = 165;
-        let eph_rent = rpc
-            .get_minimum_balance_for_rent_exemption(SPL_TOKEN_ACCOUNT_LEN)
-            .await
-            .map_err(|e| format!("rent exemption (rebalance): {}", arb_config::redact_url(&e.to_string())))?;
+        let eph_rent = fetch_spl_token_rent_cached(read_rpc).await?;
+        let confirmed = solana_sdk::commitment_config::CommitmentConfig::confirmed();
         arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
-        let bh = rpc
-            .get_latest_blockhash()
+        let (bh, last_valid_bh) = rpc
+            .get_latest_blockhash_with_commitment(confirmed)
             .await
             .map_err(|e| format!("getLatestBlockhash (rebalance): {}", arb_config::redact_url(&e.to_string())))?;
 
@@ -629,11 +779,9 @@ pub mod real {
             &[payer_kp],
             bh,
         );
-        arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
-        let sig = rpc
-            .send_and_confirm_transaction(&tx)
+        let sig = send_and_confirm_via_statuses(rpc, &tx, last_valid_bh, Duration::from_secs(45))
             .await
-            .map_err(|e| format!("ephemeral wsol rebalance tx: {}", arb_config::redact_url(&e.to_string())))?;
+            .map_err(|e| format!("ephemeral wsol rebalance tx: {e}"))?;
         Ok(Some(sig.to_string()))
     }
 
@@ -662,6 +810,15 @@ pub mod real {
         payer: &Pubkey,
         wsol_mint: &Pubkey,
     ) -> Result<f64, String> {
+        fetch_hub_balance_sol_with_read_rpc(rpc, rpc, payer, wsol_mint).await
+    }
+
+    pub async fn fetch_hub_balance_sol_with_read_rpc(
+        rpc: &RpcClient,
+        read_rpc: &RpcClient,
+        payer: &Pubkey,
+        wsol_mint: &Pubkey,
+    ) -> Result<f64, String> {
         arb_metrics::count_rpc(arb_metrics::RpcMethod::GetBalance);
         let lamports = rpc
             .get_balance(payer)
@@ -670,7 +827,7 @@ pub mod real {
         let mut sol = lamports as f64 / 1e9;
 
         arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
-        let atas = rpc
+        let atas = read_rpc
             .get_token_accounts_by_owner(
                 payer,
                 solana_rpc_client_api::request::TokenAccountsFilter::Mint(
@@ -690,7 +847,7 @@ pub mod real {
                 .parse()
                 .map_err(|_| format!("bad ata pubkey {}", keyed.pubkey))?;
             arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
-            match rpc.get_token_account_balance(&ata).await {
+            match read_rpc.get_token_account_balance(&ata).await {
                 Ok(b) => {
                     sol += super::parse_token_amount_ui(&b.amount, b.decimals, b.ui_amount);
                 }
@@ -779,5 +936,26 @@ mod tests {
         assert_eq!(p.sig_str, sig);
         assert!(!p.expired());
         assert!(real::PendingTx::new("not-a-sig", 0.0).is_none());
+    }
+
+    #[test]
+    fn test_evaluate_status_poll_without_is_blockhash_valid() {
+        use real::{evaluate_status_poll, StatusPollVerdict};
+        assert_eq!(
+            evaluate_status_poll(Some((true, None)), Some(100), 150),
+            StatusPollVerdict::Confirmed
+        );
+        assert_eq!(
+            evaluate_status_poll(Some((false, Some("Custom(769)".into()))), Some(100), 150),
+            StatusPollVerdict::Failed("Custom(769)".into())
+        );
+        assert_eq!(
+            evaluate_status_poll(None, Some(151), 150),
+            StatusPollVerdict::Expired
+        );
+        assert_eq!(
+            evaluate_status_poll(Some((false, None)), Some(150), 150),
+            StatusPollVerdict::Pending
+        );
     }
 }

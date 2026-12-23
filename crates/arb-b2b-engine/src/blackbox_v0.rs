@@ -542,6 +542,39 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_dirty_counter(
     hydrated_cache: &mut rustc_hash::FxHashMap<u16, PoolStateEnum>,
     dirty_collided_counter: Option<&std::sync::atomic::AtomicU64>,
 ) -> Option<ArbOpportunity> {
+    solve_best_opportunity_int_with_cache_and_shred_counters(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        known_alts,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        hydrated_cache,
+        dirty_collided_counter,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_best_opportunity_int_with_cache_and_shred_counters(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    known_alts: &[AddressLookupTableAccount],
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    hydrated_cache: &mut rustc_hash::FxHashMap<u16, PoolStateEnum>,
+    dirty_collided_counter: Option<&std::sync::atomic::AtomicU64>,
+    overlay_filtered_counter: Option<&std::sync::atomic::AtomicU64>,
+) -> Option<ArbOpportunity> {
     let detect_slot = exact_store.watermark_slot().max(exact_store.max_slot());
     let eff_lag = AccountStore::effective_live_max_lag(max_slot_lag);
     let now_ts_opt = read_passive_sysvar_clock_ts_at_slot(exact_store, detect_slot, eff_lag);
@@ -691,9 +724,30 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_dirty_counter(
         EvalTrigger::PreBlockClientSwap { .. } => detect_slot,
     };
 
+    let is_pk_dirty = |pk: &Pubkey| -> bool {
+        let kb = pk.to_bytes();
+        dirty_set.is_dirty_checked(
+            &kb,
+            dirty_min_slot,
+            exact_store.last_write_slot(&kb),
+            |s, sig8| exact_store.has_applied_tx(&kb, s, sig8),
+        )
+    };
+
     for (r_idx, route) in routes.iter().enumerate() {
         let is_wsol = &route.borrow_mint == wsol_mint;
         if !is_wsol && !live_cfg.allow_usdc_borrow {
+            continue;
+        }
+        if is_shred_trigger
+            && !route
+                .legs
+                .iter()
+                .any(|leg| overlays.iter().any(|(ov_id, _)| *ov_id == leg.pool_id))
+        {
+            if let Some(cnt) = overlay_filtered_counter {
+                cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             continue;
         }
         let mut collided = false;
@@ -702,13 +756,9 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_dirty_counter(
                 continue;
             }
             if let Some(meta) = universe.pools.get(usize::from(leg.pool_id)) {
-                if dirty_set.is_dirty_at_or_after(&meta.pool_pk.to_bytes(), dirty_min_slot)
-                    || meta
-                        .vault_a
-                        .is_some_and(|v| dirty_set.is_dirty_at_or_after(&v.to_bytes(), dirty_min_slot))
-                    || meta
-                        .vault_b
-                        .is_some_and(|v| dirty_set.is_dirty_at_or_after(&v.to_bytes(), dirty_min_slot))
+                if is_pk_dirty(&meta.pool_pk)
+                    || meta.vault_a.is_some_and(|v| is_pk_dirty(&v))
+                    || meta.vault_b.is_some_and(|v| is_pk_dirty(&v))
                 {
                     collided = true;
                     break;
@@ -2714,6 +2764,62 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_metrics(
     stage2a: Stage2aExecutionPolicy,
     shred_dirty_collided_counter: Option<&std::sync::atomic::AtomicU64>,
 ) -> Option<DualSignedV0Payloads> {
+    solve_and_build_v0_multi_rail_stage2a_with_shred_metrics(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        warm_alts,
+        client_decode_alts,
+        recent_blockhash,
+        kamino_reserves,
+        payer,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        jito_tip_account,
+        br_tip_account,
+        jitodontfront,
+        br_policy_override,
+        swqos_cfg,
+        router_program_id_opt,
+        stage2a,
+        shred_dirty_collided_counter,
+        None,
+    )
+}
+
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn solve_and_build_v0_multi_rail_stage2a_with_shred_metrics(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    client_decode_alts: &[AddressLookupTableAccount],
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    jito_tip_account: Option<Pubkey>,
+    br_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
+    br_policy_override: Option<Option<(u64, u64)>>,
+    swqos_cfg: Option<SwqosBuildConfig>,
+    router_program_id_opt: Option<Pubkey>,
+    stage2a: Stage2aExecutionPolicy,
+    shred_dirty_collided_counter: Option<&std::sync::atomic::AtomicU64>,
+    shred_overlay_filtered_counter: Option<&std::sync::atomic::AtomicU64>,
+) -> Option<DualSignedV0Payloads> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use solana_sdk::{
         message::VersionedMessage,
@@ -2757,7 +2863,7 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_metrics(
         ..*solver_cfg
     };
 
-    let opp = solve_best_opportunity_int_with_cache_and_dirty_counter(
+    let opp = solve_best_opportunity_int_with_cache_and_shred_counters(
         trigger,
         universe,
         exact_store,
@@ -2770,6 +2876,7 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_metrics(
         array_radius,
         &mut hydrated_cache,
         shred_dirty_collided_counter,
+        shred_overlay_filtered_counter,
     )?;
 
     let (jito_split, br_split) = compute_dual_rail_fee_split(

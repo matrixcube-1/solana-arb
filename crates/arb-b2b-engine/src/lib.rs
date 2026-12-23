@@ -25,6 +25,7 @@ pub use blackbox_v0::{
     solve_and_build_v0_dual_jito_and_blockrazor_with_policy,
     solve_and_build_v0_dual_jito_and_blockrazor_with_router,
     solve_and_build_v0_multi_rail_stage2a, solve_and_build_v0_multi_rail_stage2a_with_metrics,
+    solve_and_build_v0_multi_rail_stage2a_with_shred_metrics,
     solve_and_build_v0_multi_rail_with_router,
     solve_and_build_v0_with_relay, solve_and_build_v0_with_relay_and_client_alts,
     solve_and_build_v0_with_relay_and_router,
@@ -37,6 +38,7 @@ pub use client_tx_decoder::{
     decode_client_swap_bytes, decode_client_swap_bytes_with_alts,
     decode_client_swap_bytes_with_alts_and_store, decode_client_swaps_option_b_with_alts_and_store,
     extract_v0_alt_table_keys, for_each_v0_alt_resolved_key, simulate_virtual_post_client_swap,
+    v0_tx_has_unresolved_writable_alt,
     ClientSwapSource, DecodedClientSwap, DecodedClientSwapBatch, COLD_CLIENT_ALT_SENTINEL,
 };
 pub use exact_int_solver::{
