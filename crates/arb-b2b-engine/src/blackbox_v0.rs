@@ -438,6 +438,82 @@ pub const fn policy_revshare_recipient(policy: &B2bBidPolicy) -> Option<Pubkey> 
     }
 }
 
+/// Per-call microsecond stage breakdown for `PreBlockClientSwap` latency profiling.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ShredSolveProfile {
+    pub lock_wait_us: u64,
+    pub overlay_us: u64,
+    pub fx_us: u64,
+    pub route_scan_hydrate_us: u64,
+    pub opt_borrow_us: u64,
+    pub v0_build_sign_us: u64,
+    pub victim_build_us: u64,
+    pub routes_checked: u64,
+    pub hydrated_misses: u64,
+    pub candidates_cnt: u64,
+}
+
+/// Extract exact `0-ULP` predicted post-swap vault balances for a decoded client swap
+/// (`(vault_pk, pre_amount, post_amount)` entries) across all 5 non-DLMM venues.
+pub fn compute_predicted_post_swap_vaults(
+    client_tx_bytes: &[u8],
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    known_alts: &[AddressLookupTableAccount],
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    max_slot_lag: u64,
+    array_radius: i32,
+) -> Vec<(Pubkey, u64, u64)> {
+    let detect_slot = exact_store.watermark_slot().max(exact_store.max_slot());
+    let eff_lag = AccountStore::effective_live_max_lag(max_slot_lag);
+    let now_ts_opt = read_passive_sysvar_clock_ts_at_slot(exact_store, detect_slot, eff_lag);
+    let Some(batch) = decode_client_swaps_option_b_with_alts_and_store(
+        client_tx_bytes,
+        universe,
+        wsol_mint,
+        usdc_mint,
+        known_alts,
+        Some(exact_store),
+    ) else {
+        return Vec::new();
+    };
+    let read_u64_amt = |pk: &Pubkey| -> Option<u64> {
+        let d = exact_store.get_at_slot(&pk.to_bytes(), detect_slot, eff_lag)?;
+        if d.len() < 72 {
+            return None;
+        }
+        Some(u64::from_le_bytes(d[64..72].try_into().ok()?))
+    };
+    let mut out = Vec::new();
+    for decoded in &batch.legs {
+        let Some(meta) = universe.pools.get(usize::from(decoded.pool_id)) else {
+            continue;
+        };
+        let (Some(va), Some(vb)) = (meta.vault_a, meta.vault_b) else {
+            continue;
+        };
+        let (Some(pre_a), Some(pre_b)) = (read_u64_amt(&va), read_u64_amt(&vb)) else {
+            continue;
+        };
+        let pre = hydrate_pool_state_ro(meta, exact_store, now_ts_opt, detect_slot, eff_lag, array_radius);
+        let Ok(q) = crate::exact_int_solver::quote_pool_state_exact(&pre, decoded.amount_in_raw, decoded.client_a_to_b) else {
+            continue;
+        };
+        if decoded.min_out_raw > 0 && q.amount_out < decoded.min_out_raw {
+            continue;
+        }
+        let (post_a, post_b) = if decoded.client_a_to_b {
+            (pre_a.saturating_add(decoded.amount_in_raw), pre_b.saturating_sub(q.amount_out))
+        } else {
+            (pre_a.saturating_sub(q.amount_out), pre_b.saturating_add(decoded.amount_in_raw))
+        };
+        out.push((va, pre_a, post_a));
+        out.push((vb, pre_b, post_b));
+    }
+    out
+}
+
 /// Pure synchronous `< 2 ms` mathematical solver (usable in both default & `--features solana` builds).
 #[allow(clippy::too_many_arguments)]
 pub fn solve_best_opportunity_int(
@@ -575,6 +651,42 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_shred_counters(
     dirty_collided_counter: Option<&std::sync::atomic::AtomicU64>,
     overlay_filtered_counter: Option<&std::sync::atomic::AtomicU64>,
 ) -> Option<ArbOpportunity> {
+    solve_best_opportunity_int_with_cache_and_profile(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        known_alts,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        hydrated_cache,
+        dirty_collided_counter,
+        overlay_filtered_counter,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    known_alts: &[AddressLookupTableAccount],
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    hydrated_cache: &mut rustc_hash::FxHashMap<u16, PoolStateEnum>,
+    dirty_collided_counter: Option<&std::sync::atomic::AtomicU64>,
+    overlay_filtered_counter: Option<&std::sync::atomic::AtomicU64>,
+    mut profile_out: Option<&mut ShredSolveProfile>,
+) -> Option<ArbOpportunity> {
+    let t_overlay = std::time::Instant::now();
     let detect_slot = exact_store.watermark_slot().max(exact_store.max_slot());
     let eff_lag = AccountStore::effective_live_max_lag(max_slot_lag);
     let now_ts_opt = read_passive_sysvar_clock_ts_at_slot(exact_store, detect_slot, eff_lag);
@@ -604,17 +716,24 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_shred_counters(
                 let Some(meta) = universe.pools.get(usize::from(decoded.pool_id)) else {
                     continue;
                 };
-                let pre = if let Some(prev) = hydrated_cache.get(&decoded.pool_id) {
+                let ov_idx = overlays.iter().position(|(id, _)| *id == decoded.pool_id);
+                let pre = if let Some(i) = ov_idx {
+                    overlays[i].1.clone()
+                } else if let Some(prev) = hydrated_cache.get(&decoded.pool_id) {
                     prev.clone()
                 } else {
-                    hydrate_pool_state_ro(
+                    let h = hydrate_pool_state_ro(
                         meta,
                         exact_store,
                         now_ts_opt,
                         detect_slot,
                         eff_lag,
                         array_radius,
-                    )
+                    );
+                    if !matches!(h, PoolStateEnum::Unready) {
+                        hydrated_cache.insert(decoded.pool_id, h.clone());
+                    }
+                    h
                 };
                 let Some(post) = simulate_virtual_post_client_swap_with_constraints(
                     &pre,
@@ -625,9 +744,9 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_shred_counters(
                 ) else {
                     continue;
                 };
-                hydrated_cache.insert(decoded.pool_id, post.clone());
-                if let Some(existing) = overlays.iter_mut().find(|(id, _)| *id == decoded.pool_id) {
-                    existing.1 = post;
+                // Keep `hydrated_cache` strictly clean (never contaminated by virtual client swaps)!
+                if let Some(i) = ov_idx {
+                    overlays[i].1 = post;
                 } else {
                     overlays.push((decoded.pool_id, post));
                 }
@@ -642,6 +761,10 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_shred_counters(
         }
     };
 
+    if let Some(p) = profile_out.as_deref_mut() {
+        p.overlay_us = t_overlay.elapsed().as_micros() as u64;
+    }
+    let t_fx = std::time::Instant::now();
     let needs_usdc_fx = live_cfg.allow_usdc_borrow
         && target_mints.iter().any(|tm| {
             *tm == *wsol_mint
@@ -672,6 +795,10 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_shred_counters(
         live_cfg.allow_usdc_borrow = false;
     }
 
+    if let Some(p) = profile_out.as_deref_mut() {
+        p.fx_us = t_fx.elapsed().as_micros() as u64;
+    }
+    let t_scan = std::time::Instant::now();
     let mut single_slice: Option<&[crate::types::PrecomputedRoute]> = None;
     let mut merged_routes: Vec<crate::types::PrecomputedRoute> = Vec::new();
     if target_mints.len() == 1 {
@@ -735,6 +862,9 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_shred_counters(
     };
 
     for (r_idx, route) in routes.iter().enumerate() {
+        if let Some(p) = profile_out.as_deref_mut() {
+            p.routes_checked = p.routes_checked.saturating_add(1);
+        }
         let is_wsol = &route.borrow_mint == wsol_mint;
         if !is_wsol && !live_cfg.allow_usdc_borrow {
             continue;
@@ -783,20 +913,35 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_shred_counters(
                 }
                 continue;
             }
-            let st = hydrated_cache.entry(leg.pool_id).or_insert_with(|| {
-                match universe.pools.get(usize::from(leg.pool_id)) {
-                    Some(m) => hydrate_pool_state_ro(
-                        m,
-                        exact_store,
-                        now_ts_opt,
-                        detect_slot,
-                        eff_lag,
-                        array_radius,
-                    ),
-                    None => PoolStateEnum::Unready,
+            let mut need_remove = false;
+            let st_unready = {
+                let st = hydrated_cache.entry(leg.pool_id).or_insert_with(|| {
+                    if let Some(p) = profile_out.as_deref_mut() {
+                        p.hydrated_misses = p.hydrated_misses.saturating_add(1);
+                    }
+                    match universe.pools.get(usize::from(leg.pool_id)) {
+                        Some(m) => hydrate_pool_state_ro(
+                            m,
+                            exact_store,
+                            now_ts_opt,
+                            detect_slot,
+                            eff_lag,
+                            array_radius,
+                        ),
+                        None => PoolStateEnum::Unready,
+                    }
+                });
+                if matches!(st, PoolStateEnum::Unready) {
+                    need_remove = true;
+                    true
+                } else {
+                    false
                 }
-            });
-            if matches!(st, PoolStateEnum::Unready) {
+            };
+            if need_remove {
+                hydrated_cache.remove(&leg.pool_id);
+            }
+            if st_unready {
                 all_ready = false;
                 break;
             }
@@ -866,9 +1011,14 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_shred_counters(
         candidates.push((r_idx, spot_acc));
     }
 
+    if let Some(p) = profile_out.as_deref_mut() {
+        p.route_scan_hydrate_us = t_scan.elapsed().as_micros() as u64;
+        p.candidates_cnt = candidates.len() as u64;
+    }
     if candidates.is_empty() {
         return None;
     }
+    let t_opt = std::time::Instant::now();
 
     // Evaluate widest spot spread candidates first so `best_net_lamports` rises immediately and
     // raises the exact prune floor on remaining sub-optimal routes.
@@ -957,6 +1107,9 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_shred_counters(
                 best = Some(opp);
             }
         }
+    }
+    if let Some(p) = profile_out.as_deref_mut() {
+        p.opt_borrow_us = t_opt.elapsed().as_micros() as u64;
     }
     best
 }
@@ -2820,6 +2973,126 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_shred_metrics(
     shred_dirty_collided_counter: Option<&std::sync::atomic::AtomicU64>,
     shred_overlay_filtered_counter: Option<&std::sync::atomic::AtomicU64>,
 ) -> Option<DualSignedV0Payloads> {
+    solve_and_build_v0_multi_rail_stage2a_with_profile(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        warm_alts,
+        client_decode_alts,
+        recent_blockhash,
+        kamino_reserves,
+        payer,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        jito_tip_account,
+        br_tip_account,
+        jitodontfront,
+        br_policy_override,
+        swqos_cfg,
+        router_program_id_opt,
+        stage2a,
+        shred_dirty_collided_counter,
+        shred_overlay_filtered_counter,
+        None,
+    )
+}
+
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn solve_and_build_v0_multi_rail_stage2a_with_profile(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    client_decode_alts: &[AddressLookupTableAccount],
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    jito_tip_account: Option<Pubkey>,
+    br_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
+    br_policy_override: Option<Option<(u64, u64)>>,
+    swqos_cfg: Option<SwqosBuildConfig>,
+    router_program_id_opt: Option<Pubkey>,
+    stage2a: Stage2aExecutionPolicy,
+    shred_dirty_collided_counter: Option<&std::sync::atomic::AtomicU64>,
+    shred_overlay_filtered_counter: Option<&std::sync::atomic::AtomicU64>,
+    mut profile_out: Option<&mut ShredSolveProfile>,
+) -> Option<DualSignedV0Payloads> {
+    let mut local_cache: rustc_hash::FxHashMap<u16, PoolStateEnum> =
+        rustc_hash::FxHashMap::default();
+    solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
+        trigger,
+        universe,
+        exact_store,
+        dirty_set,
+        warm_alts,
+        client_decode_alts,
+        recent_blockhash,
+        kamino_reserves,
+        payer,
+        wsol_mint,
+        usdc_mint,
+        solver_cfg,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        jito_tip_account,
+        br_tip_account,
+        jitodontfront,
+        br_policy_override,
+        swqos_cfg,
+        router_program_id_opt,
+        stage2a,
+        shred_dirty_collided_counter,
+        shred_overlay_filtered_counter,
+        profile_out.as_deref_mut(),
+        &mut local_cache,
+    )
+}
+
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, deprecated)]
+pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
+    trigger: &EvalTrigger<'_>,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    dirty_set: &ShredDirtySet,
+    warm_alts: &WarmAltSnapshot,
+    client_decode_alts: &[AddressLookupTableAccount],
+    recent_blockhash: Hash,
+    kamino_reserves: &KaminoReservePair,
+    payer: &Keypair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    solver_cfg: &SolverConfigInt,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    jito_tip_account: Option<Pubkey>,
+    br_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
+    br_policy_override: Option<Option<(u64, u64)>>,
+    swqos_cfg: Option<SwqosBuildConfig>,
+    router_program_id_opt: Option<Pubkey>,
+    stage2a: Stage2aExecutionPolicy,
+    shred_dirty_collided_counter: Option<&std::sync::atomic::AtomicU64>,
+    shred_overlay_filtered_counter: Option<&std::sync::atomic::AtomicU64>,
+    mut profile_out: Option<&mut ShredSolveProfile>,
+    hydrated_cache: &mut rustc_hash::FxHashMap<u16, PoolStateEnum>,
+) -> Option<DualSignedV0Payloads> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use solana_sdk::{
         message::VersionedMessage,
@@ -2855,15 +3128,13 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_shred_metrics(
     } else {
         decode_alts.as_slice()
     };
-    let mut hydrated_cache: rustc_hash::FxHashMap<u16, PoolStateEnum> =
-        rustc_hash::FxHashMap::default();
     let solver_cfg_stage2 = SolverConfigInt {
         min_gross_profit_lamports: stage2a.min_gross_profit_lamports,
         min_gross_profit_own_wsol_lamports: stage2a.min_gross_profit_own_wsol_lamports,
         ..*solver_cfg
     };
 
-    let opp = solve_best_opportunity_int_with_cache_and_shred_counters(
+    let opp = solve_best_opportunity_int_with_cache_and_profile(
         trigger,
         universe,
         exact_store,
@@ -2874,10 +3145,12 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_shred_metrics(
         &solver_cfg_stage2,
         max_slot_lag,
         array_radius,
-        &mut hydrated_cache,
+        hydrated_cache,
         shred_dirty_collided_counter,
         shred_overlay_filtered_counter,
+        profile_out.as_deref_mut(),
     )?;
+    let t_v0_build = std::time::Instant::now();
 
     let (jito_split, br_split) = compute_dual_rail_fee_split(
         opp.calibrated_cu_limit,
@@ -2980,7 +3253,7 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_shred_metrics(
             array_radius,
             wsol_mint,
             usdc_mint,
-            &mut hydrated_cache,
+            &mut *hydrated_cache,
         ) {
             fx_cfg.usdc_to_lamports_num = num;
             fx_cfg.usdc_to_lamports_den = den;
@@ -3391,6 +3664,9 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_shred_metrics(
         return None;
     }
 
+    if let Some(p) = profile_out.as_deref_mut() {
+        p.v0_build_sign_us = t_v0_build.elapsed().as_micros() as u64;
+    }
     Some(DualSignedV0Payloads {
         tx_jito,
         tx_br,

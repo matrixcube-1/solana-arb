@@ -22,11 +22,12 @@
 
 use anyhow::{bail, Context, Result};
 use arb_b2b_engine::{
-    build_synthetic_preblock_victim_v0, decode_client_swaps_option_b_with_alts_and_store,
-    extract_v0_alt_table_keys, for_each_v0_alt_resolved_key, new_shared_pool_universe,
-    recalibrate_and_sign_v0_payload, solve_and_build_v0_multi_rail_stage2a,
-    solve_and_build_v0_multi_rail_stage2a_with_shred_metrics,
-    v0_tx_has_unresolved_writable_alt,
+    build_synthetic_preblock_victim_v0, compute_predicted_post_swap_vaults,
+    decode_client_swaps_option_b_with_alts_and_store, extract_v0_alt_table_keys,
+    for_each_v0_alt_resolved_key, new_shared_pool_universe, recalibrate_and_sign_v0_payload,
+    solve_and_build_v0_multi_rail_stage2a,
+    solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache, PoolStateEnum,
+    v0_tx_has_unresolved_writable_alt, ShredSolveProfile,
     solve_and_build_v0_with_relay_and_router_with_client_alts, ArbOpportunity, B2bBidPolicy,
     ClientSwapSource, EvalTrigger, ExecutableDex, OfaSubmissionConfig, PoolUniverse,
     SharedPoolUniverse, SignedV0Payload, SolverConfigInt, Stage2aExecutionPolicy, SwqosBuildConfig,
@@ -990,6 +991,98 @@ fn enqueue_backfill_keys(
     }
 }
 
+/// Thread-local (`fra-brain-rt`) persistent hydrated `PoolStateEnum` cache with exact
+/// reverse-index invalidation on every Geyser commit (`0` stale states, never stores virtual overlays).
+struct PersistentPoolStateCache {
+    universe_ptr: usize,
+    states: FxHashMap<u16, PoolStateEnum>,
+    acct_to_pools: FxHashMap<[u8; 32], Vec<u16>>,
+    dex_and_fee_owners: FxHashSet<[u8; 32]>,
+}
+
+impl PersistentPoolStateCache {
+    fn new() -> Self {
+        let mut dex_and_fee_owners = FxHashSet::default();
+        for s in [
+            arb_quote_exact::pda::RAYDIUM_V4,
+            arb_quote_exact::pda::RAYDIUM_CPMM,
+            arb_quote_exact::pda::RAYDIUM_CLMM,
+            arb_quote_exact::pda::WHIRLPOOL,
+            arb_quote_exact::pda::METEORA_DLMM,
+            PUMPSWAP_PROGRAM_STR,
+            "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
+        ] {
+            if let Some(b) = arb_quote_exact::pda::from_b58(s) {
+                dex_and_fee_owners.insert(b);
+            }
+        }
+        Self {
+            universe_ptr: 0,
+            states: FxHashMap::default(),
+            acct_to_pools: FxHashMap::default(),
+            dex_and_fee_owners,
+        }
+    }
+
+    fn sync_universe(&mut self, snap: &PoolUniverse) {
+        let ptr = snap as *const PoolUniverse as usize;
+        if ptr == self.universe_ptr {
+            return;
+        }
+        self.universe_ptr = ptr;
+        self.states.clear();
+        self.acct_to_pools.clear();
+        for (idx, meta) in snap.pools.iter().enumerate() {
+            let Ok(pid) = u16::try_from(idx) else {
+                break;
+            };
+            let mut add = |pk: Pubkey| {
+                let entry = self.acct_to_pools.entry(pk.to_bytes()).or_default();
+                if !entry.contains(&pid) {
+                    entry.push(pid);
+                }
+            };
+            add(meta.pool_pk);
+            if let Some(va) = meta.vault_a {
+                add(va);
+            }
+            if let Some(vb) = meta.vault_b {
+                add(vb);
+            }
+            if let Some(cfg) = meta.amm_config {
+                add(cfg);
+            }
+            for arr in &meta.prewarmed_arrays {
+                add(*arr);
+            }
+        }
+    }
+
+    #[inline]
+    fn invalidate_update(&mut self, pubkey_b58: &str, pk_bytes: &[u8; 32], owner: &[u8; 32]) {
+        if self.states.is_empty() {
+            return;
+        }
+        if pubkey_b58 == SYSVAR_CLOCK_B58 {
+            self.states.clear();
+            return;
+        }
+        if let Some(pids) = self.acct_to_pools.get(pk_bytes) {
+            for pid in pids {
+                self.states.remove(pid);
+            }
+        } else if self.dex_and_fee_owners.contains(owner) {
+            // Unindexed DEX/fee account mutated (e.g. tick array outside prewarmed set) -> safe clear.
+            self.states.clear();
+        }
+    }
+
+    #[inline]
+    fn clear_states(&mut self) {
+        self.states.clear();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drain_and_commit_geyser_updates(
     first_opt: Option<ExactAccountUpdate>,
@@ -1011,6 +1104,7 @@ fn drain_and_commit_geyser_updates(
     backfill_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
     in_flight_backfill: &PlRwLock<FxHashSet<Pubkey>>,
     force_flush: bool,
+    mut pool_cache_opt: Option<&mut PersistentPoolStateCache>,
 ) -> Option<(u64, u64)> {
     let now = Instant::now();
     if let Some(first) = first_opt {
@@ -1025,6 +1119,9 @@ fn drain_and_commit_geyser_updates(
     let dropped = drops_ing.swap(0, Ordering::AcqRel);
     if dropped > 0 {
         coalescer.clear_staged();
+        if let Some(pc) = pool_cache_opt.as_deref_mut() {
+            pc.clear_states();
+        }
     }
     let (ready, tx_batches, multi_batches) = coalescer.drain_ready(now, force_flush);
     if ready.is_empty() {
@@ -1077,6 +1174,9 @@ fn drain_and_commit_geyser_updates(
                 );
             }
             if let Some(pk_b) = arb_quote_exact::pda::from_b58(&upd.pubkey) {
+                if let Some(pc) = pool_cache_opt.as_deref_mut() {
+                    pc.invalidate_update(&upd.pubkey, &pk_b, &upd.owner);
+                }
                 dirty_ing.ack_geyser_tx(
                     &pk_b,
                     upd.slot,
@@ -2746,6 +2846,19 @@ fn compute_profit_factor_x100(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DryInramVerdict {
+    Skipped,
+    Ok {
+        units_consumed: u64,
+        est_mainnet_cu: u64,
+        outbound_cu_limit: u64,
+    },
+    VictimReverted,
+    OurTxReverted,
+    IncompleteState,
+}
+
 fn run_dry_run_inram_svm_check(
     inram_svm: Option<&Arc<InRamSvmSimulator>>,
     store: &Arc<PlRwLock<AccountStore>>,
@@ -2763,15 +2876,19 @@ fn run_dry_run_inram_svm_check(
     in_flight_backfill: &PlRwLock<FxHashSet<Pubkey>>,
     preblock_victim_opt: Option<&(VersionedTransaction, Vec<(Pubkey, solana_sdk::account::Account)>)>,
     realistic_tx_bytes_opt: Option<usize>,
-) -> Option<(u64, u64, u64)> {
-    let sim = inram_svm?;
+    client_sig: &str,
+) -> (Option<(u64, u64, u64)>, DryInramVerdict) {
+    let Some(sim) = inram_svm else {
+        return (None, DryInramVerdict::Skipped);
+    };
     if !sim.is_boot_ready() || sim.loaded_program_count() == 0 {
-        return None;
+        return (None, DryInramVerdict::Skipped);
     }
     let now_ms = now_mono_ms();
-    if now_ms.saturating_sub(*last_sim_ms) < 50 {
-        return None;
+    if now_ms.saturating_sub(*last_sim_ms) < 5 {
+        return (None, DryInramVerdict::Skipped);
     }
+    let victim_built = preblock_victim_opt.is_some();
     *last_sim_ms = now_ms;
     static LAST_DRY_SYNCED_ABS_GEN: AtomicU64 = AtomicU64::new(0);
     let cur_gen = RPC_CONFIRMED_ABSENT_GEN.load(Ordering::Acquire);
@@ -2825,6 +2942,8 @@ fn run_dry_run_inram_svm_check(
                 source,
                 slot,
                 %route,
+                client_sig,
+                victim_built,
                 litesvm_cu = units_consumed,
                 est_mainnet_cu,
                 outbound_cu_limit,
@@ -2837,23 +2956,33 @@ fn run_dry_run_inram_svm_check(
                 fits_1232 = realistic_bytes <= MAX_TX_SIZE,
                 "[SHADOW INRAM-SVM PASS] LiteSVM simulated V0 bundle cleanly in RAM (0 SOL spent)"
             );
-            Some((units_consumed, est_mainnet_cu, outbound_cu_limit))
+            (
+                Some((units_consumed, est_mainnet_cu, outbound_cu_limit)),
+                DryInramVerdict::Ok {
+                    units_consumed,
+                    est_mainnet_cu,
+                    outbound_cu_limit,
+                },
+            )
         }
         InRamSvmOutcome::RuntimeError { err, sim_us } => {
+            let victim_reverted = err.starts_with("preblock_victim_reverted:");
             if source == "SHRED"
                 && preblock_victim_opt.is_none()
                 && (err.contains("Custom(769)") || err.contains("Custom(768)"))
             {
-                debug!(
+                info!(
                     source,
                     slot,
                     %route,
+                    client_sig,
+                    victim_built,
                     sim_us,
                     net_raw = signed.opportunity.net_profit_raw,
                     reason = %err,
                     "[SHADOW INRAM-SVM EXPECTED-PREBLOCK-SLIPPAGE] Store holds pre-client-swap reserves in dry-run"
                 );
-                return None;
+                return (None, DryInramVerdict::OurTxReverted);
             }
             rej_cnt.fetch_add(1, Ordering::Relaxed);
             let realistic_bytes = realistic_tx_bytes_opt.unwrap_or(signed.raw_tx_bytes.len());
@@ -2861,6 +2990,9 @@ fn run_dry_run_inram_svm_check(
                 source,
                 slot,
                 %route,
+                client_sig,
+                victim_built,
+                victim_reverted,
                 sim_us,
                 net_raw = signed.opportunity.net_profit_raw,
                 tx_v0_realistic_bytes = realistic_bytes,
@@ -2868,7 +3000,14 @@ fn run_dry_run_inram_svm_check(
                 reason = %err,
                 "[SHADOW INRAM-SVM REJECT] LiteSVM reverted simulated V0 bundle"
             );
-            None
+            (
+                None,
+                if victim_reverted {
+                    DryInramVerdict::VictimReverted
+                } else {
+                    DryInramVerdict::OurTxReverted
+                },
+            )
         }
         InRamSvmOutcome::IncompleteState {
             reason,
@@ -2880,18 +3019,27 @@ fn run_dry_run_inram_svm_check(
                 enqueue_backfill_keys(backfill_tx, in_flight_backfill, &st_ro, &missing_keys);
             }
             let prev_fb = fb_cnt.fetch_add(1, Ordering::Relaxed);
-            if prev_fb < 5 || prev_fb % 50 == 0 {
+            if prev_fb < 50 || prev_fb % 25 == 0 {
+                let missing_b58 = missing_keys
+                    .iter()
+                    .take(6)
+                    .map(|k| k.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
                 info!(
                     source,
                     slot,
                     %route,
+                    client_sig,
+                    victim_built,
                     sim_us,
                     missing_cnt = missing_keys.len(),
+                    missing_keys = %missing_b58,
                     reason = %reason,
                     "[SHADOW INRAM-SVM FALLBACK] Incomplete account state in RAM -> queued reactive backfill"
                 );
             }
-            None
+            (None, DryInramVerdict::IncompleteState)
         }
     }
 }
@@ -5401,7 +5549,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             }
         }
     }
-    if (!dry_run || config.execution.simulate_in_dry_run) && !rpc_url.contains('{') {
+    if config.execution.in_ram_svm_sim_enabled && !rpc_url.contains('{') {
         if let Some(ref sim) = inram_svm {
             sim.set_boot_ready(false);
             if let Ok(lma_wsol) = Pubkey::from_str(&kamino_reserves.wsol.lending_market_authority) {
@@ -5412,17 +5560,24 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             }
             let sim_cl = Arc::clone(sim);
             let rpc_cl = rpc_url.clone();
+            let include_dlmm_elf = config
+                .scanner
+                .dexes
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case("meteora_dlmm"));
             bg_tasks.push(tokio::spawn(async move {
-                let program_strs = [
+                let mut program_strs: Vec<&str> = vec![
                     arb_quote_exact::pda::RAYDIUM_V4,
                     arb_quote_exact::pda::RAYDIUM_CPMM,
                     arb_quote_exact::pda::RAYDIUM_CLMM,
                     arb_quote_exact::pda::WHIRLPOOL,
-                    arb_quote_exact::pda::METEORA_DLMM,
                     PUMPSWAP_PROGRAM_STR,
                     "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
                     "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD",
                 ];
+                if include_dlmm_elf {
+                    program_strs.push(arb_quote_exact::pda::METEORA_DLMM);
+                }
                 let mut pids: Vec<Pubkey> = program_strs
                     .iter()
                     .filter_map(|s| Pubkey::from_str(s).ok())
@@ -6879,6 +7034,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     let mut geyser_coalescer = GeyserTxCoalescer::new();
                     let mut last_eval_slot_by_mint: HashMap<Pubkey, (u64, u64)> = HashMap::new();
                     let mut pair_slot_dedup: FxHashMap<[u16; 4], u64> = FxHashMap::default();
+                    let mut persistent_pool_cache = PersistentPoolStateCache::new();
                     let mut seen_shred_sigs: std::collections::VecDeque<[u8; 64]> =
                         std::collections::VecDeque::with_capacity(4_096);
                     let mut seen_shred_sig_set: HashSet<[u8; 64]> = HashSet::with_capacity(4_096);
@@ -6916,6 +7072,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             BrainWake::Geyser(first) => {
                                 touched_mints.clear();
                                 let snap = uni_ing.load();
+                                persistent_pool_cache.sync_universe(&snap);
                                 let Some((bs, bw)) = drain_and_commit_geyser_updates(
                                     Some(first),
                                     &mut exact_meta_rx,
@@ -6936,6 +7093,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     Some(&backfill_tx_ing),
                                     &in_flight_bf_ing,
                                     false,
+                                    Some(&mut persistent_pool_cache),
                                 ) else {
                                     continue;
                                 };
@@ -6953,6 +7111,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             BrainWake::GeyserFlush => {
                                 touched_mints.clear();
                                 let snap = uni_ing.load();
+                                persistent_pool_cache.sync_universe(&snap);
                                 let Some((bs, bw)) = drain_and_commit_geyser_updates(
                                     None,
                                     &mut exact_meta_rx,
@@ -6973,6 +7132,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     Some(&backfill_tx_ing),
                                     &in_flight_bf_ing,
                                     false,
+                                    Some(&mut persistent_pool_cache),
                                 ) else {
                                     continue;
                                 };
@@ -7015,6 +7175,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     ActiveCountGuard::new_already_counted(Arc::clone(&shred_q_ing));
                                 touched_mints.clear();
                                 let snap = uni_ing.load();
+                                persistent_pool_cache.sync_universe(&snap);
                                 // Drain ONLY completed coalesced Geyser transactions BEFORE Shred evaluation
                                 // so `AccountStore` advances cleanly without partial-transaction state tearing.
                                 let drained_meta = drain_and_commit_geyser_updates(
@@ -7037,6 +7198,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     Some(&backfill_tx_ing),
                                     &in_flight_bf_ing,
                                     false,
+                                    Some(&mut persistent_pool_cache),
                                 );
                                 if let Some(ref lt) = leader_tracker_ing {
                                     lt.observe_slot(shred_slot);
@@ -7339,17 +7501,20 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 tip_pk_opt.is_some(),
                                                 br_tip_opt.is_some() && shred_br_policy.is_some(),
                                             );
+                                            let mut solve_prof = ShredSolveProfile::default();
                                             let dual_opt = if skip_on_geo {
                                                 None
                                             } else {
+                                                let t_lock = Instant::now();
                                                 let st_ro = store_ing.read();
+                                                solve_prof.lock_wait_us = t_lock.elapsed().as_micros() as u64;
                                                 clamp_eval_cfg_to_live_kamino_vaults(
                                                     &mut eval_cfg,
                                                     &st_ro,
                                                     &kamino_ing,
                                                 );
                                                 let alt_guard = alts_ing.load();
-                                                solve_and_build_v0_multi_rail_stage2a_with_shred_metrics(
+                                                let d_opt = solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                                                     &trigger,
                                                     &snap,
                                                     &st_ro,
@@ -7374,9 +7539,37 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     shred_stage2b_policy,
                                                     Some(&shred_dirty_collided_ing),
                                                     Some(&shred_overlay_filtered_ing),
-                                                )
+                                                    Some(&mut solve_prof),
+                                                    &mut persistent_pool_cache.states,
+                                                );
+                                                let p_tot = solve_prof.lock_wait_us
+                                                    + solve_prof.overlay_us
+                                                    + solve_prof.fx_us
+                                                    + solve_prof.route_scan_hydrate_us
+                                                    + solve_prof.opt_borrow_us
+                                                    + solve_prof.v0_build_sign_us;
+                                                static PROF_CALLS: AtomicU64 = AtomicU64::new(0);
+                                                let n_p = PROF_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+                                                if n_p <= 15 || n_p % 50 == 0 || p_tot >= 1_500 {
+                                                    info!(
+                                                        shred_slot,
+                                                        has_opp = d_opt.is_some(),
+                                                        lock_wait_us = solve_prof.lock_wait_us,
+                                                        overlay_us = solve_prof.overlay_us,
+                                                        fx_us = solve_prof.fx_us,
+                                                        route_scan_us = solve_prof.route_scan_hydrate_us,
+                                                        opt_borrow_us = solve_prof.opt_borrow_us,
+                                                        v0_build_us = solve_prof.v0_build_sign_us,
+                                                        routes_checked = solve_prof.routes_checked,
+                                                        hydrated_misses = solve_prof.hydrated_misses,
+                                                        candidates_cnt = solve_prof.candidates_cnt,
+                                                        "[SHRED PROFILE]"
+                                                    );
+                                                }
+                                                d_opt
                                             };
                                             if let Some(mut dual) = dual_opt {
+                                                let t_vic = Instant::now();
                                                 let victim_bundle_opt = if inram_svm_ing
                                                     .as_ref()
                                                     .is_some_and(|s| {
@@ -7410,6 +7603,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 } else {
                                                     None
                                                 };
+                                                solve_prof.victim_build_us = t_vic.elapsed().as_micros() as u64;
                                                 if !decoded_ok {
                                                     shred_dec_ing.fetch_add(1, Ordering::Relaxed);
                                                 }
@@ -7460,8 +7654,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         pair_sig[i] = leg.pool_id;
                                                     }
                                                     pair_sig.sort_unstable();
-                                                    let already_dispatched_pair_slot = !dry_run
-                                                        && shredstream_live_send
+                                                    let already_dispatched_pair_slot = (dry_run || shredstream_live_send)
                                                         && pair_slot_dedup
                                                             .get(&pair_sig)
                                                             .copied()
@@ -7961,24 +8154,33 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         let fits_own_wsol_055 =
                                                             dry_primary.opportunity.borrow_mint == wsol_mint
                                                                 && dry_primary.opportunity.flash_borrow_raw <= 55_000_000;
-                                                        let pred_vaults = victim_bundle_opt
-                                                            .as_ref()
-                                                            .map(|(_, ovs)| {
-                                                                let mut parts: Vec<String> = Vec::new();
-                                                                for (pk, acc) in ovs {
-                                                                    if acc.data.len() == 165 || (acc.data.len() >= 72 && acc.data.len() < 200) {
-                                                                        if let Ok(b) = acc.data[64..72].try_into() {
-                                                                            parts.push(format!("{}={}", pk, u64::from_le_bytes(b)));
-                                                                        }
-                                                                    }
-                                                                }
-                                                                parts.join(",")
-                                                            })
-                                                            .unwrap_or_default();
+                                                        let pred_vaults = {
+                                                            let st_ro = store_ing.read();
+                                                            let mut dec_alts_pv = Vec::with_capacity(
+                                                                active_alts_snap.len() + client_decode_alts.len(),
+                                                            );
+                                                            dec_alts_pv.extend(active_alts_snap.iter().cloned());
+                                                            dec_alts_pv.extend(client_decode_alts.iter().cloned());
+                                                            compute_predicted_post_swap_vaults(
+                                                                &raw_tx,
+                                                                &snap,
+                                                                &st_ro,
+                                                                &dec_alts_pv,
+                                                                &wsol_mint,
+                                                                &usdc_mint,
+                                                                max_slot_lag,
+                                                                array_radius,
+                                                            )
+                                                            .into_iter()
+                                                            .map(|(pk, pre, post)| format!("{}={}:{}", pk, pre, post))
+                                                            .collect::<Vec<_>>()
+                                                            .join(",")
+                                                        };
                                                         info!(
                                                             shred_slot,
                                                             %route,
                                                             client_sig = %client_sig_b58,
+                                                            victim_built = victim_bundle_opt.is_some(),
                                                             borrow_raw = dry_primary.opportunity.flash_borrow_raw,
                                                             gross_raw = dry_primary.opportunity.gross_profit_raw,
                                                             expected_net_raw = dry_primary.opportunity.net_profit_raw,
@@ -7989,6 +8191,16 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             fits_1232 = realistic_tx_bytes <= MAX_TX_SIZE,
                                                             pred_vaults = %pred_vaults,
                                                             solve_us,
+                                                            lock_wait_us = solve_prof.lock_wait_us,
+                                                            overlay_us = solve_prof.overlay_us,
+                                                            fx_us = solve_prof.fx_us,
+                                                            route_scan_us = solve_prof.route_scan_hydrate_us,
+                                                            opt_borrow_us = solve_prof.opt_borrow_us,
+                                                            v0_build_us = solve_prof.v0_build_sign_us,
+                                                            victim_build_us = solve_prof.victim_build_us,
+                                                            routes_checked = solve_prof.routes_checked,
+                                                            hydrated_misses = solve_prof.hydrated_misses,
+                                                            candidates_cnt = solve_prof.candidates_cnt,
                                                             sig = %dry_primary.signature_b58,
                                                             "[SHRED PRE-BLOCK SHADOW] Solved 0-ULP pre-block backrun (0 HTTP sent)"
                                                         );
@@ -8005,7 +8217,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             wsol_mint,
                                                             dry_out_atas,
                                                         );
-                                                        let _ = run_dry_run_inram_svm_check(
+                                                        let (_, dry_verdict) = run_dry_run_inram_svm_check(
                                                             inram_svm_ing.as_ref(),
                                                             &store_ing,
                                                             &alts_ing,
@@ -8022,7 +8234,17 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             &in_flight_bf_ing,
                                                             victim_bundle_opt.as_ref(),
                                                             realistic_tx_bytes_opt,
+                                                            &client_sig_b58,
                                                         );
+                                                        if matches!(
+                                                            dry_verdict,
+                                                            DryInramVerdict::Ok { .. } | DryInramVerdict::Skipped
+                                                        ) {
+                                                            if pair_slot_dedup.len() > 2_048 {
+                                                                pair_slot_dedup.clear();
+                                                            }
+                                                            pair_slot_dedup.insert(pair_sig, shred_slot);
+                                                        }
                                                     }
                                                 }
                                                 }
@@ -8339,7 +8561,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         } else {
                                             dual.tx_jito_vtx.clone().or_else(|| dual.tx_br_vtx.clone())
                                         };
-                                        let dry_inram_cal = run_dry_run_inram_svm_check(
+                                        let (dry_inram_cal, _) = run_dry_run_inram_svm_check(
                                             inram_svm_ing.as_ref(),
                                             &store_ing,
                                             &alts_ing,
@@ -8356,6 +8578,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             &in_flight_bf_ing,
                                             None,
                                             None,
+                                            "",
                                         );
                                         if let (Some((_, _, proj_cu)), Some(ref mut dry_vtx)) =
                                             (dry_inram_cal, dry_vtx_opt.as_mut())
@@ -13100,5 +13323,62 @@ mod tests {
                 .expect("size with empty alt");
         assert!(inline_sz > compressed_sz);
         assert!(pk != payer);
+    }
+
+    #[test]
+    fn persistent_pool_state_cache_invalidates_exact_pool_clock_and_unknown_dex_owner() {
+        use arb_b2b_engine::CuratedPoolMeta;
+        let pool_pk = Pubkey::new_unique();
+        let va = Pubkey::new_unique();
+        let vb = Pubkey::new_unique();
+        let arr0 = Pubkey::new_unique();
+        let meta = CuratedPoolMeta {
+            pool_pk,
+            pool_b58: pool_pk.to_string(),
+            dex: ExecutableDex::RaydiumClmm,
+            program_id: Pubkey::from_str(arb_quote_exact::pda::RAYDIUM_CLMM).unwrap(),
+            token_a_mint: Pubkey::new_unique(),
+            token_b_mint: Pubkey::new_unique(),
+            token_a_program: Pubkey::from_str(SPL_TOKEN_PROGRAM_STR).unwrap(),
+            token_b_program: Pubkey::from_str(SPL_TOKEN_PROGRAM_STR).unwrap(),
+            decimals_a: 9,
+            decimals_b: 6,
+            vault_a: Some(va),
+            vault_b: Some(vb),
+            amm_config: None,
+            prewarmed_arrays: vec![arr0],
+            base_fee_ppm: 2500,
+            empirical_leg_cu_p99: 100_000,
+            mev_score_scaled: 1,
+        };
+        let uni = PoolUniverse::from_curated_pools(1, 100, vec![meta], Pubkey::new_unique(), Pubkey::new_unique(), DEFAULT_CALIBRATED_REBATE_BPS);
+        let mut cache = PersistentPoolStateCache::new();
+        cache.sync_universe(&uni);
+
+        // Prewarmed tick array invalidates exact pool_id=0 only.
+        cache.states.insert(0, PoolStateEnum::Unready);
+        cache.states.insert(1, PoolStateEnum::Unready);
+        cache.invalidate_update(&arr0.to_string(), &arr0.to_bytes(), &[0u8; 32]);
+        assert!(!cache.states.contains_key(&0));
+        assert!(cache.states.contains_key(&1));
+
+        // Unknown account owned by RaydiumCLMM clears all states conservatively.
+        cache.states.insert(0, PoolStateEnum::Unready);
+        let clmm_owner = arb_quote_exact::pda::from_b58(arb_quote_exact::pda::RAYDIUM_CLMM).unwrap();
+        let unknown_pk = Pubkey::new_unique();
+        cache.invalidate_update(&unknown_pk.to_string(), &unknown_pk.to_bytes(), &clmm_owner);
+        assert!(cache.states.is_empty());
+
+        // SysvarClock update clears all states conservatively.
+        cache.states.insert(0, PoolStateEnum::Unready);
+        let clk_b = arb_quote_exact::pda::from_b58(SYSVAR_CLOCK_B58).unwrap();
+        cache.invalidate_update(SYSVAR_CLOCK_B58, &clk_b, &[0u8; 32]);
+        assert!(cache.states.is_empty());
+
+        // Unrelated non-DEX account does NOT evict cached state.
+        cache.states.insert(0, PoolStateEnum::Unready);
+        let unrelated = Pubkey::new_unique();
+        cache.invalidate_update(&unrelated.to_string(), &unrelated.to_bytes(), &[9u8; 32]);
+        assert!(cache.states.contains_key(&0));
     }
 }
