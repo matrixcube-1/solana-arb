@@ -261,3 +261,190 @@ fn compiled_pinocchio_router_sbpf_passes_size_rent_and_litesvm_guard_execution()
         other => panic!("expected IncompleteState for unloaded Upgradeable program, got {other:?}"),
     }
 }
+
+
+#[test]
+#[ignore]
+fn bench_litesvm_cow_preblock_victim_and_pinocchio_sbpf_release() {
+    use arb_svm_sim::SYNTH_PREBLOCK_VICTIM_PK;
+    use solana_sdk::{
+        account::Account,
+        signature::Signature,
+        system_instruction,
+    };
+    use std::time::Instant;
+
+    let elf_path = resolve_router_elf_path()
+        .expect("arb_pinocchio_router.so required for release LiteSVM CoW benchmark");
+    let sim = InRamSvmSimulator::new_empty();
+    let router_id = Pubkey::new_unique();
+    sim.load_program_elf_from_path(router_id, &elf_path)
+        .expect("load compiled Pinocchio sBPF ELF into LiteSVM");
+
+    let victim_payer = SYNTH_PREBLOCK_VICTIM_PK;
+    let our_payer = deterministic_kp(41);
+    let shared_acct = deterministic_kp(42).pubkey();
+    let mint_a = deterministic_kp(12).pubkey();
+    let mint_b = deterministic_kp(13).pubkey();
+    let source_ata = deterministic_kp(14).pubkey();
+    let mid_ata = deterministic_kp(15).pubkey();
+    let rogue_dex = deterministic_kp(16).pubkey();
+
+    let mut store = AccountStore::new();
+    let sys_owner = solana_sdk::system_program::ID.to_bytes();
+    let spl_owner = SPL_TOKEN_PROGRAM_ID.to_bytes();
+    store.upsert_with_full_meta(our_payer.pubkey().to_bytes(), 100, 1, None, sys_owner, 500_000, &[]);
+    store.upsert_with_full_meta(shared_acct.to_bytes(), 100, 1, None, sys_owner, 0, &[]);
+    store.upsert_with_full_meta(rogue_dex.to_bytes(), 100, 1, None, sys_owner, 0, &[]);
+    store.upsert_with_full_meta(
+        source_ata.to_bytes(),
+        100,
+        1,
+        None,
+        spl_owner,
+        2_039_280,
+        &build_spl_token_account(&mint_a, &our_payer.pubkey(), 100_000_000),
+    );
+    store.upsert_with_full_meta(
+        mid_ata.to_bytes(),
+        100,
+        1,
+        None,
+        spl_owner,
+        2_039_280,
+        &build_spl_token_account(&mint_b, &our_payer.pubkey(), 0),
+    );
+
+    let v_fund_ix = system_instruction::transfer(&victim_payer, &our_payer.pubkey(), 2_000_000);
+    let v_fund_msg =
+        V0Message::try_compile(&victim_payer, &[v_fund_ix], &[], Hash::new_unique()).unwrap();
+    let v_fund_tx = VersionedTransaction {
+        signatures: vec![Signature::default()],
+        message: VersionedMessage::V0(v_fund_msg),
+    };
+    let overrides = vec![(
+        victim_payer,
+        Account {
+            lamports: 10_000_000,
+            data: Vec::new(),
+            owner: solana_sdk::system_program::ID,
+            executable: false,
+            rent_epoch: 0,
+        },
+    )];
+
+    let our_transfer_ix = system_instruction::transfer(&our_payer.pubkey(), &shared_acct, 1_500_000);
+    let our_transfer_msg =
+        V0Message::try_compile(&our_payer.pubkey(), &[our_transfer_ix], &[], Hash::new_unique())
+            .unwrap();
+    let our_transfer_tx =
+        VersionedTransaction::try_new(VersionedMessage::V0(our_transfer_msg), &[&our_payer])
+            .unwrap();
+
+    let ix_rogue = Instruction {
+        program_id: router_id,
+        accounts: vec![
+            AccountMeta::new(our_payer.pubkey(), true),
+            AccountMeta::new(source_ata, false),
+            AccountMeta::new(mid_ata, false),
+            AccountMeta::new_readonly(rogue_dex, false),
+        ],
+        data: encode_two_hop_wire(0, 50_000_000, 10_000, 0, 3),
+    };
+    let msg_rogue =
+        V0Message::try_compile(&our_payer.pubkey(), &[ix_rogue], &[], Hash::new_unique())
+            .unwrap();
+    let tx_rogue =
+        VersionedTransaction::try_new(VersionedMessage::V0(msg_rogue), &[&our_payer]).unwrap();
+
+    let report = |label: &str, mut samples: Vec<u64>| {
+        samples.sort_unstable();
+        let n = samples.len();
+        let pct = |p: usize| -> u64 {
+            let idx = (n.saturating_sub(1) * p + 50) / 100;
+            samples[idx]
+        };
+        println!(
+            "[BENCH RELEASE] {label} (n={n}): min={}us p50={}us p95={}us p99={}us max={}us",
+            samples[0],
+            pct(50),
+            pct(95),
+            pct(99),
+            samples[n - 1]
+        );
+    };
+
+    // (i) CoW preblock victim overlay + SOL transfer TX
+    for _ in 0..20 {
+        let out = sim.simulate_v0_with_preblock_victim_from_store(
+            &v_fund_tx,
+            &overrides,
+            &our_transfer_tx,
+            &store,
+            &[],
+            200_000,
+            500_000,
+        );
+        assert!(matches!(out, InRamSvmOutcome::Ok { .. }));
+    }
+    let mut cow_transfer_us = Vec::with_capacity(200);
+    for _ in 0..200 {
+        let t0 = Instant::now();
+        let out = sim.simulate_v0_with_preblock_victim_from_store(
+            &v_fund_tx,
+            &overrides,
+            &our_transfer_tx,
+            &store,
+            &[],
+            200_000,
+            500_000,
+        );
+        let dt = t0.elapsed().as_micros() as u64;
+        assert!(matches!(out, InRamSvmOutcome::Ok { .. }));
+        cow_transfer_us.push(dt);
+    }
+    assert!(matches!(
+        sim.simulate_v0_from_store_with_payer_lamports(&our_transfer_tx, &store, &[], 200_000, 500_000),
+        InRamSvmOutcome::RuntimeError { .. }
+    ));
+    report("cow_preblock_victim_plus_transfer", cow_transfer_us);
+
+    // (ii) CoW preblock victim overlay + compiled Pinocchio sBPF router TX
+    for _ in 0..20 {
+        let out = sim.simulate_v0_with_preblock_victim_from_store(
+            &v_fund_tx,
+            &overrides,
+            &tx_rogue,
+            &store,
+            &[],
+            200_000,
+            500_000,
+        );
+        match out {
+            InRamSvmOutcome::RuntimeError { ref err, .. }
+                if err.contains("Custom(1024)") || err.contains("Custom(0x400)") => {}
+            other => panic!("unexpected CoW+sBPF outcome: {other:?}"),
+        }
+    }
+    let mut cow_sbpf_us = Vec::with_capacity(200);
+    for _ in 0..200 {
+        let t0 = Instant::now();
+        let out = sim.simulate_v0_with_preblock_victim_from_store(
+            &v_fund_tx,
+            &overrides,
+            &tx_rogue,
+            &store,
+            &[],
+            200_000,
+            500_000,
+        );
+        let dt = t0.elapsed().as_micros() as u64;
+        assert!(matches!(
+            out,
+            InRamSvmOutcome::RuntimeError { ref err, .. }
+                if err.contains("Custom(1024)") || err.contains("Custom(0x400)")
+        ));
+        cow_sbpf_us.push(dt);
+    }
+    report("cow_preblock_victim_plus_pinocchio_sbpf_whitelist", cow_sbpf_us);
+}

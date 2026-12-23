@@ -19,6 +19,7 @@ pub mod pallas;
 pub mod pool_update;
 pub mod shred_dirty;
 pub mod shred_entries;
+pub mod shreds_udp;
 pub mod shredstream_grpc;
 pub mod leader_schedule;
 pub mod tip_oracle;
@@ -31,8 +32,8 @@ pub use erpc_swqos::{
 };
 pub use leader_schedule::{
     extract_routable_cluster_node_addrs, parse_erpc_leader_slots, run_erpc_leader_slots_poller,
-    run_leader_schedule_poller, ErpcLeaderSlot, LeaderGeoFallback, LeaderScheduleSnapshot,
-    LeaderScheduleTracker, DEFAULT_JITO_VALIDATORS_URL,
+    run_leader_schedule_poller, run_leader_schedule_poller_with_fallback, ErpcLeaderSlot,
+    LeaderGeoFallback, LeaderScheduleSnapshot, LeaderScheduleTracker, DEFAULT_JITO_VALIDATORS_URL,
 };
 pub use grpc_stream::{
     run_yellowstone_stream, run_yellowstone_stream_with_control, ExactAccountUpdate,
@@ -64,6 +65,10 @@ pub use shred_dirty::{
 pub use shred_entries::{
     decode_probe_offset, decode_tx_account_keys, dex_program_filter, for_each_shred_tx,
     ShredTxSlice,
+};
+pub use shreds_udp::{
+    parse_merkle_shred, rs_recover_data_shards, run_udp_shreds_receiver, ShredUdpAssembler,
+    ShredUdpConfig, ShredUdpRecoveryMode, ShredUdpStats,
 };
 pub use shredstream_grpc::{run_shredstream_with_shutdown, ShredBatch};
 pub use tip_oracle::{

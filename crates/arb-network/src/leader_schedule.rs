@@ -70,6 +70,18 @@ impl LeaderScheduleTracker {
         self.live_slot_hint.load(Ordering::Relaxed)
     }
 
+    /// Return the 32-byte Ed25519 identity pubkey of the scheduled leader for `slot`, if known.
+    pub fn leader_pubkey_bytes(&self, slot: u64) -> Option<[u8; 32]> {
+        let snap = self.inner.load();
+        if snap.slot_leaders.is_empty() || slot < snap.start_slot {
+            return None;
+        }
+        let idx = usize::try_from(slot - snap.start_slot).ok()?;
+        let id = snap.slot_leaders.get(idx)?;
+        let decoded = bs58::decode(id).into_vec().ok()?;
+        decoded.try_into().ok()
+    }
+
     pub fn update(&self, snapshot: LeaderScheduleSnapshot) {
         self.inner.store(Arc::new(snapshot));
     }
@@ -813,11 +825,13 @@ pub async fn run_erpc_leader_slots_poller(
     tracker: Arc<LeaderScheduleTracker>,
     shutdown: watch::Receiver<bool>,
 ) {
+    // Pure ERPC mode: do NOT poll `kobe.mainnet.jito.network`.
+    // Call `run_erpc_leader_slots_poller_with_jito_url` explicitly if Jito validator data is ever needed.
     run_erpc_leader_slots_poller_with_jito_url(
         rpc_url,
         region,
         refresh_secs,
-        DEFAULT_JITO_VALIDATORS_URL.to_string(),
+        String::new(),
         tracker,
         shutdown,
     )
@@ -1011,11 +1025,34 @@ pub async fn run_leader_schedule_poller(
     rpc_url: String,
     jito_validators_url: String,
     tracker: Arc<LeaderScheduleTracker>,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_leader_schedule_poller_with_fallback(
+        rpc_url,
+        None,
+        jito_validators_url,
+        tracker,
+        shutdown,
+    )
+    .await;
+}
+
+/// Same as [`run_leader_schedule_poller`], falling back to `fallback_rpc_url` (e.g. public
+/// Solana RPC) when the primary Unlimited RPC returns `-32601` / rejects `getSlotLeaders` or
+/// `getClusterNodes`. Throttles fallback `getSlotLeaders` refreshes to once every 16 s.
+pub async fn run_leader_schedule_poller_with_fallback(
+    rpc_url: String,
+    fallback_rpc_url: Option<String>,
+    jito_validators_url: String,
+    tracker: Arc<LeaderScheduleTracker>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     const LEADER_LOOKAHEAD_SLOTS: u64 = 512;
     const CLUSTER_NODES_CACHE_TTL: Duration = Duration::from_secs(120);
+    const FALLBACK_LEADERS_MIN_INTERVAL: Duration = Duration::from_secs(16);
     const NEGATIVE_RTT_TTL: Duration = Duration::from_secs(120);
+    let mut use_fallback_for_leaders = false;
+    let mut last_fallback_leaders_at: Option<Instant> = None;
 
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
@@ -1089,14 +1126,58 @@ pub async fn run_leader_schedule_poller(
         if rpc_url.trim().is_empty() {
             continue;
         }
-        if let Ok((start_slot, leaders)) = fetch_slot_leaders_with_hint(
-            &client,
-            &rpc_url,
-            LEADER_LOOKAHEAD_SLOTS,
-            tracker.live_slot(),
-        )
-        .await
-        {
+        let fb_url_opt = fallback_rpc_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != rpc_url.trim());
+        let leaders_res = if use_fallback_for_leaders {
+            if let Some(fb) = fb_url_opt {
+                if last_fallback_leaders_at
+                    .map(|t| t.elapsed() < FALLBACK_LEADERS_MIN_INTERVAL)
+                    .unwrap_or(false)
+                {
+                    Err("fallback throttled".to_string())
+                } else {
+                    last_fallback_leaders_at = Some(Instant::now());
+                    let hint = match fetch_current_slot(&client, &rpc_url).await {
+                        Ok(s) if s > 0 => s.max(tracker.live_slot()),
+                        _ => tracker.live_slot(),
+                    };
+                    fetch_slot_leaders_with_hint(&client, fb, LEADER_LOOKAHEAD_SLOTS, hint).await
+                }
+            } else {
+                Err("no fallback configured".to_string())
+            }
+        } else {
+            match fetch_slot_leaders_with_hint(
+                &client,
+                &rpc_url,
+                LEADER_LOOKAHEAD_SLOTS,
+                tracker.live_slot(),
+            )
+            .await
+            {
+                Ok(v) => Ok(v),
+                Err(e) => {
+                    if let Some(fb) = fb_url_opt {
+                        tracing::info!(
+                            error = %e,
+                            "[LEADER-SCHEDULE] primary getSlotLeaders failed; switching to fallback RPC (16s interval)"
+                        );
+                        use_fallback_for_leaders = true;
+                        last_fallback_leaders_at = Some(Instant::now());
+                        let hint = match fetch_current_slot(&client, &rpc_url).await {
+                            Ok(s) if s > 0 => s.max(tracker.live_slot()),
+                            _ => tracker.live_slot(),
+                        };
+                        fetch_slot_leaders_with_hint(&client, fb, LEADER_LOOKAHEAD_SLOTS, hint).await
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        };
+        if let Ok((start_slot, leaders)) = leaders_res {
             if !leaders.is_empty() {
                 let uniq_leaders: HashSet<String> = leaders.iter().cloned().collect();
                 let now_ms = SystemTime::now()
@@ -1146,12 +1227,13 @@ pub async fn run_leader_schedule_poller(
                     let window_all = uniq_leaders.clone();
                     let cl_rtt = client.clone();
                     let url_rtt = rpc_url.clone();
+                    let fb_rtt = fb_url_opt.map(str::to_string);
                     let tr_rtt = Arc::clone(&tracker);
                     let busy_cl = Arc::clone(&rtt_probe_busy);
                     let addrs_cache_cl = Arc::clone(&cluster_addrs_cache);
                     let neg_cache_cl = Arc::clone(&negative_rtt_cache);
                     tokio::spawn(async move {
-                        let res = probe_upcoming_leader_rtts_cached(
+                        let primary_res = probe_upcoming_leader_rtts_cached(
                             &cl_rtt,
                             &url_rtt,
                             &probe_targets,
@@ -1159,6 +1241,20 @@ pub async fn run_leader_schedule_poller(
                             CLUSTER_NODES_CACHE_TTL,
                         )
                         .await;
+                        let res = match (primary_res, fb_rtt.as_deref()) {
+                            (Ok(m), _) if !m.is_empty() => Ok(m),
+                            (_, Some(fb)) => {
+                                probe_upcoming_leader_rtts_cached(
+                                    &cl_rtt,
+                                    fb,
+                                    &probe_targets,
+                                    &addrs_cache_cl,
+                                    Duration::from_secs(180),
+                                )
+                                .await
+                            }
+                            (other, None) => other,
+                        };
                         busy_cl.store(false, std::sync::atomic::Ordering::Release);
                         if let Ok(new_rtts) = res {
                             let failed_ts = Instant::now();
@@ -1714,6 +1810,22 @@ async fn fetch_slot_leaders_with_hint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leader_pubkey_bytes_returns_exact_key_in_window_and_none_outside() {
+        let tracker = LeaderScheduleTracker::new();
+        let pk = [0x37u8; 32];
+        let b58 = bs58::encode(pk).into_string();
+        tracker.update(LeaderScheduleSnapshot {
+            start_slot: 100,
+            slot_leaders: vec![b58],
+            jito_identities: HashSet::new(),
+            updated_at_ms: 1,
+        });
+        assert_eq!(tracker.leader_pubkey_bytes(99), None);
+        assert_eq!(tracker.leader_pubkey_bytes(100), Some(pk));
+        assert_eq!(tracker.leader_pubkey_bytes(101), None);
+    }
 
     #[test]
     fn tracker_detects_jito_window_and_fails_open_when_empty_or_out_of_range() {

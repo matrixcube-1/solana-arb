@@ -50,7 +50,9 @@ use arb_monitor::{
 };
 use arb_network::{
     erpc_tip_recipient_bytes, for_each_shred_tx, global_confirmed_blockhash_cache,
-    run_leader_schedule_poller, run_erpc_leader_slots_poller, run_shredstream_with_shutdown,
+    run_erpc_leader_slots_poller, run_leader_schedule_poller_with_fallback,
+    run_udp_shreds_receiver, run_shredstream_with_shutdown, ShredUdpConfig, ShredUdpRecoveryMode,
+    ShredUdpStats,
     run_yellowstone_stream_with_control, BlockrazorClient, ErpcSwqosRail,
     ExactAccountUpdate, ExactFeedControl, LeaderScheduleTracker, PoolUpdate, ShredBatch,
     ShredDirtySet, VaultFeed, DEFAULT_JITO_VALIDATORS_URL,
@@ -4455,13 +4457,16 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         .timeout(Duration::from_secs(5))
         .build()?;
     let jito_url = config.network.jito_block_engine_url.trim().to_string();
-    let jito_http_client = (!jito_url.is_empty()).then(|| arb_network::build_router_client(500));
     let jito_tip_pubkeys: Vec<Pubkey> = config
         .network
         .jito_tip_accounts
         .iter()
         .filter_map(|s| Pubkey::from_str(s.trim()).ok())
         .collect();
+    let jito_http_client = (config.execution.jito_bundle_enabled
+        && !jito_url.is_empty()
+        && !jito_tip_pubkeys.is_empty())
+    .then(|| arb_network::build_router_client(500));
     let jito_tip_strs: Arc<Vec<String>> = Arc::new(
         config
             .network
@@ -5125,9 +5130,15 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 enforce_next_leader_on_last_slot = config.execution.enforce_next_leader_on_last_slot,
                 "[LEADER-SCHEDULE] Starting autonomous getSlotLeaders + getClusterNodes TCP RTT prober"
             );
-            bg_tasks.push(tokio::spawn(run_leader_schedule_poller(
+            let jito_vals_url = if config.execution.jito_bundle_enabled {
+                DEFAULT_JITO_VALIDATORS_URL.to_string()
+            } else {
+                String::new()
+            };
+            bg_tasks.push(tokio::spawn(run_leader_schedule_poller_with_fallback(
                 rpc_url.clone(),
-                DEFAULT_JITO_VALIDATORS_URL.to_string(),
+                fallback_rpc_url.clone(),
+                jito_vals_url,
                 Arc::clone(&leader_tracker),
                 shutdown_rx.clone(),
             )));
@@ -5374,15 +5385,56 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             }));
     }
 
-    if !shred_endpoint.is_empty() {
+    let udp_shreds_enabled = config.erpc.enabled && config.erpc.udp_shreds_enabled;
+    let shred_input_enabled = udp_shreds_enabled || !shred_endpoint.is_empty();
+    let udp_shred_stats = Arc::new(ShredUdpStats::default());
+    if shred_input_enabled {
         let (shred_batch_tx, mut shred_batch_rx) = mpsc::channel::<ShredBatch>(256);
-        let shred_ep_cl = shred_endpoint.clone();
-        let shred_tok_cl = shred_x_token.clone();
-        let shred_s_rx = shutdown_rx.clone();
-        bg_tasks.push(tokio::spawn(async move {
-            run_shredstream_with_shutdown(shred_ep_cl, shred_tok_cl, shred_batch_tx, shred_s_rx)
-                .await;
-        }));
+        if udp_shreds_enabled {
+            let bind_addr = config
+                .erpc
+                .udp_shreds_bind
+                .trim()
+                .parse::<std::net::SocketAddr>()
+                .context("invalid erpc.udp_shreds_bind")?;
+            let allow_ips: Vec<std::net::IpAddr> = config
+                .erpc
+                .udp_shreds_allow_ips
+                .iter()
+                .filter_map(|s| s.trim().parse().ok())
+                .collect();
+            let recovery_mode = ShredUdpRecoveryMode::from_config_str(&config.erpc.udp_shreds_recovery_mode)
+                .unwrap_or(ShredUdpRecoveryMode::DataOnly);
+            let udp_cfg = ShredUdpConfig {
+                bind_addr,
+                allow_ips,
+                recovery_mode,
+                verify_sig: config.erpc.udp_shreds_verify_sig,
+                allow_unscheduled_boot: true,
+                so_rcvbuf_bytes: 134_217_728,
+            };
+            let tr_udp = Arc::clone(&leader_tracker);
+            let st_udp = Arc::clone(&udp_shred_stats);
+            let tx_udp = shred_batch_tx.clone();
+            let rx_udp = shutdown_rx.clone();
+            std::thread::Builder::new()
+                .name("fra-shred-udp".to_string())
+                .spawn(move || {
+                    run_udp_shreds_receiver(udp_cfg, tr_udp, st_udp, tx_udp, rx_udp);
+                })
+                .context("spawn fra-shred-udp thread")?;
+        }
+        if !shred_endpoint.is_empty() && (!udp_shreds_enabled || config.erpc.udp_shreds_fallback_grpc) {
+            let shred_ep_cl = shred_endpoint.clone();
+            let shred_tok_cl = shred_x_token.clone();
+            let shred_s_rx = shutdown_rx.clone();
+            bg_tasks.push(tokio::spawn(async move {
+                run_shredstream_with_shutdown(shred_ep_cl, shred_tok_cl, shred_batch_tx, shred_s_rx)
+                    .await;
+            }));
+        } else {
+            drop(shred_batch_tx);
+        }
 
         let enabled_dex_progs: FxHashSet<[u8; 32]> = enabled_dexes
             .iter()
@@ -5723,6 +5775,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let max_pools = config.b2b.max_curated_pools;
         let min_pool_liq_usd = config.scanner.min_pool_liquidity_usd;
         let refresh_secs = config.b2b.curator_refresh_secs.max(30);
+        let freeze_after_warmup = config.b2b.freeze_after_warmup;
         let dexes_cur = enabled_dexes.clone();
         let static_watch_keys: Vec<String> = boot_static_keys.iter().cloned().collect();
         let geyser_live_cur = Arc::clone(&geyser_live_pools);
@@ -6040,6 +6093,14 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     info!(
                                         "[CURATOR] Scheduled fast-boot follow-up Epoch 2 in +25s for full Stage-1C mint expansion"
                                     );
+                                } else if freeze_after_warmup && rep.epoch_id >= 2 {
+                                    info!(
+                                        epoch = rep.epoch_id,
+                                        pools = rep.curated_pools,
+                                        mints = rep.curated_mints,
+                                        "[CURATOR] freeze_after_warmup=true — freezing PoolUniverse & Geyser subscription after Epoch 2 warm-up"
+                                    );
+                                    break;
                                 }
                             }
                             Err(e) => {
@@ -6371,7 +6432,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let max_session_loss_lamports = config.risk.max_session_loss_lamports;
         let fee_oracle_ing = Arc::clone(&fee_oracle);
         let mut s_rx = shutdown_rx.clone();
-        let mut preblock_rx_closed = shred_endpoint.is_empty();
+        let mut preblock_rx_closed = !shred_input_enabled;
         let mut last_dry_inram_ms: u64 = 0;
         let mut brain_builder = std::thread::Builder::new().name("fra-brain-rt".to_string());
         if brain_rt_enabled && brain_prefault > 0 {
@@ -6843,7 +6904,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 whale_trap_max_prio_lamports: 0,
                                                 defer_swqos_sign: shred_inram_ready,
                                                 shred_option_b_bidding: true,
-                                                shred_tier2_max_prio_lamports,
+                                                shred_tier2_max_prio_lamports: shred_swqos_tier2_max_prio_lamports,
                                                 shred_tier2_min_gross_lamports: 200_000,
                                                 jito_min_gross_lamports,
                                                 jito_option_b_prio_lamports: 7_500,
@@ -10909,6 +10970,25 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     clock_ok,
                     bh_ok
                 );
+                if udp_shreds_enabled {
+                    info!(
+                        "[SHRED-UDP PULSE] rx={} src_rej={} parse_rej={} oow={} dedup={} sig_ok={} sig_unsched={} sig_rej={} fec_rec={} fec_fail={} batches={} seg_drop={} ch_drop={} rcvbuf={}",
+                        udp_shred_stats.rx_packets.load(Ordering::Relaxed),
+                        udp_shred_stats.source_rejected.load(Ordering::Relaxed),
+                        udp_shred_stats.parse_rejected.load(Ordering::Relaxed),
+                        udp_shred_stats.out_of_window.load(Ordering::Relaxed),
+                        udp_shred_stats.dedup_dropped.load(Ordering::Relaxed),
+                        udp_shred_stats.sig_verified_fec.load(Ordering::Relaxed),
+                        udp_shred_stats.sig_unscheduled.load(Ordering::Relaxed),
+                        udp_shred_stats.sig_rejected.load(Ordering::Relaxed),
+                        udp_shred_stats.fec_recovered_shreds.load(Ordering::Relaxed),
+                        udp_shred_stats.fec_recover_failed.load(Ordering::Relaxed),
+                        udp_shred_stats.batches_emitted.load(Ordering::Relaxed),
+                        udp_shred_stats.segments_invalid_dropped.load(Ordering::Relaxed),
+                        udp_shred_stats.channel_dropped.load(Ordering::Relaxed),
+                        udp_shred_stats.kernel_rcvbuf_bytes.load(Ordering::Relaxed),
+                    );
+                }
             }
         }
     }
@@ -12207,8 +12287,16 @@ mod tests {
         assert_eq!(cfg.execution.whale_trap_max_prio_lamports, 0);
         assert_eq!(cfg.execution.max_inflight_tx_per_slot, 1);
         assert!(cfg.execution.fail_closed_on_unknown_rtt);
-        assert_eq!(cfg.execution.max_leader_rtt_ms, 12);
+        assert_eq!(cfg.execution.max_leader_rtt_ms, 25);
         assert!(cfg.execution.enforce_next_leader_on_last_slot);
+        assert!(!cfg.execution.jito_bundle_enabled);
+        assert!(!cfg.execution.jito_bundle_only);
+        assert_eq!(cfg.execution.jito_min_gross_lamports, 0);
+        assert!(cfg.network.jito_block_engine_url.is_empty());
+        assert!(cfg.network.jito_tip_accounts.is_empty());
+        assert!(cfg.b2b.freeze_after_warmup);
+        assert!(!cfg.blockrazor.enabled);
+        assert!(!cfg.b2b.ofa.enabled);
         assert!(cfg.erpc_swqos.enabled);
         assert!(!cfg.erpc_swqos.tip_enabled);
         assert_eq!(cfg.erpc_swqos.max_rps, 50);

@@ -4813,8 +4813,31 @@ mod tests {
             );
         };
 
+        let seed_pumpswap_cfg = |st: &mut AccountStore, base_mint: Pubkey| {
+            let gcfg_pk =
+                Pubkey::from_str_const(arb_quote_exact::pumpswap::PUMPSWAP_GLOBAL_CONFIG_STR);
+            let fcfg_pk =
+                Pubkey::from_str_const(arb_quote_exact::pumpswap::PUMPSWAP_FEE_CONFIG_STR);
+            let mut gcfg = vec![0u8; 64];
+            gcfg[8..40].copy_from_slice(&[7u8; 32]);
+            gcfg[40..48].copy_from_slice(&20u64.to_le_bytes());
+            gcfg[48..56].copy_from_slice(&5u64.to_le_bytes());
+            let mut fcfg = vec![0u8; 160];
+            fcfg[..8].copy_from_slice(&arb_quote_exact::pumpswap::FEE_CONFIG_DISC);
+            fcfg[41..49].copy_from_slice(&20u64.to_le_bytes());
+            fcfg[49..57].copy_from_slice(&5u64.to_le_bytes());
+            fcfg[57..65].copy_from_slice(&0u64.to_le_bytes());
+            fcfg[65..69].copy_from_slice(&0u32.to_le_bytes());
+            let mut mint_bytes = vec![0u8; 82];
+            mint_bytes[36..44].copy_from_slice(&1_000_000_000_000_000u64.to_le_bytes());
+            st.upsert_from_rpc(gcfg_pk.to_bytes(), 100, &gcfg);
+            st.upsert_from_rpc(fcfg_pk.to_bytes(), 100, &fcfg);
+            st.upsert_from_rpc(base_mint.to_bytes(), 100, &mint_bytes);
+        };
+
         // --- Case #4 (`ver=1`, Pump App `6Vo3245e...` -> PumpSwap `BUMh6Yeb`) ---
         let mut store4 = AccountStore::new();
+        seed_pumpswap_cfg(&mut store4, bum_mint);
         store4.upsert_from_rpc(bridge_pk.to_bytes(), 100, &mk_v4_bridge(wsol, usdc, bridge_cv, bridge_pv));
         store4.upsert_from_rpc(bridge_cv.to_bytes(), 100, &mk_tok(wsol, 1_000_000_000_000));
         store4.upsert_from_rpc(bridge_pv.to_bytes(), 100, &mk_tok(usdc, 58_110_000_000));
@@ -4841,6 +4864,7 @@ mod tests {
 
         // --- Case #5 (`ver=1`, DFlow `f8c69e91...` -> PumpSwap `Fe7bpDYC`) ---
         let mut store5 = AccountStore::new();
+        seed_pumpswap_cfg(&mut store5, fe7_mint);
         store5.upsert_from_rpc(bridge_pk.to_bytes(), 100, &mk_v4_bridge(wsol, usdc, bridge_cv, bridge_pv));
         store5.upsert_from_rpc(bridge_cv.to_bytes(), 100, &mk_tok(wsol, 1_000_000_000_000));
         store5.upsert_from_rpc(bridge_pv.to_bytes(), 100, &mk_tok(usdc, 58_110_000_000));
@@ -4867,6 +4891,7 @@ mod tests {
 
         // --- Case #6 (`ver=0` + 4 ALTs, JUP6 `route_v2` `bb64facc...` -> PumpSwap `Fe7bpDYC`) ---
         let mut store6 = AccountStore::new();
+        seed_pumpswap_cfg(&mut store6, fe7_mint);
         store6.upsert_from_rpc(bridge_pk.to_bytes(), 100, &mk_v4_bridge(wsol, usdc, bridge_cv, bridge_pv));
         store6.upsert_from_rpc(bridge_cv.to_bytes(), 100, &mk_tok(wsol, 1_000_000_000_000));
         store6.upsert_from_rpc(bridge_pv.to_bytes(), 100, &mk_tok(usdc, 58_110_000_000));
@@ -4974,7 +4999,30 @@ mod tests {
             DEFAULT_CALIBRATED_REBATE_BPS,
         );
 
+        let seed_pumpswap_cfg = |st: &mut AccountStore, base_mint: Pubkey| {
+            let gcfg_pk =
+                Pubkey::from_str_const(arb_quote_exact::pumpswap::PUMPSWAP_GLOBAL_CONFIG_STR);
+            let fcfg_pk =
+                Pubkey::from_str_const(arb_quote_exact::pumpswap::PUMPSWAP_FEE_CONFIG_STR);
+            let mut gcfg = vec![0u8; 64];
+            gcfg[8..40].copy_from_slice(&[7u8; 32]);
+            gcfg[40..48].copy_from_slice(&20u64.to_le_bytes());
+            gcfg[48..56].copy_from_slice(&5u64.to_le_bytes());
+            let mut fcfg = vec![0u8; 160];
+            fcfg[..8].copy_from_slice(&arb_quote_exact::pumpswap::FEE_CONFIG_DISC);
+            fcfg[41..49].copy_from_slice(&20u64.to_le_bytes());
+            fcfg[49..57].copy_from_slice(&5u64.to_le_bytes());
+            fcfg[57..65].copy_from_slice(&0u64.to_le_bytes());
+            fcfg[65..69].copy_from_slice(&0u32.to_le_bytes());
+            let mut mint_bytes = vec![0u8; 82];
+            mint_bytes[36..44].copy_from_slice(&1_000_000_000_000_000u64.to_le_bytes());
+            st.upsert_from_rpc(gcfg_pk.to_bytes(), 100, &gcfg);
+            st.upsert_from_rpc(fcfg_pk.to_bytes(), 100, &fcfg);
+            st.upsert_from_rpc(base_mint.to_bytes(), 100, &mint_bytes);
+        };
+
         let mut store = AccountStore::new();
+        seed_pumpswap_cfg(&mut store, meme);
         store.upsert_from_rpc(pool1.to_bytes(), 100, &mk_ps_pool(meme, wsol, va1, vb1));
         store.upsert_from_rpc(va1.to_bytes(), 100, &mk_tok(meme, 10_000_000_000));
         store.upsert_from_rpc(vb1.to_bytes(), 100, &mk_tok(wsol, 5_000_000_000));

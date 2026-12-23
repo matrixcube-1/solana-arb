@@ -14,7 +14,7 @@
 //! 6. **Lock-free memory reads** (`ArcSwap` + `ShredDirtySet`).
 
 use crate::client_tx_decoder::{
-    decode_client_swap_bytes_with_alts_and_store,
+    decode_client_swaps_option_b_with_alts_and_store,
     simulate_virtual_post_client_swap_with_constraints,
 };
 use crate::exact_int_solver::{
@@ -3319,6 +3319,7 @@ pub fn build_synthetic_preblock_victim_v0(
 )> {
     use solana_sdk::{
         account::Account,
+        instruction::Instruction,
         message::{v0, VersionedMessage},
         signature::Signature,
         system_program,

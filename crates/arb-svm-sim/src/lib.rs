@@ -268,6 +268,21 @@ impl InRamSvmSimulator {
             tracing::warn!(program = %program_id, len = elf.len(), "Rejected non-ELF bytes before LiteSVM load");
             return false;
         }
+        // Detect Agave 3+/4+ final SBPFv3 ELFs (e_machine=0xf7, e_flags>=3, e_phnum<5),
+        // which LiteSVM 0.6.1 (`solana-sbpf 0.10.0`) cannot parse without draft SBPFv3 headers.
+        let e_machine = u16::from_le_bytes([elf[18], elf[19]]);
+        let e_flags = u32::from_le_bytes([elf[48], elf[49], elf[50], elf[51]]);
+        let e_phnum = u16::from_le_bytes([elf[56], elf[57]]);
+        if e_flags >= 3 && (e_machine == 0xf7 || e_phnum < 5) {
+            tracing::info!(
+                program = %program_id,
+                e_machine = format_args!("0x{e_machine:x}"),
+                e_flags,
+                e_phnum,
+                "[INRAM-SVM] Program uses Agave SBPFv3 ELF unsupported by LiteSVM 0.6.1 (solana-sbpf 0.10.0); keeping fail-closed IncompleteState fallback"
+            );
+            return false;
+        }
         let (programdata_address, _) =
             Pubkey::find_program_address(&[program_id.as_ref()], &bpf_loader_upgradeable::id());
         let Ok(mut pd_bytes) = bincode::serialize(&UpgradeableLoaderState::ProgramData {
@@ -1618,5 +1633,18 @@ mod tests {
             InRamSvmOutcome::RuntimeError { .. }
         ));
         assert!(sim.svm.lock().get_account(&victim_payer).is_none_or(|a| a.lamports == 0));
+    }
+
+    #[test]
+    fn load_program_elf_gracefully_rejects_agave_final_sbpfv3_header() {
+        let sim = InRamSvmSimulator::new_empty();
+        let pid = Pubkey::new_unique();
+        let mut fake_elf = vec![0u8; 64];
+        fake_elf[0..4].copy_from_slice(b"\x7fELF");
+        fake_elf[18..20].copy_from_slice(&0xf7u16.to_le_bytes()); // EM_BPF
+        fake_elf[48..52].copy_from_slice(&3u32.to_le_bytes()); // SBPFv3
+        fake_elf[56..58].copy_from_slice(&3u16.to_le_bytes()); // e_phnum = 3 (< 5)
+        assert!(!sim.load_program_elf(pid, &fake_elf));
+        assert!(!sim.has_program(&pid));
     }
 }

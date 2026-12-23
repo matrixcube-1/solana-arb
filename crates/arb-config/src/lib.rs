@@ -131,6 +131,24 @@ impl AppConfig {
     /// Validate structural config invariants independent of dry-run vs live mode.
     pub fn validate(&self) -> Result<()> {
         self.erpc_swqos.validate()?;
+        if self.erpc.enabled && self.erpc.udp_shreds_enabled {
+            let bind = self.erpc.udp_shreds_bind.trim();
+            if bind.parse::<std::net::SocketAddr>().is_err() {
+                anyhow::bail!("erpc.udp_shreds_bind '{}' must be a valid ip:port", bind);
+            }
+            for ip in &self.erpc.udp_shreds_allow_ips {
+                if ip.trim().parse::<std::net::IpAddr>().is_err() {
+                    anyhow::bail!("erpc.udp_shreds_allow_ips entry '{}' is not a valid IP", ip);
+                }
+            }
+            let mode = self.erpc.udp_shreds_recovery_mode.trim().to_ascii_lowercase();
+            if !matches!(mode.as_str(), "data_only" | "data-only" | "dataonly" | "recover" | "fec" | "rs") {
+                anyhow::bail!(
+                    "erpc.udp_shreds_recovery_mode '{}' must be 'data_only' or 'recover'",
+                    self.erpc.udp_shreds_recovery_mode
+                );
+            }
+        }
         self.validate_pinocchio_router_config()?;
         Ok(())
     }
@@ -774,7 +792,8 @@ pub struct ExecutionConfig {
     pub live_enabled: bool,
     /// Enable unauthenticated Jito `sendBundle` (`/api/v1/bundles`, `cu_price = 0`, no HTTP `[SIM]`,
     /// gated by Jito validator slot-leader schedule and `jito_bundle_min_interval_ms`).
-    #[serde(default = "default_true")]
+    /// Fail-closed default `false` (100% pure ERPC mode).
+    #[serde(default)]
     pub jito_bundle_enabled: bool,
     /// Client-side rate limit (ms) for unauthenticated Jito `sendBundle` (~1 req/s/IP/region = `1_050` ms).
     #[serde(default = "default_jito_bundle_min_interval_ms")]
@@ -858,7 +877,8 @@ pub struct ExecutionConfig {
     #[serde(default = "default_jito_min_gross_lamports")]
     pub jito_min_gross_lamports: u64,
     /// Send Jito public transactions via `/api/v1/transactions?bundleOnly=true` (`0`-cost revert protection).
-    #[serde(default = "default_true")]
+    /// Fail-closed default `false` (100% pure ERPC mode).
+    #[serde(default)]
     pub jito_bundle_only: bool,
 }
 
@@ -1032,6 +1052,32 @@ pub struct ErpcConfig {
     /// ERPC observation region whose `pingToLeaders` entry is used (same metro as the server).
     #[serde(default = "default_erpc_region")]
     pub leader_slots_region: String,
+    /// Enable native ERPC Premium Mesh Raw Shreds UDP ingestion (`0.0.0.0:10001`).
+    #[serde(default)]
+    pub udp_shreds_enabled: bool,
+    /// Local UDP bind address (`ip:port`) for ERPC Raw Shreds forwarding.
+    #[serde(default = "default_udp_shreds_bind")]
+    pub udp_shreds_bind: String,
+    /// Source IP allowlist (user-space defense-in-depth behind UFW `/32`). Empty = accept any.
+    #[serde(default)]
+    pub udp_shreds_allow_ips: Vec<String>,
+    /// Recovery mode: `"data_only"` (lowest latency, fail-closed on gap) or `"recover"` (GF(2^8) RS(32,32)).
+    #[serde(default = "default_udp_shreds_recovery_mode")]
+    pub udp_shreds_recovery_mode: String,
+    /// Verify leader Ed25519 signature over computed Merkle root once per FEC set.
+    #[serde(default = "default_true")]
+    pub udp_shreds_verify_sig: bool,
+    /// Also keep gRPC ShredStream active alongside UDP Raw Shreds.
+    #[serde(default)]
+    pub udp_shreds_fallback_grpc: bool,
+}
+
+fn default_udp_shreds_bind() -> String {
+    "0.0.0.0:10001".to_string()
+}
+
+fn default_udp_shreds_recovery_mode() -> String {
+    "data_only".to_string()
 }
 
 fn default_leader_slots_refresh_secs() -> u64 {
@@ -1167,6 +1213,12 @@ impl fmt::Debug for ErpcConfig {
             .field("leader_slots_enabled", &self.leader_slots_enabled)
             .field("leader_slots_refresh_secs", &self.leader_slots_refresh_secs)
             .field("leader_slots_region", &self.leader_slots_region)
+            .field("udp_shreds_enabled", &self.udp_shreds_enabled)
+            .field("udp_shreds_bind", &self.udp_shreds_bind)
+            .field("udp_shreds_allow_ips", &self.udp_shreds_allow_ips)
+            .field("udp_shreds_recovery_mode", &self.udp_shreds_recovery_mode)
+            .field("udp_shreds_verify_sig", &self.udp_shreds_verify_sig)
+            .field("udp_shreds_fallback_grpc", &self.udp_shreds_fallback_grpc)
             .finish()
     }
 }
@@ -1743,6 +1795,9 @@ pub struct B2bEngineConfig {
     pub pinax_jwt_env: String,
     #[serde(default = "default_curator_refresh_secs")]
     pub curator_refresh_secs: u64,
+    /// When `true`, freeze `GraphCurator` (`PoolUniverse` & Geyser subscription) after Epoch 2 warm-up.
+    #[serde(default)]
+    pub freeze_after_warmup: bool,
     #[serde(default = "default_curator_max_pools")]
     pub max_curated_pools: usize,
     #[serde(default)]
@@ -1775,6 +1830,7 @@ impl Default for B2bEngineConfig {
             pinax_jwt: String::new(),
             pinax_jwt_env: default_pinax_jwt_env(),
             curator_refresh_secs: default_curator_refresh_secs(),
+            freeze_after_warmup: false,
             max_curated_pools: default_curator_max_pools(),
             revshare_default_recipient: String::new(),
             allow_usdc_borrow: false,
@@ -1839,6 +1895,7 @@ impl fmt::Debug for B2bEngineConfig {
             )
             .field("pinax_jwt_env", &self.pinax_jwt_env)
             .field("curator_refresh_secs", &self.curator_refresh_secs)
+            .field("freeze_after_warmup", &self.freeze_after_warmup)
             .field("max_curated_pools", &self.max_curated_pools)
             .field("revshare_default_recipient", &self.revshare_default_recipient)
             .field("allow_usdc_borrow", &self.allow_usdc_borrow)
@@ -2504,6 +2561,12 @@ mod tests {
             leader_slots_enabled: false,
             leader_slots_refresh_secs: 20,
             leader_slots_region: "frankfurt".into(),
+            udp_shreds_enabled: false,
+            udp_shreds_bind: default_udp_shreds_bind(),
+            udp_shreds_allow_ips: Vec::new(),
+            udp_shreds_recovery_mode: default_udp_shreds_recovery_mode(),
+            udp_shreds_verify_sig: true,
+            udp_shreds_fallback_grpc: false,
         };
         let erpc_dbg = format!("{:?}", erpc);
         assert!(!erpc_dbg.contains("SUPER_SECRET"));
@@ -2564,7 +2627,7 @@ mod tests {
             inline_close_wsol_ata: true,
             observe_only_dexes: Vec::new(),
             live_enabled: false,
-            jito_bundle_enabled: true,
+            jito_bundle_enabled: false,
             jito_bundle_min_interval_ms: 1_050,
             capture_journal_path: "capture_journal.jsonl".into(),
             simgate_min_slot_retry_ms: 12,
@@ -2591,8 +2654,33 @@ mod tests {
             shred_swqos_tier2_max_prio_lamports: default_shred_swqos_tier2_max_prio_lamports(),
             geyser_send_enabled: true,
             jito_min_gross_lamports: default_jito_min_gross_lamports(),
-            jito_bundle_only: true,
+            jito_bundle_only: false,
         }
+    }
+
+    #[test]
+    fn test_udp_shreds_config_defaults_and_validation() {
+        let parsed: ErpcConfig = toml::from_str(
+            "enabled = true\nudp_shreds_enabled = true\nudp_shreds_bind = \"0.0.0.0:10001\"\nudp_shreds_allow_ips = [\"1.2.3.4\"]\nudp_shreds_recovery_mode = \"recover\"",
+        )
+        .expect("udp shreds config parses");
+        assert!(parsed.udp_shreds_enabled);
+        assert_eq!(parsed.udp_shreds_bind, "0.0.0.0:10001");
+        assert_eq!(parsed.udp_shreds_allow_ips, vec!["1.2.3.4".to_string()]);
+        assert_eq!(parsed.udp_shreds_recovery_mode, "recover");
+        assert!(parsed.udp_shreds_verify_sig);
+        assert!(!parsed.udp_shreds_fallback_grpc);
+
+        let mut app = AppConfig::load(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config.kolibrio.frankfurt.live_025sol.example.toml"
+        )))
+        .expect("example config loads");
+        app.erpc.udp_shreds_enabled = true;
+        app.erpc.udp_shreds_recovery_mode = "invalid_mode".into();
+        assert!(app.validate().is_err());
+        app.erpc.udp_shreds_recovery_mode = "data_only".into();
+        assert!(app.validate().is_ok());
     }
 
     #[test]
@@ -3197,9 +3285,14 @@ stale_pool_ttl_ms=0"#,
         assert_eq!(cfg.execution.geyser_jito_only_gross_lamports, 0);
         assert_eq!(cfg.execution.shred_swqos_max_prio_lamports, 200_000);
         assert_eq!(cfg.execution.shred_swqos_tier2_max_prio_lamports, 120_000);
-        assert!(cfg.execution.jito_bundle_enabled);
-        assert!(cfg.execution.jito_bundle_only);
-        assert_eq!(cfg.execution.jito_min_gross_lamports, 500_000);
+        assert!(!cfg.execution.jito_bundle_enabled);
+        assert!(!cfg.execution.jito_bundle_only);
+        assert_eq!(cfg.execution.jito_min_gross_lamports, 0);
+        assert!(cfg.network.jito_block_engine_url.is_empty());
+        assert!(cfg.network.jito_tip_accounts.is_empty());
+        assert!(!cfg.erpc_swqos.tip_enabled);
+        assert_eq!(cfg.erpc_swqos.min_tip_lamports, 0);
+        assert!(cfg.b2b.freeze_after_warmup);
         assert_eq!(cfg.execution.jito_bundle_min_interval_ms, 1_100);
         assert_eq!(cfg.execution.whale_trap_gross_lamports, 5_000_000);
         assert_eq!(cfg.execution.whale_trap_max_prio_lamports, 0);

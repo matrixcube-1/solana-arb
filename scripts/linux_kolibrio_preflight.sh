@@ -183,7 +183,7 @@ echo "  - cmake             : $(cmake --version | head -n 1)"
 echo "  - pkg-config/ssl    : OK ($(pkg-config --modversion openssl 2>/dev/null || echo 'headers present'))"
 
 echo "  - Secret Env Status (redacted):"
-for var_name in ERPC_API_KEY ERPC_EDGE_KEY ERPC_SWQOS_ENDPOINT THEGRAPH_TOKEN_API_JWT SOLANA_KEYPAIR KOLIBRIO_AUTH_HEADER KOLIBRIO_WS_TOKEN BLOCKRAZOR_API_KEY; do
+for var_name in ERPC_API_KEY ERPC_EDGE_KEY ERPC_SWQOS_ENDPOINT THEGRAPH_TOKEN_API_JWT SOLANA_KEYPAIR; do
     if [[ -n "${!var_name:-}" ]]; then
         echo "      ${var_name} = SET"
     else
@@ -201,10 +201,10 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# 3. TLS & Frankfurt Colocation RTT Probes (ERPC, Pinax, Kolibrio OFA)
+# 3. TLS & Frankfurt Colocation RTT Probes (ERPC, Pinax)
 # ------------------------------------------------------------------------------
 echo ""
-echo "[3/6] Probing TLS & Handshake RTT to ERPC Frankfurt, Pinax & Kolibrio OFA..."
+echo "[3/6] Probing TLS & Handshake RTT to ERPC Frankfurt & Pinax..."
 
 probe_https_endpoint() {
     local label="$1"
@@ -228,9 +228,6 @@ probe_https_endpoint "eRPC Frankfurt Geyser" "https://grpc-fra1-1.erpc.global"
 probe_https_endpoint "eRPC Frankfurt ShredStream" "https://shreds-fra6-1.erpc.global"
 probe_https_endpoint "eRPC JSON-RPC Edge" "https://edge.erpc.global"
 probe_https_endpoint "Pinax Substreams API" "https://api.pinax.network"
-probe_https_endpoint "Kolibrio OFA Frankfurt" "https://fra-sol-rpc.kolibr.io/"
-probe_https_endpoint "Kolibrio OFA Global (AMS)" "https://sol-rpc.kolibr.io/"
-probe_https_endpoint "BlockRazor Frankfurt" "https://frankfurt.solana.blockrazor.io"
 
 # ------------------------------------------------------------------------------
 # 4. Release Build & Workspace Library Unit Test Gate
@@ -247,7 +244,7 @@ if (( SKIP_BUILD == 0 )); then
     echo ""
     echo "[5/6] Checking All Workspace Targets & Running Full Verification Suite (--locked)..."
     cargo check --workspace --all-targets --locked --features solana
-    cargo test --manifest-path crates/arb-pinocchio-router/Cargo.toml
+    cargo test --manifest-path crates/arb-pinocchio-router/Cargo.toml --locked
     cargo test --workspace --locked --features solana --lib --bin frankfurt_b2b_engine
     cargo test --locked -p arb-quote-exact --tests
     if [[ -f /var/lib/solana-arb/programs/arb_pinocchio_router.so ]]; then
