@@ -1592,8 +1592,8 @@ mod solana_e2e {
                         let max_ver = rpc_req["params"][1]
                             .get("maxSupportedTransactionVersion")
                             .and_then(|v| v.as_u64());
-                        // Match real Agave RPC: V0 transactions require maxSupportedTransactionVersion: 0!
-                        if max_ver != Some(0) {
+                        // Match real Agave RPC: V0/V1 transactions require maxSupportedTransactionVersion >= 0.
+                        if !matches!(max_ver, Some(0 | 1)) {
                             return HttpReply::json(
                                 200,
                                 &json!({
@@ -1776,6 +1776,7 @@ mod solana_e2e {
             authority: payer.to_string(),
             len: addrs.len(),
             created_at_slot: 499_900,
+            last_extended_slot_start_index: 0,
             addresses: addrs,
         });
         mgr.get(&payer.to_string())

@@ -170,7 +170,8 @@ const DEFAULT_ALT_PERSIST_PATH: &str = "/var/lib/solana-arb/alt_tables.txt";
 const DEFAULT_ALT_PENDING_PATH: &str = "/var/lib/solana-arb/alt_tables.pending";
 const PUBLIC_SOLANA_FALLBACK_RPC: &str = "https://api.mainnet-beta.solana.com";
 const MAX_MANAGED_ALTS: usize = 8;
-const ATA_RENT_LAMPORTS: u64 = 2_039_280;
+const ATA_RENT_LAMPORTS: u64 = 1_488_440;
+const TOKEN_2022_ATA_RENT_LAMPORTS: u64 = 1_574_800;
 const SPL_TOKEN_PROGRAM_STR: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const TOKEN_2022_PROGRAM_STR: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 const ATA_PROGRAM_STR: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
@@ -701,6 +702,46 @@ fn collect_non_wsol_output_atas(
         }
     }
     out
+}
+
+fn estimate_uncached_ata_rent_lamports(
+    snap: &PoolUniverse,
+    signed: &SignedV0Payload,
+    payer_pk: &Pubkey,
+    wsol_mint: &Pubkey,
+    open_atas: &StdRwLock<HashSet<Pubkey>>,
+) -> u64 {
+    let t22_prog = Pubkey::from_str(TOKEN_2022_PROGRAM_STR).ok();
+    let mut seen: Vec<Pubkey> = Vec::new();
+    let mut total = 0u64;
+    let open_guard = open_atas.read().ok();
+    for leg in &signed.opportunity.legs {
+        if &leg.output_mint == wsol_mint {
+            continue;
+        }
+        if let Some(meta) = snap.pools.get(usize::from(leg.pool_id)) {
+            let tok_prog = if leg.output_mint == meta.token_a_mint {
+                meta.token_a_program
+            } else {
+                meta.token_b_program
+            };
+            let ata = derive_ata_pubkey(payer_pk, &tok_prog, &leg.output_mint);
+            if seen.contains(&ata) {
+                continue;
+            }
+            seen.push(ata);
+            let is_open = open_guard.as_ref().is_some_and(|g| g.contains(&ata));
+            if !is_open {
+                let unit = if t22_prog.is_none_or(|t22| tok_prog == t22) {
+                    TOKEN_2022_ATA_RENT_LAMPORTS
+                } else {
+                    ATA_RENT_LAMPORTS
+                };
+                total = total.saturating_add(unit);
+            }
+        }
+    }
+    total
 }
 
 fn build_alt_account_from_record(
@@ -2046,6 +2087,7 @@ fn parse_confirmed_balance_rent_and_post_lamports(
     let raw_delta = (post_payer_lamports as i64).saturating_sub(pre.first()?.as_i64()?);
 
     let mut payer_token_indices: Vec<usize> = Vec::new();
+    let mut payer_post_wsol_raw: Vec<(usize, u64)> = Vec::new();
     if let Some(post_toks) = meta.get("postTokenBalances").and_then(|v| v.as_array()) {
         for entry in post_toks {
             let is_payer = entry
@@ -2054,7 +2096,17 @@ fn parse_confirmed_balance_rent_and_post_lamports(
                 .is_some_and(|o| o == payer_b58);
             if is_payer {
                 if let Some(idx) = entry.get("accountIndex").and_then(|v| v.as_u64()) {
-                    payer_token_indices.push(idx as usize);
+                    let idx_u = idx as usize;
+                    payer_token_indices.push(idx_u);
+                    if entry.get("mint").and_then(|v| v.as_str()) == Some(SOL_MINT) {
+                        if let Some(raw_amt) = entry
+                            .pointer("/uiTokenAmount/amount")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<u64>().ok())
+                        {
+                            payer_post_wsol_raw.push((idx_u, raw_amt));
+                        }
+                    }
                 }
             }
         }
@@ -2096,7 +2148,14 @@ fn parse_confirmed_balance_rent_and_post_lamports(
             let is_known_rent_acct = !known_rent_pks.is_empty()
                 && resolve_key_str(idx).is_some_and(|k| known_rent_pks.iter().any(|p| p == k));
             if is_owned_token_acct || is_known_rent_acct {
-                created_rent = created_rent.saturating_add(po_u);
+                // Subtract wrapped SOL token balance on newly created WSOL ATAs so WSOL profit
+                // is never double-counted in both `created_rent` and `wsol_token_delta`.
+                let wsol_raw = payer_post_wsol_raw
+                    .iter()
+                    .find(|(i, _)| *i == idx)
+                    .map(|(_, amt)| *amt)
+                    .unwrap_or(0);
+                created_rent = created_rent.saturating_add(po_u.saturating_sub(wsol_raw));
             }
         }
     }
@@ -2256,33 +2315,51 @@ fn resolve_failover_rpc_url(config: &AppConfig, primary_rpc_url: &str) -> String
     PUBLIC_SOLANA_FALLBACK_RPC.to_string()
 }
 
-/// Build a realistic static ALT (strictly `<= 96` unique keys, excluding `payer_pk`) modeling
-/// the single compact ALT deployed in Phase P2 for exact wire-size parity measurement in P1.
-fn build_realistic_p2_static_alt(
+/// Collect prioritized compressible shared/pool/auxiliary/TickArray keys for both P1 realistic
+/// `256`-key ALT parity measurement and P2 proactive ALT pre-warming on universe publish.
+/// Excludes uncompressible top-level-only programs (`ComputeBudget`, `ATokenGPv`, `KLend`, `router_pid`)
+/// and `payer_pk`.
+fn collect_prioritized_alt_keys(
     snap: &PoolUniverse,
     kamino: &arb_executor::kamino_flash::KaminoReservePair,
     wsol_mint: &Pubkey,
     usdc_mint: &Pubkey,
     payer_pk: &Pubkey,
-    router_pid: Option<Pubkey>,
-) -> AddressLookupTableAccount {
-    const MAX_P2_ALT_KEYS: usize = 96;
-    let mut keys: Vec<Pubkey> = Vec::with_capacity(MAX_P2_ALT_KEYS);
-    let mut seen: HashSet<Pubkey> = HashSet::with_capacity(MAX_P2_ALT_KEYS + 8);
+    store_opt: Option<&AccountStore>,
+    max_keys: usize,
+) -> Vec<Pubkey> {
+    let mut keys: Vec<Pubkey> = Vec::with_capacity(max_keys.min(ALT_MAX_ADDRESSES));
+    let mut seen: HashSet<Pubkey> = HashSet::with_capacity(max_keys.min(ALT_MAX_ADDRESSES) + 16);
     let mut push = |pk: Pubkey| {
-        if keys.len() < MAX_P2_ALT_KEYS && pk != *payer_pk && seen.insert(pk) {
+        if keys.len() < max_keys && pk != Pubkey::default() && pk != *payer_pk && seen.insert(pk) {
             keys.push(pk);
         }
     };
+
+    let spl_tok = Pubkey::from_str(SPL_TOKEN_PROGRAM_STR).expect("spl token");
+    let ata_prog = Pubkey::from_str(ATA_PROGRAM_STR).expect("ata prog");
+    let whirlpool_pid = Pubkey::from_str(arb_quote_exact::pda::WHIRLPOOL).expect("whirlpool pid");
+    let dlmm_pid = Pubkey::from_str(arb_quote_exact::pda::METEORA_DLMM).expect("dlmm pid");
+    let clmm_pid = Pubkey::from_str(arb_quote_exact::pda::RAYDIUM_CLMM).expect("clmm pid");
+    let ps_pid = Pubkey::from_str(PUMPSWAP_PROGRAM_STR).expect("pumpswap pid");
+
+    // 1. Canonical persistent hub ATAs
+    let wsol_ata =
+        Pubkey::find_program_address(&[payer_pk.as_ref(), spl_tok.as_ref(), wsol_mint.as_ref()], &ata_prog).0;
+    let usdc_ata =
+        Pubkey::find_program_address(&[payer_pk.as_ref(), spl_tok.as_ref(), usdc_mint.as_ref()], &ata_prog).0;
+    push(wsol_ata);
+    push(usdc_ata);
+
+    // 2. Shared compressible protocol/sysvar/program accounts (omitting top-level-only
+    //    ComputeBudget, ATokenGPv, KLend, and router_pid).
     for s in [
-        "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD",
-        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-        "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
-        "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+        SPL_TOKEN_PROGRAM_STR,
+        TOKEN_2022_PROGRAM_STR,
         "11111111111111111111111111111111",
         "Sysvar1nstructions1111111111111111111111111",
         "SysvarC1ock11111111111111111111111111111111",
-        "ComputeBudget111111111111111111111111111111",
+        "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
         "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
         "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C",
         "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",
@@ -2292,19 +2369,24 @@ fn build_realistic_p2_static_alt(
         "GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL",
         "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
         "ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCVXvJKqw",
-        "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE",
-        "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2",
-        "8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj",
+        PUMPSWAP_GLOBAL_CONFIG_STR,
+        PUMPSWAP_FEE_CONFIG_STR,
     ] {
         if let Ok(pk) = Pubkey::from_str(s) {
             push(pk);
         }
     }
+    push(Pubkey::find_program_address(&[b"global_volume_accumulator"], &ps_pid).0);
+    push(Pubkey::find_program_address(&[b"user_volume_accumulator", payer_pk.as_ref()], &ps_pid).0);
+    if let Some(st) = store_opt {
+        for pk in derive_pumpswap_fee_accounts(Some(snap), st, payer_pk, wsol_mint, usdc_mint) {
+            push(pk);
+        }
+    }
+
     push(*wsol_mint);
     push(*usdc_mint);
-    if let Some(rp) = router_pid {
-        push(rp);
-    }
+
     for res in [&kamino.wsol, &kamino.usdc] {
         for s in [
             res.lending_market.as_str(),
@@ -2319,21 +2401,108 @@ fn build_realistic_p2_static_alt(
             }
         }
     }
-    // Fill remaining slots up to 96 with WSOL/USDC bridge pools & vaults first, then hot pools.
+
+    let mut push_pool_bundle = |meta: &CuratedPoolMeta| {
+        push(meta.pool_pk);
+        if let Some(v) = meta.vault_a { push(v); }
+        if let Some(v) = meta.vault_b { push(v); }
+        if meta.token_a_mint != *wsol_mint && meta.token_a_mint != *usdc_mint {
+            push(meta.token_a_mint);
+        }
+        if meta.token_b_mint != *wsol_mint && meta.token_b_mint != *usdc_mint {
+            push(meta.token_b_mint);
+        }
+        if let Some(cfg) = meta.amm_config {
+            push(cfg);
+        }
+        match meta.dex {
+            ExecutableDex::OrcaWhirlpool => {
+                push(Pubkey::find_program_address(&[b"oracle", meta.pool_pk.as_ref()], &whirlpool_pid).0);
+            }
+            ExecutableDex::RaydiumClmm => {
+                push(
+                    Pubkey::find_program_address(
+                        &[b"pool_tick_array_bitmap_extension", meta.pool_pk.as_ref()],
+                        &clmm_pid,
+                    )
+                    .0,
+                );
+            }
+            ExecutableDex::MeteoraDlmm => {
+                push(Pubkey::find_program_address(&[b"bitmap", meta.pool_pk.as_ref()], &dlmm_pid).0);
+            }
+            _ => {}
+        }
+        if let Some(st) = store_opt {
+            if let Some(raw) = st.get_at_slot(&meta.pool_pk.to_bytes(), u64::MAX, u64::MAX) {
+                let obs_off = match meta.dex {
+                    ExecutableDex::RaydiumClmm
+                        if raw.len() >= arb_executor::dex_cpi::raydium_clmm::off::OBSERVATION_KEY + 32 =>
+                    {
+                        Some(arb_executor::dex_cpi::raydium_clmm::off::OBSERVATION_KEY)
+                    }
+                    ExecutableDex::RaydiumCpmm
+                        if raw.len() >= arb_executor::dex_cpi::raydium_cpmm::off::OBSERVATION_STATE + 32 =>
+                    {
+                        Some(arb_executor::dex_cpi::raydium_cpmm::off::OBSERVATION_STATE)
+                    }
+                    ExecutableDex::MeteoraDlmm
+                        if raw.len() >= arb_executor::dex_cpi::meteora_dlmm::off::ORACLE + 32 =>
+                    {
+                        Some(arb_executor::dex_cpi::meteora_dlmm::off::ORACLE)
+                    }
+                    _ => None,
+                };
+                if let Some(off) = obs_off {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&raw[off..off + 32]);
+                    push(Pubkey::new_from_array(arr));
+                }
+            }
+        }
+        // Active radius-1 TickArrays / BinArrays (up to 3 prewarmed arrays centered around active)
+        for pk in meta.prewarmed_arrays.iter().take(3) {
+            push(*pk);
+        }
+    };
+
+    // Prioritize WSOL/USDC bridge pools first, then remaining hot curated pools.
     for meta in &snap.pools {
         let is_bridge = (meta.token_a_mint == *wsol_mint && meta.token_b_mint == *usdc_mint)
             || (meta.token_a_mint == *usdc_mint && meta.token_b_mint == *wsol_mint);
         if is_bridge {
-            push(meta.pool_pk);
-            if let Some(v) = meta.vault_a { push(v); }
-            if let Some(v) = meta.vault_b { push(v); }
+            push_pool_bundle(meta);
         }
     }
     for meta in &snap.pools {
-        push(meta.pool_pk);
-        if let Some(v) = meta.vault_a { push(v); }
-        if let Some(v) = meta.vault_b { push(v); }
+        let is_bridge = (meta.token_a_mint == *wsol_mint && meta.token_b_mint == *usdc_mint)
+            || (meta.token_a_mint == *usdc_mint && meta.token_b_mint == *wsol_mint);
+        if !is_bridge {
+            push_pool_bundle(meta);
+        }
     }
+    keys
+}
+
+/// Build a realistic static ALT (up to `ALT_MAX_ADDRESSES = 256` unique keys, excluding `payer_pk`)
+/// modeling the compact ALT deployed in Phase P2 for exact wire-size parity measurement in P1.
+fn build_realistic_p2_static_alt(
+    snap: &PoolUniverse,
+    kamino: &arb_executor::kamino_flash::KaminoReservePair,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    payer_pk: &Pubkey,
+    _router_pid: Option<Pubkey>,
+) -> AddressLookupTableAccount {
+    let keys = collect_prioritized_alt_keys(
+        snap,
+        kamino,
+        wsol_mint,
+        usdc_mint,
+        payer_pk,
+        None,
+        ALT_MAX_ADDRESSES,
+    );
     let mut alt_key_bytes = [0x96u8; 32];
     alt_key_bytes[31] = 0x01;
     AddressLookupTableAccount {
@@ -5532,6 +5701,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let elf_path = Path::new(config.execution.pinocchio_router_elf_path.trim());
         match sim.load_program_elf_from_path(router_pk, elf_path) {
             Ok(sha256) => {
+                if let Some(sz) = sim.loaded_program_data_size(&router_pk) {
+                    arb_b2b_engine::blackbox_v0::register_program_loaded_data_size(router_pk, sz);
+                }
                 info!(
                     program = %router_pk,
                     elf_path = %elf_path.display(),
@@ -5608,6 +5780,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                         Some(Path::new("/var/lib/solana-arb/programs")),
                     )
                     .await;
+                for (pid, sz) in sim_cl.loaded_program_data_sizes() {
+                    arb_b2b_engine::blackbox_v0::register_program_loaded_data_size(pid, sz);
+                }
                 info!(
                     spl_loaded,
                     uses_legacy_bundled_tokenkeg = sim_cl.uses_legacy_bundled_tokenkeg(),
@@ -6321,6 +6496,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let uni_cur = Arc::clone(&shared_universe);
         let store_cur = Arc::clone(&exact_store);
         let tel_cur = telemetry.clone();
+        let alt_miss_cur = alt_miss_tx.clone();
+        let kamino_cur = kamino_reserves.clone();
         let alt_cur = Arc::clone(&warm_alt_cache);
         let rep_watch_tx = replace_watch_tx.clone();
         let cur_prom_cnt = Arc::clone(&curated_promotable);
@@ -6561,6 +6738,34 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 *bin_watch_cur.write() =
                                     build_strict_pool_and_vault_watch_set(&staged_snap);
                                 uni_cur.store(Arc::clone(&staged_snap));
+                                {
+                                    // Proactively queue top uncached shared/pool/auxiliary/TickArray keys for ALT warming.
+                                    let warm_set: FxHashSet<String> = alt_cur
+                                        .load()
+                                        .tables
+                                        .iter()
+                                        .flat_map(|t| t.entries.iter().map(|(a, _)| a.clone()))
+                                        .collect();
+                                    let candidates = {
+                                        let st_ro = store_cur.read();
+                                        collect_prioritized_alt_keys(
+                                            &staged_snap,
+                                            &kamino_cur,
+                                            &wsol_mint,
+                                            &usdc_mint,
+                                            &payer_pk,
+                                            Some(&st_ro),
+                                            ALT_MAX_ADDRESSES,
+                                        )
+                                    };
+                                    let uncached: Vec<Pubkey> = candidates
+                                        .into_iter()
+                                        .filter(|pk| !warm_set.contains(&pk.to_string()))
+                                        .collect();
+                                    if !uncached.is_empty() {
+                                        let _ = alt_miss_cur.try_send(uncached);
+                                    }
+                                }
                                 tokio::time::sleep(Duration::from_millis(5)).await;
                                 {
                                     store_cur.write().retain_tracked(&active_bytes);
@@ -7885,12 +8090,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             let out_atas = collect_non_wsol_output_atas(
                                                                 &snap, p, &payer_pk, &wsol_mint,
                                                             );
-                                                            let uncached_atas = if let Ok(open) = atas_ing.read() {
-                                                                out_atas.iter().filter(|pk| !open.contains(pk)).count() as u64
-                                                            } else {
-                                                                out_atas.len() as u64
-                                                            };
-                                                            let rent_needed = uncached_atas.saturating_mul(ATA_RENT_LAMPORTS);
+                                                            let rent_needed = estimate_uncached_ata_rent_lamports(
+                                                                &snap, p, &payer_pk, &wsol_mint, &atas_ing,
+                                                            );
                                                             let min_needed = required_native_sol_lamports(
                                                                 min_sol_lamports,
                                                                 rent_needed,
@@ -8798,17 +9000,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     > 0);
                                         let now_sw_ms = now_mono_ms();
                                         let rail_is_funded = |p: &SignedV0Payload| -> bool {
-                                            let out_atas = collect_non_wsol_output_atas(
-                                                &snap, p, &payer_pk, &wsol_mint,
+                                            let rent_needed = estimate_uncached_ata_rent_lamports(
+                                                &snap, p, &payer_pk, &wsol_mint, &atas_ing,
                                             );
-                                            let uncached_atas = if let Ok(open) = atas_ing.read() {
-                                                out_atas.iter().filter(|pk| !open.contains(pk)).count()
-                                                    as u64
-                                            } else {
-                                                out_atas.len() as u64
-                                            };
-                                            let rent_needed =
-                                                uncached_atas.saturating_mul(ATA_RENT_LAMPORTS);
                                             cur_wal
                                                 >= required_native_sol_lamports(
                                                     min_sol_lamports,
@@ -9041,13 +9235,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     let out_atas = collect_non_wsol_output_atas(
                                                         &snap, &tx_br, &payer_pk, &wsol_mint,
                                                     );
-                                                    let uncached_atas = if let Ok(open) = atas_ing.read() {
-                                                        out_atas.iter().filter(|pk| !open.contains(pk)).count()
-                                                            as u64
-                                                    } else {
-                                                        out_atas.len() as u64
-                                                    };
-                                                    let rent_needed = uncached_atas.saturating_mul(ATA_RENT_LAMPORTS);
+                                                    let rent_needed = estimate_uncached_ata_rent_lamports(
+                                                        &snap, &tx_br, &payer_pk, &wsol_mint, &atas_ing,
+                                                    );
                                                     let min_needed_sol = required_native_sol_lamports(
                                                         min_sol_lamports,
                                                         rent_needed,
@@ -9133,14 +9323,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             let out_atas = collect_non_wsol_output_atas(
                                                 &snap, &tx_jito, &payer_pk, &wsol_mint,
                                             );
-                                            let uncached_atas = if let Ok(open) = atas_ing.read() {
-                                                out_atas.iter().filter(|pk| !open.contains(pk)).count()
-                                                    as u64
-                                            } else {
-                                                out_atas.len() as u64
-                                            };
-                                            let rent_needed =
-                                                uncached_atas.saturating_mul(ATA_RENT_LAMPORTS);
+                                            let rent_needed = estimate_uncached_ata_rent_lamports(
+                                                &snap, &tx_jito, &payer_pk, &wsol_mint, &atas_ing,
+                                            );
                                             let min_needed_sol = required_native_sol_lamports(
                                                 min_sol_lamports,
                                                 rent_needed,
@@ -9303,14 +9488,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             let out_atas = collect_non_wsol_output_atas(
                                                 &snap, &tx_br, &payer_pk, &wsol_mint,
                                             );
-                                            let uncached_atas = if let Ok(open) = atas_ing.read() {
-                                                out_atas.iter().filter(|pk| !open.contains(pk)).count()
-                                                    as u64
-                                            } else {
-                                                out_atas.len() as u64
-                                            };
-                                            let rent_needed =
-                                                uncached_atas.saturating_mul(ATA_RENT_LAMPORTS);
+                                            let rent_needed = estimate_uncached_ata_rent_lamports(
+                                                &snap, &tx_br, &payer_pk, &wsol_mint, &atas_ing,
+                                            );
                                             let min_needed_sol = required_native_sol_lamports(
                                                 min_sol_lamports,
                                                 rent_needed,
@@ -9800,14 +9980,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             let out_atas = collect_non_wsol_output_atas(
                                                 &snap, &tx_swqos, &payer_pk, &wsol_mint,
                                             );
-                                            let uncached_atas = if let Ok(open) = atas_ing.read() {
-                                                out_atas.iter().filter(|pk| !open.contains(pk)).count()
-                                                    as u64
-                                            } else {
-                                                out_atas.len() as u64
-                                            };
-                                            let rent_needed =
-                                                uncached_atas.saturating_mul(ATA_RENT_LAMPORTS);
+                                            let rent_needed = estimate_uncached_ata_rent_lamports(
+                                                &snap, &tx_swqos, &payer_pk, &wsol_mint, &atas_ing,
+                                            );
                                             let min_needed_sol = required_native_sol_lamports(
                                                 min_sol_lamports,
                                                 rent_needed,
@@ -10664,7 +10839,14 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     let owned_pks: Vec<String> = {
                                         let mut guard = alt_mgr_cl.lock().await;
                                         guard.insert(fresh.clone());
-                                        warm_alt_cl.publish(WarmAltSnapshot::from_alt_manager(&guard));
+                                        if let Some(acct) = build_alt_account_from_record(&fresh) {
+                                            let next_snap = warm_alt_cl
+                                                .load()
+                                                .merge_extended_table(acct, fresh.created_at_slot.saturating_add(1));
+                                            warm_alt_cl.publish(next_snap);
+                                        } else {
+                                            warm_alt_cl.publish(WarmAltSnapshot::from_alt_manager(&guard));
+                                        }
                                         guard
                                             .all_records()
                                             .iter()
@@ -11006,12 +11188,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     }
                     None
                 } else {
-                    let uncached_atas = if let Ok(open) = atas_ws.read() {
-                        out_atas.iter().filter(|pk| !open.contains(pk)).count() as u64
-                    } else {
-                        out_atas.len() as u64
-                    };
-                    let rent_needed = uncached_atas.saturating_mul(ATA_RENT_LAMPORTS);
+                    let rent_needed = estimate_uncached_ata_rent_lamports(
+                        &snap, &signed, &payer_pk, &wsol_mint, &atas_ws,
+                    );
                     let cur_wal = wal_l_ws.load(Ordering::Relaxed);
                     let min_needed_sol = required_native_sol_lamports(
                         min_sol_lamports,
@@ -12402,7 +12581,7 @@ mod tests {
         let ata_new = Pubkey::new_unique().to_string();
         let jito_tip = Pubkey::new_unique().to_string();
 
-        // Winning swap (+150k lamports profit) that ALSO pays 2_039_280 ATA rent -> raw delta = -1_889_280.
+        // Winning swap (+150k lamports profit) that ALSO pays SIMD-0437 1_488_440 ATA rent -> raw delta = -1_338_440.
         let win_with_ata = serde_json::json!({
             "transaction": {
                 "message": {
@@ -12411,7 +12590,7 @@ mod tests {
             },
             "meta": {
                 "preBalances":  [200_000_000i64, 0i64, 1_000_000i64],
-                "postBalances": [198_110_720i64, 2_039_280i64, 1_150_000i64],
+                "postBalances": [198_661_560i64, 1_488_440i64, 1_150_000i64],
                 "postTokenBalances": [
                     { "accountIndex": 1, "owner": payer, "mint": Pubkey::new_unique().to_string() }
                 ]
@@ -12419,7 +12598,7 @@ mod tests {
         });
         let (raw_delta, created_rent) =
             parse_confirmed_balance_and_rent_lamports(&win_with_ata, &payer, &[]).unwrap();
-        assert_eq!(raw_delta, -1_889_280);
+        assert_eq!(raw_delta, -1_338_440);
         assert_eq!(created_rent, ATA_RENT_LAMPORTS);
         let trading_pnl = raw_delta + created_rent as i64;
         assert_eq!(trading_pnl, 150_000);
@@ -12454,6 +12633,35 @@ mod tests {
         assert_eq!(loss_raw, -100_000);
         assert_eq!(loss_rent, 0);
         assert_eq!(loss_raw + loss_rent as i64, -100_000);
+
+        // Newly created cold WSOL ATA holding 1_488_440 rent + 500_000 wrapped SOL profit:
+        // `created_rent` MUST subtract WSOL raw amount (500_000) to avoid 2x profit double-count!
+        let cold_wsol_tx = serde_json::json!({
+            "transaction": {
+                "message": {
+                    "accountKeys": [payer, ata_new]
+                }
+            },
+            "meta": {
+                "preBalances":  [200_000_000i64, 0i64],
+                "postBalances": [198_006_560i64, 1_988_440i64],
+                "postTokenBalances": [
+                    {
+                        "accountIndex": 1,
+                        "owner": payer,
+                        "mint": SOL_MINT,
+                        "uiTokenAmount": { "amount": "500000", "decimals": 9 }
+                    }
+                ]
+            }
+        });
+        let (cold_raw, cold_rent) =
+            parse_confirmed_balance_and_rent_lamports(&cold_wsol_tx, &payer, &[]).unwrap();
+        assert_eq!(cold_raw, -1_993_440);
+        assert_eq!(cold_rent, 1_488_440);
+        let cold_wsol_delta = reconcile_wsol_token_delta(Some(&cold_wsol_tx), &payer, true);
+        assert_eq!(cold_wsol_delta, 500_000);
+        assert_eq!(cold_raw + cold_rent as i64 + cold_wsol_delta, -5_000); // exact -5k base fee only!
     }
 
     #[test]

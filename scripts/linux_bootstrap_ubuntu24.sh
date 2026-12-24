@@ -51,7 +51,11 @@ sudo apt-get install -y \
     build-essential clang libclang-dev cmake pkg-config libssl-dev \
     protobuf-compiler libcap2-bin curl jq ca-certificates git
 
-echo "net.ipv4.ping_group_range = 0 2147483647" | sudo tee /etc/sysctl.d/99-solana-arb.conf >/dev/null
+sudo tee /etc/sysctl.d/99-solana-arb.conf >/dev/null <<EOF
+net.ipv4.ping_group_range = 0 2147483647
+net.core.rmem_max = 268435456
+net.core.rmem_default = 268435456
+EOF
 sudo sysctl -p /etc/sysctl.d/99-solana-arb.conf >/dev/null || true
 
 sudo tee /etc/security/limits.d/99-solana-arb.conf >/dev/null <<EOF
@@ -84,12 +88,47 @@ echo "  rustc          : $(rustc --version)"
 echo "  solana         : $(solana --version)"
 echo "  cargo-build-sbf: $(cargo-build-sbf --version)"
 
+# Ensure platform-tools rustc >= 1.89.0 (auto-upgrade Anza CLI if stale)
+SBF_RUSTC_VER="$(cargo-build-sbf --version 2>/dev/null | sed -nE 's/.*rustc[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n1 || true)"
+if [[ -n "${SBF_RUSTC_VER}" ]]; then
+    if ! printf '%s\n%s\n' "1.89.0" "${SBF_RUSTC_VER}" | sort -V -C; then
+        echo "  [WARN] platform-tools rustc ${SBF_RUSTC_VER} < 1.89.0; upgrading Anza CLI..."
+        sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)"
+        export PATH="${SOLANA_BIN_DIR}:${PATH}"
+        echo "  upgraded cargo-build-sbf: $(cargo-build-sbf --version)"
+    fi
+fi
+
 echo ""
 echo "[3/6] Building sBPF Pinocchio router & staging Mainnet LiteSVM fixtures..."
 sudo mkdir -p "${PROGRAMS_DIR}" "${ETC_DIR}" "${REPO_ROOT}/logs"
 sudo chown -R "${TARGET_USER}:${TARGET_USER}" /var/lib/solana-arb "${ETC_DIR}" "${REPO_ROOT}/logs"
 
-cargo-build-sbf --manifest-path crates/arb-pinocchio-router/Cargo.toml --arch v0 -- --features bpf-entrypoint
+# Guard against edition2024 crate versions breaking SBF builds
+python3 - <<'PY'
+import re, sys
+from pathlib import Path
+lock = Path("crates/arb-pinocchio-router/Cargo.lock").read_text(encoding="utf-8")
+banned = [
+    ("blake3", (1, 8, 3)),
+    ("constant_time_eq", (0, 4, 2)),
+    ("base64ct", (1, 8, 3)),
+    ("indexmap", (2, 13, 0)),
+]
+def parse_ver(v):
+    nums = re.findall(r"\d+", v)
+    return tuple(int(x) for x in (nums + ["0", "0", "0"])[:3])
+for m in re.finditer(r'\[\[package\]\]\s+name\s*=\s*"([^"]+)"\s+version\s*=\s*"([^"]+)"', lock):
+    name, ver = m.group(1), m.group(2)
+    pv = parse_ver(ver)
+    for bname, bmin in banned:
+        if name == bname and pv >= bmin:
+            print(f"[FATAL] edition2024-breaking crate {name} {ver} >= {'.'.join(map(str, bmin))} found in crates/arb-pinocchio-router/Cargo.lock", file=sys.stderr)
+            sys.exit(1)
+print("  Pinocchio Cargo.lock edition2024 guard: OK")
+PY
+
+cargo-build-sbf --manifest-path crates/arb-pinocchio-router/Cargo.toml --arch v0 -- --locked --features bpf-entrypoint
 SBPF_SO=""
 for cand in \
     "crates/arb-pinocchio-router/target/sbpf-solana-solana/release/arb_pinocchio_router.so" \

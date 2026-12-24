@@ -1,7 +1,10 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
-use arb_b2b_engine::client_tx_decoder::decode_client_swap_bytes_with_alts;
+use arb_b2b_engine::client_tx_decoder::{
+    decode_client_swap_bytes_with_alts, decode_client_swaps_option_b_with_alts_and_store,
+};
+use arb_quote_exact::store::AccountStore;
 use arb_b2b_engine::types::{
     CuratedPoolMeta, ExecutableDex, PoolUniverse, DEFAULT_CALIBRATED_REBATE_BPS,
 };
@@ -10,6 +13,10 @@ use arb_executor::pallas_tob::{
     assert_zero_hidden_fees, decode_swap_tob_v3, encode_swap_tob_v3, inspect_swap_tob_v3_trailer,
 };
 use arb_network::shred_dirty::{extract_tx_writable_static_keys, read_compact_u16, ShredDirtySet};
+use arb_network::shred_entries::for_each_shred_tx;
+use arb_network::shreds_udp::{
+    parse_merkle_shred, ShredUdpAssembler, ShredUdpRecoveryMode, ShredUdpStats,
+};
 use libfuzzer_sys::fuzz_target;
 use solana_sdk::address_lookup_table::AddressLookupTableAccount;
 use solana_sdk::pubkey::Pubkey;
@@ -74,7 +81,21 @@ fuzz_target!(|input: WireDecoderFuzzInput| {
         addresses,
     }];
 
+    let store = AccountStore::new();
     let _ = decode_client_swap_bytes_with_alts(&input.wire_bytes, &universe, &wsol, &usdc, &alts);
+    let _ = decode_client_swaps_option_b_with_alts_and_store(
+        &input.wire_bytes,
+        &universe,
+        &wsol,
+        &usdc,
+        &alts,
+        Some(&store),
+    );
+    let _ = for_each_shred_tx(&input.wire_bytes, |_| {});
+    let _ = parse_merkle_shred(&input.wire_bytes);
+    let mut asm = ShredUdpAssembler::new(ShredUdpRecoveryMode::DataOnly, false, true);
+    let stats = ShredUdpStats::default();
+    let _ = asm.ingest_packet(&input.wire_bytes, None, &stats);
 
     let mut cur = 0usize;
     let _ = read_compact_u16(&input.wire_bytes, &mut cur);

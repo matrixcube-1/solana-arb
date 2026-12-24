@@ -265,13 +265,21 @@ fn decode_tx_v1_simd0385(
     let num_req = usize::from(*raw_bytes.get(1)?);
     let num_ro_sig = usize::from(*raw_bytes.get(2)?);
     let num_ro_nonsig = usize::from(*raw_bytes.get(3)?);
-    if num_req == 0 || num_req > 20 || num_ro_sig > num_req {
+    if num_req == 0 || num_req > 64 || num_ro_sig > num_req {
         return None;
     }
     let mask = u32::from_le_bytes(raw_bytes.get(4..8)?.try_into().ok()?);
+    if (mask & !0x1F) != 0 || ((mask & 0b11) != 0 && (mask & 0b11) != 0b11) {
+        return None;
+    }
     let n_ixs = usize::from(*raw_bytes.get(40)?);
     let n_addr = usize::from(*raw_bytes.get(41)?);
-    if n_addr == 0 || num_req > n_addr || n_ixs > 64 || num_req.saturating_add(num_ro_nonsig) > n_addr {
+    if n_addr == 0
+        || n_addr > 64
+        || num_req > n_addr
+        || n_ixs > 64
+        || num_req.saturating_add(num_ro_nonsig) > n_addr
+    {
         return None;
     }
     let addrs_start = 42usize;
@@ -5554,6 +5562,91 @@ mod tests {
             decode_client_swaps_option_b_with_alts_and_store(&msg_j, &uni, &wsol, &usdc, &[], None).is_none(),
             "JUP6 RouteV2 with only Archer in route_plan must NOT decode unused RaydiumV4"
         );
+    }
+
+    #[test]
+    fn deterministic_10000_mutation_fuzz_client_tx_decoder_never_panics() {
+        let wsol = Pubkey::new_from_array([1u8; 32]);
+        let usdc = Pubkey::new_from_array([2u8; 32]);
+        let meme = Pubkey::new_from_array([3u8; 32]);
+        let spl_prog = Pubkey::new_from_array([4u8; 32]);
+        let pool_pk = Pubkey::new_from_array([5u8; 32]);
+        let meta = CuratedPoolMeta {
+            pool_pk,
+            pool_b58: pool_pk.to_string(),
+            dex: ExecutableDex::RaydiumCpmm,
+            program_id: ExecutableDex::RaydiumCpmm.program_id_str().parse().unwrap(),
+            token_a_mint: wsol,
+            token_b_mint: meme,
+            token_a_program: spl_prog,
+            token_b_program: spl_prog,
+            decimals_a: 9,
+            decimals_b: 6,
+            vault_a: Some(Pubkey::new_from_array([6u8; 32])),
+            vault_b: Some(Pubkey::new_from_array([7u8; 32])),
+            amm_config: Some(Pubkey::new_from_array([8u8; 32])),
+            prewarmed_arrays: vec![],
+            base_fee_ppm: 2_500,
+            empirical_leg_cu_p99: 60_000,
+            mev_score_scaled: 900_000,
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            100,
+            vec![meta],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let store = AccountStore::new();
+        let alts = [AddressLookupTableAccount {
+            key: Pubkey::new_from_array([9u8; 32]),
+            addresses: vec![wsol, usdc, meme, pool_pk],
+        }];
+
+        // Reject invalid SIMD-0385 config mask & n_addr > 64 directly
+        let mut bad_v1 = vec![0x81u8, 1, 0, 0];
+        bad_v1.extend_from_slice(&0x20u32.to_le_bytes()); // invalid high bit
+        bad_v1.extend_from_slice(&[0u8; 32]);
+        bad_v1.push(0); // n_ixs
+        bad_v1.push(1); // n_addr
+        bad_v1.extend_from_slice(&[1u8; 32]);
+        bad_v1.extend_from_slice(&[0u8; 64]);
+        assert!(decode_client_swaps_option_b_with_alts_and_store(
+            &bad_v1,
+            &uni,
+            &wsol,
+            &usdc,
+            &alts,
+            Some(&store),
+        )
+        .is_none());
+
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for iter in 0..10_000usize {
+            let len = (next() as usize) % 256;
+            let mut buf: Vec<u8> = (0..len).map(|_| (next() & 0xFF) as u8).collect();
+            if iter % 3 == 0 && !buf.is_empty() {
+                buf[0] = 0x81; // stress v1 SIMD-0385 path
+            } else if iter % 3 == 1 && buf.len() > 65 {
+                buf[0] = 1;
+                buf[65] = 0x80; // stress v0 path
+            }
+            let _ = decode_client_swaps_option_b_with_alts_and_store(
+                &buf,
+                &uni,
+                &wsol,
+                &usdc,
+                &alts,
+                Some(&store),
+            );
+        }
     }
 
 }

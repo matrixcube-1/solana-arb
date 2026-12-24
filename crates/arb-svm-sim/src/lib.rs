@@ -157,6 +157,8 @@ fn serialize_alt_account_bytes(addresses: &[Pubkey]) -> Vec<u8> {
 pub struct InRamSvmSimulator {
     svm: Mutex<LiteSVM>,
     loaded_programs: RwLock<FxHashSet<Pubkey>>,
+    /// Exact on-chain `Program + ProgramData` byte lengths (for calibrated `SetLoadedAccountsDataSizeLimit`).
+    program_loaded_sizes: RwLock<FxHashMap<Pubkey, usize>>,
     stateless_zero_data_pks: RwLock<FxHashSet<Pubkey>>,
     verified_absent_pks: RwLock<FxHashSet<Pubkey>>,
     /// Differential sync cache `(store_instance_id, mutation_seq_or_tag, eff_lamports)` avoiding
@@ -220,6 +222,7 @@ impl InRamSvmSimulator {
         Self {
             svm: Mutex::new(svm),
             loaded_programs: RwLock::new(FxHashSet::default()),
+            program_loaded_sizes: RwLock::new(FxHashMap::default()),
             stateless_zero_data_pks: RwLock::new(stateless),
             verified_absent_pks: RwLock::new(FxHashSet::default()),
             synced_accounts: Mutex::new(FxHashMap::default()),
@@ -365,6 +368,14 @@ impl InRamSvmSimulator {
                 elf_path.display()
             );
         }
+        let local_loaded_size = 36usize
+            .saturating_add(45)
+            .saturating_add(bytes.len())
+            .saturating_add(256); // 128 B Program + 128 B ProgramData max-len padding
+        self.program_loaded_sizes
+            .write()
+            .entry(program_id)
+            .or_insert(local_loaded_size);
         let digest = solana_sdk::hash::hash(&bytes);
         let mut hex = String::with_capacity(64);
         for b in digest.to_bytes() {
@@ -419,9 +430,25 @@ impl InRamSvmSimulator {
             if let Some(dir) = cache_dir {
                 let p = dir.join(format!("{pid}.so"));
                 if let Ok(bytes) = std::fs::read(&p) {
-                    if !bytes.is_empty() && self.load_program_elf(pid, &bytes) {
-                        loaded += 1;
-                        continue;
+                    if !bytes.is_empty() {
+                        // Restore exact persisted Program + ProgramData byte length when available.
+                        // If no `.size` sidecar exists, leave unrecorded so calibrated conservative
+                        // fallbacks apply instead of underestimating `--max-len`-padded ProgramData.
+                        let size_p = dir.join(format!("{pid}.size"));
+                        if let Ok(sz_txt) = std::fs::read_to_string(&size_p) {
+                            if let Ok(exact_sz) = sz_txt.trim().parse::<usize>() {
+                                if exact_sz > 0 {
+                                    self.program_loaded_sizes
+                                        .write()
+                                        .entry(pid)
+                                        .or_insert(exact_sz);
+                                }
+                            }
+                        }
+                        if self.load_program_elf(pid, &bytes) {
+                            loaded += 1;
+                            continue;
+                        }
                     }
                 }
             }
@@ -445,7 +472,12 @@ impl InRamSvmSimulator {
 
         for pid in to_fetch {
             match fetch_program_elf_rpc(&client, rpc_url, pid).await {
-                Ok(elf) if !elf.is_empty() => {
+                Ok((elf, exact_loaded_size)) if !elf.is_empty() => {
+                    // Always cache exact on-chain Program + ProgramData bytes even if LiteSVM 0.6.1
+                    // rejects an Agave SBPFv3 ELF header.
+                    self.program_loaded_sizes
+                        .write()
+                        .insert(pid, exact_loaded_size);
                     if self.load_program_elf(pid, &elf) {
                         if let Some(dir) = cache_dir {
                             let p = dir.join(format!("{pid}.so"));
@@ -455,6 +487,14 @@ impl InRamSvmSimulator {
                             {
                                 let _ = std::fs::remove_file(&tmp);
                                 tracing::warn!(program = %pid, error = %e, "Failed writing cached ELF atomically");
+                            }
+                            let sz_p = dir.join(format!("{pid}.size"));
+                            let sz_tmp = dir.join(format!("{pid}.size.tmp"));
+                            if let Err(e) = std::fs::write(&sz_tmp, exact_loaded_size.to_string())
+                                .and_then(|()| std::fs::rename(&sz_tmp, &sz_p))
+                            {
+                                let _ = std::fs::remove_file(&sz_tmp);
+                                tracing::warn!(program = %pid, error = %e, "Failed writing cached ELF size sidecar atomically");
                             }
                         }
                         loaded += 1;
@@ -470,6 +510,20 @@ impl InRamSvmSimulator {
         }
 
         loaded
+    }
+
+    /// Lookup exact cached on-chain `Program + ProgramData` byte size for `program_id`.
+    pub fn loaded_program_data_size(&self, program_id: &Pubkey) -> Option<usize> {
+        self.program_loaded_sizes.read().get(program_id).copied()
+    }
+
+    /// Snapshot all cached `(program_id, loaded_data_bytes)` pairs.
+    pub fn loaded_program_data_sizes(&self) -> Vec<(Pubkey, usize)> {
+        self.program_loaded_sizes
+            .read()
+            .iter()
+            .map(|(&pk, &sz)| (pk, sz))
+            .collect()
     }
 
     /// Pre-simulate raw bincode-serialized `VersionedTransaction` bytes in RAM.
@@ -1028,7 +1082,7 @@ async fn fetch_program_elf_rpc(
     client: &reqwest::Client,
     rpc_url: &str,
     program_id: Pubkey,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, usize)> {
     let prog_data = fetch_account_bytes_rpc(client, rpc_url, &program_id.to_string()).await?;
     // UpgradeableLoaderState::Program { programdata_address: Pubkey } =>
     // 4-byte discriminant `2u32.to_le_bytes()` + 32-byte `programdata_address`.
@@ -1046,10 +1100,12 @@ async fn fetch_program_elf_rpc(
             pd_raw.len() > 45 && pd_raw[0..4] == 3u32.to_le_bytes(),
             "unexpected ProgramData header for {program_id}"
         );
-        return Ok(pd_raw[45..].to_vec());
+        let total_loaded = prog_data.1.len().saturating_add(pd_raw.len());
+        return Ok((pd_raw[45..].to_vec(), total_loaded));
     }
     // Non-upgradeable BPF loader v2 program account holds the ELF directly.
-    Ok(prog_data.1)
+    let total_loaded = prog_data.1.len();
+    Ok((prog_data.1, total_loaded))
 }
 
 async fn fetch_account_bytes_rpc(

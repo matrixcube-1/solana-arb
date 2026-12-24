@@ -294,6 +294,9 @@ pub mod real {
                 }
                 TxInstruction::ComputeUnitPrice(price) => {
                     ixs.push(ComputeBudgetInstruction::set_compute_unit_price(*price));
+                    ixs.push(ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
+                        20 * 1024 * 1024,
+                    ));
                 }
                 TxInstruction::FlashBorrow { amount_lamports, provider } => {
                     // [AUDIT-4 P0.1] CreateIdempotent ATA for every token
@@ -1213,13 +1216,18 @@ mod tests {
         )
         .expect("solend dispatch must succeed with full accounts bundle");
 
-        // 2 CU + 1 ATA create (payer wSOL ATA, AUDIT-4 P0.1) + 1 borrow
-        // + 1 repay + 1 tip = 6 instructions.
-        assert_eq!(result.len(), 6);
+        // 3 CU (limit + price + loaded_accounts_data_size_limit 20 MiB) + 1 ATA create
+        // (payer wSOL ATA, AUDIT-4 P0.1) + 1 borrow + 1 repay + 1 tip = 7 instructions.
+        assert_eq!(result.len(), 7);
+        assert_eq!(
+            result[2].program_id,
+            solana_sdk::compute_budget::id(),
+            "SetLoadedAccountsDataSizeLimit must follow ComputeUnitPrice"
+        );
         // Check the borrow and repay both target the Solend program id.
         let solend_program = Pubkey::from_str(crate::solend_flash::SOLEND_PROGRAM).unwrap();
-        assert_eq!(result[3].program_id, solend_program, "borrow must hit Solend program");
-        assert_eq!(result[4].program_id, solend_program, "repay must hit Solend program");
+        assert_eq!(result[4].program_id, solend_program, "borrow must hit Solend program");
+        assert_eq!(result[5].program_id, solend_program, "repay must hit Solend program");
 
         // Unhappy path: solend_accounts = None → hard error (no silent fallback).
         let err = real::plan_to_instructions(
@@ -1403,15 +1411,20 @@ mod tests {
         )
         .expect("2-hop plan must compile");
 
-        // 2 CU + 2 ATA creates (wSOL deduped across legs) + borrow + repay + tip.
-        assert_eq!(ixs.len(), 7, "expected 2 unique ATA ixs: {:?}", ixs.len());
+        // 3 CU (limit + price + loaded_accounts_data_size_limit 20 MiB) + 2 ATA creates (wSOL deduped across legs) + borrow + repay + tip.
+        assert_eq!(ixs.len(), 8, "expected 3 CU + 2 unique ATA ixs: {:?}", ixs.len());
         let ata_program =
             Pubkey::from_str("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL").unwrap();
         let kamino_program = Pubkey::from_str(crate::tx_builder::KAMINO_PROGRAM).unwrap();
-        assert_eq!(ixs[2].program_id, ata_program);
-        assert_eq!(ixs[3].program_id, ata_program);
         assert_eq!(
-            ixs[4].program_id, kamino_program,
+            ixs[2].program_id,
+            solana_sdk::compute_budget::id(),
+            "SetLoadedAccountsDataSizeLimit must follow ComputeUnitPrice"
+        );
+        assert_eq!(ixs[3].program_id, ata_program);
+        assert_eq!(ixs[4].program_id, ata_program);
+        assert_eq!(
+            ixs[5].program_id, kamino_program,
             "FlashBorrow must come right after the ATA block"
         );
         // The wSOL ATA (borrow destination) must be created first.
@@ -1422,10 +1435,10 @@ mod tests {
         .unwrap()
         .parse()
         .unwrap();
-        assert_eq!(ixs[2].accounts[1].pubkey, wsol_ata);
+        assert_eq!(ixs[3].accounts[1].pubkey, wsol_ata);
         // CreateIdempotent discrimininator byte.
-        assert_eq!(ixs[2].data, vec![1u8]);
         assert_eq!(ixs[3].data, vec![1u8]);
+        assert_eq!(ixs[4].data, vec![1u8]);
     }
 
     #[cfg(feature = "solana")]

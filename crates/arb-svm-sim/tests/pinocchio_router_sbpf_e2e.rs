@@ -111,7 +111,7 @@ fn compiled_pinocchio_router_sbpf_passes_size_rent_and_litesvm_guard_execution()
         MAX_BUDGET_SBPF_BYTES
     );
     let max_len_rent_lamports =
-        ((128u64 + 45 + elf_bytes.len() as u64) * 6_960) + ((128 + 36) * 6_960);
+        ((128u64 + 45 + elf_bytes.len() as u64) * 5_080) + ((128 + 36) * 5_080);
     println!(
         "[SBPF E2E] ELF={} size={}B exact_max_len_rent={}L ({:.6} SOL)",
         elf_path.display(),

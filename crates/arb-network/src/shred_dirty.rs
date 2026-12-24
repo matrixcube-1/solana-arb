@@ -508,6 +508,9 @@ pub fn read_compact_u16(data: &[u8], cursor: &mut usize) -> Option<usize> {
     for i in 0..3 {
         let b = *data.get(*cursor)?;
         *cursor += 1;
+        if i > 0 && b == 0 {
+            return None; // non-minimal trailing 0x00
+        }
         val |= ((b & 0x7F) as usize) << shift;
         if (b & 0x80) == 0 {
             if i == 2 && b > 0x03 {
@@ -527,14 +530,23 @@ pub fn extract_tx_writable_static_keys(raw_tx: &[u8]) -> Option<Vec<[u8; 32]>> {
         let num_req_sigs = usize::from(*raw_tx.get(1)?);
         let num_ro_signed = usize::from(*raw_tx.get(2)?);
         let num_ro_unsigned = usize::from(*raw_tx.get(3)?);
-        if num_req_sigs == 0 || num_req_sigs > 20 {
+        if num_req_sigs == 0 || num_req_sigs > 64 {
             return None;
         }
         let mask = u32::from_le_bytes(raw_tx.get(4..8)?.try_into().ok()?);
+        if (mask & !0x1F) != 0 || ((mask & 0b11) != 0 && (mask & 0b11) != 0b11) {
+            return None;
+        }
         // 32 B lifetime @ 8..40, n_ixs @ 40, n_addr @ 41
         let n_ixs = usize::from(*raw_tx.get(40)?);
         let n_addr = usize::from(*raw_tx.get(41)?);
-        if num_req_sigs > n_addr {
+        if n_addr == 0
+            || n_addr > 64
+            || num_req_sigs > n_addr
+            || num_ro_signed > num_req_sigs
+            || num_req_sigs.saturating_add(num_ro_unsigned) > n_addr
+            || n_ixs > 64
+        {
             return None;
         }
         let addrs_start = 42usize;
@@ -545,6 +557,9 @@ pub fn extract_tx_writable_static_keys(raw_tx: &[u8]) -> Option<Vec<[u8; 32]>> {
         c = hdrs_end;
         for i in 0..n_ixs {
             let h = &hdrs[i * 4..i * 4 + 4];
+            if usize::from(h[0]) >= n_addr {
+                return None;
+            }
             let payload = usize::from(h[1]).checked_add(usize::from(u16::from_le_bytes([h[2], h[3]])))?;
             c = c.checked_add(payload)?;
         }

@@ -83,6 +83,7 @@ fn read_u64_le(data: &[u8], off: usize) -> Result<u64, ProgramError> {
         .ok_or_else(err_invalid_input)
 }
 
+#[inline(never)]
 pub fn parse_route(data: &[u8], num_accounts: usize) -> Result<ParsedRoute, ProgramError> {
     if data.len() < HEADER_LEN {
         return Err(err_invalid_input());

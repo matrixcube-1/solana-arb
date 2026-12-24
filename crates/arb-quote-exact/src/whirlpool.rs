@@ -240,6 +240,78 @@ impl WhirlpoolPool {
         )
     }
 
+    /// Resolve exact traversed Orca Whirlpool `TickArray` start indices for `amount_in`,
+    /// accounting for the `!a_to_b` upper-boundary crossing (`end_sqrt_price >
+    /// tick_index_to_sqrt_price((last_traversed + stride - 1).min(MAX_TICK_INDEX))`)
+    /// so `Custom(6023) InvalidTickArraySequence` cannot trigger on boundary fills,
+    /// and appending up to `margin_arrays` tracked neighbor arrays (capped at `self.max_arrays`).
+    pub fn resolve_swap_tick_arrays(
+        &self,
+        amount_in: u64,
+        a_to_b: bool,
+        margin_arrays: usize,
+    ) -> Result<(Quote, Vec<i32>), QuoteError> {
+        let cap = self.max_arrays.min(MAX_ARRAYS);
+        let (q, end_sqrt_price, end_tick, _) =
+            self.swap_internal_with_end_state(amount_in, a_to_b, 0, self.max_arrays)?;
+        let stride = TICKS_PER_ARRAY * i32::from(self.tick_spacing);
+        if stride <= 0 {
+            return Err(QuoteError::BadAccount("whirlpool tick_spacing"));
+        }
+        let (min_start, max_start) = Self::valid_array_start_bounds(self.tick_spacing);
+        let first_start =
+            Self::array_start_index(self.tick_current_index, self.tick_spacing).clamp(min_start, max_start);
+        let mut last_traversed =
+            Self::array_start_index(end_tick, self.tick_spacing).clamp(min_start, max_start);
+
+        if !a_to_b && last_traversed < max_start {
+            let boundary_tick = last_traversed
+                .saturating_add(stride - 1)
+                .clamp(owc::MIN_TICK_INDEX, owc::MAX_TICK_INDEX);
+            let boundary_sqrt_price: u128 = owc::tick_index_to_sqrt_price(boundary_tick).into();
+            if end_sqrt_price > boundary_sqrt_price {
+                last_traversed = last_traversed.saturating_add(stride).clamp(min_start, max_start);
+            }
+        }
+
+        let step = if a_to_b { -stride } else { stride };
+        let mut starts = Vec::with_capacity(cap.max(1));
+        let mut cur = first_start;
+        loop {
+            if !starts.contains(&cur) {
+                starts.push(cur);
+            }
+            if cur == last_traversed || starts.len() >= cap {
+                break;
+            }
+            let nxt = cur.saturating_add(step).clamp(min_start, max_start);
+            if nxt == cur {
+                break;
+            }
+            cur = nxt;
+        }
+
+        for _ in 0..margin_arrays {
+            if starts.len() >= cap {
+                break;
+            }
+            let Some(&last) = starts.last() else {
+                break;
+            };
+            let nxt = last.saturating_add(step);
+            if nxt < min_start || nxt > max_start || starts.contains(&nxt) {
+                break;
+            }
+            if self.arrays.contains_key(&nxt) || self.empty_arrays.contains(&nxt) {
+                starts.push(nxt);
+            } else {
+                break;
+            }
+        }
+
+        Ok((q, starts))
+    }
+
     pub fn quote_exact_in_with_limit_and_budget(
         &self,
         amount_in: u64,
@@ -502,5 +574,109 @@ impl WhirlpoolPool {
             current_tick_index,
             current_liquidity,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_pool_with_arrays(
+        tick_spacing: u16,
+        tick_current_index: i32,
+        sqrt_price: u128,
+        liquidity: u128,
+        array_starts: &[i32],
+    ) -> WhirlpoolPool {
+        let mut arrays = BTreeMap::new();
+        for &s in array_starts {
+            arrays.insert(
+                s,
+                owc::TickArrayFacade {
+                    start_tick_index: s,
+                    ticks: [owc::TickFacade::default(); 88],
+                },
+            );
+        }
+        WhirlpoolPool {
+            tick_spacing,
+            fee_tier_index: tick_spacing,
+            fee_rate: 3_000,
+            protocol_fee_rate: 0,
+            liquidity,
+            sqrt_price,
+            tick_current_index,
+            arrays,
+            empty_arrays: BTreeSet::new(),
+            max_arrays: MAX_TX_ARRAYS,
+        }
+    }
+
+    #[test]
+    fn resolve_swap_tick_arrays_deduplicates_single_and_adds_tracked_margin() {
+        let ts = 64u16;
+        let stride = TICKS_PER_ARRAY * i32::from(ts); // 5632
+        let s0 = 0;
+        let s1 = stride;
+        let s2 = stride * 2;
+        let mid_tick = 1000;
+        let sqrt_p: u128 = owc::tick_index_to_sqrt_price(mid_tick).into();
+        let pool = mk_pool_with_arrays(ts, mid_tick, sqrt_p, 10_000_000_000_000, &[s0, s1, s2]);
+
+        let (q_small, starts_no_margin) = pool.resolve_swap_tick_arrays(100_000, false, 0).unwrap();
+        assert_eq!(starts_no_margin, vec![s0]);
+        assert!(q_small.amount_out > 0);
+
+        let (_, starts_with_margin) = pool.resolve_swap_tick_arrays(100_000, false, 1).unwrap();
+        assert_eq!(starts_with_margin, vec![s0, s1]);
+
+        // Only s0 tracked: margin must NOT attach untracked s1.
+        let pool_only_s0 = mk_pool_with_arrays(ts, mid_tick, sqrt_p, 10_000_000_000_000, &[s0]);
+        let (_, starts_only_s0) = pool_only_s0
+            .resolve_swap_tick_arrays(100_000, false, 1)
+            .unwrap();
+        assert_eq!(starts_only_s0, vec![s0]);
+    }
+
+    #[test]
+    fn resolve_swap_tick_arrays_includes_next_array_on_b_to_a_boundary_crossing() {
+        let ts = 64u16;
+        let stride = TICKS_PER_ARRAY * i32::from(ts); // 5632
+        let s0 = 0;
+        let s1 = stride;
+        // Start just below the top of s0 (`s0 + stride - 1 = 5631`).
+        let boundary_tick = s0 + stride - 1;
+        let start_sqrt: u128 = owc::tick_index_to_sqrt_price(boundary_tick).into();
+        let pool = mk_pool_with_arrays(ts, boundary_tick, start_sqrt, 1_000_000_000, &[s0, s1]);
+
+        let (q, starts) = pool.resolve_swap_tick_arrays(10_000_000, false, 0).unwrap();
+        assert!(q.amount_out > 0);
+        // Any upward swap from `boundary_tick` pushes `end_sqrt_price > tick_to_sqrt(5631)`,
+        // requiring `s1` even if `sqrt_price_to_tick_index` still floors to `5631`.
+        assert!(
+            starts.contains(&s1),
+            "expected boundary crossing to include next array {s1}, got {starts:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_swap_tick_arrays_handles_a_to_b_direction_and_caps_at_max_arrays() {
+        let ts = 64u16;
+        let stride = TICKS_PER_ARRAY * i32::from(ts); // 5632
+        let s0 = 0;
+        let sm1 = -stride;
+        let sm2 = -stride * 2;
+        let start_tick = 100;
+        let start_sqrt: u128 = owc::tick_index_to_sqrt_price(start_tick).into();
+        let pool = mk_pool_with_arrays(
+            ts,
+            start_tick,
+            start_sqrt,
+            1_000_000_000_000,
+            &[sm2, sm1, s0],
+        );
+
+        let (_, starts) = pool.resolve_swap_tick_arrays(100_000, true, 1).unwrap();
+        assert_eq!(starts, vec![s0, sm1]);
     }
 }

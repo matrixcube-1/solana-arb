@@ -175,6 +175,22 @@ impl ExactPool {
             _ => None,
         }
     }
+
+    /// Resolve exact traversed + tracked-margin `TickArray` start indices for Orca Whirlpool.
+    /// Returns `None` on non-Whirlpool venues.
+    pub fn whirlpool_resolve_swap_tick_arrays(
+        &self,
+        amount_in: u64,
+        a_to_b: bool,
+        margin_arrays: usize,
+    ) -> Option<Result<(Quote, Vec<i32>), QuoteError>> {
+        match self {
+            ExactPool::Whirlpool(p) => {
+                Some(p.resolve_swap_tick_arrays(amount_in, a_to_b, margin_arrays))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl ExactQuote for ExactPool {

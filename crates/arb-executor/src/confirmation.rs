@@ -24,10 +24,152 @@ use std::time::Duration;
 /// status. Solana transactions expire ~150 slots (~60-75 s) after their
 /// blockhash; past this window a missing status means "never landed".
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(90);
-/// Standard SPL Token account (165 B) rent-exempt minimum in lamports.
-pub const ATA_RENT_LAMPORTS: u64 = 2_039_280;
-/// Standard SPL Token account (165 B) rent-exempt minimum in SOL.
-pub const ATA_RENT_SOL: f64 = 0.002_039_280;
+/// Standard SPL Token account (165 B) rent-exempt minimum in lamports (SIMD-0437).
+pub const ATA_RENT_LAMPORTS: u64 = 1_488_440;
+/// Standard SPL Token account (165 B) rent-exempt minimum in SOL (SIMD-0437).
+pub const ATA_RENT_SOL: f64 = 0.001_488_440;
+/// Token-2022 account with `ImmutableOwner` (170 B+) conservative rent-exempt minimum (SIMD-0437).
+pub const TOKEN_2022_ATA_RENT_LAMPORTS: u64 = 1_574_800;
+/// Token-2022 program ID.
+pub const TOKEN_2022_PROGRAM: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+
+/// Check raw SPL Token / Token-2022 account bytes for safe `CloseAccount` eligibility
+/// (mirrors Token-2022 `.closable()` constraints: `Initialized`, closeAuthority None or `payer`,
+/// `withheldAmount == 0`, not mid-transfer hook, no non-zero confidential balances).
+pub fn is_token_account_closable_raw(raw: &[u8], payer: &[u8; 32]) -> bool {
+    if raw.len() < 165 || raw.len() == 355 {
+        return false;
+    }
+    if raw[108] != 1 {
+        return false;
+    }
+    let close_auth_tag = u32::from_le_bytes([raw[129], raw[130], raw[131], raw[132]]);
+    if close_auth_tag == 1 {
+        if &raw[133..165] != payer {
+            return false;
+        }
+    } else if close_auth_tag == 0 {
+        if &raw[32..64] != payer {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if raw.len() > 165 {
+        if raw[165] != 2 {
+            return false;
+        }
+        let mut pos = 166usize;
+        while pos + 4 <= raw.len() {
+            let ext_type = u16::from_le_bytes([raw[pos], raw[pos + 1]]);
+            let ext_len = u16::from_le_bytes([raw[pos + 2], raw[pos + 3]]) as usize;
+            if ext_type == 0 {
+                break;
+            }
+            let val_start = pos + 4;
+            let Some(val_end) = val_start.checked_add(ext_len) else {
+                return false;
+            };
+            let Some(val) = raw.get(val_start..val_end) else {
+                return false;
+            };
+            match ext_type {
+                // TransferFeeAmount: withheld_amount (u64 LE @ 0..8) must be 0.
+                2 => {
+                    if val.len() < 8 || val[0..8] != [0u8; 8] {
+                        return false;
+                    }
+                }
+                // ConfidentialTransferAccount (ext_type = 5, 295 B in spl-token-2022):
+                // matches ConfidentialTransferAccount::closable() — pending_lo (33..97),
+                // pending_hi (97..161), and available_balance (161..225) must all be zero.
+                5 => {
+                    if val.len() < 295 {
+                        return false;
+                    }
+                    let pending_lo_nz = val[33..97].iter().any(|&b| b != 0);
+                    let pending_hi_nz = val[97..161].iter().any(|&b| b != 0);
+                    let avail_nz = val[161..225].iter().any(|&b| b != 0);
+                    if pending_lo_nz || pending_hi_nz || avail_nz {
+                        return false;
+                    }
+                }
+                // TransferHookAccount (ext_type = 15): transferring flag must be 0.
+                15 => {
+                    if val.first().copied().unwrap_or(1) != 0 {
+                        return false;
+                    }
+                }
+                // ConfidentialTransferFeeAmount (ext_type = 17): withheld encrypted amount must be all zero.
+                17 => {
+                    if val.iter().any(|&b| b != 0) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            pos = val_end;
+        }
+    }
+    true
+}
+
+/// Check `jsonParsed` SPL Token / Token-2022 `info` JSON for safe `CloseAccount` eligibility.
+pub fn is_token_account_closable_parsed(info: &serde_json::Value, payer_b58: &str) -> bool {
+    if info.get("state").and_then(|v| v.as_str()) != Some("initialized") {
+        return false;
+    }
+    match info.get("closeAuthority") {
+        Some(serde_json::Value::String(close_auth)) => {
+            if close_auth != payer_b58 {
+                return false;
+            }
+        }
+        Some(serde_json::Value::Null) | None => {
+            if info.get("owner").and_then(|v| v.as_str()) != Some(payer_b58) {
+                return false;
+            }
+        }
+        Some(_) => return false,
+    }
+    if let Some(exts) = info.get("extensions").and_then(|v| v.as_array()) {
+        for ext in exts {
+            let Some(kind) = ext.get("extension").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let st = ext.get("state");
+            match kind {
+                "transferFeeAmount" => {
+                    let withheld = st
+                        .and_then(|s| s.get("withheldAmount"))
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                        })
+                        .unwrap_or(1);
+                    if withheld != 0 {
+                        return false;
+                    }
+                }
+                "transferHookAccount" => {
+                    if st
+                        .and_then(|s| s.get("transferring"))
+                        .and_then(|v| v.as_bool())
+                        != Some(false)
+                    {
+                        return false;
+                    }
+                }
+                "confidentialTransferAccount" | "confidentialTransferFeeAmount" => {
+                    // Fail closed on parsed confidential extensions (encrypted balances cannot be proven zero in JSON).
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
 
 /// A token-account balance change attributed to one account in a tx.
 /// `delta_ui` is `post - pre` in UI (decimal-adjusted) units — SOL units
@@ -101,8 +243,8 @@ pub fn realized_delta_sol(
     realized_delta_sol_with_ata_rent(lamports_pre, lamports_post, 0, token_deltas, payer, wsol_mint)
 }
 
-/// Realized hub-balance delta neutralizing recoverable rent (`2,039,280`
-/// lamports/ATA) transferred out of `payer` into newly initialized
+/// Realized hub-balance delta neutralizing recoverable rent (`1,488,440`
+/// lamports/ATA under SIMD-0437) transferred out of `payer` into newly initialized
 /// payer-owned ATAs (`CreateIdempotent`), preventing `RiskManager` from
 /// booking first-seen ATA creation rent as a fake trading loss.
 pub fn realized_delta_sol_with_ata_rent(
@@ -216,7 +358,7 @@ pub mod real {
         let tx_cfg = RpcTransactionConfig {
             encoding: Some(UiTransactionEncoding::Json),
             commitment: Some(CommitmentConfig::confirmed()),
-            max_supported_transaction_version: Some(0),
+            max_supported_transaction_version: Some(1),
         };
         let tx = rpc
             .get_transaction_with_config(sig, tx_cfg)
@@ -507,81 +649,186 @@ pub mod real {
         Ok(rent)
     }
 
-    /// Fetch all open non-wSOL SPL Token accounts owned by `payer`:
+    /// Build a Token / Token-2022 `CloseAccount` instruction (`tag = 9`) under `token_program`.
+    pub fn close_token_account_ix(
+        token_program: &Pubkey,
+        payer: &Pubkey,
+        ata: &Pubkey,
+    ) -> solana_sdk::instruction::Instruction {
+        use solana_sdk::instruction::{AccountMeta, Instruction};
+        Instruction {
+            program_id: *token_program,
+            accounts: vec![
+                AccountMeta::new(*ata, false),
+                AccountMeta::new(*payer, false),
+                AccountMeta::new_readonly(*payer, true),
+            ],
+            data: vec![9u8], // CloseAccount
+        }
+    }
+
+    /// Build a Token / Token-2022 `BurnChecked` instruction (`tag = 15`) under `token_program`.
+    pub fn burn_checked_token_ix(
+        token_program: &Pubkey,
+        ata: &Pubkey,
+        mint: &Pubkey,
+        owner: &Pubkey,
+        amount: u64,
+        decimals: u8,
+    ) -> solana_sdk::instruction::Instruction {
+        use solana_sdk::instruction::{AccountMeta, Instruction};
+        let mut data = Vec::with_capacity(10);
+        data.push(15u8); // BurnChecked
+        data.extend_from_slice(&amount.to_le_bytes());
+        data.push(decimals);
+        Instruction {
+            program_id: *token_program,
+            accounts: vec![
+                AccountMeta::new(*ata, false),
+                AccountMeta::new(*mint, false),
+                AccountMeta::new_readonly(*owner, true),
+            ],
+            data,
+        }
+    }
+
+    /// Open non-wSOL intermediate ATA metadata returned by [`fetch_open_intermediate_atas_with_program`].
+    #[derive(Debug, Clone)]
+    pub struct OpenIntermediateAta {
+        pub ata: Pubkey,
+        pub mint: Pubkey,
+        pub raw_amount: u64,
+        pub lamports: u64,
+        pub decimals: Option<u8>,
+        pub token_program: Pubkey,
+    }
+
+    /// Fetch all open, closable non-wSOL SPL Token AND Token-2022 accounts owned by `payer`.
+    pub async fn fetch_open_intermediate_atas_with_program(
+        rpc: &RpcClient,
+        payer: &Pubkey,
+        wsol_mint: &Pubkey,
+    ) -> Result<Vec<OpenIntermediateAta>, String> {
+        use base64::Engine as _;
+        let spl_program: Pubkey = crate::solana_tx::TOKEN_PROGRAM
+            .parse()
+            .expect("valid SPL Token program constant");
+        let t22_program: Pubkey = super::TOKEN_2022_PROGRAM
+            .parse()
+            .expect("valid Token-2022 program constant");
+        let payer_b58 = payer.to_string();
+        let payer_bytes = payer.to_bytes();
+
+        let mut out = Vec::new();
+        for tok_prog in [spl_program, t22_program] {
+            arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
+            let keyed_accts = match rpc
+                .get_token_accounts_by_owner(
+                    payer,
+                    solana_rpc_client_api::request::TokenAccountsFilter::ProgramId(tok_prog),
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    if tok_prog == spl_program {
+                        return Err(format!(
+                            "getTokenAccountsByOwner: {}",
+                            arb_config::redact_url(&e.to_string())
+                        ));
+                    }
+                    warn!(
+                        "[CONFIRM] Token-2022 getTokenAccountsByOwner failed (skipping T22 sweep): {}",
+                        arb_config::redact_url(&e.to_string())
+                    );
+                    continue;
+                }
+            };
+
+            for keyed in keyed_accts {
+                let Ok(ata_pk) = keyed.pubkey.parse::<Pubkey>() else {
+                    continue;
+                };
+                let Ok(val) = serde_json::to_value(&keyed.account) else {
+                    continue;
+                };
+                let lamports = val.get("lamports").and_then(|v| v.as_u64()).unwrap_or(0);
+                let parsed_info = val.pointer("/data/parsed/info");
+                let (mint_pk, raw_amt, decimals) = if let Some(info) = parsed_info {
+                    if !super::is_token_account_closable_parsed(info, &payer_b58) {
+                        continue;
+                    }
+                    let Some(mint_str) = info.get("mint").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let Ok(mint) = mint_str.parse::<Pubkey>() else {
+                        continue;
+                    };
+                    let amt = info
+                        .pointer("/tokenAmount/amount")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let dec = info
+                        .pointer("/tokenAmount/decimals")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|d| u8::try_from(d).ok());
+                    (mint, amt, dec)
+                } else if let Some(b64_str) = val
+                    .get("data")
+                    .and_then(|d| d.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_str())
+                {
+                    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64_str) else {
+                        continue;
+                    };
+                    if !super::is_token_account_closable_raw(&raw, &payer_bytes) {
+                        continue;
+                    }
+                    let Ok(mint_bytes) = <[u8; 32]>::try_from(&raw[0..32]) else {
+                        continue;
+                    };
+                    let Ok(amt_bytes) = <[u8; 8]>::try_from(&raw[64..72]) else {
+                        continue;
+                    };
+                    (Pubkey::from(mint_bytes), u64::from_le_bytes(amt_bytes), None)
+                } else {
+                    continue;
+                };
+                if &mint_pk == wsol_mint {
+                    continue;
+                }
+                out.push(OpenIntermediateAta {
+                    ata: ata_pk,
+                    mint: mint_pk,
+                    raw_amount: raw_amt,
+                    lamports,
+                    decimals,
+                    token_program: tok_prog,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetch all open non-wSOL SPL Token and Token-2022 accounts owned by `payer`:
     /// returns `(ata_pubkey, mint_pubkey, raw_token_amount, lamports)`.
     pub async fn fetch_open_intermediate_atas(
         rpc: &RpcClient,
         payer: &Pubkey,
         wsol_mint: &Pubkey,
     ) -> Result<Vec<(Pubkey, Pubkey, u64, u64)>, String> {
-        use base64::Engine as _;
-        let token_program: Pubkey = crate::solana_tx::TOKEN_PROGRAM
-            .parse()
-            .expect("valid SPL Token program constant");
-        arb_metrics::count_rpc(arb_metrics::RpcMethod::Other);
-        let keyed_accts = rpc
-            .get_token_accounts_by_owner(
-                payer,
-                solana_rpc_client_api::request::TokenAccountsFilter::ProgramId(token_program),
-            )
-            .await
-            .map_err(|e| format!("getTokenAccountsByOwner: {}", arb_config::redact_url(&e.to_string())))?;
-
-        let mut out = Vec::with_capacity(keyed_accts.len());
-        for keyed in keyed_accts {
-            let Ok(ata_pk) = keyed.pubkey.parse::<Pubkey>() else {
-                continue;
-            };
-            let Ok(val) = serde_json::to_value(&keyed.account) else {
-                continue;
-            };
-            let lamports = val.get("lamports").and_then(|v| v.as_u64()).unwrap_or(0);
-            let parsed_info = val.pointer("/data/parsed/info");
-            let (mint_pk, raw_amt) = if let Some(info) = parsed_info {
-                let Some(mint_str) = info.get("mint").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let Ok(mint) = mint_str.parse::<Pubkey>() else {
-                    continue;
-                };
-                let amt = info
-                    .pointer("/tokenAmount/amount")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                (mint, amt)
-            } else if let Some(b64_str) = val
-                .get("data")
-                .and_then(|d| d.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|v| v.as_str())
-            {
-                let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64_str) else {
-                    continue;
-                };
-                if raw.len() < 72 {
-                    continue;
-                }
-                let Ok(mint_bytes) = <[u8; 32]>::try_from(&raw[0..32]) else {
-                    continue;
-                };
-                let Ok(amt_bytes) = <[u8; 8]>::try_from(&raw[64..72]) else {
-                    continue;
-                };
-                (Pubkey::from(mint_bytes), u64::from_le_bytes(amt_bytes))
-            } else {
-                continue;
-            };
-            if &mint_pk == wsol_mint {
-                continue;
-            }
-            out.push((ata_pk, mint_pk, raw_amt, lamports));
-        }
-        Ok(out)
+        let items = fetch_open_intermediate_atas_with_program(rpc, payer, wsol_mint).await?;
+        Ok(items
+            .into_iter()
+            .map(|x| (x.ata, x.mint, x.raw_amount, x.lamports))
+            .collect())
     }
 
     /// Reclaim SOL rent from open intermediate ATAs holding `<= max_dust_raw_units`
-    /// by issuing SPL Token `Burn` (when `amt > 0`) + `CloseAccount` in batches.
+    /// by issuing `BurnChecked` (`tag = 15`, when `amt > 0`) + `CloseAccount` (`tag = 9`)
+    /// under each ATA's owning token program (SPL Token or Token-2022).
     /// Returns `(atas_closed, lamports_reclaimed)`.
     pub async fn reclaim_dust_intermediate_atas(
         rpc: &RpcClient,
@@ -601,10 +848,10 @@ pub mod real {
     ) -> Result<(usize, u64), String> {
         use solana_sdk::signer::Signer;
         let payer = payer_kp.pubkey();
-        let atas = fetch_open_intermediate_atas(read_rpc, &payer, wsol_mint).await?;
-        let eligible: Vec<(Pubkey, Pubkey, u64, u64)> = atas
+        let atas = fetch_open_intermediate_atas_with_program(read_rpc, &payer, wsol_mint).await?;
+        let eligible: Vec<OpenIntermediateAta> = atas
             .into_iter()
-            .filter(|(_, _, amt, _)| *amt <= max_dust_raw_units)
+            .filter(|x| x.raw_amount <= max_dust_raw_units && (x.raw_amount == 0 || x.decimals.is_some()))
             .collect();
         if eligible.is_empty() {
             return Ok((0, 0));
@@ -615,12 +862,20 @@ pub mod real {
         for chunk in eligible.chunks(6) {
             let mut ixs = Vec::with_capacity(chunk.len() * 2);
             let mut chunk_lamports = 0u64;
-            for (ata, mint, amt, lamports) in chunk {
-                if *amt > 0 {
-                    ixs.push(burn_spl_token_ix(ata, mint, &payer, *amt));
+            for item in chunk {
+                if item.raw_amount > 0 {
+                    let dec = item.decimals.unwrap_or(0);
+                    ixs.push(burn_checked_token_ix(
+                        &item.token_program,
+                        &item.ata,
+                        &item.mint,
+                        &payer,
+                        item.raw_amount,
+                        dec,
+                    ));
                 }
-                ixs.push(close_wsol_ata_ix(&payer, ata));
-                chunk_lamports = chunk_lamports.saturating_add(*lamports);
+                ixs.push(close_token_account_ix(&item.token_program, &payer, &item.ata));
+                chunk_lamports = chunk_lamports.saturating_add(item.lamports);
             }
             arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
             let (bh, last_valid_bh) = send_rpc
@@ -957,5 +1212,144 @@ mod tests {
             evaluate_status_poll(Some((false, None)), Some(150), 150),
             StatusPollVerdict::Pending
         );
+    }
+
+    #[test]
+    fn test_token_2022_closable_raw_and_parsed_guards() {
+        let payer = [0x11u8; 32];
+        let attacker = [0x22u8; 32];
+
+        let mut base = vec![0u8; 178];
+        base[32..64].copy_from_slice(&payer);
+        base[108] = 1; // Initialized
+        base[165] = 2; // AccountType::Account
+        // TransferFeeAmount (ext_type = 2, len = 8, withheld = 0)
+        base[166..168].copy_from_slice(&2u16.to_le_bytes());
+        base[168..170].copy_from_slice(&8u16.to_le_bytes());
+        assert!(is_token_account_closable_raw(&base, &payer));
+
+        // Non-zero withheld fee blocks close.
+        let mut withheld = base.clone();
+        withheld[170..178].copy_from_slice(&1u64.to_le_bytes());
+        assert!(!is_token_account_closable_raw(&withheld, &payer));
+
+        // Close authority reassigned to attacker blocks close.
+        let mut bad_close = base.clone();
+        bad_close[129..133].copy_from_slice(&1u32.to_le_bytes());
+        bad_close[133..165].copy_from_slice(&attacker);
+        assert!(!is_token_account_closable_raw(&bad_close, &payer));
+
+        // MemoTransfer (ext_type = 8) with require_incoming_transfer_memos = 1 does NOT block close!
+        let mut memo = vec![0u8; 171];
+        memo[32..64].copy_from_slice(&payer);
+        memo[108] = 1;
+        memo[165] = 2;
+        memo[166..168].copy_from_slice(&8u16.to_le_bytes());
+        memo[168..170].copy_from_slice(&1u16.to_le_bytes());
+        memo[170] = 1;
+        assert!(is_token_account_closable_raw(&memo, &payer));
+
+        // TransferHookAccount (ext_type = 15) mid-transfer blocks close.
+        let mut hook = vec![0u8; 171];
+        hook[32..64].copy_from_slice(&payer);
+        hook[108] = 1;
+        hook[165] = 2;
+        hook[166..168].copy_from_slice(&15u16.to_le_bytes());
+        hook[168..170].copy_from_slice(&1u16.to_le_bytes());
+        hook[170] = 1;
+        assert!(!is_token_account_closable_raw(&hook, &payer));
+
+        // ConfidentialTransferFeeAmount (ext_type = 17) with non-zero withheld fee blocks close.
+        let mut ct_fee = vec![0u8; 170 + 64];
+        ct_fee[32..64].copy_from_slice(&payer);
+        ct_fee[108] = 1;
+        ct_fee[165] = 2;
+        ct_fee[166..168].copy_from_slice(&17u16.to_le_bytes());
+        ct_fee[168..170].copy_from_slice(&64u16.to_le_bytes());
+        ct_fee[170] = 1;
+        assert!(!is_token_account_closable_raw(&ct_fee, &payer));
+
+        // ConfidentialTransferAccount (ext_type = 5, exact 295 B layout): zero balances closable,
+        // non-zero encrypted balance blocked.
+        let mut ct_acct = vec![0u8; 170 + 295];
+        ct_acct[32..64].copy_from_slice(&payer);
+        ct_acct[108] = 1;
+        ct_acct[165] = 2;
+        ct_acct[166..168].copy_from_slice(&5u16.to_le_bytes());
+        ct_acct[168..170].copy_from_slice(&295u16.to_le_bytes());
+        assert!(is_token_account_closable_raw(&ct_acct, &payer));
+        ct_acct[170 + 161] = 1; // available_balance non-zero
+        assert!(!is_token_account_closable_raw(&ct_acct, &payer));
+
+        // Extended Mint cosplay (data[165] == 1) blocks close.
+        let mut mint_cosplay = base.clone();
+        mint_cosplay[165] = 1;
+        assert!(!is_token_account_closable_raw(&mint_cosplay, &payer));
+
+        // Parsed JSON checks.
+        let ok_json = serde_json::json!({
+            "state": "initialized",
+            "owner": "Payer1111",
+            "extensions": [
+                { "extension": "transferFeeAmount", "state": { "withheldAmount": "0" } },
+                { "extension": "transferHookAccount", "state": { "transferring": false } }
+            ]
+        });
+        assert!(is_token_account_closable_parsed(&ok_json, "Payer1111"));
+
+        // Fail closed on missing state, missing owner/closeAuthority, or missing transferring flag.
+        assert!(!is_token_account_closable_parsed(
+            &serde_json::json!({ "owner": "Payer1111" }),
+            "Payer1111"
+        ));
+        assert!(!is_token_account_closable_parsed(
+            &serde_json::json!({ "state": "initialized" }),
+            "Payer1111"
+        ));
+        assert!(!is_token_account_closable_parsed(
+            &serde_json::json!({
+                "state": "initialized",
+                "owner": "Payer1111",
+                "extensions": [{ "extension": "transferHookAccount", "state": {} }]
+            }),
+            "Payer1111"
+        ));
+
+        let bad_fee_json = serde_json::json!({
+            "state": "initialized",
+            "owner": "Payer1111",
+            "extensions": [
+                { "extension": "transferFeeAmount", "state": { "withheldAmount": "42" } }
+            ]
+        });
+        assert!(!is_token_account_closable_parsed(&bad_fee_json, "Payer1111"));
+
+        let conf_json = serde_json::json!({
+            "state": "initialized",
+            "owner": "Payer1111",
+            "extensions": [
+                { "extension": "confidentialTransferAccount", "state": {} }
+            ]
+        });
+        assert!(!is_token_account_closable_parsed(&conf_json, "Payer1111"));
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_burn_checked_and_close_token_account_ix_encoding() {
+        use solana_sdk::pubkey::Pubkey;
+        let t22: Pubkey = TOKEN_2022_PROGRAM.parse().unwrap();
+        let ata = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let payer = Pubkey::new_unique();
+        let burn = real::burn_checked_token_ix(&t22, &ata, &mint, &payer, 123_456, 6);
+        assert_eq!(burn.program_id, t22);
+        assert_eq!(burn.data.len(), 10);
+        assert_eq!(burn.data[0], 15);
+        assert_eq!(&burn.data[1..9], &123_456u64.to_le_bytes());
+        assert_eq!(burn.data[9], 6);
+        let close = real::close_token_account_ix(&t22, &payer, &ata);
+        assert_eq!(close.program_id, t22);
+        assert_eq!(close.data, vec![9]);
     }
 }

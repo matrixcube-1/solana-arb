@@ -41,6 +41,7 @@ impl HopInvoker for PinocchioCpiInvoker {
     }
 }
 
+#[inline(never)]
 pub fn invoke_hop_cpi(
     leg_idx: u32,
     accounts: &[AccountView],
@@ -93,10 +94,29 @@ pub fn invoke_hop_cpi(
         .map_err(|_| ProgramError::Custom(ERR_SWAP_CPI_BASE + leg_idx))
 }
 
+pub const SPL_MULTISIG_LEN: usize = 355;
+pub const ACCOUNT_STATE_INITIALIZED: u8 = 1;
+pub const TOKEN_2022_ACCOUNT_TYPE_ACCOUNT: u8 = 2;
+
 #[inline(always)]
 fn is_spl_token_account(acc: &AccountView) -> bool {
+    let len = acc.data_len();
     (acc.owned_by(&TOKEN_PROGRAM_ID) || acc.owned_by(&TOKEN_2022_PROGRAM_ID))
-        && acc.data_len() >= MIN_TOKEN_ACCOUNT_LEN
+        && len >= MIN_TOKEN_ACCOUNT_LEN
+        && len != SPL_MULTISIG_LEN
+}
+
+#[inline(always)]
+fn check_token_account_header(data: &[u8]) -> Result<(), ProgramError> {
+    if data.get(108) != Some(&ACCOUNT_STATE_INITIALIZED) {
+        return Err(err_invalid_input());
+    }
+    if data.len() > MIN_TOKEN_ACCOUNT_LEN
+        && data.get(MIN_TOKEN_ACCOUNT_LEN) != Some(&TOKEN_2022_ACCOUNT_TYPE_ACCOUNT)
+    {
+        return Err(err_invalid_input());
+    }
+    Ok(())
 }
 
 #[inline(always)]
@@ -105,6 +125,7 @@ fn read_token_account_fields(acc: &AccountView) -> Result<([u8; 32], [u8; 32], u
         return Err(err_invalid_input());
     }
     let data = acc.try_borrow()?;
+    check_token_account_header(&data)?;
     let mint: [u8; 32] = data
         .get(0..32)
         .and_then(|s| <[u8; 32]>::try_from(s).ok())
@@ -127,6 +148,7 @@ fn read_token_amount(acc: &AccountView) -> Result<u64, ProgramError> {
         return Err(err_invalid_input());
     }
     let data = acc.try_borrow()?;
+    check_token_account_header(&data)?;
     data.get(64..72)
         .and_then(|s| <[u8; 8]>::try_from(s).ok())
         .map(u64::from_le_bytes)
@@ -169,13 +191,39 @@ pub fn execute_with_invoker<I: HopInvoker>(
         return Err(err_invalid_input());
     }
 
+    let source_addr = *source_ata.address();
+    let mut cached_inter: [Option<(Address, [u8; 32], [u8; 32])>; 2] = [None; 2];
+    let mut cached_inter_count = 0usize;
+
+    let mut read_cached_token_fields = |acc: &AccountView| -> Result<([u8; 32], [u8; 32]), ProgramError> {
+        let addr = *acc.address();
+        if addr == source_addr {
+            return Ok((source_mint, source_owner));
+        }
+        let mut idx = 0usize;
+        while idx < cached_inter_count {
+            if let Some((c_addr, c_mint, c_owner)) = cached_inter[idx] {
+                if c_addr == addr {
+                    return Ok((c_mint, c_owner));
+                }
+            }
+            idx += 1;
+        }
+        let (mint, owner, _) = read_token_account_fields(acc)?;
+        if let Some(slot) = cached_inter.get_mut(cached_inter_count) {
+            *slot = Some((addr, mint, owner));
+            cached_inter_count += 1;
+        }
+        Ok((mint, owner))
+    };
+
     for i in 0..n_legs {
         let leg = parsed.legs.get(i).ok_or_else(err_invalid_input)?;
         let expected_prog = expected_program_id(leg.dex_variant).ok_or_else(err_invalid_input)?;
         let prog_acc = accounts
             .get(leg.prog_idx as usize)
             .ok_or_else(err_invalid_input)?;
-        if prog_acc.address() != expected_prog {
+        if prog_acc.address() != expected_prog || !prog_acc.executable() {
             return Err(err_invalid_input());
         }
 
@@ -192,8 +240,8 @@ pub fn execute_with_invoker<I: HopInvoker>(
             return Err(err_invalid_input());
         }
 
-        let (in_mint, in_owner, _) = read_token_account_fields(in_ata)?;
-        let (out_mint, out_owner, _) = read_token_account_fields(out_ata)?;
+        let (in_mint, in_owner) = read_cached_token_fields(in_ata)?;
+        let (out_mint, out_owner) = read_cached_token_fields(out_ata)?;
         if in_owner != source_owner || out_owner != source_owner || in_mint == out_mint {
             return Err(err_invalid_input());
         }
@@ -235,6 +283,8 @@ pub fn execute_with_invoker<I: HopInvoker>(
 
     let mut cur_in = parsed.header.amount_in;
     let mut ix_buf = [0u8; 48];
+    let mut last_out_after = None;
+    let mut last_out_is_source = false;
 
     for i in 0..n_legs {
         let leg = parsed.legs.get(i).ok_or_else(err_invalid_input)?;
@@ -254,9 +304,17 @@ pub fn execute_with_invoker<I: HopInvoker>(
             return Err(ProgramError::Custom(ERR_ZERO_OUTPUT_BASE + i as u32));
         }
         cur_in = delta;
+        if i + 1 == n_legs {
+            last_out_after = Some(after);
+            last_out_is_source = leg.out_ata_idx == parsed.header.source_ata_idx
+                || out_ata.address() == source_ata.address();
+        }
     }
 
-    let end_balance = read_token_amount(source_ata)?;
+    let end_balance = match (last_out_is_source, last_out_after) {
+        (true, Some(after)) => after,
+        _ => read_token_amount(source_ata)?,
+    };
     if (parsed.header.flags & FLAG_KAMINO_MODE) != 0 {
         let pre_borrow = start_balance
             .checked_sub(parsed.header.amount_in)

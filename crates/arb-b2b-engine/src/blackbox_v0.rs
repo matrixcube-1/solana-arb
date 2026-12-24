@@ -1511,7 +1511,25 @@ fn build_single_dex_swap_ix(
         ),
         ExecutableDex::OrcaWhirlpool => {
             let mut patched_pool: Option<Vec<u8>> = None;
-            if let Some(PoolStateEnum::Core(ep)) = hydrated_pool {
+            let local_hydrated: Option<PoolStateEnum>;
+            let eff_hydrated = if let Some(h) = hydrated_pool {
+                Some(h)
+            } else {
+                let now_ts_opt = *now_ts_cached.get_or_insert_with(|| {
+                    read_passive_sysvar_clock_ts_at_slot(exact_store, detect_slot, eff_lag)
+                });
+                local_hydrated = Some(hydrate_pool_state_ro(
+                    meta,
+                    exact_store,
+                    now_ts_opt,
+                    detect_slot,
+                    eff_lag,
+                    array_radius,
+                ));
+                local_hydrated.as_ref()
+            };
+            let mut explicit_starts: Option<Vec<i32>> = None;
+            if let Some(PoolStateEnum::Core(ep)) = eff_hydrated {
                 if let ExactPool::Whirlpool(wp) = ep.as_ref() {
                     let off_tick = dex_cpi::orca_whirlpool::off::TICK_CURRENT_INDEX;
                     if pool_raw.len() >= off_tick + 4 {
@@ -1522,6 +1540,13 @@ fn build_single_dex_swap_ix(
                             patched_pool = Some(cloned);
                         }
                     }
+                    if let Some(Ok((_, starts))) =
+                        ep.whirlpool_resolve_swap_tick_arrays(amount_in_raw, a_to_b, 1)
+                    {
+                        if !starts.is_empty() && starts.len() <= 3 {
+                            explicit_starts = Some(starts);
+                        }
+                    }
                 }
             }
             let eff_pool_raw = patched_pool.as_deref().unwrap_or(pool_raw);
@@ -1530,8 +1555,23 @@ fn build_single_dex_swap_ix(
             } else {
                 (out_ata, in_ata, out_prog, in_prog)
             };
-            (
-                arb_executor::pinocchio_router::RouterDexVariant::OrcaWhirlpoolV2,
+            let ix = if let Some(ref starts) = explicit_starts {
+                dex_cpi::orca_whirlpool::real::swap_v2_ix_with_tick_arrays(
+                    &meta.pool_pk,
+                    eff_pool_raw,
+                    &payer_pk,
+                    &input_mint,
+                    &output_mint,
+                    &ata_a,
+                    &ata_b,
+                    amount_in_raw,
+                    min_out_raw,
+                    &prog_a,
+                    &prog_b,
+                    starts,
+                )
+                .ok()?
+            } else {
                 dex_cpi::orca_whirlpool::real::swap_v2_ix(
                     &meta.pool_pk,
                     eff_pool_raw,
@@ -1545,7 +1585,11 @@ fn build_single_dex_swap_ix(
                     &prog_a,
                     &prog_b,
                 )
-                .ok()?,
+                .ok()?
+            };
+            (
+                arb_executor::pinocchio_router::RouterDexVariant::OrcaWhirlpoolV2,
+                ix,
             )
         }
         ExecutableDex::MeteoraDlmm => {
@@ -1653,6 +1697,134 @@ fn build_single_dex_swap_ix(
 
 #[cfg(feature = "solana")]
 #[allow(clippy::too_many_arguments, deprecated)]
+/// Register exact on-chain `Program + ProgramData` byte length for calibrated
+/// `SetLoadedAccountsDataSizeLimit` sizing (called from boot ELF loader).
+#[cfg(feature = "solana")]
+pub fn register_program_loaded_data_size(program_id: Pubkey, loaded_bytes: usize) {
+    if loaded_bytes == 0 {
+        return;
+    }
+    let cache = program_loaded_size_cache();
+    cache.write().insert(program_id, loaded_bytes);
+}
+
+/// Lookup exact cached on-chain `Program + ProgramData` byte length.
+#[cfg(feature = "solana")]
+pub fn cached_program_loaded_data_size(program_id: &Pubkey) -> Option<usize> {
+    program_loaded_size_cache().read().get(program_id).copied()
+}
+
+#[cfg(feature = "solana")]
+fn program_loaded_size_cache() -> &'static parking_lot::RwLock<rustc_hash::FxHashMap<Pubkey, usize>> {
+    static CACHE: std::sync::OnceLock<parking_lot::RwLock<rustc_hash::FxHashMap<Pubkey, usize>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::RwLock::new(rustc_hash::FxHashMap::default()))
+}
+
+/// Conservative fallback `Program + ProgramData` bytes when exact cached size is unavailable.
+#[cfg(feature = "solana")]
+fn fallback_program_loaded_bytes(pk: &Pubkey, router_program_id: Option<Pubkey>) -> Option<usize> {
+    const KLEND: Pubkey = Pubkey::from_str_const("KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
+    const RAY_V4: Pubkey = Pubkey::from_str_const("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
+    const RAY_CPMM: Pubkey = Pubkey::from_str_const("CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C");
+    const RAY_CLMM: Pubkey = Pubkey::from_str_const("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK");
+    const ORCA: Pubkey = Pubkey::from_str_const("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc");
+    const DLMM: Pubkey = Pubkey::from_str_const("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo");
+    const PUMPSWAP: Pubkey = Pubkey::from_str_const("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA");
+    const PFEE: Pubkey = Pubkey::from_str_const("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ");
+    const T22: Pubkey = Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+    const SPL_TOK: Pubkey = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+    const ATA_PROG: Pubkey = Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+    const MEMO: Pubkey = Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+    if router_program_id.is_some_and(|rp| rp == *pk) {
+        return Some(512 * 1024);
+    }
+    match *pk {
+        KLEND => Some(6 * 1024 * 1024),
+        RAY_CPMM | RAY_CLMM | ORCA | DLMM | PUMPSWAP => Some(3 * 1024 * 1024),
+        RAY_V4 => Some(1024 * 1024),
+        T22 => Some(1536 * 1024),
+        SPL_TOK | ATA_PROG | MEMO | PFEE => Some(512 * 1024),
+        _ => None,
+    }
+}
+
+/// Calibrate `SetLoadedAccountsDataSizeLimit` (32 KiB page multiple, `+10%` headroom,
+/// clamped `[512 KiB, 40 MiB]`) to avoid Agave's hardcoded `40 MiB` (`+10,240 CU`) PrioGraph penalty.
+#[cfg(feature = "solana")]
+pub fn estimate_loaded_accounts_data_size_limit_bytes(
+    payer_pk: &Pubkey,
+    ixs: &[solana_sdk::instruction::Instruction],
+    exact_store: &AccountStore,
+    active_alts: &[AddressLookupTableAccount],
+    user_atas: &[Pubkey],
+    router_program_id: Option<Pubkey>,
+) -> u32 {
+    const BASE_PER_ACCOUNT: usize = 64;
+    const COLD_ATA_EST_BYTES: usize = 320;
+    const COLD_STATE_EST_BYTES: usize = 10_240;
+    const PAGE_BYTES: usize = 32 * 1024;
+    const MIN_LIMIT: usize = 512 * 1024;
+    const MAX_LIMIT: usize = 40 * 1024 * 1024;
+
+    let mut seen: rustc_hash::FxHashSet<Pubkey> = rustc_hash::FxHashSet::with_capacity_and_hasher(64, Default::default());
+    let mut total: usize = 0;
+
+    let mut account_for_key = |pk: Pubkey, is_program_id: bool| {
+        if !seen.insert(pk) {
+            return;
+        }
+        total = total.saturating_add(BASE_PER_ACCOUNT);
+        if let Some(cached_prog_bytes) = cached_program_loaded_data_size(&pk) {
+            total = total.saturating_add(cached_prog_bytes);
+            return;
+        }
+        if let Some(fb_prog_bytes) = fallback_program_loaded_bytes(&pk, router_program_id) {
+            total = total.saturating_add(fb_prog_bytes);
+            return;
+        }
+        if is_program_id {
+            const COMPUTE_BUDGET: Pubkey =
+                Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
+            const SYSTEM: Pubkey = Pubkey::from_str_const("11111111111111111111111111111111");
+            if pk != COMPUTE_BUDGET && pk != SYSTEM {
+                total = total.saturating_add(512 * 1024);
+            }
+            return;
+        }
+        if let Some(data) = exact_store.get(&pk.to_bytes()) {
+            total = total.saturating_add(data.len());
+        } else if user_atas.contains(&pk) {
+            total = total.saturating_add(COLD_ATA_EST_BYTES);
+        } else if pk != *payer_pk {
+            // Cold untracked non-ATA account (e.g. uncached TickArray 9,988 B / BinArray 10,136 B).
+            total = total.saturating_add(COLD_STATE_EST_BYTES);
+        }
+    };
+
+    account_for_key(*payer_pk, false);
+    for ix in ixs {
+        account_for_key(ix.program_id, true);
+        for meta in &ix.accounts {
+            account_for_key(meta.pubkey, false);
+        }
+    }
+    for alt in active_alts {
+        if seen.insert(alt.key) {
+            total = total
+                .saturating_add(BASE_PER_ACCOUNT)
+                .saturating_add(56)
+                .saturating_add(alt.addresses.len().saturating_mul(32));
+        }
+    }
+
+    // Add +10% headroom, round up to 32 KiB page multiple, clamp [512 KiB, 40 MiB].
+    let with_headroom = total.saturating_add(total / 10);
+    let rounded = with_headroom.div_ceil(PAGE_BYTES).saturating_mul(PAGE_BYTES);
+    rounded.clamp(MIN_LIMIT, MAX_LIMIT) as u32
+}
+
 fn compile_v0_message_with_cache(
     opp: &ArbOpportunity,
     policy: B2bBidPolicy,
@@ -1672,8 +1844,7 @@ fn compile_v0_message_with_cache(
     router_program_id_opt: Option<Pubkey>,
     inline_close_wsol_ata: bool,
 ) -> Option<solana_sdk::message::v0::Message> {
-    use arb_executor::{dex_cpi, exact_ixs_account_locks, exact_v0_message_size, kamino_flash};
-    use arb_quote_exact::ExactPool;
+    use arb_executor::{exact_ixs_account_locks, exact_v0_message_size, kamino_flash};
     use solana_sdk::{
         compute_budget::ComputeBudgetInstruction,
         instruction::{AccountMeta, Instruction},
@@ -1695,8 +1866,6 @@ fn compile_v0_message_with_cache(
     const ATA_PROG: Pubkey = Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
     const SPL_TOK_PROG: Pubkey =
         Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
-    const T22_TOK_PROG: Pubkey =
-        Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 
     let mut ixs: Vec<Instruction> = Vec::with_capacity(11 + opp.legs.len());
     ixs.push(ComputeBudgetInstruction::set_compute_unit_limit(
@@ -1959,13 +2128,44 @@ fn compile_v0_message_with_cache(
     } else {
         active_alts
     };
-    let msg = v0::Message::try_compile(&payer_pk, &ixs, alts_for_compile, recent_blockhash).ok()?;
+    let mut msg = v0::Message::try_compile(&payer_pk, &ixs, alts_for_compile, recent_blockhash).ok()?;
+    // Overwrite `SetLoadedAccountsDataSizeLimit` (`ixs[2]`) with calibrated size (32 KiB page rounded,
+    // +10% headroom, clamped [512 KiB, 40 MiB]) using ONLY ALTs actually referenced by `msg.address_table_lookups`.
+    let referenced_alts: smallvec::SmallVec<[AddressLookupTableAccount; 8]> = alts_for_compile
+        .iter()
+        .filter(|alt| msg.address_table_lookups.iter().any(|l| l.account_key == alt.key))
+        .cloned()
+        .collect();
+    let loaded_data_limit = estimate_loaded_accounts_data_size_limit_bytes(
+        &payer_pk,
+        &ixs,
+        exact_store,
+        &referenced_alts,
+        &user_atas,
+        router_program_id_opt,
+    );
+    if let Some(cb_ix) = msg.instructions.get_mut(2) {
+        if cb_ix.data.len() == 5 && cb_ix.data[0] == 4 {
+            cb_ix.data[1..5].copy_from_slice(&loaded_data_limit.to_le_bytes());
+        } else {
+            ixs[2] = ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(loaded_data_limit);
+            msg = v0::Message::try_compile(&payer_pk, &ixs, alts_for_compile, recent_blockhash).ok()?;
+        }
+    }
     let wire_len = exact_v0_message_size(&msg);
 
     if wire_len > MAX_TX_SIZE {
-        // Queue only shared protocol/pool/vault/array pubkeys (never ephemeral partner revshare/tip
-        // recipients, jitodontfront marker, or payer-specific ATAs) for background `ExtendLookupTable`.
+        // Queue only shared protocol/pool/vault/array pubkeys (and persistent canonical wSOL/USDC ATAs),
+        // never ephemeral partner revshare/tip recipients, jitodontfront marker, or non-canonical ATAs.
         if let Some(tx_miss) = alt_miss_tx {
+            let canonical_wsol_ata =
+                cached_derive_ata(payer_pk, SPL_TOK_PROG, *wsol_mint, &ATA_PROG);
+            let canonical_usdc_ata = kamino_reserves
+                .usdc
+                .reserve_liquidity_mint
+                .parse::<Pubkey>()
+                .ok()
+                .map(|um| cached_derive_ata(payer_pk, SPL_TOK_PROG, um, &ATA_PROG));
             let warm_set: rustc_hash::FxHashSet<Pubkey> = active_alts
                 .iter()
                 .flat_map(|a| a.addresses.iter().copied())
@@ -1978,9 +2178,11 @@ fn compile_v0_message_with_cache(
                 .skip(usize::from(msg.header.num_required_signatures))
                 .copied()
                 .filter(|pk| {
+                    let is_canonical_ata =
+                        *pk == canonical_wsol_ata || canonical_usdc_ata == Some(*pk);
                     !warm_set.contains(pk)
                         && !prog_set.contains(pk)
-                        && !user_atas.contains(pk)
+                        && (!user_atas.contains(pk) || is_canonical_ata)
                         && revshare_opt != Some(*pk)
                         && relay_tip_account != Some(*pk)
                         && *pk != JITODONTFRONT_PK
@@ -3758,6 +3960,7 @@ pub fn build_synthetic_preblock_victim_v0(
                 10_000_000
             };
             data[121..133].fill(0);
+            sanitize_synth_t22_tlv_in_place(&mut data);
             Account {
                 lamports,
                 data,
@@ -3881,4 +4084,196 @@ pub fn build_synthetic_preblock_victim_v0(
     ));
     overrides.extend(override_map);
     Some((victim_vtx, overrides))
+}
+
+/// Zero stateful account-level Token-2022 TLV extension payloads (`TransferFeeAmount`,
+/// `MemoTransfer`, `CpiGuard`, `TransferHookAccount`) while preserving TLV headers and
+/// non-stateful extensions (e.g. `ImmutableOwner`).
+#[cfg(feature = "solana")]
+fn sanitize_synth_t22_tlv_in_place(data: &mut [u8]) {
+    if data.len() <= 166 || data[165] != 2 {
+        return;
+    }
+    let mut pos = 166usize;
+    while pos + 4 <= data.len() {
+        let ext_type = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        let ext_len = u16::from_le_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        if ext_type == 0 {
+            break;
+        }
+        let val_start = pos + 4;
+        let Some(val_end) = val_start.checked_add(ext_len) else {
+            break;
+        };
+        if val_end > data.len() {
+            break;
+        }
+        if matches!(ext_type, 2 | 8 | 11 | 15) {
+            // spl-token-2022 ExtensionType:
+            //   2 = TransferFeeAmount, 8 = MemoTransfer,
+            //  11 = CpiGuard,         15 = TransferHookAccount.
+            data[val_start..val_end].fill(0);
+        }
+        pos = val_end;
+    }
+}
+
+#[cfg(all(test, feature = "solana"))]
+mod axis_hardening_tests {
+    use super::*;
+    use solana_sdk::instruction::Instruction;
+
+    #[test]
+    fn loaded_accounts_data_size_limit_calibrates_rounds_and_clamps() {
+        let payer = Pubkey::new_unique();
+        let ata = Pubkey::new_unique();
+        let custom_prog = Pubkey::new_unique();
+        let store = AccountStore::new();
+        let alts = [AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: vec![Pubkey::new_unique(); 10],
+        }];
+
+        // Empty ComputeBudget-only tx clamps to 512 KiB minimum and is 32 KiB page-aligned.
+        let min_limit = estimate_loaded_accounts_data_size_limit_bytes(
+            &payer,
+            &[],
+            &store,
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(min_limit, 512 * 1024);
+        assert_eq!(min_limit % (32 * 1024), 0);
+
+        // Registered exact program size (2 MiB) + cold ATA (320 B) + ALT (64+56+320) + 10% headroom.
+        register_program_loaded_data_size(custom_prog, 2 * 1024 * 1024);
+        let cold_state = Pubkey::new_unique();
+        let ixs = vec![Instruction {
+            program_id: custom_prog,
+            accounts: vec![
+                solana_sdk::instruction::AccountMeta::new(ata, false),
+                solana_sdk::instruction::AccountMeta::new_readonly(cold_state, false),
+            ],
+            data: vec![],
+        }];
+        let limit = estimate_loaded_accounts_data_size_limit_bytes(
+            &payer,
+            &ixs,
+            &store,
+            &alts,
+            &[ata],
+            None,
+        );
+        assert_eq!(limit % (32 * 1024), 0);
+        assert!(limit > 2 * 1024 * 1024 && limit < 3 * 1024 * 1024, "got {limit}");
+        // Cold untracked non-ATA account adds >= 10 KiB before headroom vs known ATA.
+        let ixs_only_ata = vec![Instruction {
+            program_id: custom_prog,
+            accounts: vec![solana_sdk::instruction::AccountMeta::new(ata, false)],
+            data: vec![],
+        }];
+        let limit_without_cold = estimate_loaded_accounts_data_size_limit_bytes(
+            &payer,
+            &ixs_only_ata,
+            &store,
+            &alts,
+            &[ata],
+            None,
+        );
+        assert!(
+            limit >= limit_without_cold,
+            "cold non-ATA limit {limit} must be >= {limit_without_cold}"
+        );
+        let small_prog = Pubkey::new_unique();
+        register_program_loaded_data_size(small_prog, 512 * 1024);
+        let many_cold: Vec<solana_sdk::instruction::AccountMeta> = (0..10)
+            .map(|_| solana_sdk::instruction::AccountMeta::new_readonly(Pubkey::new_unique(), false))
+            .collect();
+        let small_with_cold = estimate_loaded_accounts_data_size_limit_bytes(
+            &payer,
+            &[Instruction {
+                program_id: small_prog,
+                accounts: many_cold,
+                data: vec![],
+            }],
+            &store,
+            &[],
+            &[],
+            None,
+        );
+        let small_no_cold = estimate_loaded_accounts_data_size_limit_bytes(
+            &payer,
+            &[Instruction {
+                program_id: small_prog,
+                accounts: vec![],
+                data: vec![],
+            }],
+            &store,
+            &[],
+            &[],
+            None,
+        );
+        assert!(
+            small_with_cold > small_no_cold,
+            "10 cold non-ATA accounts must raise limit ({small_with_cold} vs {small_no_cold})"
+        );
+
+        // Huge registered program size clamps to 40 MiB ceiling.
+        let huge_prog = Pubkey::new_unique();
+        register_program_loaded_data_size(huge_prog, 60 * 1024 * 1024);
+        let huge_ix = vec![Instruction {
+            program_id: huge_prog,
+            accounts: vec![],
+            data: vec![],
+        }];
+        assert_eq!(
+            estimate_loaded_accounts_data_size_limit_bytes(&payer, &huge_ix, &store, &[], &[], None),
+            40 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn sanitize_synth_t22_tlv_zeroes_stateful_extensions_and_preserves_headers() {
+        // Layout (spl-token-2022 ExtensionType discriminants):
+        // base(165) + AccountType::Account(1)
+        // + TransferFeeAmount(type=2, len=8, withheld=999)
+        // + ImmutableOwner(type=7, len=0)
+        // + MemoTransfer(type=8, len=1, require=1)
+        // + CpiGuard(type=11, len=1, lock_cpi=1)
+        // + TransferHookAccount(type=15, len=1, transferring=1)
+        let mut data = vec![0u8; 166];
+        data[108] = 1;
+        data[165] = 2;
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&8u16.to_le_bytes());
+        data.extend_from_slice(&999u64.to_le_bytes());
+        data.extend_from_slice(&7u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&8u16.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.push(1);
+        data.extend_from_slice(&11u16.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.push(1);
+        data.extend_from_slice(&15u16.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.push(1);
+
+        sanitize_synth_t22_tlv_in_place(&mut data);
+
+        // Headers preserved
+        assert_eq!(data[165], 2);
+        assert_eq!(u16::from_le_bytes([data[166], data[167]]), 2);
+        assert_eq!(u16::from_le_bytes([data[168], data[169]]), 8);
+        assert_eq!(u16::from_le_bytes([data[178], data[179]]), 7);
+        assert_eq!(u16::from_le_bytes([data[182], data[183]]), 8);
+        assert_eq!(u16::from_le_bytes([data[187], data[188]]), 11);
+        assert_eq!(u16::from_le_bytes([data[192], data[193]]), 15);
+        // Stateful payloads zeroed
+        assert_eq!(&data[170..178], &[0u8; 8]);
+        assert_eq!(data[186], 0);
+        assert_eq!(data[191], 0);
+        assert_eq!(data[196], 0);
+    }
 }

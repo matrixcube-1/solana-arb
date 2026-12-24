@@ -216,10 +216,10 @@ pub fn exceeds_account_lock_limit(unique_accounts: usize) -> bool {
 pub const ADDRESS_LOOKUP_TABLE_PROGRAM_ID: &str =
     "AddressLookupTab1e1111111111111111111111111";
 
-/// Solana 2-year rent-exempt rate (~6,960 lamports per byte) & ALT layout sizes.
-pub const ALT_RENT_LAMPORTS_PER_BYTE: u64 = 6_960;
-pub const ALT_HEADER_RENT_LAMPORTS: u64 = (128 + 56) * ALT_RENT_LAMPORTS_PER_BYTE; // 1_280_640
-pub const ALT_ADDR_RENT_LAMPORTS: u64 = 32 * ALT_RENT_LAMPORTS_PER_BYTE; // 222_720
+/// Solana SIMD-0437 rent-exempt rate (`5,080` lamports per byte) & ALT layout sizes.
+pub const ALT_RENT_LAMPORTS_PER_BYTE: u64 = 5_080;
+pub const ALT_HEADER_RENT_LAMPORTS: u64 = (128 + 56) * ALT_RENT_LAMPORTS_PER_BYTE; // 934_720
+pub const ALT_ADDR_RENT_LAMPORTS: u64 = 32 * ALT_RENT_LAMPORTS_PER_BYTE; // 162_560
 pub const ALT_META_SIZE: usize = 56;
 
 /// Estimate total SOL spent (recoverable rent + 5,000-lamport base TX fees) to
@@ -271,6 +271,7 @@ pub fn parse_onchain_alt_account(
         )));
     }
     let last_extended_slot = u64::from_le_bytes(data[12..20].try_into().expect("8 bytes"));
+    let last_extended_slot_start_index = usize::from(data[20]);
     if data[21] != 1 {
         return Err(AltError::InvalidAccount(format!(
             "ALT {} is immutable (authority=None)",
@@ -295,6 +296,7 @@ pub fn parse_onchain_alt_account(
         authority,
         len: addresses.len(),
         created_at_slot: last_extended_slot,
+        last_extended_slot_start_index: last_extended_slot_start_index.min(addresses.len()),
         addresses,
     })
 }
@@ -327,6 +329,7 @@ pub fn parse_onchain_alt_account_readonly(
         )));
     }
     let last_extended_slot = u64::from_le_bytes(data[12..20].try_into().expect("8 bytes"));
+    let last_extended_slot_start_index = usize::from(data[20]);
     let authority = if data[21] == 1 {
         bs58::encode(&data[22..54]).into_string()
     } else {
@@ -341,6 +344,7 @@ pub fn parse_onchain_alt_account_readonly(
         authority,
         len: addresses.len(),
         created_at_slot: last_extended_slot,
+        last_extended_slot_start_index: last_extended_slot_start_index.min(addresses.len()),
         addresses,
     })
 }
@@ -408,8 +412,11 @@ pub struct AltRecord {
     pub authority: String,
     /// Current number of accounts stored in the table.
     pub len: usize,
-    /// Slot at which the ALT was created — used for the derivation seed.
+    /// Slot at which the ALT was created (or `last_extended_slot` when hydrated from chain).
     pub created_at_slot: u64,
+    /// On-chain `LookupTableMeta.last_extended_slot_start_index` (`data[20]`): entries at
+    /// `idx < last_extended_slot_start_index` were extended in an earlier slot and are already warm.
+    pub last_extended_slot_start_index: usize,
     /// JX/M3 (2026-04-26) — cumulative list of base-58 addresses, in the
     /// **exact same order** as they were appended on-chain via
     /// `ExtendLookupTable`. The Solana V0 message resolver indexes into
@@ -1042,6 +1049,7 @@ pub mod real {
             authority: authority.pubkey().to_string(),
             len: 0,
             created_at_slot: recent_slot,
+            last_extended_slot_start_index: 0,
             // JX/M3: fresh ALT — no addresses appended yet.
             addresses: Vec::new(),
         })
@@ -1148,6 +1156,7 @@ pub mod real {
             authority: record.authority.clone(),
             len: running_len,
             created_at_slot: record.created_at_slot,
+            last_extended_slot_start_index: record.len.min(running_len),
             addresses: running_addresses,
         })
     }
@@ -1237,6 +1246,7 @@ mod tests {
             authority: auth.into(),
             len,
             created_at_slot: 100,
+            last_extended_slot_start_index: 0,
             addresses: Vec::new(),
         }
     }
@@ -1482,6 +1492,7 @@ mod tests {
             authority: authority.pubkey().to_string(),
             len: 10,
             created_at_slot: 1_000,
+            last_extended_slot_start_index: 0,
             addresses: Vec::new(),
         };
         let mut manager = AltManager::new();
@@ -1516,6 +1527,7 @@ mod tests {
             authority: "auth".into(),
             len: 0,
             created_at_slot: 0,
+            last_extended_slot_start_index: 0,
             addresses: Vec::new(),
         };
         let err = bad.to_lookup_account().expect_err("must reject bad pubkey");
@@ -1543,6 +1555,7 @@ mod tests {
             authority: "auth".into(),
             len: 3,
             created_at_slot: 42,
+            last_extended_slot_start_index: 0,
             addresses: vec![pk1.to_string(), pk2.to_string(), pk3.to_string()],
         };
         let acct = rec.to_lookup_account().expect("valid record");
@@ -1667,6 +1680,7 @@ mod tests {
             authority: "AUTH_1".into(),
             len: 243,
             created_at_slot: 100,
+            last_extended_slot_start_index: 0,
             addresses: vec!["ADDR_1".into(), "ADDR_2".into()],
         });
         mgr.insert(AltRecord {
@@ -1674,6 +1688,7 @@ mod tests {
             authority: "AUTH_1".into(),
             len: 160,
             created_at_slot: 200,
+            last_extended_slot_start_index: 0,
             addresses: vec!["ADDR_2".into(), "ADDR_3".into()],
         });
         assert_eq!(mgr.total_table_count(), 2);
@@ -1736,9 +1751,11 @@ impl WarmAltTable {
     }
 
     /// Build from an existing on-chain `AltRecord` (`created_at_slot` holds `last_extended_slot`
-    /// when parsed via [`parse_onchain_alt_account`], so `usable_from_slot = last_extended_slot + 1`).
+    /// when parsed via [`parse_onchain_alt_account`]). Entries before `last_extended_slot_start_index`
+    /// were extended in an earlier slot and are already warm (`usable_from = 0`); newer entries
+    /// enforce `usable_from_slot = last_extended_slot + 1`.
     pub fn from_alt_record(rec: &AltRecord) -> Self {
-        let usable_from = if rec.created_at_slot == 0 {
+        let tail_usable_from = if rec.created_at_slot == 0 {
             0
         } else {
             rec.created_at_slot.saturating_add(1)
@@ -1746,7 +1763,15 @@ impl WarmAltTable {
         let entries = rec
             .addresses
             .iter()
-            .map(|a| (a.clone(), usable_from))
+            .enumerate()
+            .map(|(idx, a)| {
+                let usable_from = if idx < rec.last_extended_slot_start_index {
+                    0
+                } else {
+                    tail_usable_from
+                };
+                (a.clone(), usable_from)
+            })
             .collect();
         Self {
             table_pubkey: rec.table_pubkey.clone(),
@@ -1991,5 +2016,42 @@ mod wire_formula_tests {
             vec![("AltPk2222".to_string(), 485_000_200)]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_alt_preserves_warm_prefix_via_last_extended_slot_start_index() {
+        use super::{
+            parse_onchain_alt_account, parse_onchain_alt_account_readonly, WarmAltTable,
+            ALT_META_SIZE,
+        };
+        let mut data = vec![0u8; ALT_META_SIZE + 4 * 32];
+        data[0..4].copy_from_slice(&1u32.to_le_bytes()); // LookupTable
+        data[4..12].copy_from_slice(&u64::MAX.to_le_bytes()); // active
+        data[12..20].copy_from_slice(&500u64.to_le_bytes()); // last_extended_slot = 500
+        data[20] = 2; // indices 0,1 extended in earlier slot; 2,3 extended at slot 500
+        data[21] = 1; // Some(authority)
+        let auth = [0xAAu8; 32];
+        data[22..54].copy_from_slice(&auth);
+        for i in 0..4u8 {
+            let off = ALT_META_SIZE + (i as usize) * 32;
+            data[off..off + 32].fill(i + 1);
+        }
+        let auth_b58 = bs58::encode(&auth).into_string();
+        let rec = parse_onchain_alt_account("Table111", &data, Some(&auth_b58)).unwrap();
+        assert_eq!(rec.last_extended_slot_start_index, 2);
+        let warm = WarmAltTable::from_alt_record(&rec);
+        assert_eq!(warm.warm_prefix_len(500), 2);
+        assert_eq!(warm.warm_prefix_len(501), 4);
+
+        // Readonly parser preserves it identically too.
+        let rec_ro = parse_onchain_alt_account_readonly("Table111", &data).unwrap();
+        assert_eq!(rec_ro.last_extended_slot_start_index, 2);
+        assert_eq!(WarmAltTable::from_alt_record(&rec_ro).warm_prefix_len(500), 2);
+
+        // Out-of-range start_index clamps safely to addresses.len().
+        data[20] = 99;
+        let rec_clamped = parse_onchain_alt_account_readonly("Table111", &data).unwrap();
+        assert_eq!(rec_clamped.last_extended_slot_start_index, 4);
+        assert_eq!(WarmAltTable::from_alt_record(&rec_clamped).warm_prefix_len(500), 4);
     }
 }

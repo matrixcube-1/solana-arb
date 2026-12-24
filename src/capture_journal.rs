@@ -234,7 +234,7 @@ async fn find_winning_competitor_tx(
             {
                 "encoding": "json",
                 "commitment": "confirmed",
-                "maxSupportedTransactionVersion": 0
+                "maxSupportedTransactionVersion": 1
             }
         ]
     });
@@ -306,7 +306,7 @@ async fn find_winning_competitor_tx(
                 "encoding": "json",
                 "transactionDetails": "signatures",
                 "rewards": false,
-                "maxSupportedTransactionVersion": 0,
+                "maxSupportedTransactionVersion": 1,
                 "commitment": "confirmed"
             }
         ]

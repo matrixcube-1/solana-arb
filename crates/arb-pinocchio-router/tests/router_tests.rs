@@ -64,6 +64,9 @@ impl MockAccount {
         data[32..64].copy_from_slice(owner.as_ref());
         data[64..72].copy_from_slice(&amount.to_le_bytes());
         data[108] = 1; // AccountState::Initialized
+        if data.len() > 165 {
+            data[165] = 2; // Token-2022 AccountType::Account
+        }
         Self::new(address, token_program, false, is_writable, false, &data)
     }
 
@@ -909,4 +912,89 @@ fn rejects_kamino_repay_shortfall_even_with_preexisting_source_ata_balance() {
         execute_with_invoker(&router_id, &views, &fix.wire, &invoker),
         Err(ProgramError::Custom(ERR_KAMINO_REPAY_SHORTFALL))
     );
+}
+
+#[test]
+fn rejects_uninitialized_frozen_multisig_mint_cosplay_and_non_executable_program() {
+    let router_id = addr(200);
+    let ok_invoker = || {
+        MockHopInvoker::new(vec![
+            MockLegAction::Success { out_delta: 400_000 },
+            MockLegAction::Success { out_delta: 1_060_000 },
+        ])
+    };
+
+    // 1. Uninitialized token account (data[108] == 0)
+    {
+        let mut fix = TwoHopFixture::new(1_000_000, 1_000_000, 50_000, 1_000_010, true, false);
+        let mut raw = vec![0u8; 165];
+        raw[0..32].copy_from_slice(addr(3).as_ref());
+        raw[32..64].copy_from_slice(addr(1).as_ref());
+        raw[108] = 0; // Uninitialized
+        fix.mocks[2] = MockAccount::new(addr(5), TOKEN_PROGRAM_ID, false, true, false, &raw);
+        let views = fix.views();
+        assert_eq!(
+            execute_with_invoker(&router_id, &views, &fix.wire, &ok_invoker()),
+            Err(ProgramError::Custom(ERR_INVALID_INPUT))
+        );
+    }
+
+    // 2. Frozen token account (data[108] == 2)
+    {
+        let mut fix = TwoHopFixture::new(1_000_000, 1_000_000, 50_000, 1_000_010, true, false);
+        let mut raw = vec![0u8; 165];
+        raw[0..32].copy_from_slice(addr(2).as_ref());
+        raw[32..64].copy_from_slice(addr(1).as_ref());
+        raw[64..72].copy_from_slice(&1_000_000u64.to_le_bytes());
+        raw[108] = 2; // Frozen
+        fix.mocks[1] = MockAccount::new(addr(4), TOKEN_PROGRAM_ID, false, true, false, &raw);
+        let views = fix.views();
+        assert_eq!(
+            execute_with_invoker(&router_id, &views, &fix.wire, &ok_invoker()),
+            Err(ProgramError::Custom(ERR_INVALID_INPUT))
+        );
+    }
+
+    // 3. SPL Multisig (355 bytes)
+    {
+        let mut fix = TwoHopFixture::new(1_000_000, 1_000_000, 50_000, 1_000_010, true, true);
+        let mut raw = vec![0u8; 355];
+        raw[0..32].copy_from_slice(addr(3).as_ref());
+        raw[32..64].copy_from_slice(addr(1).as_ref());
+        raw[108] = 1;
+        raw[165] = 2;
+        fix.mocks[2] = MockAccount::new(addr(5), TOKEN_2022_PROGRAM_ID, false, true, false, &raw);
+        let views = fix.views();
+        assert_eq!(
+            execute_with_invoker(&router_id, &views, &fix.wire, &ok_invoker()),
+            Err(ProgramError::Custom(ERR_INVALID_INPUT))
+        );
+    }
+
+    // 4. Extended Token-2022 Mint cosplay (data.len() > 165 with data[165] == 1)
+    {
+        let mut fix = TwoHopFixture::new(1_000_000, 1_000_000, 50_000, 1_000_010, true, true);
+        let mut raw = vec![0u8; 172];
+        raw[0..32].copy_from_slice(addr(3).as_ref());
+        raw[32..64].copy_from_slice(addr(1).as_ref());
+        raw[108] = 1;
+        raw[165] = 1; // AccountType::Mint instead of Account(2)!
+        fix.mocks[2] = MockAccount::new(addr(5), TOKEN_2022_PROGRAM_ID, false, true, false, &raw);
+        let views = fix.views();
+        assert_eq!(
+            execute_with_invoker(&router_id, &views, &fix.wire, &ok_invoker()),
+            Err(ProgramError::Custom(ERR_INVALID_INPUT))
+        );
+    }
+
+    // 5. Non-executable program account matching expected DEX pubkey
+    {
+        let mut fix = TwoHopFixture::new(1_000_000, 1_000_000, 50_000, 1_000_010, true, false);
+        fix.mocks[3] = MockAccount::new(RAYDIUM_CPMM_PROGRAM_ID, addr(98), false, false, false, &[]);
+        let views = fix.views();
+        assert_eq!(
+            execute_with_invoker(&router_id, &views, &fix.wire, &ok_invoker()),
+            Err(ProgramError::Custom(ERR_INVALID_INPUT))
+        );
+    }
 }

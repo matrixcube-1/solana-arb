@@ -295,6 +295,77 @@ pub mod real {
         token_program_a: &Pubkey,
         token_program_b: &Pubkey,
     ) -> Result<Instruction, DexCpiError> {
+        swap_v2_ix_inner(
+            pool,
+            pool_data,
+            payer,
+            input_mint,
+            output_mint,
+            owner_ata_a,
+            owner_ata_b,
+            amount_in,
+            minimum_amount_out,
+            token_program_a,
+            token_program_b,
+            None,
+        )
+    }
+
+    /// Monta `swap_v2` Orca Whirlpool com `TickArray` start indices explícitos,
+    /// repetindo `*explicit_starts.last()` nos slots não utilizados (`[s0, s0, s0]`
+    /// ou `[s0, s1, s1]`) para deduplicar write-locks on-chain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn swap_v2_ix_with_tick_arrays(
+        pool: &Pubkey,
+        pool_data: &[u8],
+        payer: &Pubkey,
+        input_mint: &Pubkey,
+        output_mint: &Pubkey,
+        owner_ata_a: &Pubkey,
+        owner_ata_b: &Pubkey,
+        amount_in: u64,
+        minimum_amount_out: u64,
+        token_program_a: &Pubkey,
+        token_program_b: &Pubkey,
+        explicit_starts: &[i32],
+    ) -> Result<Instruction, DexCpiError> {
+        if explicit_starts.is_empty() || explicit_starts.len() > 3 {
+            return Err(DexCpiError::InvalidPoolData(format!(
+                "whirlpool swap_v2 explicit_starts len {} invalid (expected 1..=3) on pool {pool}",
+                explicit_starts.len()
+            )));
+        }
+        swap_v2_ix_inner(
+            pool,
+            pool_data,
+            payer,
+            input_mint,
+            output_mint,
+            owner_ata_a,
+            owner_ata_b,
+            amount_in,
+            minimum_amount_out,
+            token_program_a,
+            token_program_b,
+            Some(explicit_starts),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn swap_v2_ix_inner(
+        pool: &Pubkey,
+        pool_data: &[u8],
+        payer: &Pubkey,
+        input_mint: &Pubkey,
+        output_mint: &Pubkey,
+        owner_ata_a: &Pubkey,
+        owner_ata_b: &Pubkey,
+        amount_in: u64,
+        minimum_amount_out: u64,
+        token_program_a: &Pubkey,
+        token_program_b: &Pubkey,
+        explicit_starts: Option<&[i32]>,
+    ) -> Result<Instruction, DexCpiError> {
         if amount_in == 0 {
             return Err(DexCpiError::InvalidPoolData(format!(
                 "whirlpool swap_v2 amount_in=0 on pool {pool}"
@@ -345,7 +416,14 @@ pub mod real {
             )));
         }
         let tick_current = i32_at(pool_data, off::TICK_CURRENT_INDEX)?;
-        let starts = traversed_array_starts(tick_current, i32::from(tick_spacing_u16), a_to_b);
+        let starts = if let Some(exp) = explicit_starts {
+            let s0 = exp[0];
+            let s1 = exp.get(1).copied().unwrap_or(s0);
+            let s2 = exp.get(2).copied().unwrap_or(s1);
+            [s0, s1, s2]
+        } else {
+            traversed_array_starts(tick_current, i32::from(tick_spacing_u16), a_to_b)
+        };
         let sqrt_price_limit = if a_to_b {
             MIN_SQRT_PRICE_X64
         } else {
@@ -429,5 +507,83 @@ mod tests {
         assert_eq!(ix2.accounts.len(), 15);
         assert_eq!(ix2.accounts[2].pubkey.to_string(), MEMO_PROGRAM);
         assert!(ix2.accounts[14].is_writable, "swap_v2 oracle PDA must be writable");
+
+        // Explicit 1-array and 2-array deduplication repeat the last start index across remaining slots.
+        let ta_0 = real::tick_array_pda(&pool, 22_528);
+        let ta_1 = real::tick_array_pda(&pool, 28_160);
+        let ix_1 = real::swap_v2_ix_with_tick_arrays(
+            &pool,
+            &pdata,
+            &payer,
+            &ma,
+            &mb,
+            &payer,
+            &payer,
+            1000,
+            1,
+            &tok,
+            &tok,
+            &[22_528],
+        )
+        .expect("1-array explicit starts");
+        assert_eq!(ix_1.accounts[11].pubkey, ta_0);
+        assert_eq!(ix_1.accounts[12].pubkey, ta_0);
+        assert_eq!(ix_1.accounts[13].pubkey, ta_0);
+
+        let ix_2 = real::swap_v2_ix_with_tick_arrays(
+            &pool,
+            &pdata,
+            &payer,
+            &ma,
+            &mb,
+            &payer,
+            &payer,
+            1000,
+            1,
+            &tok,
+            &tok,
+            &[22_528, 28_160],
+        )
+        .expect("2-array explicit starts");
+        assert_eq!(ix_2.accounts[11].pubkey, ta_0);
+        assert_eq!(ix_2.accounts[12].pubkey, ta_1);
+        assert_eq!(ix_2.accounts[13].pubkey, ta_1);
+
+        assert!(
+            real::swap_v2_ix_with_tick_arrays(
+                &pool,
+                &pdata,
+                &payer,
+                &ma,
+                &mb,
+                &payer,
+                &payer,
+                1000,
+                1,
+                &tok,
+                &tok,
+                &[],
+            )
+            .is_err(),
+            "empty explicit_starts must fail closed"
+        );
+        assert!(
+            real::swap_v2_ix_with_tick_arrays(
+                &pool,
+                &pdata,
+                &payer,
+                &ma,
+                &mb,
+                &payer,
+                &payer,
+                1000,
+                1,
+                &tok,
+                &tok,
+                &[0, 5_632, 11_264, 16_896],
+            )
+            .is_err(),
+            "explicit_starts len > 3 must fail closed instead of silently truncating"
+        );
     }
 }

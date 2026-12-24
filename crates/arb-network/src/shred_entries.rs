@@ -111,17 +111,21 @@ impl<'a> Cursor<'a> {
     fn short_len(&mut self) -> Option<usize> {
         let mut len = 0usize;
         let mut shift = 0u32;
-        loop {
+        for i in 0..3 {
             let b = self.u8()?;
+            if i > 0 && b == 0 {
+                return None; // non-minimal trailing 0x00
+            }
+            if i == 2 && b > 0x03 {
+                return None; // overflow beyond u16
+            }
             len |= ((b & 0x7f) as usize) << shift;
             if b & 0x80 == 0 {
                 return Some(len);
             }
             shift += 7;
-            if shift > 21 {
-                return None;
-            }
         }
+        None
     }
     fn skip_sv_bytes(&mut self) -> Option<()> {
         let n = self.short_len()?;
@@ -138,7 +142,7 @@ fn walk_tx_v1<'a>(c: &mut Cursor<'a>, tx_start: usize) -> Result<ShredTxSlice<'a
     let n_sigs = hdr[0] as usize;
     let n_ro_s = hdr[1] as usize;
     let n_ro_u = hdr[2] as usize;
-    if n_sigs > 20 {
+    if n_sigs == 0 || n_sigs > 64 {
         return Err("v1 sigs len");
     }
     let mask = u32::from_le_bytes(
@@ -147,9 +151,18 @@ fn walk_tx_v1<'a>(c: &mut Cursor<'a>, tx_start: usize) -> Result<ShredTxSlice<'a
             .try_into()
             .map_err(|_| "v1 cfg")?,
     );
+    if (mask & !0x1F) != 0 || ((mask & 0b11) != 0 && (mask & 0b11) != 0b11) {
+        return Err("v1 cfg mask");
+    }
     c.skip(32).ok_or("v1 lifetime")?;
     let n_ixs = c.u8().ok_or("v1 n_ixs")? as usize;
     let n_addr = c.u8().ok_or("v1 n_addr")? as usize;
+    if n_addr == 0 || n_addr > 64 || n_sigs > n_addr || n_ro_s > n_sigs || n_sigs + n_ro_u > n_addr {
+        return Err("v1 header bounds");
+    }
+    if n_ixs > 64 {
+        return Err("v1 n_ixs");
+    }
     let keys_bytes = c
         .take(n_addr.checked_mul(32).ok_or("v1 addrs ovf")?)
         .ok_or("v1 addrs")?;
@@ -158,33 +171,47 @@ fn walk_tx_v1<'a>(c: &mut Cursor<'a>, tx_start: usize) -> Result<ShredTxSlice<'a
     let hdrs = c.take(n_ixs * 4).ok_or("v1 ix hdrs")?;
     for i in 0..n_ixs {
         let h = &hdrs[i * 4..i * 4 + 4];
+        if usize::from(h[0]) >= n_addr {
+            return Err("v1 prog_idx");
+        }
         let payload = h[1] as usize + u16::from_le_bytes([h[2], h[3]]) as usize;
         c.skip(payload).ok_or("v1 ix payload")?;
     }
     c.skip(n_sigs.checked_mul(64).ok_or("v1 sigs ovf")?)
         .ok_or("v1 sigs")?;
     let raw_tx = c.buf.get(tx_start..c.pos).ok_or("v1 raw_tx slice")?;
-    let w_s_end = n_sigs.saturating_sub(n_ro_s).min(n_addr);
-    let w_u_end = n_addr.saturating_sub(n_ro_u).max(n_sigs.min(n_addr));
+    let w_s_end = n_sigs - n_ro_s;
+    let w_u_end = n_addr - n_ro_u;
     Ok(ShredTxSlice {
         raw_tx,
         keys_bytes,
         num_keys: n_addr,
         writable_signed_end: w_s_end,
-        num_req_sigs: n_sigs.min(n_addr),
+        num_req_sigs: n_sigs,
         writable_unsigned_end: w_u_end,
     })
 }
+
+const MAX_ENTRIES_PER_SLICE: u64 = 4_096;
+const MAX_TXS_PER_ENTRY: u64 = 4_096;
 
 fn walk_slice<'a, F>(c: &mut Cursor<'a>, mut f: F) -> Result<usize, &'static str>
 where
     F: FnMut(ShredTxSlice<'a>),
 {
-    let n_entries = c.u64().ok_or("len(entries)")? as usize;
+    let n_entries_u64 = c.u64().ok_or("len(entries)")?;
+    if n_entries_u64 == 0 || n_entries_u64 > MAX_ENTRIES_PER_SLICE {
+        return Err("entries bounds");
+    }
+    let n_entries = n_entries_u64 as usize;
     let mut total_txs = 0usize;
     for _ in 0..n_entries {
         c.skip(8 + 32).ok_or("entry head")?;
-        let n_txs = c.u64().ok_or("len(txs)")? as usize;
+        let n_txs_u64 = c.u64().ok_or("len(txs)")?;
+        if n_txs_u64 > MAX_TXS_PER_ENTRY {
+            return Err("txs bounds");
+        }
+        let n_txs = n_txs_u64 as usize;
         for _ in 0..n_txs {
             total_txs += 1;
             let tx_start = c.pos;
@@ -251,6 +278,9 @@ where
                 writable_unsigned_end: w_u_end,
             });
         }
+    }
+    if c.pos != c.buf.len() {
+        return Err("trailing bytes");
     }
     Ok(total_txs)
 }
@@ -462,5 +492,108 @@ mod tests {
         }
         assert!(tx_touches(&[[0xAA; 32], wp], &f));
         assert!(!tx_touches(&[[0xAA; 32], [0xBB; 32]], &f));
+    }
+
+    #[test]
+    fn strict_bounds_reject_trailing_garbage_non_minimal_shortvec_and_invalid_v1_headers() {
+        // 1. Trailing garbage rejected (fixes mid-slot resync false positives)
+        let mut with_tail = sample_entries_v1();
+        with_tail.push(0x00);
+        assert!(for_each_shred_tx(&with_tail, |_| {}).is_err());
+
+        // 2. Zero entries rejected
+        let mut zero_entries = Vec::new();
+        push_u64(&mut zero_entries, 0);
+        assert!(for_each_shred_tx(&zero_entries, |_| {}).is_err());
+
+        // 3. Huge n_entries rejected before looping
+        let mut huge_entries = Vec::new();
+        push_u64(&mut huge_entries, 5_000);
+        assert!(for_each_shred_tx(&huge_entries, |_| {}).is_err());
+
+        // 4. Non-minimal compact-u16 trailing 0x00 rejected
+        let mut bad_sv = Cursor {
+            buf: &[0x81, 0x00],
+            pos: 0,
+        };
+        assert_eq!(bad_sv.short_len(), None);
+        let mut ovf_sv = Cursor {
+            buf: &[0x80, 0x80, 0x04],
+            pos: 0,
+        };
+        assert_eq!(ovf_sv.short_len(), None);
+
+        // 5. Invalid v1 config mask (high bit set) rejected
+        let mut bad_mask = sample_entries_v1();
+        // entry head (8 + 8 + 32 + 8 = 56), prefix (56), hdr (57..60), mask (60..64)
+        bad_mask[60..64].copy_from_slice(&0x20u32.to_le_bytes());
+        assert!(for_each_shred_tx(&bad_mask, |_| {}).is_err());
+
+        // 6. Partial v1 mask (bit 0 set without bit 1) rejected
+        let mut bad_pair = sample_entries_v1();
+        bad_pair[60..64].copy_from_slice(&0x01u32.to_le_bytes());
+        assert!(for_each_shred_tx(&bad_pair, |_| {}).is_err());
+
+        // 7. Invalid v1 prog_idx >= n_addr rejected
+        let mut bad_pid = sample_entries_v1();
+        // 56 + 1 + 3 + 4 + 32 + 1 + 1 + 3*32 + 16 = 210
+        bad_pid[210] = 3; // n_addr == 3 -> OOB!
+        assert!(for_each_shred_tx(&bad_pid, |_| {}).is_err());
+    }
+
+    #[test]
+    fn deterministic_10000_mutation_fuzz_shred_parsers_never_panic() {
+        let base_v0 = sample_entries();
+        let base_v1 = sample_entries_v1();
+        let mut asm = crate::shreds_udp::ShredUdpAssembler::new(
+            crate::shreds_udp::ShredUdpRecoveryMode::DataOnly,
+            false,
+            true,
+        );
+        let stats = crate::shreds_udp::ShredUdpStats::default();
+        let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for iter in 0..10_000usize {
+            let buf: Vec<u8> = match iter % 4 {
+                0 => {
+                    let mut m = base_v1.clone();
+                    let flips = 1 + (next() as usize % 4);
+                    for _ in 0..flips {
+                        let idx = next() as usize % m.len();
+                        m[idx] = (next() & 0xFF) as u8;
+                    }
+                    if next() % 3 == 0 {
+                        m.truncate(next() as usize % m.len());
+                    }
+                    m
+                }
+                1 => {
+                    let mut m = base_v0.clone();
+                    let flips = 1 + (next() as usize % 4);
+                    for _ in 0..flips {
+                        let idx = next() as usize % m.len();
+                        m[idx] = (next() & 0xFF) as u8;
+                    }
+                    if next() % 3 == 0 {
+                        m.truncate(next() as usize % m.len());
+                    }
+                    m
+                }
+                _ => {
+                    let len = (next() as usize) % 280;
+                    (0..len).map(|_| (next() & 0xFF) as u8).collect()
+                }
+            };
+            let _ = for_each_shred_tx(&buf, |_| {});
+            let _ = crate::shred_dirty::extract_tx_writable_static_keys(&buf);
+            let _ = crate::shreds_udp::parse_merkle_shred(&buf);
+            let _ = asm.ingest_packet(&buf, None, &stats);
+        }
     }
 }
