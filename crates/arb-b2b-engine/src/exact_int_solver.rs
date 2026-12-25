@@ -849,8 +849,89 @@ pub(crate) fn compute_min_gross_req_and_cu(
         req_net_raw
     };
 
-    let min_gross_req = (tx_fee_in_borrow_raw as i128) + (min_dist.max(1) as i128);
+    let mut min_gross_req = (tx_fee_in_borrow_raw as i128) + (min_dist.max(1) as i128);
+    let eff_min_gross_lamports = if use_own_wsol_cu && cfg.min_gross_profit_own_wsol_lamports > 0 {
+        cfg.min_gross_profit_own_wsol_lamports
+    } else {
+        cfg.min_gross_profit_lamports
+    };
+    if eff_min_gross_lamports > 0 {
+        let floor_borrow = if is_wsol {
+            eff_min_gross_lamports as i128
+        } else {
+            let num = cfg.usdc_to_lamports_num as u128;
+            if num == 0 {
+                return None;
+            }
+            let den = cfg.usdc_to_lamports_den.max(1) as u128;
+            (eff_min_gross_lamports as u128)
+                .saturating_mul(den)
+                .div_ceil(num) as i128
+        };
+        min_gross_req = min_gross_req.max(floor_borrow);
+    }
     Some((min_gross_req, cu_limit))
+}
+
+/// Compute a sound integer break-even lower bound `q_be` such that
+/// `spot_upper_bound_gross(q, ratio, kamino_fee_ppm) >= req_safe` for `q >= q_be`.
+#[inline]
+fn compute_breakeven_start_probe(
+    ratio: Option<(u128, u128)>,
+    kamino_fee_ppm: u128,
+    min_gross_req: i128,
+    q_max: u64,
+) -> (u64, bool) {
+    let fallback = 10_000u64.min(q_max).max(1);
+    let Some((num, den)) = ratio else {
+        return (fallback, false);
+    };
+    if den == 0 {
+        return (fallback, false);
+    }
+    let lhs = U256::from(num) * U256::from(PPM_DENOM);
+    let rhs = U256::from(den) * U256::from(PPM_DENOM.saturating_add(kamino_fee_ppm));
+    if lhs <= rhs {
+        return (q_max, true);
+    }
+    let excess = lhs - rhs;
+    let req_safe = (min_gross_req.saturating_sub(2)).max(1) as u128;
+    let denom_prod = U256::from(den) * U256::from(PPM_DENOM);
+    let numer = U256::from(req_safe) * denom_prod;
+    let q_be_u256 = (numer + excess - U256::from(1u64)) / excess;
+    let q_be = if q_be_u256 > U256::from(u64::MAX) {
+        q_max.saturating_add(1)
+    } else {
+        q_be_u256.as_u64().max(1)
+    };
+    (q_be, true)
+}
+
+#[inline]
+fn parabolic_polish_int(x0: u64, y0: i128, x1: u64, y1: i128, x2: u64, y2: i128) -> Option<u64> {
+    if !(x0 < x1 && x1 < x2) || x2 - x0 <= 2 {
+        return None;
+    }
+    let d10 = i128::from(x1) - i128::from(x0);
+    let d12 = i128::from(x1) - i128::from(x2);
+    let f10 = y1.checked_sub(y0)?;
+    let f12 = y1.checked_sub(y2)?;
+    let t1 = d10.checked_mul(d10)?.checked_mul(f12)?;
+    let t2 = d12.checked_mul(d12)?.checked_mul(f10)?;
+    let num = t1.checked_sub(t2)?;
+    let den = d10
+        .checked_mul(f12)?
+        .checked_sub(d12.checked_mul(f10)?)?
+        .checked_mul(2)?;
+    if den == 0 {
+        return None;
+    }
+    let step = num.checked_div(den)?;
+    let xv = i128::from(x1).checked_sub(step)?;
+    let lo = i128::from(x0) + 1;
+    let hi = i128::from(x2) - 1;
+    let clamped = xv.clamp(lo, hi) as u64;
+    (clamped != x1).then_some(clamped)
 }
 
 /// Evaluate a single [`PrecomputedRoute`] in **100% pure integer arithmetic (`0-ULP`)**
@@ -1059,6 +1140,34 @@ fn optimize_route_exact_int_impl<'a>(
     mut leg_memo: Option<&mut FxHashMap<(u16, bool, u64), Result<u64, QuoteError>>>,
 ) -> Option<ArbOpportunity> {
     let is_wsol = &route.borrow_mint == wsol_mint;
+    let own_cap = if is_wsol && cfg.own_wsol_balance_raw > 0 {
+        cfg.max_borrow_wsol_raw.min(cfg.own_wsol_balance_raw)
+    } else {
+        0
+    };
+
+    // Case A: Own-WSOL covers the entire borrow cap -> single solve with zero Kamino fee.
+    if is_wsol && own_cap >= cfg.max_borrow_wsol_raw && cfg.max_borrow_wsol_raw > 0 {
+        let own_cfg = SolverConfigInt {
+            kamino_fee_ppm: 0,
+            ..*cfg
+        };
+        return optimize_route_exact_int_inner(
+            universe,
+            route,
+            detect_slot,
+            wsol_mint,
+            &own_cfg,
+            policy,
+            leg_states,
+            fast_monotone_prune,
+            best_net_lamports_so_far,
+            spot_ratio_override,
+            leg_memo,
+        )
+        .filter(|o| opp_meets_min_gross_floor(o, true, &own_cfg));
+    }
+
     let kamino_cand = optimize_route_exact_int_inner(
         universe,
         route,
@@ -1073,19 +1182,53 @@ fn optimize_route_exact_int_impl<'a>(
         leg_memo.as_deref_mut(),
     )
     .filter(|k| opp_meets_min_gross_floor(k, is_wsol, cfg));
-    if is_wsol
-        && cfg.own_wsol_balance_raw > 0
-        && cfg.kamino_fee_ppm > 0
-        && kamino_cand.as_ref().is_none_or(|o| !o.use_own_wsol)
-    {
-        let own_cap = cfg.max_borrow_wsol_raw.min(cfg.own_wsol_balance_raw);
-        if own_cap > 0 {
-            let own_cfg = SolverConfigInt {
-                max_borrow_wsol_raw: own_cap,
-                kamino_fee_ppm: 0,
-                ..*cfg
+
+    if is_wsol && own_cap > 0 && cfg.kamino_fee_ppm > 0 {
+        // Case B1: optimal Kamino size already fits inside Own-WSOL -> already priced as Own-WSOL.
+        if kamino_cand.as_ref().is_some_and(|o| o.use_own_wsol) {
+            return kamino_cand;
+        }
+        let own_cfg = SolverConfigInt {
+            max_borrow_wsol_raw: own_cap,
+            kamino_fee_ppm: 0,
+            ..*cfg
+        };
+        let own_prune_floor = best_net_lamports_so_far.map(|b| (b * 100) / 135);
+
+        // Case B2: Kamino won above `own_cap`; include kink guard near `own_cap - 1`.
+        if let Some(ref k) = kamino_cand {
+            let kink_tol = (own_cap >> 11).max(128);
+            let kink_opp = if k.flash_borrow_raw.saturating_sub(own_cap) <= kink_tol && own_cap > 1 {
+                let q_kink = own_cap.saturating_sub(1);
+                if let EvalClass::Ok { out, .. } =
+                    eval_route_chain(route, leg_states, &own_cfg, q_kink, leg_memo.as_deref_mut())
+                {
+                    let cu = calibrate_route_cu_limit_for_router_mode(
+                        universe,
+                        route,
+                        own_cfg.max_cu_limit,
+                        true,
+                        own_cfg.pinocchio_router_enabled,
+                    );
+                    build_opportunity_from_best_q(
+                        universe,
+                        route,
+                        detect_slot,
+                        true,
+                        &own_cfg,
+                        policy,
+                        leg_states,
+                        q_kink,
+                        out,
+                        cu,
+                    )
+                    .filter(|o| opp_meets_min_gross_floor(o, true, &own_cfg))
+                } else {
+                    None
+                }
+            } else {
+                None
             };
-            let own_prune_floor = best_net_lamports_so_far.map(|b| (b * 100) / 135);
             let own_cand = optimize_route_exact_int_inner(
                 universe,
                 route,
@@ -1100,22 +1243,64 @@ fn optimize_route_exact_int_impl<'a>(
                 leg_memo,
             )
             .filter(|o| opp_meets_min_gross_floor(o, true, &own_cfg));
-            return match (kamino_cand, own_cand) {
-                (Some(k), Some(o)) => {
-                    // Own-WSOL avoids global Kamino Reserve write-lock contention AND saves ~80k CU
-                    // (~+80% higher ComputeUnitPrice score in leader PrioGraph at equal lamports).
-                    // Require Kamino to beat Own-WSOL by >= max(25_000 L, 35% of own_wsol net).
-                    let req_kamino_edge = (o.net_profit_raw.saturating_mul(35) / 100).max(25_000);
-                    if k.net_profit_raw >= o.net_profit_raw.saturating_add(req_kamino_edge) {
-                        Some(k)
-                    } else {
-                        Some(o)
-                    }
-                }
-                (None, Some(o)) => Some(o),
-                (k, None) => k,
+            let best_own = match (kink_opp, own_cand) {
+                (Some(a), Some(b)) => Some(if a.net_profit_raw >= b.net_profit_raw { a } else { b }),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
             };
+            if let Some(o) = best_own {
+                let req_kamino_edge = (o.net_profit_raw.saturating_mul(35) / 100).max(25_000);
+                return if k.net_profit_raw >= o.net_profit_raw.saturating_add(req_kamino_edge) {
+                    kamino_cand
+                } else {
+                    Some(o)
+                };
+            }
+            return kamino_cand;
         }
+
+        // Case B3: Kamino returned None; skip Own-WSOL solve ONLY if a proven lower bound `q_be > own_cap`.
+        if fast_monotone_prune {
+            if let Some((min_gross_own, _)) =
+                compute_min_gross_req_and_cu(universe, route, true, &own_cfg, policy, own_prune_floor)
+            {
+                let ratio_own = match spot_ratio_override {
+                    Some(r) => r,
+                    None => {
+                        let mut acc = Some((1u128, 1u128));
+                        for (idx, leg) in route.legs.iter().enumerate() {
+                            if idx > 0 && own_cfg.inter_leg_safety_ppm > 0 {
+                                let keep = PPM_DENOM.saturating_sub(own_cfg.inter_leg_safety_ppm as u128);
+                                acc = acc.and_then(|r| mul_ceil_ratio(r, (keep, PPM_DENOM)));
+                            }
+                            let lr = leg_spot_ceiling_ratio(leg_states[idx], leg.a_to_b);
+                            acc = acc.and_then(|r| lr.and_then(|l| mul_ceil_ratio(r, l)));
+                        }
+                        acc
+                    }
+                };
+                let (q_be_own, is_proven) =
+                    compute_breakeven_start_probe(ratio_own, 0, min_gross_own, own_cap);
+                if is_proven && q_be_own > own_cap {
+                    return None;
+                }
+            }
+        }
+        return optimize_route_exact_int_inner(
+            universe,
+            route,
+            detect_slot,
+            wsol_mint,
+            &own_cfg,
+            policy,
+            leg_states,
+            fast_monotone_prune,
+            own_prune_floor,
+            spot_ratio_override,
+            leg_memo,
+        )
+        .filter(|o| opp_meets_min_gross_floor(o, true, &own_cfg));
     }
     kamino_cand
 }
@@ -1216,8 +1401,17 @@ fn optimize_route_exact_int_inner<'a>(
         None
     };
 
-    // 1. Exponential + binary search for `lo_ok` (smallest valid input `>= 1` raw units).
-    let start_probe = 10_000u64.min(q_max).max(1);
+    // 1. Exponential + binary search for `lo_ok` (smallest valid input `>= start_probe`).
+    let (start_probe, is_proven_lower_bound) = if fast_monotone_prune {
+        let (be, proven) =
+            compute_breakeven_start_probe(spot_ratio_opt, cfg.kamino_fee_ppm, min_gross_req, q_max);
+        if proven && be > q_max {
+            return None;
+        }
+        (be.clamp(1, q_max), proven)
+    } else {
+        (10_000u64.min(q_max).max(1), false)
+    };
     let mut lo_ok = start_probe;
     let lo_eval: (u64, i128) = match eval_route_chain(route, leg_states, cfg, start_probe, leg_memo.as_deref_mut()) {
         EvalClass::Ok {
@@ -1225,7 +1419,10 @@ fn optimize_route_exact_int_inner<'a>(
             gross_after_kamino,
         } => (out, gross_after_kamino),
         EvalClass::TooLarge => {
-            // `10_000` already exceeded narrow CLMM/DLMM 3-array liquidity; binary-search `[1, start_probe)`.
+            if fast_monotone_prune && is_proven_lower_bound {
+                return None;
+            }
+            // `start_probe` already exceeded narrow CLMM/DLMM liquidity; binary-search `[1, start_probe)`.
             let mut lo = 1u64;
             let mut hi = start_probe;
             let mut found = None;
@@ -1314,10 +1511,10 @@ fn optimize_route_exact_int_inner<'a>(
         // Unified logarithmic ×4 probe ramp + exact binary upper-liquidity bracket.
         // Captures exact `(q, out, gross)` points across all orders of magnitude to build a
         // mathematically sound monotone upper-bound certificate `out(q_hi) - repay(q_lo)`.
-        let mut probes: SmallVec<[(u64, u64); 24]> = SmallVec::new();
+        let mut probes: SmallVec<[(u64, u64, i128); 24]> = SmallVec::new();
         {
             let (out_lo, g_lo) = lo_eval;
-            probes.push((lo_ok, out_lo));
+            probes.push((lo_ok, out_lo, g_lo));
             if g_lo > best_gross {
                 best_gross = g_lo;
                 best_q = lo_ok;
@@ -1340,7 +1537,7 @@ fn optimize_route_exact_int_inner<'a>(
                     out,
                     gross_after_kamino,
                 } => {
-                    probes.push((next_q, out));
+                    probes.push((next_q, out, gross_after_kamino));
                     if gross_after_kamino > best_gross {
                         best_gross = gross_after_kamino;
                         best_q = next_q;
@@ -1355,9 +1552,10 @@ fn optimize_route_exact_int_inner<'a>(
                 _ => {
                     // Bracket upper liquidity limit in up to 14 binary-search steps (tol <= 0.1%),
                     // skipping when exact spot upper bound proves `[last_ok, next_q]` cannot beat `thresh`.
-                    let skip_bracket = spot_ratio_opt
-                        .and_then(|r| spot_upper_bound_gross(next_q, r, cfg.kamino_fee_ppm))
-                        .is_some_and(|ub| ub.saturating_add(2) <= best_gross.max(floor_thresh));
+                    let skip_bracket = best_gross > 0
+                        && spot_ratio_opt
+                            .and_then(|r| spot_upper_bound_gross(next_q, r, cfg.kamino_fee_ppm))
+                            .is_some_and(|ub| ub.saturating_add(2) <= best_gross.max(floor_thresh));
                     if !skip_bracket {
                         let mut good = last_ok;
                         let mut bad = next_q;
@@ -1370,7 +1568,7 @@ fn optimize_route_exact_int_inner<'a>(
                                     out,
                                     gross_after_kamino,
                                 } => {
-                                    probes.push((mid, out));
+                                    probes.push((mid, out, gross_after_kamino));
                                     if gross_after_kamino > best_gross {
                                         best_gross = gross_after_kamino;
                                         best_q = mid;
@@ -1423,7 +1621,7 @@ fn optimize_route_exact_int_inner<'a>(
                             gross_after_kamino,
                         } = eval_route_chain(route, leg_states, cfg, probe_q, leg_memo.as_deref_mut())
                         {
-                            probes.push((probe_q, out));
+                            probes.push((probe_q, out, gross_after_kamino));
                             if gross_after_kamino > best_gross {
                                 best_gross = gross_after_kamino;
                                 best_q = probe_q;
@@ -1442,15 +1640,15 @@ fn optimize_route_exact_int_inner<'a>(
         }
 
         // Exact monotone upper-bound pruning across every probe sub-interval `[q_lo, q_hi]`:
-        // Because AMM `out(q)` is non-decreasing and `repay(q)` is strictly increasing,
-        // `max_{q in [q_lo, q_hi]} (out(q) - repay(q)) <= min(out(q_hi) - repay(q_lo), spot_ub(q_hi))`.
         let thresh = best_gross.max(floor_thresh);
         let mut active_lo: Option<u64> = None;
         let mut active_hi: u64 = 0;
         let mut active_hi_out: u64 = 0;
+        let mut active_lo_gross: Option<i128> = None;
+        let mut active_hi_gross: Option<i128> = None;
         for win in probes.windows(2) {
-            let (q_lo, _) = win[0];
-            let (q_hi, out_hi) = win[1];
+            let (q_lo, _, g_lo) = win[0];
+            let (q_hi, out_hi, g_hi) = win[1];
             let repay_lo = (q_lo as i128)
                 + (kamino_fee_ceil_raw(q_lo, cfg.kamino_fee_ppm).unwrap_or(0) as i128);
             let mut ub = (out_hi as i128) - repay_lo;
@@ -1462,9 +1660,11 @@ fn optimize_route_exact_int_inner<'a>(
             if ub > thresh {
                 if active_lo.is_none() {
                     active_lo = Some(q_lo);
+                    active_lo_gross = Some(g_lo);
                 }
                 active_hi = q_hi;
                 active_hi_out = out_hi;
+                active_hi_gross = Some(g_hi);
             }
         }
 
@@ -1480,6 +1680,8 @@ fn optimize_route_exact_int_inner<'a>(
         };
         let mut b = active_hi;
         let active_span = b.saturating_sub(a);
+        let mut fa: Option<i128> = active_lo_gross;
+        let mut fb: Option<i128> = active_hi_gross;
 
         if a < b {
             let mut out_b_opt: Option<u64> = Some(active_hi_out);
@@ -1534,6 +1736,7 @@ fn optimize_route_exact_int_inner<'a>(
                 }
                 if f1 < f2 {
                     a = x1;
+                    fa = Some(f1);
                     x1 = x2;
                     f1 = f2;
                     o1 = o2;
@@ -1551,6 +1754,7 @@ fn optimize_route_exact_int_inner<'a>(
                     cur_thresh = cur_thresh.max(f2);
                 } else {
                     b = x2;
+                    fb = Some(f2);
                     out_b_opt = o2;
                     x2 = x1;
                     f2 = f1;
@@ -1569,6 +1773,7 @@ fn optimize_route_exact_int_inner<'a>(
                     cur_thresh = cur_thresh.max(f1);
                 }
             }
+
             if !pruned_early {
                 let scan_end = a.saturating_add(8).min(b);
                 for q_scan in a..=scan_end {
@@ -1579,6 +1784,28 @@ fn optimize_route_exact_int_inner<'a>(
                         &mut best_q,
                         &mut best_out,
                     );
+                }
+            }
+
+            // Single checked i128 parabolic polish clamped inside `(p0 + 1)..=(p2 - 1)`.
+            if !pruned_early {
+                let (p0, g0, p1, g1, p2, g2) = if f1 >= f2 {
+                    (a, fa, x1, f1, x2, f2)
+                } else {
+                    (x1, Some(f1), x2, f2, b, fb.unwrap_or(i128::MIN))
+                };
+                if let Some(g0_val) = g0 {
+                    if g0_val > i128::MIN && g1 > i128::MIN && g2 > i128::MIN {
+                        if let Some(q_par) = parabolic_polish_int(p0, g0_val, p1, g1, p2, g2) {
+                            let _ = eval_and_rec(
+                                q_par,
+                                &mut leg_memo,
+                                &mut best_gross,
+                                &mut best_q,
+                                &mut best_out,
+                            );
+                        }
+                    }
                 }
             }
 
@@ -1851,6 +2078,33 @@ fn optimize_route_exact_int_inner<'a>(
         return None;
     }
 
+    build_opportunity_from_best_q(
+        universe,
+        route,
+        detect_slot,
+        is_wsol,
+        cfg,
+        policy,
+        leg_states,
+        best_q,
+        best_out,
+        calibrated_cu_limit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_opportunity_from_best_q<'a>(
+    universe: &PoolUniverse,
+    route: &PrecomputedRoute,
+    detect_slot: u64,
+    is_wsol: bool,
+    cfg: &SolverConfigInt,
+    policy: &B2bBidPolicy,
+    leg_states: &[&'a PoolStateEnum],
+    best_q: u64,
+    best_out: u64,
+    calibrated_cu_limit: u32,
+) -> Option<ArbOpportunity> {
     let use_own_wsol = is_wsol && cfg.own_wsol_balance_raw > 0 && best_q <= cfg.own_wsol_balance_raw;
     let mut eff_cfg = *cfg;
     let kamino_fee_raw = if use_own_wsol {
@@ -2070,5 +2324,43 @@ fn extract_cp_reserves(state: &PoolStateEnum, a_to_b: bool) -> Option<(u64, u64)
             })
         }
         PoolStateEnum::Unready => None,
+    }
+}
+
+#[cfg(test)]
+mod lot_l1_solver_tests {
+    use super::*;
+
+    #[test]
+    fn breakeven_probe_proves_case_b3_skip_and_handles_tiny_spread() {
+        // 1% edge (101/100) with 0 kamino fee and 100_000 min_gross_req -> q_be ~ 9_999_800.
+        let (q_be, proven) = compute_breakeven_start_probe(Some((101, 100)), 0, 100_000, 5_000_000);
+        assert!(proven);
+        assert!(q_be > 5_000_000, "Case B3 must prove q_be > own_cap: got {q_be}");
+
+        // Non-profitable slope returns q_max and proven=true.
+        let (q_np, proven_np) = compute_breakeven_start_probe(Some((100, 100)), 100, 10_000, 5_000_000);
+        assert!(proven_np);
+        assert_eq!(q_np, 5_000_000);
+
+        // Missing ratio fails open (proven=false) so tiny tick-cliffs are never falsely skipped.
+        let (q_unk, proven_unk) = compute_breakeven_start_probe(None, 0, 100_000, 5_000_000);
+        assert!(!proven_unk);
+        assert!(q_unk >= 1 && q_unk <= 5_000_000);
+    }
+
+    #[test]
+    fn parabolic_polish_int_clamps_strictly_inside_bracket() {
+        // Concave parabola peaking at x = 1500: y = -(x - 1500)^2 + 1_000_000.
+        let y = |x: i128| 1_000_000 - (x - 1500) * (x - 1500);
+        let q = parabolic_polish_int(1000, y(1000), 1400, y(1400), 2000, y(2000)).unwrap();
+        assert_eq!(q, 1500);
+        // Degenerate narrow bracket returns None.
+        assert_eq!(parabolic_polish_int(100, 1, 101, 2, 102, 1), None);
+        // Convex curve clamps strictly inside (x0 + 1)..=(x2 - 1) and never equals x1.
+        let q_clamp = parabolic_polish_int(1000, 1000, 1200, 500, 1500, 1200);
+        if let Some(v) = q_clamp {
+            assert!(v > 1000 && v < 1500 && v != 1200);
+        }
     }
 }

@@ -214,6 +214,7 @@ pub struct TelemetryWorkerConfig {
     pub channel_capacity: usize,
     pub histogram_window: usize,
     pub excluded_brain_cpu: Option<usize>,
+    pub excluded_cpus: Vec<usize>,
     pub wal_jsonl_path: Option<PathBuf>,
     pub sqlite_sql_log_path: Option<PathBuf>,
 }
@@ -224,6 +225,7 @@ impl Default for TelemetryWorkerConfig {
             channel_capacity: 8_192,
             histogram_window: 4_096,
             excluded_brain_cpu: None,
+            excluded_cpus: Vec::new(),
             wal_jsonl_path: None,
             sqlite_sql_log_path: None,
         }
@@ -302,15 +304,20 @@ pub fn spawn_offcore_telemetry_worker(
 
     let counters_worker = Arc::clone(&counters);
     let hist_worker = Arc::clone(&histogram);
-    let excluded_cpu = cfg.excluded_brain_cpu;
+    let mut excluded_cpus = cfg.excluded_cpus;
+    if let Some(brain_cpu) = cfg.excluded_brain_cpu {
+        if !excluded_cpus.contains(&brain_cpu) {
+            excluded_cpus.push(brain_cpu);
+        }
+    }
 
     let join = std::thread::Builder::new()
         .name("arb-telemetry-wal".into())
         .spawn(move || {
             // Safe because this is our own dedicated OS thread, NEVER a shared Tokio worker!
             let _ = arb_rt::set_sched_other();
-            if let Some(brain_cpu) = excluded_cpu {
-                let _ = arb_rt::pin_thread_to_cpus_except(brain_cpu);
+            if !excluded_cpus.is_empty() {
+                let _ = arb_rt::pin_thread_to_cpus_except_slice(&excluded_cpus);
             }
 
             let mut pending_by_sig: HashMap<String, u64> = HashMap::new();

@@ -333,27 +333,29 @@ impl ClmmPool {
         self.tick_arrays.get(&start).ok_or(QuoteError::MissingArrays)
     }
 
-    fn next_initialized_in_array(
+    fn next_initialized_in_slice(
         &self,
+        ticks: &[TickLite],
         arr_start: i32,
         tick: i32,
         zero_for_one: bool,
-    ) -> Result<Option<TickLite>, QuoteError> {
+    ) -> Option<TickLite> {
         if Self::array_start_index(tick, self.tick_spacing) != arr_start {
-            return Ok(None);
+            return None;
         }
-        let ticks = self.array(arr_start)?;
         let off_in = (tick - arr_start) / i32::from(self.tick_spacing);
         let found = if zero_for_one {
             (0..=off_in).rev().find(|&i| ticks[i as usize].is_initialized())
         } else {
             ((off_in + 1)..TICK_ARRAY_SIZE).find(|&i| ticks[i as usize].is_initialized())
         };
-        Ok(found.map(|i| ticks[i as usize]))
+        found.map(|i| ticks[i as usize])
     }
 
-    fn first_initialized_in_array(&self, arr_start: i32, zero_for_one: bool) -> Result<TickLite, QuoteError> {
-        let ticks = self.array(arr_start)?;
+    fn first_initialized_in_slice(
+        ticks: &[TickLite],
+        zero_for_one: bool,
+    ) -> Result<TickLite, QuoteError> {
         let t = if zero_for_one {
             ticks.iter().rev().find(|t| t.is_initialized())
         } else {
@@ -423,8 +425,14 @@ impl ClmmPool {
         sqrt_price_limit_x64: u128,
         max_arrays: usize,
     ) -> Result<Quote, QuoteError> {
-        self.swap_internal_with_end_state(amount_in, zero_for_one, sqrt_price_limit_x64, max_arrays)
-            .map(|(q, _, _, _, _)| q)
+        self.swap_internal_with_end_state(
+            amount_in,
+            zero_for_one,
+            sqrt_price_limit_x64,
+            max_arrays,
+            None,
+        )
+        .map(|(q, _, _, _)| q)
     }
 
     /// Resolve exact traversed `TickArrayState` `start_tick_index` values for `amount_in`,
@@ -437,8 +445,14 @@ impl ClmmPool {
         zero_for_one: bool,
         margin_arrays: usize,
     ) -> Result<(Quote, Vec<i32>), QuoteError> {
-        let (q, _, _, _, mut starts) =
-            self.swap_internal_with_end_state(amount_in, zero_for_one, 0, self.max_arrays)?;
+        let mut starts: Vec<i32> = Vec::with_capacity(4);
+        let (q, _, _, _) = self.swap_internal_with_end_state(
+            amount_in,
+            zero_for_one,
+            0,
+            self.max_arrays,
+            Some(&mut starts),
+        )?;
         for _ in 0..margin_arrays {
             if starts.len() >= 6 {
                 break;
@@ -476,11 +490,12 @@ impl ClmmPool {
         sqrt_price_limit_x64: u128,
         max_arrays: usize,
     ) -> Result<(Self, Quote), QuoteError> {
-        let (q, end_sqrt_price, end_tick, end_liquidity, _) = self.swap_internal_with_end_state(
+        let (q, end_sqrt_price, end_tick, end_liquidity) = self.swap_internal_with_end_state(
             amount_in,
             zero_for_one,
             sqrt_price_limit_x64,
             max_arrays,
+            None,
         )?;
         let mut next = self.clone();
         next.sqrt_price_x64 = end_sqrt_price;
@@ -495,7 +510,8 @@ impl ClmmPool {
         zero_for_one: bool,
         sqrt_price_limit_x64: u128,
         max_arrays: usize,
-    ) -> Result<(Quote, u128, i32, u128, Vec<i32>), QuoteError> {
+        mut traversed_out: Option<&mut Vec<i32>>,
+    ) -> Result<(Quote, u128, i32, u128), QuoteError> {
         if amount_in == 0 {
             return Err(QuoteError::ZeroAmount);
         }
@@ -515,7 +531,7 @@ impl ClmmPool {
         if self.dynamic_fee_enabled {
             return Err(QuoteError::Unsupported("raydium_clmm dynamic fee"));
         }
-        let _fee_in = self.is_fee_on_input(zero_for_one)?;
+        let is_fee_on_input = self.is_fee_on_input(zero_for_one)?;
         let limit = if sqrt_price_limit_x64 != 0 {
             sqrt_price_limit_x64
         } else if zero_for_one {
@@ -559,12 +575,12 @@ impl ClmmPool {
                 None => return Err(QuoteError::InsufficientLiquidity),
             }
         };
-        self.array(cur_start)?;
-        let mut traversed_starts: Vec<i32> = Vec::with_capacity(4);
-        traversed_starts.push(cur_start);
+        let mut cur_ticks: &[TickLite] = self.array(cur_start)?.as_slice();
+        if let Some(out) = traversed_out.as_deref_mut() {
+            out.push(cur_start);
+        }
         let mut arrays_used: usize = 1;
 
-        let is_fee_on_input = self.is_fee_on_input(zero_for_one)?;
         let fee_rate = self.trade_fee_rate;
         let mut remaining = amount_in;
         let mut calculated: u64 = 0;
@@ -574,11 +590,13 @@ impl ClmmPool {
         let mut liquidity = self.liquidity;
 
         while remaining != 0 && sqrt_price != limit {
-            let next_tick = if let Some(t) = self.next_initialized_in_array(cur_start, tick, zero_for_one)? {
+            let next_tick = if let Some(t) =
+                self.next_initialized_in_slice(cur_ticks, cur_start, tick, zero_for_one)
+            {
                 t
             } else if !first_contains_tick {
                 first_contains_tick = true;
-                self.first_initialized_in_array(cur_start, zero_for_one)?
+                Self::first_initialized_in_slice(cur_ticks, zero_for_one)?
             } else {
                 let nxt = match self.next_array_start(cur_start, zero_for_one)? {
                     Some(s) => s,
@@ -589,8 +607,11 @@ impl ClmmPool {
                     return Err(QuoteError::InsufficientLiquidity);
                 }
                 cur_start = nxt;
-                traversed_starts.push(cur_start);
-                self.first_initialized_in_array(cur_start, zero_for_one)?
+                cur_ticks = self.array(cur_start)?.as_slice();
+                if let Some(out) = traversed_out.as_deref_mut() {
+                    out.push(cur_start);
+                }
+                Self::first_initialized_in_slice(cur_ticks, zero_for_one)?
             };
             // get_target_price_based_on_next_tick
             let tick_next = next_tick.tick.clamp(tick_math::MIN_TICK, tick_math::MAX_TICK);
@@ -657,7 +678,6 @@ impl ClmmPool {
             sqrt_price,
             tick,
             liquidity,
-            traversed_starts,
         ))
     }
 }

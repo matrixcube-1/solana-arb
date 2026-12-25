@@ -203,12 +203,32 @@ pub fn decode_client_swaps_option_b_with_alts_and_store(
     )
 }
 
-fn decode_client_swaps_internal(
+/// Zero-copy `Arc<AddressLookupTableAccount>` wrapper around Option B pre-block decoding.
+pub fn decode_client_swaps_option_b_with_arc_alts_and_store(
     raw_bytes: &[u8],
     universe: &PoolUniverse,
     wsol_mint: &Pubkey,
     usdc_mint: &Pubkey,
-    known_alts: &[AddressLookupTableAccount],
+    known_alts: &[std::sync::Arc<AddressLookupTableAccount>],
+    store_opt: Option<&AccountStore>,
+) -> Option<DecodedClientSwapBatch> {
+    decode_client_swaps_internal(
+        raw_bytes,
+        universe,
+        wsol_mint,
+        usdc_mint,
+        known_alts,
+        store_opt,
+        true,
+    )
+}
+
+fn decode_client_swaps_internal<T: std::borrow::Borrow<AddressLookupTableAccount>>(
+    raw_bytes: &[u8],
+    universe: &PoolUniverse,
+    wsol_mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    known_alts: &[T],
     store_opt: Option<&AccountStore>,
     option_b: bool,
 ) -> Option<DecodedClientSwapBatch> {
@@ -1827,12 +1847,12 @@ struct WireIx<'a> {
     ix_data: &'a [u8],
 }
 
-fn decode_as_message(
+fn decode_as_message<T: std::borrow::Borrow<AddressLookupTableAccount>>(
     msg: &[u8],
     universe: &PoolUniverse,
     wsol_mint: &Pubkey,
     usdc_mint: &Pubkey,
-    known_alts: &[AddressLookupTableAccount],
+    known_alts: &[T],
     store_opt: Option<&AccountStore>,
     option_b: bool,
 ) -> Option<DecodedClientSwapBatch> {
@@ -1907,7 +1927,10 @@ fn decode_as_message(
             let mut tbl_arr = [0u8; 32];
             tbl_arr.copy_from_slice(tbl_bytes);
             let tbl_pk = Pubkey::from(tbl_arr);
-            let matched_alt = known_alts.iter().find(|a| a.key == tbl_pk);
+            let matched_alt = known_alts
+                .iter()
+                .map(|a| a.borrow())
+                .find(|a| a.key == tbl_pk);
 
             let w_len = read_compact_u16(msg, &mut c)?;
             let w_end = c.checked_add(w_len)?;
@@ -2761,8 +2784,30 @@ pub fn extract_v0_alt_table_keys(raw_bytes: &[u8]) -> SmallVec<[Pubkey; 4]> {
 pub fn for_each_v0_alt_resolved_key<F>(
     raw_bytes: &[u8],
     alts: &[AddressLookupTableAccount],
+    on_key: F,
+) where
+    F: FnMut([u8; 32], bool),
+{
+    for_each_v0_alt_resolved_key_generic(raw_bytes, alts, on_key);
+}
+
+/// Zero-copy `Arc<AddressLookupTableAccount>` variant of [`for_each_v0_alt_resolved_key`].
+pub fn for_each_v0_alt_resolved_key_arc<F>(
+    raw_bytes: &[u8],
+    alts: &[std::sync::Arc<AddressLookupTableAccount>],
+    on_key: F,
+) where
+    F: FnMut([u8; 32], bool),
+{
+    for_each_v0_alt_resolved_key_generic(raw_bytes, alts, on_key);
+}
+
+fn for_each_v0_alt_resolved_key_generic<T, F>(
+    raw_bytes: &[u8],
+    alts: &[T],
     mut on_key: F,
 ) where
+    T: std::borrow::Borrow<AddressLookupTableAccount>,
     F: FnMut([u8; 32], bool),
 {
     if alts.is_empty() {
@@ -2775,7 +2820,7 @@ pub fn for_each_v0_alt_resolved_key<F>(
         let Some((tbl_pk, w_idxs, r_idxs)) = next_v0_alt_lookup(msg, &mut c) else {
             break;
         };
-        let Some(alt_acc) = alts.iter().find(|a| a.key == tbl_pk) else {
+        let Some(alt_acc) = alts.iter().map(|a| a.borrow()).find(|a| a.key == tbl_pk) else {
             continue;
         };
         for &idx in w_idxs {
@@ -2797,6 +2842,21 @@ pub fn v0_tx_has_unresolved_writable_alt(
     raw_bytes: &[u8],
     resolved_alts: &[AddressLookupTableAccount],
 ) -> bool {
+    v0_tx_has_unresolved_writable_alt_generic(raw_bytes, resolved_alts)
+}
+
+/// Zero-copy `Arc<AddressLookupTableAccount>` variant of [`v0_tx_has_unresolved_writable_alt`].
+pub fn v0_tx_has_unresolved_writable_alt_arc(
+    raw_bytes: &[u8],
+    resolved_alts: &[std::sync::Arc<AddressLookupTableAccount>],
+) -> bool {
+    v0_tx_has_unresolved_writable_alt_generic(raw_bytes, resolved_alts)
+}
+
+fn v0_tx_has_unresolved_writable_alt_generic<T: std::borrow::Borrow<AddressLookupTableAccount>>(
+    raw_bytes: &[u8],
+    resolved_alts: &[T],
+) -> bool {
     let Some((msg, mut c, num_lookups)) = find_v0_alt_lookups_slice(raw_bytes) else {
         return false;
     };
@@ -2807,7 +2867,7 @@ pub fn v0_tx_has_unresolved_writable_alt(
         if w_idxs.is_empty() {
             continue;
         }
-        let Some(alt_acc) = resolved_alts.iter().find(|a| a.key == tbl_pk) else {
+        let Some(alt_acc) = resolved_alts.iter().map(|a| a.borrow()).find(|a| a.key == tbl_pk) else {
             return true;
         };
         if w_idxs.iter().any(|&idx| usize::from(idx) >= alt_acc.addresses.len()) {

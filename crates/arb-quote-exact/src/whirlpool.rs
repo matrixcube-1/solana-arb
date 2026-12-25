@@ -96,6 +96,181 @@ pub fn parse_tick_array(d: &[u8]) -> Result<owc::TickArrayFacade, QuoteError> {
     Ok(owc::TickArrayFacade { start_tick_index: start, ticks })
 }
 
+#[derive(Clone, Copy)]
+enum BorrowedTickArray<'a> {
+    Loaded(&'a owc::TickArrayFacade),
+    Empty(i32),
+}
+
+impl<'a> BorrowedTickArray<'a> {
+    #[inline]
+    fn start_tick_index(&self) -> i32 {
+        match *self {
+            Self::Loaded(a) => a.start_tick_index,
+            Self::Empty(start) => start,
+        }
+    }
+}
+
+/// Zero-copy borrowed replacement for `owc::TickArraySequence<MAX_ARRAYS>` (~120 B on stack
+/// instead of ~67,776 B of copied `TickArrayFacade` arrays).
+struct BorrowedTickArraySequence<'a> {
+    slots: [Option<BorrowedTickArray<'a>>; MAX_ARRAYS],
+    len: usize,
+    tick_spacing: u16,
+    stride: i32,
+    first_start_unclamped: i32,
+}
+
+impl<'a> BorrowedTickArraySequence<'a> {
+    fn new(
+        mut slots: [Option<BorrowedTickArray<'a>>; MAX_ARRAYS],
+        len: usize,
+        tick_spacing: u16,
+        a_to_b: bool,
+    ) -> Result<Self, owc::CoreError> {
+        let stride = TICKS_PER_ARRAY.checked_mul(i32::from(tick_spacing)).ok_or(owc::TICK_INDEX_OUT_OF_BOUNDS)?;
+        if len == 0 || stride <= 0 {
+            return Err(owc::TICK_SEQUENCE_EMPTY);
+        }
+        if a_to_b {
+            slots[..len].reverse();
+        }
+        let Some(first) = slots[0] else {
+            return Err(owc::TICK_SEQUENCE_EMPTY);
+        };
+        for i in 0..len.saturating_sub(1) {
+            let cur_s = slots[i].map(|s| s.start_tick_index()).unwrap_or(i32::MAX);
+            let next_s = slots[i + 1].map(|s| s.start_tick_index()).unwrap_or(i32::MAX);
+            if next_s != i32::MAX && i64::from(next_s) - i64::from(cur_s) != i64::from(stride) {
+                return Err(owc::TICK_ARRAY_NOT_EVENLY_SPACED);
+            }
+        }
+        Ok(Self {
+            slots,
+            len,
+            tick_spacing,
+            stride,
+            first_start_unclamped: first.start_tick_index(),
+        })
+    }
+
+    #[inline]
+    fn start_index(&self) -> i32 {
+        self.first_start_unclamped.max(owc::MIN_TICK_INDEX)
+    }
+
+    #[inline]
+    fn end_index(&self) -> i32 {
+        let last_start = self.slots[self.len - 1]
+            .map(|s| s.start_tick_index())
+            .unwrap_or(self.first_start_unclamped);
+        let end_i64 = i64::from(last_start) + i64::from(self.stride) - 1;
+        end_i64.min(i64::from(owc::MAX_TICK_INDEX)) as i32
+    }
+
+    #[inline]
+    fn slot_for_tick(&self, tick_index: i32) -> Result<Option<BorrowedTickArray<'a>>, owc::CoreError> {
+        let diff = i64::from(tick_index) - i64::from(self.first_start_unclamped);
+        let idx = diff / i64::from(self.stride);
+        if idx < 0 || idx >= self.len as i64 {
+            return Err(owc::TICK_INDEX_OUT_OF_BOUNDS);
+        }
+        Ok(self.slots[idx as usize])
+    }
+
+    fn next_initialized_tick(
+        &self,
+        tick_index: i32,
+    ) -> Result<(Option<&'a owc::TickFacade>, i32), owc::CoreError> {
+        let array_start_index = self.start_index();
+        let array_end_index = self.end_index();
+        let spacing = i64::from(self.tick_spacing);
+        let stride = i64::from(self.stride);
+        let mut next_index = {
+            let t = i64::from(tick_index);
+            let rem = t.rem_euclid(spacing);
+            t - rem + spacing
+        };
+        loop {
+            if next_index > i64::from(array_end_index) {
+                return Ok((None, array_end_index));
+            }
+            if next_index < i64::from(array_start_index) {
+                return Err(owc::TICK_INDEX_OUT_OF_BOUNDS);
+            }
+            let next_i32 = next_index as i32;
+            let Some(slot) = self.slot_for_tick(next_i32)? else {
+                return Err(owc::TICK_INDEX_OUT_OF_BOUNDS);
+            };
+            match slot {
+                BorrowedTickArray::Empty(arr_start) => {
+                    next_index = i64::from(arr_start) + stride;
+                }
+                BorrowedTickArray::Loaded(arr) => {
+                    let mut idx_in_arr =
+                        ((i64::from(next_i32) - i64::from(arr.start_tick_index)) / spacing) as usize;
+                    while idx_in_arr < TICKS_PER_ARRAY as usize {
+                        let tick = &arr.ticks[idx_in_arr];
+                        if tick.initialized {
+                            let found_tick = arr.start_tick_index + (idx_in_arr as i32) * i32::from(self.tick_spacing);
+                            if found_tick > array_end_index {
+                                return Ok((None, array_end_index));
+                            }
+                            return Ok((Some(tick), found_tick));
+                        }
+                        idx_in_arr += 1;
+                    }
+                    next_index = i64::from(arr.start_tick_index) + stride;
+                }
+            }
+        }
+    }
+
+    fn prev_initialized_tick(
+        &self,
+        tick_index: i32,
+    ) -> Result<(Option<&'a owc::TickFacade>, i32), owc::CoreError> {
+        let array_start_index = self.start_index();
+        let array_end_index = self.end_index();
+        let spacing = i64::from(self.tick_spacing);
+        let mut prev_index = i64::from(tick_index).div_euclid(spacing) * spacing;
+        loop {
+            if prev_index < i64::from(array_start_index) {
+                return Ok((None, array_start_index));
+            }
+            if prev_index > i64::from(array_end_index) {
+                return Err(owc::TICK_INDEX_OUT_OF_BOUNDS);
+            }
+            let prev_i32 = prev_index as i32;
+            let Some(slot) = self.slot_for_tick(prev_i32)? else {
+                return Err(owc::TICK_INDEX_OUT_OF_BOUNDS);
+            };
+            match slot {
+                BorrowedTickArray::Empty(arr_start) => {
+                    prev_index = i64::from(arr_start) - spacing;
+                }
+                BorrowedTickArray::Loaded(arr) => {
+                    let mut idx_in_arr =
+                        ((i64::from(prev_i32) - i64::from(arr.start_tick_index)) / spacing) as isize;
+                    while idx_in_arr >= 0 {
+                        let tick = &arr.ticks[idx_in_arr as usize];
+                        if tick.initialized {
+                            let found_tick = arr.start_tick_index + (idx_in_arr as i32) * i32::from(self.tick_spacing);
+                            if found_tick < array_start_index {
+                                return Ok((None, array_start_index));
+                            }
+                            return Ok((Some(tick), found_tick));
+                        }
+                        idx_in_arr -= 1;
+                    }
+                    prev_index = i64::from(arr.start_tick_index) - spacing;
+                }
+            }
+        }
+    }
+}
+
 impl WhirlpoolPool {
     pub fn from_accounts(
         pool: &[u8],
@@ -155,7 +330,7 @@ impl WhirlpoolPool {
         u32::from(self.fee_rate)
     }
 
-    /// Consecutive known arrays from the current one in swap direction,
+    /// Consecutive known borrowed arrays from the current one in swap direction,
     /// capped at `budget` (`<= MAX_ARRAYS`). Also returns `true` when the
     /// sequence stopped strictly because `budget` was reached (rather than a
     /// missing array in the store).
@@ -163,35 +338,38 @@ impl WhirlpoolPool {
         &self,
         a_to_b: bool,
         budget: usize,
-    ) -> ([Option<owc::TickArrayFacade>; MAX_ARRAYS], bool) {
+    ) -> ([Option<BorrowedTickArray<'_>>; MAX_ARRAYS], usize, bool) {
         let cap = budget.min(MAX_ARRAYS);
-        let n = TICKS_PER_ARRAY * i32::from(self.tick_spacing);
+        let Some(n) = TICKS_PER_ARRAY.checked_mul(i32::from(self.tick_spacing)) else {
+            return ([None; MAX_ARRAYS], 0, false);
+        };
         if n <= 0 {
-            return ([None; MAX_ARRAYS], false);
+            return ([None; MAX_ARRAYS], 0, false);
         }
         let (min_start, max_start) = Self::valid_array_start_bounds(self.tick_spacing);
         let mut start = Self::array_start_index(self.tick_current_index, self.tick_spacing);
-        let mut out: [Option<owc::TickArrayFacade>; MAX_ARRAYS] = [None; MAX_ARRAYS];
+        let step = if a_to_b { -n } else { n };
+        let mut out: [Option<BorrowedTickArray<'_>>; MAX_ARRAYS] = [None; MAX_ARRAYS];
         let mut count = 0usize;
         for slot in out.iter_mut().take(cap) {
             if start < min_start || start > max_start {
                 break;
             }
             *slot = if let Some(a) = self.arrays.get(&start) {
-                Some(*a)
+                Some(BorrowedTickArray::Loaded(a))
             } else if self.empty_arrays.contains(&start) {
-                Some(owc::TickArrayFacade {
-                    start_tick_index: start,
-                    ticks: [owc::TickFacade::default(); 88],
-                })
+                Some(BorrowedTickArray::Empty(start))
             } else {
-                return (out, false);
+                return (out, count, false);
             };
             count += 1;
-            start = start.saturating_add(if a_to_b { -n } else { n });
+            match start.checked_add(step) {
+                Some(next) => start = next,
+                None => break,
+            }
         }
         let capped_by_budget = count == cap && budget < MAX_ARRAYS;
-        (out, capped_by_budget)
+        (out, count, capped_by_budget)
     }
 }
 
@@ -378,11 +556,11 @@ impl WhirlpoolPool {
                 return Err(QuoteError::InsufficientLiquidity);
             }
         }
-        let (seq, capped_by_budget) = self.sequence_bounded(a_to_b, max_arrays);
-        if seq[0].is_none() {
+        let (raw_slots, slot_len, capped_by_budget) = self.sequence_bounded(a_to_b, max_arrays);
+        if slot_len == 0 || raw_slots[0].is_none() {
             return Err(QuoteError::MissingArrays);
         }
-        let seq = owc::TickArraySequence::new(seq, self.tick_spacing)
+        let seq = BorrowedTickArraySequence::new(raw_slots, slot_len, self.tick_spacing, a_to_b)
             .map_err(|_| QuoteError::MissingArrays)?;
         let edge_tick = if a_to_b { seq.start_index() } else { seq.end_index() };
         let edge_tick = edge_tick.clamp(owc::MIN_TICK_INDEX, owc::MAX_TICK_INDEX);
@@ -678,5 +856,149 @@ mod tests {
 
         let (_, starts) = pool.resolve_swap_tick_arrays(100_000, true, 1).unwrap();
         assert_eq!(starts, vec![s0, sm1]);
+    }
+
+    #[test]
+    fn borrowed_tick_array_sequence_0ulp_parity_with_owc() {
+        assert!(
+            std::mem::size_of::<BorrowedTickArraySequence<'_>>() <= 256,
+            "BorrowedTickArraySequence stack footprint bloated: {}",
+            std::mem::size_of::<BorrowedTickArraySequence<'_>>()
+        );
+
+        let make_ticks = |start: i32, ts: u16, seed: i32| -> owc::TickArrayFacade {
+            let mut ticks = [owc::TickFacade::default(); 88];
+            for (i, t) in ticks.iter_mut().enumerate() {
+                if ((i as i32) + seed) % 5 == 0 {
+                    t.initialized = true;
+                    t.liquidity_net = if (i % 2) == 0 { 100_000 } else { -50_000 };
+                    t.liquidity_gross = 100_000;
+                }
+            }
+            let _ = ts;
+            owc::TickArrayFacade { start_tick_index: start, ticks }
+        };
+
+        // Case 1: first_start < MIN_TICK_INDEX with Empty arrays in both directions.
+        let ts = 64u16;
+        let stride = TICKS_PER_ARRAY * i32::from(ts); // 5632
+        let (min_start, _) = WhirlpoolPool::valid_array_start_bounds(ts);
+        assert!(min_start < owc::MIN_TICK_INDEX);
+        let s0 = min_start;
+        let s1 = s0 + stride;
+        let s2 = s1 + stride;
+        let s3 = s2 + stride;
+        let a0 = make_ticks(s0, ts, 1);
+        let a2 = make_ticks(s2, ts, 3);
+        let a3 = make_ticks(s3, ts, 4);
+        let empty = owc::TickArrayFacade {
+            start_tick_index: s1,
+            ticks: [owc::TickFacade::default(); 88],
+        };
+
+        for a_to_b in [false, true] {
+            let (raw_borrowed, len, _) = if a_to_b {
+                (
+                    [
+                        Some(BorrowedTickArray::Loaded(&a3)),
+                        Some(BorrowedTickArray::Loaded(&a2)),
+                        Some(BorrowedTickArray::Empty(s1)),
+                        Some(BorrowedTickArray::Loaded(&a0)),
+                        None,
+                        None,
+                    ],
+                    4,
+                    false,
+                )
+            } else {
+                (
+                    [
+                        Some(BorrowedTickArray::Loaded(&a0)),
+                        Some(BorrowedTickArray::Empty(s1)),
+                        Some(BorrowedTickArray::Loaded(&a2)),
+                        Some(BorrowedTickArray::Loaded(&a3)),
+                        None,
+                        None,
+                    ],
+                    4,
+                    false,
+                )
+            };
+            let bseq = BorrowedTickArraySequence::new(raw_borrowed, len, ts, a_to_b).unwrap();
+            let oseq = owc::TickArraySequence::new(
+                [Some(a0), Some(empty), Some(a2), Some(a3), None, None],
+                ts,
+            )
+            .unwrap();
+            assert_eq!(bseq.start_index(), oseq.start_index());
+            assert_eq!(bseq.end_index(), oseq.end_index());
+            for probe in [
+                owc::MIN_TICK_INDEX - 10,
+                owc::MIN_TICK_INDEX,
+                s0 + stride - 1,
+                s1,
+                s1 + ts as i32 * 40,
+                s2,
+                s3 + stride - 1,
+                s3 + stride + 10,
+            ] {
+                let b_next = bseq.next_initialized_tick(probe).map(|(t, i)| (t.copied(), i));
+                let o_next = oseq.next_initialized_tick(probe).map(|(t, i)| (t.copied(), i));
+                assert_eq!(b_next, o_next, "next mismatch a_to_b={a_to_b} probe={probe}");
+
+                let b_prev = bseq.prev_initialized_tick(probe).map(|(t, i)| (t.copied(), i));
+                let o_prev = oseq.prev_initialized_tick(probe).map(|(t, i)| (t.copied(), i));
+                assert_eq!(b_prev, o_prev, "prev mismatch a_to_b={a_to_b} probe={probe}");
+            }
+        }
+
+        // Case 2: Splash pool extreme tick_spacing = 32896 (i64 end_index guard).
+        let splash_ts = 32_896u16;
+        let splash_stride = TICKS_PER_ARRAY * i32::from(splash_ts);
+        let sp_neg = make_ticks(-splash_stride, splash_ts, 0);
+        let sp_zero = make_ticks(0, splash_ts, 2);
+        let sp_pos = make_ticks(splash_stride, splash_ts, 4);
+        let bseq = BorrowedTickArraySequence::new(
+            [
+                Some(BorrowedTickArray::Loaded(&sp_neg)),
+                Some(BorrowedTickArray::Loaded(&sp_zero)),
+                Some(BorrowedTickArray::Loaded(&sp_pos)),
+                None,
+                None,
+                None,
+            ],
+            3,
+            splash_ts,
+            false,
+        )
+        .unwrap();
+        let oseq = owc::TickArraySequence::new(
+            [Some(sp_neg), Some(sp_zero), Some(sp_pos), None, None, None],
+            splash_ts,
+        )
+        .unwrap();
+        assert_eq!(bseq.start_index(), oseq.start_index());
+        assert_eq!(bseq.end_index(), oseq.end_index());
+        for probe in [-427_648, -32_896, 0, 32_896, 427_648, owc::MAX_TICK_INDEX] {
+            assert_eq!(
+                bseq.next_initialized_tick(probe).map(|(t, i)| (t.copied(), i)),
+                oseq.next_initialized_tick(probe).map(|(t, i)| (t.copied(), i))
+            );
+            assert_eq!(
+                bseq.prev_initialized_tick(probe).map(|(t, i)| (t.copied(), i)),
+                oseq.prev_initialized_tick(probe).map(|(t, i)| (t.copied(), i))
+            );
+        }
+
+        // Case 3: capped_by_budget preserves InsufficientLiquidity vs MissingArrays.
+        let mut pool = mk_pool_with_arrays(ts, s0 + stride * 2, owc::tick_index_to_sqrt_price(s0 + stride * 2).into(), 10_000, &[s0, s2, s3]);
+        pool.empty_arrays.insert(s1);
+        let (_, len_cap, capped) = pool.sequence_bounded(true, 2);
+        assert_eq!(len_cap, 2);
+        assert!(capped);
+        assert!(matches!(
+            pool.quote_exact_in_bounded(u64::MAX / 16, true, 2),
+            Err(QuoteError::InsufficientLiquidity)
+        ));
     }
 }

@@ -335,6 +335,65 @@ pub fn pin_thread_to_cpus_except(_excluded: usize) -> Result<()> {
     Ok(())
 }
 
+/// Pin the calling thread to every online CPU not present in `excluded`.
+/// If excluding all online CPUs leaves zero CPUs and `excluded` is non-empty,
+/// falls back to excluding only `excluded[0]`. Returns `Ok(())` as a no-op on non-Linux.
+#[cfg(target_os = "linux")]
+pub fn pin_thread_to_cpus_except_slice(excluded: &[usize]) -> std::result::Result<(), String> {
+    let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    if online <= 0 {
+        return Ok(());
+    }
+    let limit = (online as usize).min(libc::CPU_SETSIZE as usize);
+    let mut cpuset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::CPU_ZERO(&mut cpuset);
+    }
+    let mut kept = 0usize;
+    for cpu in 0..limit {
+        if !excluded.contains(&cpu) {
+            unsafe {
+                libc::CPU_SET(cpu, &mut cpuset);
+            }
+            kept += 1;
+        }
+    }
+    if kept == 0 && !excluded.is_empty() {
+        let primary = excluded[0];
+        unsafe {
+            libc::CPU_ZERO(&mut cpuset);
+        }
+        for cpu in 0..limit {
+            if cpu != primary {
+                unsafe {
+                    libc::CPU_SET(cpu, &mut cpuset);
+                }
+                kept += 1;
+            }
+        }
+    }
+    if kept == 0 {
+        return Ok(());
+    }
+    let ret = unsafe {
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &cpuset)
+    };
+    if ret != 0 {
+        let err = std::io::Error::last_os_error();
+        warn!(
+            "[RT] sched_setaffinity(all_except={:?}) failed: {} — keeping inherited affinity",
+            excluded, err
+        );
+        return Err(format!("sched_setaffinity(all_except={excluded:?}) failed: {err}"));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pin_thread_to_cpus_except_slice(_excluded: &[usize]) -> std::result::Result<(), String> {
+    Ok(())
+}
+
 /// [AUDIT-4 P1.3] RT policy for Tokio-spawned threads, indexed by the
 /// on_thread_start counter. Workers 0..3 map to `worker_cpus`; the
 /// blocking pool (idx >= 3) is pushed off the isolated brain CPU and back
@@ -660,6 +719,15 @@ CapBnd:\t000001ffffffffff
             })
             .expect("spawn 10 MiB stack thread");
         handle.join().expect("prefault_stack fits inside 10 MiB thread stack");
+    }
+
+    #[test]
+    fn test_pin_thread_to_cpus_except_slice() {
+        assert!(pin_thread_to_cpus_except_slice(&[]).is_ok());
+        assert!(pin_thread_to_cpus_except_slice(&[0]).is_ok());
+        assert!(pin_thread_to_cpus_except_slice(&[0, 1, 2]).is_ok());
+        let many: Vec<usize> = (0..1024).collect();
+        assert!(pin_thread_to_cpus_except_slice(&many).is_ok());
     }
 
     #[test]
