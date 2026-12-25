@@ -1,7 +1,7 @@
 {
   "mcpServers": {
-    "blockrazor-docs": {
-      "url": "https://mcp.blockrazor.io/docs",
+    "solana-mcp-server": {
+      "url": "https://mcp.solana.com/mcp",
       "transport": "http"
     }
   }

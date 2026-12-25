@@ -54,9 +54,28 @@ sudo apt-get install -y \
 sudo tee /etc/sysctl.d/99-solana-arb.conf >/dev/null <<EOF
 net.ipv4.ping_group_range = 0 2147483647
 net.core.rmem_max = 268435456
-net.core.rmem_default = 268435456
+net.core.rmem_default = 16777216
+net.core.wmem_max = 268435456
+net.core.wmem_default = 16777216
+net.core.optmem_max = 4194304
+net.core.netdev_max_backlog = 250000
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
+net.core.busy_read = 50
+net.core.busy_poll = 50
 EOF
 sudo sysctl -p /etc/sysctl.d/99-solana-arb.conf >/dev/null || true
+
+# Best-effort NIC ring/coalescing/offload & CPU governor tuning (graceful fallback on VPS/virtual NICs)
+if command -v cpupower >/dev/null 2>&1; then
+    sudo cpupower frequency-set -g performance >/dev/null 2>&1 || true
+fi
+DEFAULT_NIC="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}' || true)"
+if [[ -n "${DEFAULT_NIC}" ]] && command -v ethtool >/dev/null 2>&1; then
+    sudo ethtool -G "${DEFAULT_NIC}" rx 4096 tx 4096 >/dev/null 2>&1 || true
+    sudo ethtool -C "${DEFAULT_NIC}" rx-usecs 0 tx-usecs 0 >/dev/null 2>&1 || true
+    sudo ethtool -K "${DEFAULT_NIC}" gro off lro off >/dev/null 2>&1 || true
+fi
 
 sudo tee /etc/security/limits.d/99-solana-arb.conf >/dev/null <<EOF
 ${TARGET_USER} soft memlock unlimited
@@ -171,22 +190,21 @@ echo ""
 echo "[4/6] Building frankfurt_b2b_engine (--release --locked --features solana)..."
 export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native -C target-feature=-avx512ifma}"
 cargo build --release --locked --bin frankfurt_b2b_engine --features solana
-sudo setcap 'cap_sys_nice,cap_ipc_lock=eip' "${REPO_ROOT}/target/release/frankfurt_b2b_engine"
+sudo setcap 'cap_sys_nice,cap_ipc_lock,cap_net_admin=ep' "${REPO_ROOT}/target/release/frankfurt_b2b_engine"
 getcap "${REPO_ROOT}/target/release/frankfurt_b2b_engine" || true
 
 echo ""
 echo "[5/6] Staging Stage-1 safe /etc/solana-arb/ config, env & disabled systemd unit..."
 if [[ ! -f "${ETC_DIR}/config.toml" ]]; then
     cp "${CONFIG_TEMPLATE}" "${ETC_DIR}/config.toml"
-    ln -sf "${ETC_DIR}/config.toml" "${ETC_DIR}/kolibrio.toml"
 fi
 if [[ ! -f "${ETC_DIR}/env" ]]; then
     cat > "${ETC_DIR}/env" <<'EOF'
-# Populate before starting service:
+# Populate before starting service (100% Pure ERPC Frankfurt):
 ERPC_API_KEY=
 ERPC_EDGE_KEY=
+ERPC_SWQOS_ENDPOINT=
 THEGRAPH_TOKEN_API_JWT=
-BLOCKRAZOR_API_KEY=
 SOLANA_KEYPAIR=/etc/solana-arb/frankfurt_solver_keypair.json
 EOF
 fi
@@ -195,7 +213,7 @@ chmod 600 "${ETC_DIR}/env"
 
 sudo tee "${SERVICE_FILE}" >/dev/null <<EOF
 [Unit]
-Description=Solana-Arb Frankfurt 0-ULP Kamino B2B Engine
+Description=Solana-Arb Frankfurt 0-ULP Pure-ERPC Engine
 After=network-online.target
 Wants=network-online.target
 
@@ -206,16 +224,16 @@ Group=${TARGET_USER}
 WorkingDirectory=${REPO_ROOT}
 EnvironmentFile=${ETC_DIR}/env
 Environment=RUST_LOG=info
-ExecStartPre=${REPO_ROOT}/target/release/frankfurt_b2b_engine --check-only ${ETC_DIR}/kolibrio.toml
-ExecStart=${REPO_ROOT}/target/release/frankfurt_b2b_engine ${ETC_DIR}/kolibrio.toml
+ExecStartPre=${REPO_ROOT}/target/release/frankfurt_b2b_engine --check-only ${ETC_DIR}/config.toml
+ExecStart=${REPO_ROOT}/target/release/frankfurt_b2b_engine ${ETC_DIR}/config.toml
 KillSignal=SIGTERM
 TimeoutStopSec=15
 Restart=on-failure
 RestartSec=3
 LimitMEMLOCK=infinity
 LimitNOFILE=65536
-AmbientCapabilities=CAP_SYS_NICE CAP_IPC_LOCK
-CapabilityBoundingSet=CAP_SYS_NICE CAP_IPC_LOCK
+AmbientCapabilities=CAP_SYS_NICE CAP_IPC_LOCK CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_SYS_NICE CAP_IPC_LOCK CAP_NET_ADMIN
 NoNewPrivileges=true
 StandardOutput=journal
 StandardError=journal
@@ -230,10 +248,10 @@ echo ""
 echo "[6/6] Running Stage-1 --check-only verification..."
 if [[ -f "${ETC_DIR}/frankfurt_solver_keypair.json" ]]; then
     set -a; source "${ETC_DIR}/env"; set +a
-    "${REPO_ROOT}/target/release/frankfurt_b2b_engine" --check-only "${ETC_DIR}/kolibrio.toml"
+    "${REPO_ROOT}/target/release/frankfurt_b2b_engine" --check-only "${ETC_DIR}/config.toml"
 else
     echo "  [INFO] Place your keypairs under ${ETC_DIR}/ then run:"
-    echo "         ${REPO_ROOT}/target/release/frankfurt_b2b_engine --check-only ${ETC_DIR}/kolibrio.toml"
+    echo "         ${REPO_ROOT}/target/release/frankfurt_b2b_engine --check-only ${ETC_DIR}/config.toml"
 fi
 
 echo ""
@@ -242,5 +260,5 @@ echo " BOOTSTRAP COMPLETE (Service disabled; Stage-1 dry_run=true default preser
 echo " Next steps when launching on a fresh host:"
 echo "   1) Restore /etc/solana-arb/{frankfurt_solver_keypair,erpc-swqos-identity}.json"
 echo "   2) Deploy Pinocchio router if needed & set pinocchio_router_program_id in config.toml"
-echo "   3) Run: bash scripts/linux_kolibrio_preflight.sh /etc/solana-arb/kolibrio.toml --skip-build"
+echo "   3) Run: bash scripts/linux_erpc_preflight.sh /etc/solana-arb/config.toml --skip-build"
 echo "================================================================================"

@@ -70,8 +70,8 @@ if [[ "${OS_NAME}" != "Linux" || "${ARCH_NAME}" != "x86_64" ]]; then
 fi
 
 if [[ -r /proc/version ]]; then
-    if grep -Eqi "PREEMPT_RT|PREEMPT" /proc/version; then
-        echo "  - Kernel Preemption : $(cut -d' ' -f1-4 /proc/version) (PREEMPT detected)"
+    if grep -Eq "PREEMPT_RT|-rt[0-9]" /proc/version; then
+        echo "  - Kernel Preemption : $(cut -d' ' -f1-4 /proc/version) (PREEMPT_RT detected)"
     else
         echo "  [WARN] /proc/version does not indicate PREEMPT_RT; consider linux-image-rt-amd64 for <50 us jitter."
     fi
