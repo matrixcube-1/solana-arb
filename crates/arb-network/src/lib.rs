@@ -31,8 +31,9 @@ pub use erpc_swqos::{
     erpc_tip_recipient_bytes, precheck_signed_tx, swqos_region_from_str, ErpcSwqosRail,
 };
 pub use leader_schedule::{
-    extract_routable_cluster_node_addrs, parse_erpc_leader_slots, run_erpc_leader_slots_poller,
-    run_leader_schedule_poller, run_leader_schedule_poller_with_fallback, ErpcLeaderSlot,
+    extract_routable_cluster_node_addrs, parse_erpc_leader_slots, parse_leader_client_meta,
+    run_erpc_leader_slots_poller, run_leader_schedule_poller,
+    run_leader_schedule_poller_with_fallback, ErpcLeaderSlot, LeaderClientKind, LeaderClientMeta,
     LeaderGeoFallback, LeaderScheduleSnapshot, LeaderScheduleTracker, DEFAULT_JITO_VALIDATORS_URL,
 };
 pub use grpc_stream::{

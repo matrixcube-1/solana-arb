@@ -31,6 +31,7 @@ pub const MIN_DATA_SHRED_LEN: usize = 88;
 pub const MIN_CODING_SHRED_LEN: usize = 89;
 
 const DATA_SHRED_PAYLOAD_OFFSET: usize = 88;
+const MAX_DATA_SHRED_PAYLOAD: usize = MAX_SHRED_PACKET_LEN - DATA_SHRED_PAYLOAD_OFFSET;
 const CODING_SHRED_HEADER_END: usize = 89;
 const MERKLE_PROOF_ENTRY_SIZE: usize = 20;
 const CHAINED_MERKLE_ROOT_SIZE: usize = 32;
@@ -113,9 +114,11 @@ pub struct ShredUdpStats {
 }
 
 // ============================================================================
-// Pure-Rust FIPS 180-4 SHA-256 (zero external crate, zero heap allocation)
+// SHA-256: hardware SHA-NI/AVX2 via `solana_sdk::hash::hashv` (`feature = "grpc"`),
+// with pure-Rust FIPS 180-4 fallback (`not(feature = "grpc")`)
 // ============================================================================
 
+#[cfg(any(not(feature = "grpc"), test))]
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -127,6 +130,7 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+#[cfg(any(not(feature = "grpc"), test))]
 struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],
@@ -134,6 +138,7 @@ struct Sha256 {
     total_len: u64,
 }
 
+#[cfg(any(not(feature = "grpc"), test))]
 impl Sha256 {
     #[inline]
     fn new() -> Self {
@@ -241,13 +246,26 @@ impl Sha256 {
     }
 }
 
+#[cfg(any(not(feature = "grpc"), test))]
 #[inline]
-fn sha256_slices(parts: &[&[u8]]) -> [u8; 32] {
+fn sha256_slices_scalar(parts: &[&[u8]]) -> [u8; 32] {
     let mut h = Sha256::new();
     for p in parts {
         h.update(p);
     }
     h.finalize()
+}
+
+#[cfg(feature = "grpc")]
+#[inline]
+fn sha256_slices(parts: &[&[u8]]) -> [u8; 32] {
+    solana_sdk::hash::hashv(parts).to_bytes()
+}
+
+#[cfg(not(feature = "grpc"))]
+#[inline]
+fn sha256_slices(parts: &[&[u8]]) -> [u8; 32] {
+    sha256_slices_scalar(parts)
 }
 
 // ============================================================================
@@ -663,7 +681,31 @@ pub fn verify_ed25519_merkle_root(_pubkey: &[u8; 32], _root: &[u8; 32], _sig: &[
 struct StoredDataShred {
     flags: u8,
     fec_set_index: u32,
-    payload: Vec<u8>,
+    payload_len: u16,
+    payload: [u8; MAX_DATA_SHRED_PAYLOAD],
+}
+
+impl StoredDataShred {
+    #[cfg(test)]
+    #[inline]
+    fn from_slice(flags: u8, fec_set_index: u32, data: &[u8]) -> Option<Self> {
+        if data.len() > MAX_DATA_SHRED_PAYLOAD {
+            return None;
+        }
+        let mut payload = [0u8; MAX_DATA_SHRED_PAYLOAD];
+        payload[..data.len()].copy_from_slice(data);
+        Some(Self {
+            flags,
+            fec_set_index,
+            payload_len: data.len() as u16,
+            payload,
+        })
+    }
+
+    #[inline]
+    fn payload(&self) -> &[u8] {
+        &self.payload[..usize::from(self.payload_len)]
+    }
 }
 
 struct FecSetState {
@@ -702,23 +744,51 @@ impl SlotShredState {
         }
     }
 
-    fn store_data_shred(&mut self, index: u32, fec_set_index: u32, flags: u8, payload: Vec<u8>) -> bool {
+    fn reset_for_slot(&mut self, slot: u64) {
+        self.slot = slot;
+        self.leader_pk = None;
+        self.fec_sets.clear();
+        self.data_shreds.clear();
+        // Bound retained backing capacity so an anomalous 8,192-shred slot never permanently pins
+        // ~9.5 MiB under `RLIMIT_MEMLOCK`, while normal <= 2,048-shred slots recycle with 0 syscalls.
+        const MAX_RETAINED_SHRED_CAP: usize = 2_048;
+        if self.data_shreds.capacity() > MAX_RETAINED_SHRED_CAP {
+            self.data_shreds.shrink_to(MAX_RETAINED_SHRED_CAP);
+        }
+        self.emitted_up_to = None;
+        self.last_complete_idx = None;
+        self.resync_attempted_up_to = None;
+    }
+
+    fn store_data_shred_into(
+        data_shreds: &mut Vec<Option<StoredDataShred>>,
+        index: u32,
+        fec_set_index: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> bool {
         let idx = index as usize;
-        if idx >= MAX_SHREDS_PER_SLOT {
+        if idx >= MAX_SHREDS_PER_SLOT || payload.len() > MAX_DATA_SHRED_PAYLOAD {
             return false;
         }
-        if idx >= self.data_shreds.len() {
-            self.data_shreds.resize_with(idx + 1, || None);
+        if idx >= data_shreds.len() {
+            data_shreds.resize_with(idx + 1, || None);
         }
-        if self.data_shreds[idx].is_some() {
+        if data_shreds[idx].is_some() {
             return false;
         }
-        self.data_shreds[idx] = Some(StoredDataShred {
+        let entry = data_shreds[idx].insert(StoredDataShred {
             flags,
             fec_set_index,
-            payload,
+            payload_len: payload.len() as u16,
+            payload: [0u8; MAX_DATA_SHRED_PAYLOAD],
         });
+        entry.payload[..payload.len()].copy_from_slice(payload);
         true
+    }
+
+    fn store_data_shred(&mut self, index: u32, fec_set_index: u32, flags: u8, payload: &[u8]) -> bool {
+        Self::store_data_shred_into(&mut self.data_shreds, index, fec_set_index, flags, payload)
     }
 
     fn collect_ready_segments(&mut self, stats: &ShredUdpStats) -> Vec<ShredBatch> {
@@ -778,7 +848,7 @@ impl SlotShredState {
                                 contiguous = false;
                                 break;
                             }
-                            total_bytes += sh.payload.len();
+                            total_bytes += sh.payload().len();
                         }
                         None => {
                             contiguous = false;
@@ -792,7 +862,7 @@ impl SlotShredState {
                 let mut entries = Vec::with_capacity(total_bytes);
                 for i in start..=end_idx {
                     if let Some(ref sh) = self.data_shreds[i] {
-                        entries.extend_from_slice(&sh.payload);
+                        entries.extend_from_slice(sh.payload());
                     }
                 }
                 let mut valid_tx_index = None;
@@ -877,7 +947,8 @@ impl ShredUdpAssembler {
                 .min_by_key(|(_, s)| s.slot)
                 .map(|(i, _)| i)
                 .unwrap_or(0);
-            self.slots.swap_remove(oldest_pos);
+            self.slots[oldest_pos].reset_for_slot(slot);
+            return &mut self.slots[oldest_pos];
         }
         self.slots.push(SlotShredState::new(slot));
         let last = self.slots.len() - 1;
@@ -1017,19 +1088,14 @@ impl ShredUdpAssembler {
                     }
                 }
                 if let Some(payload) = parsed.data_payload() {
-                    let idx = parsed.index as usize;
-                    if idx < MAX_SHREDS_PER_SLOT {
-                        if idx >= slot_state.data_shreds.len() {
-                            slot_state.data_shreds.resize_with(idx + 1, || None);
-                        }
-                        if slot_state.data_shreds[idx].is_none() {
-                            slot_state.data_shreds[idx] = Some(StoredDataShred {
-                                flags,
-                                fec_set_index: parsed.fec_set_index,
-                                payload: payload.to_vec(),
-                            });
-                            new_data_added = true;
-                        }
+                    if SlotShredState::store_data_shred_into(
+                        &mut slot_state.data_shreds,
+                        parsed.index,
+                        parsed.fec_set_index,
+                        flags,
+                        payload,
+                    ) {
+                        new_data_added = true;
                     }
                 }
             }
@@ -1122,7 +1188,8 @@ impl ShredUdpAssembler {
         if !recovered_entries.is_empty() {
             let fec_base = slot_state.fec_sets[fec_pos].fec_set_index;
             for (idx, r_flags, r_size, r_payload) in recovered_entries {
-                let _ = r_size; slot_state.store_data_shred(idx, fec_base, r_flags, r_payload);
+                let _ = r_size;
+                slot_state.store_data_shred(idx, fec_base, r_flags, &r_payload);
             }
         }
 
@@ -1496,5 +1563,81 @@ mod security_tests {
             assert_eq!(asm.highest_seen_slot, 0);
             assert!(stats.sig_rejected.load(Ordering::Relaxed) >= 1);
         }
+    }
+
+    #[test]
+    fn sha256_slices_matches_scalar_on_multi_slice_inputs() {
+        let big_payload: Vec<u8> = (0..1_144usize).map(|i| ((i * 37) ^ 0x5A) as u8).collect();
+        let node_a = [0xA5u8; MERKLE_PROOF_ENTRY_SIZE];
+        let node_b = [0x3Cu8; MERKLE_PROOF_ENTRY_SIZE];
+        let cases: &[&[&[u8]]] = &[
+            &[],
+            &[b""],
+            &[b"abc"],
+            &[b"a", b"b", b"c"],
+            &[DATA_LEAF_PREFIX, &big_payload[..55]],
+            &[DATA_LEAF_PREFIX, &big_payload[..56]],
+            &[DATA_LEAF_PREFIX, &big_payload[..63]],
+            &[DATA_LEAF_PREFIX, &big_payload[..64]],
+            &[DATA_LEAF_PREFIX, &big_payload[..65]],
+            &[DATA_LEAF_PREFIX, &big_payload],
+            &[MERKLE_NODE_PREFIX, &node_a, &node_b],
+            &[MERKLE_NODE_PREFIX, &node_b, &node_a],
+            &[b"", &big_payload[..17], b"", &big_payload[17..128], &big_payload[128..300]],
+        ];
+        for parts in cases {
+            assert_eq!(
+                sha256_slices(parts),
+                sha256_slices_scalar(parts),
+                "sha256_slices mismatch against scalar Sha256"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_data_shred_inline_buffer_enforces_cap_and_preserves_bytes() {
+        assert_eq!(MAX_DATA_SHRED_PAYLOAD, 1_144);
+        let empty = StoredDataShred::from_slice(0x40, 0, &[]).expect("empty payload valid");
+        assert!(empty.payload().is_empty());
+
+        let max_bytes: Vec<u8> = (0..MAX_DATA_SHRED_PAYLOAD).map(|i| (i & 0xFF) as u8).collect();
+        let full = StoredDataShred::from_slice(0xC0, 32, &max_bytes).expect("max payload valid");
+        assert_eq!(full.payload(), max_bytes.as_slice());
+        assert_eq!(full.flags, 0xC0);
+        assert_eq!(full.fec_set_index, 32);
+
+        let oversized = vec![0xEEu8; MAX_DATA_SHRED_PAYLOAD + 1];
+        assert!(StoredDataShred::from_slice(0, 0, &oversized).is_none());
+    }
+
+    #[test]
+    fn slot_shred_state_recycles_buffers_on_eviction_and_bounds_capacity() {
+        let mut asm = ShredUdpAssembler::new(ShredUdpRecoveryMode::DataOnly, false, true);
+        // Fill MAX_ACTIVE_SLOTS slots, inflating slot 1's buffer beyond MAX_RETAINED_SHRED_CAP (2_048).
+        for s in 1..=(MAX_ACTIVE_SLOTS as u64) {
+            let st = asm.slot_mut_or_insert(s);
+            if s == 1 {
+                assert!(st.store_data_shred(3_000, 3_000, 0, b"spike"));
+                assert!(st.data_shreds.capacity() > 2_048);
+            } else {
+                assert!(st.store_data_shred(0, 0, 0x40, b"ok"));
+            }
+        }
+        assert_eq!(asm.active_slot_count(), MAX_ACTIVE_SLOTS);
+        // Next slot evicts oldest (slot 1) in-place, resetting metadata and bounding capacity.
+        let recycled = asm.slot_mut_or_insert((MAX_ACTIVE_SLOTS as u64) + 1);
+        assert_eq!(recycled.slot, (MAX_ACTIVE_SLOTS as u64) + 1);
+        assert!(recycled.data_shreds.is_empty());
+        assert!(recycled.fec_sets.is_empty());
+        assert!(recycled.emitted_up_to.is_none());
+        assert!(recycled.last_complete_idx.is_none());
+        assert!(
+            recycled.data_shreds.capacity() <= 2_048,
+            "recycled buffer must bound outlier capacity, got {}",
+            recycled.data_shreds.capacity()
+        );
+        // Ensure recycled slot stores & reads new payloads cleanly.
+        assert!(recycled.store_data_shred(0, 0, 0x40, b"fresh"));
+        assert_eq!(recycled.data_shreds[0].as_ref().unwrap().payload(), b"fresh");
     }
 }

@@ -5458,4 +5458,544 @@ mod tests {
         assert!(slow.tx_swqos.is_none());
         assert!(slow.tx_jito.is_some());
     }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn tx_v1_zero_alt_oversized_v0_twin_succeeds_and_recalibrates() {
+        use arb_network::ShredDirtySet;
+        use arb_quote_exact::store::AccountStore;
+        use solana_sdk::{message::VersionedMessage, signature::Signer};
+
+        let wsol = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+        let usdc = Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let meme = Pubkey::new_unique();
+        let spl_tok = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let cpmm_prog: Pubkey = ExecutableDex::RaydiumCpmm.program_id_str().parse().unwrap();
+        let payer = solana_sdk::signer::keypair::keypair_from_seed(&[0x91u8; 32]).unwrap();
+
+        let make_cpmm_pool = |pool_pk: Pubkey,
+                              cfg_pk: Pubkey,
+                              obs_pk: Pubkey,
+                              va: Pubkey,
+                              vb: Pubkey,
+                              mint_a: Pubkey,
+                              mint_b: Pubkey,
+                              dec_a: u8,
+                              dec_b: u8,
+                              ra: u64,
+                              rb: u64| {
+            let mut b = vec![0u8; 637];
+            b[0..8].copy_from_slice(&[247, 237, 227, 245, 215, 195, 222, 70]);
+            b[8..40].copy_from_slice(&cfg_pk.to_bytes());
+            b[72..104].copy_from_slice(&va.to_bytes());
+            b[104..136].copy_from_slice(&vb.to_bytes());
+            b[168..200].copy_from_slice(&mint_a.to_bytes());
+            b[200..232].copy_from_slice(&mint_b.to_bytes());
+            b[232..264].copy_from_slice(&spl_tok.to_bytes());
+            b[264..296].copy_from_slice(&spl_tok.to_bytes());
+            b[296..328].copy_from_slice(&obs_pk.to_bytes());
+            let mut cfg_b = vec![0u8; 236];
+            cfg_b[0..8].copy_from_slice(&[218, 244, 33, 104, 203, 203, 43, 111]);
+            cfg_b[12..20].copy_from_slice(&2_500u64.to_le_bytes());
+            let mut sa = vec![0u8; 165];
+            sa[64..72].copy_from_slice(&ra.to_le_bytes());
+            sa[108] = 1;
+            let mut sb = vec![0u8; 165];
+            sb[64..72].copy_from_slice(&rb.to_le_bytes());
+            sb[108] = 1;
+            let meta = CuratedPoolMeta {
+                pool_pk,
+                pool_b58: pool_pk.to_string(),
+                dex: ExecutableDex::RaydiumCpmm,
+                program_id: cpmm_prog,
+                token_a_mint: mint_a,
+                token_b_mint: mint_b,
+                token_a_program: spl_tok,
+                token_b_program: spl_tok,
+                decimals_a: dec_a,
+                decimals_b: dec_b,
+                vault_a: Some(va),
+                vault_b: Some(vb),
+                amm_config: Some(cfg_pk),
+                prewarmed_arrays: Vec::new(),
+                base_fee_ppm: 2_500,
+                empirical_leg_cu_p99: 45_000,
+                mev_score_scaled: 900_000,
+            };
+            (meta, b, cfg_b, sa, sb)
+        };
+
+        // 3-hop cycle: WSOL -> MEME (Pool 0) -> USDC (Pool 1, rich) -> WSOL (Pool 2)
+        // With Kamino flashloan + 0 ALTs + no Pinocchio router -> ~37 unique static accounts (> 1,232 B in v0).
+        let (p0, cfg0, obs0, va0, vb0) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let (p1, cfg1, obs1, va1, vb1) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let (p2, cfg2, obs2, va2, vb2) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let (m0, r0, c0, d_va0, d_vb0) = make_cpmm_pool(
+            p0, cfg0, obs0, va0, vb0, wsol, meme, 9, 6, 10_000_000_000, 10_000_000_000,
+        );
+        let (m1, r1, c1, d_va1, d_vb1) = make_cpmm_pool(
+            p1, cfg1, obs1, va1, vb1, meme, usdc, 6, 6, 10_000_000_000, 15_000_000_000,
+        );
+        let (m2, r2, c2, d_va2, d_vb2) = make_cpmm_pool(
+            p2, cfg2, obs2, va2, vb2, usdc, wsol, 6, 9, 10_000_000_000, 10_000_000_000,
+        );
+
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            100,
+            vec![m0, m1, m2],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let mut store = AccountStore::with_max_slot_lag(2);
+        for (pk, d) in [
+            (p0, r0), (cfg0, c0), (va0, d_va0), (vb0, d_vb0),
+            (p1, r1), (cfg1, c1), (va1, d_va1), (vb1, d_vb1),
+            (p2, r2), (cfg2, c2), (va2, d_va2), (vb2, d_vb2),
+        ] {
+            store.track(pk.to_bytes());
+            store.upsert(pk.to_bytes(), 100, &d);
+        }
+        store.advance_watermark(100);
+
+        let mk_kamino = |mint: Pubkey| arb_executor::KaminoFlashAccounts {
+            user_authority: payer.pubkey().to_string(),
+            lending_market_authority: Pubkey::new_unique().to_string(),
+            lending_market: Pubkey::new_unique().to_string(),
+            reserve: Pubkey::new_unique().to_string(),
+            reserve_liquidity_mint: mint.to_string(),
+            reserve_source_liquidity: Pubkey::new_unique().to_string(),
+            user_destination_liquidity: Pubkey::new_unique().to_string(),
+            reserve_liquidity_fee_receiver: Pubkey::new_unique().to_string(),
+        };
+        let reserves = arb_executor::KaminoReservePair {
+            wsol: mk_kamino(wsol),
+            usdc: mk_kamino(usdc),
+        };
+        let warm_empty = arb_executor::WarmAltSnapshot::default();
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
+            rev_recv_address: payer.pubkey(),
+            priority_micro_lamports: 0,
+        });
+        let solver_cfg = SolverConfigInt {
+            own_wsol_balance_raw: 0,
+            pinocchio_router_enabled: false,
+            inline_close_wsol_ata: true,
+            min_net_profit_wsol_raw: 15_000,
+            relay_tip_share_bps: 8_500,
+            relay_tip_min_protocol_lamports: 1_000,
+            relay_tip_floor_lamports: 0,
+            relay_tip_max_lamports: 500_000_000,
+            ..SolverConfigInt::default()
+        };
+        let stage2a = Stage2aExecutionPolicy {
+            defer_swqos_sign: true,
+            ..Default::default()
+        };
+
+        // 1. With 0 ALTs and `tx_v1_egress_enabled = false`, v0 exceeds 1,232 B -> returns None & queues alt_miss_tx.
+        let (alt_miss_tx_v0, mut alt_miss_rx_v0) = tokio::sync::mpsc::channel(4);
+        let v0_res = solve_and_build_v0_multi_rail_stage2a(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm_empty,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &solver_cfg,
+            2,
+            2,
+            Some(&alt_miss_tx_v0),
+            None,
+            None,
+            false,
+            Some(None),
+            Some(SwqosBuildConfig {
+                enabled: true,
+                tx_v1_egress_enabled: false,
+                ..Default::default()
+            }),
+            None,
+            stage2a,
+        );
+        assert!(
+            v0_res.is_none(),
+            "0-ALT 3-hop Kamino route must exceed 1,232 B and return None when tx_v1_egress_enabled=false"
+        );
+        assert!(
+            alt_miss_rx_v0.try_recv().is_ok(),
+            "v0 path must still enqueue missing ALT keys on > 1,232 B overflow"
+        );
+
+        // 2. Same 0-ALT route with `tx_v1_egress_enabled = true` MUST SUCCEED, emit 0x81 <= 4,096 B,
+        //    NOT enqueue alt_miss_tx, have oversized (> 1,232 B) v0 twin, v1_loaded_data <= v0_loaded_data,
+        //    and recalibrate cleanly via `recalibrate_and_sign_v1_payload`.
+        let (alt_miss_tx_v1, mut alt_miss_rx_v1) = tokio::sync::mpsc::channel(4);
+        let v1_res = solve_and_build_v0_multi_rail_stage2a(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm_empty,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &solver_cfg,
+            2,
+            2,
+            Some(&alt_miss_tx_v1),
+            None,
+            None,
+            false,
+            Some(None),
+            Some(SwqosBuildConfig {
+                enabled: true,
+                tx_v1_egress_enabled: true,
+                ..Default::default()
+            }),
+            None,
+            stage2a,
+        )
+        .expect("0-ALT route with >1232 B v0 twin MUST succeed when tx_v1_egress_enabled=true");
+        assert!(
+            alt_miss_rx_v1.try_recv().is_err(),
+            "v1 egress needs 0 ALTs and must not enqueue alt_miss_tx"
+        );
+
+        let mut sw = v1_res.tx_swqos.expect("tx_swqos v1 payload must exist");
+        let vtx_twin = v1_res.tx_swqos_vtx.expect("ephemeral v0 twin must exist");
+        assert_eq!(sw.raw_tx_bytes[0], 0x81, "must emit SIMD-0385 Transaction v1");
+        assert!(sw.raw_tx_bytes.len() <= 4_096, "v1 wire size must fit <= 4,096 B");
+
+        let v0_twin_wire_len = bincode::serialize(&vtx_twin).unwrap().len();
+        assert!(
+            v0_twin_wire_len > 1_232,
+            "ephemeral v0 twin must exceed 1,232 B (got {v0_twin_wire_len} B)"
+        );
+
+        let VersionedMessage::V0(ref twin_msg) = vtx_twin.message else {
+            panic!("expected V0 twin");
+        };
+        let v0_loaded_data_limit = u32::from_le_bytes(
+            twin_msg.instructions[2].data[1..5].try_into().unwrap(),
+        );
+        let n_addr_v1 = usize::from(sw.raw_tx_bytes[41]);
+        let cfg_off_v1 = 42 + n_addr_v1 * 32;
+        let v1_loaded_data_limit = u32::from_le_bytes(
+            sw.raw_tx_bytes[cfg_off_v1 + 12..cfg_off_v1 + 16]
+                .try_into()
+                .unwrap(),
+        );
+        assert!(
+            v1_loaded_data_limit <= v0_loaded_data_limit,
+            "v1 loaded_data_limit ({v1_loaded_data_limit}) must be <= v0 twin loaded_data_limit ({v0_loaded_data_limit})"
+        );
+
+        // Recalibrate & sign v1 payload cleanly in-place and verify Ed25519 signature over [0..sig_off].
+        assert!(recalibrate_and_sign_v1_payload(
+            &mut sw,
+            30_000,
+            220_000,
+            v1_loaded_data_limit,
+            &payer,
+        ));
+        assert_ne!(sw.signature_b58, "unsigned_presim");
+        assert!(!sw.base64_tx.is_empty());
+        let sig_off = sw.raw_tx_bytes.len() - 64;
+        let sig = solana_sdk::signature::Signature::try_from(&sw.raw_tx_bytes[sig_off..]).unwrap();
+        assert!(
+            sig.verify(payer.pubkey().as_ref(), &sw.raw_tx_bytes[..sig_off]),
+            "recalibrated v1 Ed25519 signature must verify over [0..sig_off]"
+        );
+
+        // 3. Verify P2 #6 with a huge warm ALT referenced by v0 twin: v1 loaded_data_limit excludes ALT bytes!
+        let mut alt_addrs = vec![p0, p1, p2, cfg0, cfg1, cfg2, obs0, obs1, obs2, va0, vb0, va1, vb1, va2, vb2];
+        while alt_addrs.len() < 256 {
+            alt_addrs.push(Pubkey::new_unique());
+        }
+        let warm_with_alt = arb_executor::WarmAltSnapshot {
+            tables: vec![arb_executor::WarmAltTable {
+                table_pubkey: Pubkey::new_unique().to_string(),
+                entries: alt_addrs.into_iter().map(|pk| (pk.to_string(), 1)).collect(),
+            }],
+        };
+        let v1_alt_res = solve_and_build_v0_multi_rail_stage2a(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm_with_alt,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &solver_cfg,
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            Some(None),
+            Some(SwqosBuildConfig {
+                enabled: true,
+                tx_v1_egress_enabled: true,
+                ..Default::default()
+            }),
+            None,
+            stage2a,
+        )
+        .expect("v1 build with warm ALT present must succeed");
+        let sw_alt = v1_alt_res.tx_swqos.unwrap();
+        let twin_alt = v1_alt_res.tx_swqos_vtx.unwrap();
+        let VersionedMessage::V0(ref twin_alt_msg) = twin_alt.message else {
+            panic!("V0");
+        };
+        assert!(!twin_alt_msg.address_table_lookups.is_empty());
+        let v0_alt_loaded = u32::from_le_bytes(twin_alt_msg.instructions[2].data[1..5].try_into().unwrap());
+        let n_addr_alt = usize::from(sw_alt.raw_tx_bytes[41]);
+        let cfg_off_alt = 42 + n_addr_alt * 32;
+        let v1_alt_loaded = u32::from_le_bytes(
+            sw_alt.raw_tx_bytes[cfg_off_alt + 12..cfg_off_alt + 16]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            v1_alt_loaded, v1_loaded_data_limit,
+            "v1 loaded_data_limit must be invariant to warm ALTs (0 ALTs in v1)"
+        );
+        assert!(v1_alt_loaded <= v0_alt_loaded);
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn swqos_per_pool_micro_per_cu_floor_preferred_and_strictly_clamped() {
+        use arb_network::ShredDirtySet;
+        use arb_quote_exact::store::AccountStore;
+        use solana_sdk::signature::Signer;
+
+        let wsol = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+        let usdc = Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let meme = Pubkey::new_unique();
+        let spl_tok = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let v4_prog: Pubkey = ExecutableDex::RaydiumV4.program_id_str().parse().unwrap();
+        let payer = solana_sdk::signer::keypair::keypair_from_seed(&[0x92u8; 32]).unwrap();
+
+        let mk_v4 = |pool_pk: Pubkey, va: Pubkey, vb: Pubkey, ra: u64, rb: u64| {
+            let mut raw = vec![0u8; 752];
+            raw[0..8].copy_from_slice(&1u64.to_le_bytes());
+            raw[176..184].copy_from_slice(&1u64.to_le_bytes());
+            raw[184..192].copy_from_slice(&10_000u64.to_le_bytes());
+            raw[336..368].copy_from_slice(va.as_ref());
+            raw[368..400].copy_from_slice(vb.as_ref());
+            raw[400..432].copy_from_slice(wsol.as_ref());
+            raw[432..464].copy_from_slice(meme.as_ref());
+            let mut sa = vec![0u8; 72];
+            sa[64..72].copy_from_slice(&ra.to_le_bytes());
+            let mut sb = vec![0u8; 72];
+            sb[64..72].copy_from_slice(&rb.to_le_bytes());
+            let meta = CuratedPoolMeta {
+                pool_pk,
+                pool_b58: pool_pk.to_string(),
+                dex: ExecutableDex::RaydiumV4,
+                program_id: v4_prog,
+                token_a_mint: wsol,
+                token_b_mint: meme,
+                token_a_program: spl_tok,
+                token_b_program: spl_tok,
+                decimals_a: 9,
+                decimals_b: 6,
+                vault_a: Some(va),
+                vault_b: Some(vb),
+                amm_config: None,
+                prewarmed_arrays: Vec::new(),
+                base_fee_ppm: 100,
+                empirical_leg_cu_p99: 36_000,
+                mev_score_scaled: 1,
+            };
+            (meta, raw, sa, sb)
+        };
+        let (p0, p1) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let (va0, vb0, va1, vb1) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let (m0, r0, bva0, bvb0) = mk_v4(p0, va0, vb0, 500_000_000, 500_000_000);
+        let (m1, r1, bva1, bvb1) = mk_v4(p1, va1, vb1, 450_000_000, 500_000_000);
+        let uni = PoolUniverse::from_curated_pools(
+            1, 100, vec![m0, m1], wsol, usdc, DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let mut store = AccountStore::with_max_slot_lag(2);
+        for (pk, d) in [(p0, r0), (va0, bva0), (vb0, bvb0), (p1, r1), (va1, bva1), (vb1, bvb1)] {
+            store.track(pk.to_bytes());
+            store.upsert(pk.to_bytes(), 100, &d);
+        }
+        store.advance_watermark(100);
+        let mk_kamino = |mint: Pubkey| arb_executor::KaminoFlashAccounts {
+            user_authority: payer.pubkey().to_string(),
+            lending_market_authority: Pubkey::new_unique().to_string(),
+            lending_market: Pubkey::new_unique().to_string(),
+            reserve: Pubkey::new_unique().to_string(),
+            reserve_liquidity_mint: mint.to_string(),
+            reserve_source_liquidity: Pubkey::new_unique().to_string(),
+            user_destination_liquidity: Pubkey::new_unique().to_string(),
+            reserve_liquidity_fee_receiver: Pubkey::new_unique().to_string(),
+        };
+        let reserves = arb_executor::KaminoReservePair {
+            wsol: mk_kamino(wsol),
+            usdc: mk_kamino(usdc),
+        };
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
+            rev_recv_address: payer.pubkey(),
+            priority_micro_lamports: 0,
+        });
+        let cfg = SolverConfigInt {
+            own_wsol_balance_raw: 500_000_000,
+            min_net_profit_wsol_raw: 1_000,
+            max_borrow_wsol_raw: 500_000_000,
+            ..SolverConfigInt::default()
+        };
+
+        // Baseline without p90 floor (k = 90 -> small positive EV bid well below 20_000 L cap).
+        let base = solve_and_build_v0_multi_rail_stage2a(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &arb_executor::WarmAltSnapshot::default(),
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            Some(None),
+            Some(SwqosBuildConfig {
+                enabled: true,
+                policy_override: Some(Some((90, 20_000))),
+                max_priority_fee_lamports: Some(20_000),
+                leader_client_kind: arb_network::LeaderClientKind::Firedancer,
+                ..Default::default()
+            }),
+            None,
+            Stage2aExecutionPolicy::default(),
+        )
+        .expect("baseline must build");
+        let base_budget = base.swqos_prio_budget_lamports;
+        let eff_cu = base.tx_swqos.as_ref().unwrap().opportunity.calibrated_cu_limit;
+
+        // With `local_pool_p90_micro_per_cu` set (AND conflicting higher `local_pool_p90_prio_lamports`):
+        // must prefer `local_pool_p90_micro_per_cu` converted via `priority_fee_lamports_int(eff_cu, p90_micro)`.
+        let target_micro = 100_000u64;
+        let expected_floor = priority_fee_lamports_int(eff_cu, target_micro).min(20_000);
+        assert!(
+            expected_floor > base_budget && expected_floor < 20_000,
+            "expected_floor={expected_floor} base_budget={base_budget} eff_cu={eff_cu}"
+        );
+        let with_micro = solve_and_build_v0_multi_rail_stage2a(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &arb_executor::WarmAltSnapshot::default(),
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            Some(None),
+            Some(SwqosBuildConfig {
+                enabled: true,
+                policy_override: Some(Some((90, 20_000))),
+                max_priority_fee_lamports: Some(20_000),
+                local_pool_p90_prio_lamports: Some(19_999),
+                local_pool_p90_micro_per_cu: Some(target_micro),
+                ..Default::default()
+            }),
+            None,
+            Stage2aExecutionPolicy::default(),
+        )
+        .expect("micro_per_cu build must succeed");
+        assert_eq!(with_micro.swqos_prio_budget_lamports, expected_floor);
+
+        // Huge `local_pool_p90_micro_per_cu` must clamp strictly to `effective_mode_cap` (20_000).
+        let clamped = solve_and_build_v0_multi_rail_stage2a(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &arb_executor::WarmAltSnapshot::default(),
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            Some(None),
+            Some(SwqosBuildConfig {
+                enabled: true,
+                policy_override: Some(Some((90, 20_000))),
+                max_priority_fee_lamports: Some(20_000),
+                local_pool_p90_micro_per_cu: Some(50_000_000),
+                ..Default::default()
+            }),
+            None,
+            Stage2aExecutionPolicy::default(),
+        )
+        .expect("clamped build must succeed");
+        assert_eq!(clamped.swqos_prio_budget_lamports, 20_000);
+    }
 }

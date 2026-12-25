@@ -12,9 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use arb_b2b_engine::{
-    priority_fee_lamports_int, solve_and_build_v0_multi_rail_with_router, B2bBidPolicy,
+    priority_fee_lamports_int, recalibrate_and_sign_v1_payload,
+    solve_and_build_v0_multi_rail_stage2a, solve_and_build_v0_multi_rail_with_router, B2bBidPolicy,
     CuratedPoolMeta, EvalTrigger, ExecutableDex, OfaSubmissionConfig, PoolUniverse, SolverConfigInt,
-    SwqosBuildConfig, DEFAULT_CALIBRATED_REBATE_BPS,
+    Stage2aExecutionPolicy, SwqosBuildConfig, DEFAULT_CALIBRATED_REBATE_BPS,
 };
 use arb_executor::{kamino_flash, WarmAltSnapshot};
 use arb_gate::RiskManager;
@@ -273,6 +274,7 @@ fn e2e_pinocchio_router_wire_contract_and_litesvm_handoff() {
                 min_tip_lamports: 0,
                 policy_override: Some(Some((3, 35_000))),
                 max_priority_fee_lamports: Some(35_000),
+                ..SwqosBuildConfig::default()
             }),
             Some(router_pk),
         )
@@ -426,6 +428,7 @@ fn e2e_anti_state_tearing_to_solver_and_swqos_zero_tip_precheck() {
             min_tip_lamports: 0,
             policy_override: Some(Some((3, 35_000))),
             max_priority_fee_lamports: Some(35_000),
+            ..SwqosBuildConfig::default()
         }),
         Some(router_pk),
     );
@@ -509,6 +512,7 @@ fn e2e_anti_state_tearing_to_solver_and_swqos_zero_tip_precheck() {
                 min_tip_lamports: 0,
                 policy_override: Some(Some((k_ev, mode_cap))),
                 max_priority_fee_lamports: Some(35_000),
+                ..SwqosBuildConfig::default()
             }),
             Some(router_pk),
         )
@@ -607,4 +611,233 @@ fn e2e_leader_schedule_multi_rail_matrix_and_risk_collision_accounting() {
     }
     rm.record_collateral_fee_loss(0.006, 0.224);
     assert_eq!(rm.can_trade(), (false, "MAX_DAILY_LOSS_REACHED"));
+}
+
+#[test]
+fn e2e_tx_v1_zero_alt_oversized_v0_twin_through_blackbox_precheck_and_litesvm() {
+    let slot = 700u64;
+    let meme = Pubkey::new_unique();
+    let cpmm_prog: Pubkey = ExecutableDex::RaydiumCpmm.program_id_str().parse().unwrap();
+    let payer = keypair_from_seed(&[0x93u8; 32]).unwrap();
+
+    let make_cpmm = |pool_pk: Pubkey,
+                     cfg_pk: Pubkey,
+                     obs_pk: Pubkey,
+                     va: Pubkey,
+                     vb: Pubkey,
+                     mint_a: Pubkey,
+                     mint_b: Pubkey,
+                     dec_a: u8,
+                     dec_b: u8,
+                     ra: u64,
+                     rb: u64| {
+        let mut b = vec![0u8; 637];
+        b[0..8].copy_from_slice(&[247, 237, 227, 245, 215, 195, 222, 70]);
+        b[8..40].copy_from_slice(&cfg_pk.to_bytes());
+        b[72..104].copy_from_slice(&va.to_bytes());
+        b[104..136].copy_from_slice(&vb.to_bytes());
+        b[168..200].copy_from_slice(&mint_a.to_bytes());
+        b[200..232].copy_from_slice(&mint_b.to_bytes());
+        b[232..264].copy_from_slice(&SPL_TOKEN_ID.to_bytes());
+        b[264..296].copy_from_slice(&SPL_TOKEN_ID.to_bytes());
+        b[296..328].copy_from_slice(&obs_pk.to_bytes());
+        let mut cfg_b = vec![0u8; 236];
+        cfg_b[0..8].copy_from_slice(&[218, 244, 33, 104, 203, 203, 43, 111]);
+        cfg_b[12..20].copy_from_slice(&2_500u64.to_le_bytes());
+        let sa = spl_token_account_bytes(&mint_a, &pool_pk, ra);
+        let sb = spl_token_account_bytes(&mint_b, &pool_pk, rb);
+        let meta = CuratedPoolMeta {
+            pool_pk,
+            pool_b58: pool_pk.to_string(),
+            dex: ExecutableDex::RaydiumCpmm,
+            program_id: cpmm_prog,
+            token_a_mint: mint_a,
+            token_b_mint: mint_b,
+            token_a_program: SPL_TOKEN_ID,
+            token_b_program: SPL_TOKEN_ID,
+            decimals_a: dec_a,
+            decimals_b: dec_b,
+            vault_a: Some(va),
+            vault_b: Some(vb),
+            amm_config: Some(cfg_pk),
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2_500,
+            empirical_leg_cu_p99: 45_000,
+            mev_score_scaled: 900_000,
+        };
+        (meta, b, cfg_b, sa, sb)
+    };
+
+    let (p0, cfg0, obs0, va0, vb0) = (
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+    );
+    let (p1, cfg1, obs1, va1, vb1) = (
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+    );
+    let (p2, cfg2, obs2, va2, vb2) = (
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+    );
+    let (m0, r0, c0, d_va0, d_vb0) = make_cpmm(
+        p0, cfg0, obs0, va0, vb0, WSOL_MINT, meme, 9, 6, 10_000_000_000, 10_000_000_000,
+    );
+    let (m1, r1, c1, d_va1, d_vb1) = make_cpmm(
+        p1, cfg1, obs1, va1, vb1, meme, USDC_MINT, 6, 6, 10_000_000_000, 15_000_000_000,
+    );
+    let (m2, r2, c2, d_va2, d_vb2) = make_cpmm(
+        p2, cfg2, obs2, va2, vb2, USDC_MINT, WSOL_MINT, 6, 9, 10_000_000_000, 10_000_000_000,
+    );
+    let uni = PoolUniverse::from_curated_pools(
+        1,
+        slot,
+        vec![m0, m1, m2],
+        WSOL_MINT,
+        USDC_MINT,
+        DEFAULT_CALIBRATED_REBATE_BPS,
+    );
+    let mut store = AccountStore::with_max_slot_lag(2);
+    for (pk, d) in [
+        (p0, r0), (cfg0, c0), (va0, d_va0), (vb0, d_vb0),
+        (p1, r1), (cfg1, c1), (va1, d_va1), (vb1, d_vb1),
+        (p2, r2), (cfg2, c2), (va2, d_va2), (vb2, d_vb2),
+    ] {
+        store.track(pk.to_bytes());
+        store.upsert(pk.to_bytes(), slot, &d);
+    }
+    store.advance_watermark(slot);
+
+    let mk_kamino = |mint: Pubkey| arb_executor::KaminoFlashAccounts {
+        user_authority: payer.pubkey().to_string(),
+        lending_market_authority: Pubkey::new_unique().to_string(),
+        lending_market: Pubkey::new_unique().to_string(),
+        reserve: Pubkey::new_unique().to_string(),
+        reserve_liquidity_mint: mint.to_string(),
+        reserve_source_liquidity: Pubkey::new_unique().to_string(),
+        user_destination_liquidity: Pubkey::new_unique().to_string(),
+        reserve_liquidity_fee_receiver: Pubkey::new_unique().to_string(),
+    };
+    let kamino = arb_executor::KaminoReservePair {
+        wsol: mk_kamino(WSOL_MINT),
+        usdc: mk_kamino(USDC_MINT),
+    };
+    let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
+        rev_recv_address: payer.pubkey(),
+        priority_micro_lamports: 0,
+    });
+    let solver_cfg = SolverConfigInt {
+        own_wsol_balance_raw: 0,
+        pinocchio_router_enabled: false,
+        inline_close_wsol_ata: true,
+        min_net_profit_wsol_raw: 15_000,
+        relay_tip_share_bps: 8_500,
+        relay_tip_min_protocol_lamports: 1_000,
+        relay_tip_floor_lamports: 0,
+        relay_tip_max_lamports: 500_000_000,
+        ..SolverConfigInt::default()
+    };
+    let stage2a = Stage2aExecutionPolicy {
+        defer_swqos_sign: true,
+        ..Default::default()
+    };
+
+    // 1. 0 ALTs + v0 egress -> None (> 1,232 B)
+    assert!(solve_and_build_v0_multi_rail_stage2a(
+        &EvalTrigger::MintUpdated { mint: meme, policy },
+        &uni,
+        &store,
+        &ShredDirtySet::new(),
+        &WarmAltSnapshot::default(),
+        &[],
+        Hash::new_unique(),
+        &kamino,
+        &payer,
+        &WSOL_MINT,
+        &USDC_MINT,
+        &solver_cfg,
+        2,
+        2,
+        None,
+        None,
+        None,
+        false,
+        Some(None),
+        Some(SwqosBuildConfig {
+            enabled: true,
+            tx_v1_egress_enabled: false,
+            ..SwqosBuildConfig::default()
+        }),
+        None,
+        stage2a,
+    )
+    .is_none());
+
+    // 2. 0 ALTs + v1 egress -> Some(0x81) with oversized (> 1,232 B) v0 twin!
+    let res = solve_and_build_v0_multi_rail_stage2a(
+        &EvalTrigger::MintUpdated { mint: meme, policy },
+        &uni,
+        &store,
+        &ShredDirtySet::new(),
+        &WarmAltSnapshot::default(),
+        &[],
+        Hash::new_unique(),
+        &kamino,
+        &payer,
+        &WSOL_MINT,
+        &USDC_MINT,
+        &solver_cfg,
+        2,
+        2,
+        None,
+        None,
+        None,
+        false,
+        Some(None),
+        Some(SwqosBuildConfig {
+            enabled: true,
+            tx_v1_egress_enabled: true,
+            ..SwqosBuildConfig::default()
+        }),
+        None,
+        stage2a,
+    )
+    .expect("0-ALT oversized v0 twin must succeed with tx_v1_egress_enabled=true");
+
+    let mut sw = res.tx_swqos.expect("v1 payload");
+    let v0_twin = res.tx_swqos_vtx.expect("ephemeral v0 twin");
+    assert_eq!(sw.raw_tx_bytes[0], 0x81);
+    assert!(sw.raw_tx_bytes.len() <= 4_096);
+    assert!(bincode::serialize(&v0_twin).unwrap().len() > 1_232);
+
+    let n_addr = usize::from(sw.raw_tx_bytes[41]);
+    let cfg_off = 42 + n_addr * 32;
+    let v1_loaded = u32::from_le_bytes(sw.raw_tx_bytes[cfg_off + 12..cfg_off + 16].try_into().unwrap());
+    assert!(recalibrate_and_sign_v1_payload(&mut sw, 30_000, 220_000, v1_loaded, &payer));
+    precheck_signed_tx(&sw.raw_tx_bytes)
+        .expect("erpc_sdk::swqos::check_transaction must accept recalibrated 0x81 payload");
+
+    // 3. Feed the ACTUAL oversized (> 1,232 B) v0 twin from blackbox_v0 straight into InRamSvmSimulator:
+    //    must NOT panic or return a wire-size error (degrades cleanly on unloaded Kamino/CPMM ELFs).
+    let sim = InRamSvmSimulator::new_empty();
+    let out = sim.simulate_v0_from_store_with_payer_lamports(
+        &v0_twin,
+        &store,
+        &[],
+        u64::from(solver_cfg.max_cu_limit),
+        250_000_000,
+    );
+    assert!(
+        matches!(out, InRamSvmOutcome::IncompleteState { ref reason, .. } if reason.contains("unloaded")),
+        "real oversized v0 twin must never fail wire-size or panic in InRamSvmSimulator, got: {out:?}"
+    );
 }

@@ -29,6 +29,12 @@ use solana_sdk::{
 
 /// Synthetic fee-payer pubkey used exclusively for isolated pre-block CoW replay in RAM.
 pub const SYNTH_PREBLOCK_VICTIM_PK: Pubkey = Pubkey::new_from_array([0xA7; 32]);
+/// Ephemeral in-RAM ALT pubkeys used to compress oversized (`> 38` static keys) `v0` twins for
+/// `litesvm 0.6.1`, whose `solana-compute-budget-instruction 2.2.4` panics if any
+/// `program_id_index >= PACKET_DATA_SIZE / 32` (`38`).
+const SYNTH_INRAM_ALT_PK: Pubkey = Pubkey::new_from_array([0xA8; 32]);
+const SYNTH_INRAM_VICTIM_ALT_PK: Pubkey = Pubkey::new_from_array([0xA9; 32]);
+const LITESVM_MAX_STATIC_KEYS: usize = 38;
 
 /// Wide measurement CU ceiling used during Stage-1 in-RAM simulation so legacy bundled
 /// `spl_token-3.5.0.so` (`~5,100` CU/CPI vs `~76` CU Mainnet `p-token`) never triggers a false
@@ -138,6 +144,193 @@ fn is_upgradeable_spl_override(pk: &Pubkey) -> bool {
 #[inline]
 fn is_builtin_or_sysvar(pk: &Pubkey) -> bool {
     BUILTIN_OR_PRELOADED_IDS.iter().any(|b| b == pk)
+}
+
+#[inline]
+fn is_synth_inram_alt(pk: &Pubkey) -> bool {
+    *pk == SYNTH_INRAM_ALT_PK || *pk == SYNTH_INRAM_VICTIM_ALT_PK
+}
+
+/// Compress a `VersionedMessage::V0` whose static account keys exceed `LITESVM_MAX_STATIC_KEYS`
+/// (`38`, `solana_packet::PACKET_DATA_SIZE / 32`) by moving non-signer, non-program static keys
+/// into a synthetic in-RAM ALT so `litesvm 0.6.1`'s `ComputeBudgetProgramIdFilter` never panics.
+fn compress_oversized_v0_for_litesvm(
+    tx: &VersionedTransaction,
+    synth_alt_pk: Pubkey,
+) -> std::result::Result<Option<(VersionedTransaction, AddressLookupTableAccount)>, String> {
+    use solana_sdk::{
+        instruction::CompiledInstruction,
+        message::{v0::Message as V0Message, v0::MessageAddressTableLookup, MessageHeader},
+    };
+
+    let VersionedMessage::V0(v0) = &tx.message else {
+        return Ok(None);
+    };
+    let old_static_len = v0.account_keys.len();
+    if old_static_len <= LITESVM_MAX_STATIC_KEYS {
+        return Ok(None);
+    }
+
+    let num_req_sigs = usize::from(v0.header.num_required_signatures);
+    let num_ro_unsigned = usize::from(v0.header.num_readonly_unsigned_accounts);
+    let Some(unsigned_ro_start) = old_static_len.checked_sub(num_ro_unsigned) else {
+        return Err("invalid v0 header num_readonly_unsigned_accounts".to_string());
+    };
+    if num_req_sigs > unsigned_ro_start {
+        return Err("invalid v0 header overlapping signers and readonly unsigned".to_string());
+    }
+
+    let mut program_static_indices: FxHashSet<usize> = FxHashSet::default();
+    for ix in &v0.instructions {
+        let pid_idx = usize::from(ix.program_id_index);
+        if pid_idx >= old_static_len {
+            return Err(format!("program_id_index {pid_idx} >= static len {old_static_len}"));
+        }
+        program_static_indices.insert(pid_idx);
+    }
+
+    let mut new_static_signers: Vec<(usize, Pubkey)> = Vec::with_capacity(num_req_sigs);
+    let mut new_static_w_unsigned: Vec<(usize, Pubkey)> = Vec::new();
+    let mut new_static_programs: Vec<(usize, Pubkey)> = Vec::with_capacity(program_static_indices.len());
+    let mut moved_w: Vec<(usize, Pubkey)> = Vec::new();
+    let mut moved_r: Vec<(usize, Pubkey)> = Vec::new();
+
+    for (i, &pk) in v0.account_keys.iter().enumerate() {
+        if i < num_req_sigs {
+            new_static_signers.push((i, pk));
+        } else if program_static_indices.contains(&i) {
+            if i < unsigned_ro_start {
+                new_static_w_unsigned.push((i, pk));
+            } else {
+                new_static_programs.push((i, pk));
+            }
+        } else if i < unsigned_ro_start {
+            moved_w.push((i, pk));
+        } else {
+            moved_r.push((i, pk));
+        }
+    }
+
+    let new_static_len =
+        new_static_signers.len() + new_static_w_unsigned.len() + new_static_programs.len();
+    if new_static_len > LITESVM_MAX_STATIC_KEYS {
+        return Err(format!(
+            "cannot compress v0 below {LITESVM_MAX_STATIC_KEYS} static keys ({new_static_len} signers+programs)"
+        ));
+    }
+    let moved_total = moved_w.len() + moved_r.len();
+    if moved_total == 0 || moved_total > 256 {
+        return Err(format!("invalid synthetic ALT entry count {moved_total}"));
+    }
+
+    let old_alt_w_len: usize = v0
+        .address_table_lookups
+        .iter()
+        .map(|l| l.writable_indexes.len())
+        .sum();
+    let old_alt_r_len: usize = v0
+        .address_table_lookups
+        .iter()
+        .map(|l| l.readonly_indexes.len())
+        .sum();
+    let old_total = old_static_len
+        .checked_add(old_alt_w_len)
+        .and_then(|v| v.checked_add(old_alt_r_len))
+        .ok_or_else(|| "account index overflow".to_string())?;
+    if old_total > 256 {
+        return Err(format!("total loaded accounts {old_total} > 256"));
+    }
+
+    let mut old_to_new = vec![0u8; old_total];
+    let mut new_static_keys: Vec<Pubkey> = Vec::with_capacity(new_static_len);
+
+    for (old_i, pk) in &new_static_signers {
+        old_to_new[*old_i] = new_static_keys.len() as u8;
+        new_static_keys.push(*pk);
+    }
+    for (old_i, pk) in &new_static_w_unsigned {
+        old_to_new[*old_i] = new_static_keys.len() as u8;
+        new_static_keys.push(*pk);
+    }
+    for (old_i, pk) in &new_static_programs {
+        old_to_new[*old_i] = new_static_keys.len() as u8;
+        new_static_keys.push(*pk);
+    }
+
+    // Existing ALT writable keys immediately follow `new_static_keys`.
+    for j in 0..old_alt_w_len {
+        old_to_new[old_static_len + j] = (new_static_len + j) as u8;
+    }
+    // Synthetic ALT writable keys follow existing ALT writable keys.
+    let synth_w_base = new_static_len + old_alt_w_len;
+    let mut synth_addrs: Vec<Pubkey> = Vec::with_capacity(moved_total);
+    let mut synth_w_idxs: Vec<u8> = Vec::with_capacity(moved_w.len());
+    for (k, (old_i, pk)) in moved_w.iter().enumerate() {
+        old_to_new[*old_i] = (synth_w_base + k) as u8;
+        synth_w_idxs.push(synth_addrs.len() as u8);
+        synth_addrs.push(*pk);
+    }
+    // Existing ALT readonly keys follow all ALT writable keys.
+    let old_r_new_base = synth_w_base + moved_w.len();
+    for j in 0..old_alt_r_len {
+        old_to_new[old_static_len + old_alt_w_len + j] = (old_r_new_base + j) as u8;
+    }
+    // Synthetic ALT readonly keys follow existing ALT readonly keys.
+    let synth_r_base = old_r_new_base + old_alt_r_len;
+    let mut synth_r_idxs: Vec<u8> = Vec::with_capacity(moved_r.len());
+    for (k, (old_i, pk)) in moved_r.iter().enumerate() {
+        old_to_new[*old_i] = (synth_r_base + k) as u8;
+        synth_r_idxs.push(synth_addrs.len() as u8);
+        synth_addrs.push(*pk);
+    }
+
+    let mut new_ixs = Vec::with_capacity(v0.instructions.len());
+    for ix in &v0.instructions {
+        let new_pid = *old_to_new
+            .get(usize::from(ix.program_id_index))
+            .ok_or_else(|| "remapped program_id_index out of bounds".to_string())?;
+        let mut new_accts = Vec::with_capacity(ix.accounts.len());
+        for &a in &ix.accounts {
+            let mapped = *old_to_new
+                .get(usize::from(a))
+                .ok_or_else(|| format!("instruction account index {a} out of bounds ({old_total})"))?;
+            new_accts.push(mapped);
+        }
+        new_ixs.push(CompiledInstruction {
+            program_id_index: new_pid,
+            accounts: new_accts,
+            data: ix.data.clone(),
+        });
+    }
+
+    let mut new_lookups = v0.address_table_lookups.clone();
+    new_lookups.push(MessageAddressTableLookup {
+        account_key: synth_alt_pk,
+        writable_indexes: synth_w_idxs,
+        readonly_indexes: synth_r_idxs,
+    });
+
+    let compressed_msg = V0Message {
+        header: MessageHeader {
+            num_required_signatures: v0.header.num_required_signatures,
+            num_readonly_signed_accounts: v0.header.num_readonly_signed_accounts,
+            num_readonly_unsigned_accounts: u8::try_from(new_static_programs.len())
+                .map_err(|_| "too many static program keys".to_string())?,
+        },
+        account_keys: new_static_keys,
+        recent_blockhash: v0.recent_blockhash,
+        instructions: new_ixs,
+        address_table_lookups: new_lookups,
+    };
+    let compressed_vtx = VersionedTransaction {
+        signatures: tx.signatures.clone(),
+        message: VersionedMessage::V0(compressed_msg),
+    };
+    let synth_alt = AddressLookupTableAccount {
+        key: synth_alt_pk,
+        addresses: synth_addrs,
+    };
+    Ok(Some((compressed_vtx, synth_alt)))
 }
 
 fn serialize_alt_account_bytes(addresses: &[Pubkey]) -> Vec<u8> {
@@ -676,7 +869,8 @@ impl InRamSvmSimulator {
                     table.addresses.len(),
                     table.addresses.last().copied().unwrap_or_default(),
                 );
-                if synced_alts_snapshot.get(&table.key) != Some(&alt_stamp)
+                if (is_synth_inram_alt(&table.key)
+                    || synced_alts_snapshot.get(&table.key) != Some(&alt_stamp))
                     && !alt_updates.iter().any(|(k, _, _)| *k == table.key)
                 {
                     let alt_bytes = serialize_alt_account_bytes(&table.addresses);
@@ -751,7 +945,60 @@ impl InRamSvmSimulator {
         let stateless_pks = self.stateless_zero_data_pks.read();
         let verified_absent = self.verified_absent_pks.read();
 
-        let static_keys = tx.message.static_account_keys();
+        let mut synth_alts_owned: Vec<AddressLookupTableAccount> = Vec::new();
+        let compressed_tx_owned: Option<VersionedTransaction> =
+            match compress_oversized_v0_for_litesvm(tx, SYNTH_INRAM_ALT_PK) {
+                Ok(Some((c_tx, synth_alt))) => {
+                    synth_alts_owned.push(synth_alt);
+                    Some(c_tx)
+                }
+                Ok(None) => None,
+                Err(reason) => {
+                    return InRamSvmOutcome::IncompleteState {
+                        reason: format!("oversized v0 twin compression failed: {reason}"),
+                        missing_keys: Vec::new(),
+                        sim_us: el_us(),
+                    };
+                }
+            };
+        let eff_tx = compressed_tx_owned.as_ref().unwrap_or(tx);
+
+        let compressed_victim_owned: Option<VersionedTransaction> =
+            if let Some((victim_tx, _)) = preblock_victim {
+                match compress_oversized_v0_for_litesvm(victim_tx, SYNTH_INRAM_VICTIM_ALT_PK) {
+                    Ok(Some((c_vtx, synth_alt))) => {
+                        synth_alts_owned.push(synth_alt);
+                        Some(c_vtx)
+                    }
+                    Ok(None) => None,
+                    Err(reason) => {
+                        return InRamSvmOutcome::IncompleteState {
+                            reason: format!("oversized victim v0 compression failed: {reason}"),
+                            missing_keys: Vec::new(),
+                            sim_us: el_us(),
+                        };
+                    }
+                }
+            } else {
+                None
+            };
+        let eff_preblock_victim = preblock_victim.map(|(vtx, ov)| {
+            (compressed_victim_owned.as_ref().unwrap_or(vtx), ov)
+        });
+
+        let eff_alts_owned: Vec<AddressLookupTableAccount>;
+        let eff_alt_tables: &[AddressLookupTableAccount] = if synth_alts_owned.is_empty() {
+            alt_tables
+        } else {
+            eff_alts_owned = alt_tables
+                .iter()
+                .cloned()
+                .chain(synth_alts_owned.into_iter())
+                .collect();
+            &eff_alts_owned
+        };
+
+        let static_keys = eff_tx.message.static_account_keys();
         let mut all_keys: Vec<Pubkey> = Vec::with_capacity(static_keys.len() + 96);
         let mut alt_updates: Vec<(Pubkey, (usize, Pubkey), Account)> = Vec::new();
         let mut transfer_dests: FxHashSet<Pubkey> = FxHashSet::default();
@@ -760,8 +1007,8 @@ impl InRamSvmSimulator {
         {
             let synced_alts_snapshot = self.synced_alts.lock();
             if let Err(outcome) = Self::collect_tx_keys_and_hints(
-                tx,
-                alt_tables,
+                eff_tx,
+                eff_alt_tables,
                 &loaded_progs,
                 &mut all_keys,
                 &mut alt_updates,
@@ -773,10 +1020,10 @@ impl InRamSvmSimulator {
                 return outcome;
             }
             our_key_count = all_keys.len();
-            if let Some((victim_tx, _)) = preblock_victim {
+            if let Some((victim_tx, _)) = eff_preblock_victim {
                 if let Err(outcome) = Self::collect_tx_keys_and_hints(
                     victim_tx,
-                    alt_tables,
+                    eff_alt_tables,
                     &loaded_progs,
                     &mut all_keys,
                     &mut alt_updates,
@@ -988,7 +1235,9 @@ impl InRamSvmSimulator {
                         sim_us: el_us(),
                     };
                 }
-                synced_alts_guard.insert(pk, alt_stamp);
+                if !is_synth_inram_alt(&pk) {
+                    synced_alts_guard.insert(pk, alt_stamp);
+                }
             }
         }
         if !updates.is_empty() {
@@ -1071,7 +1320,7 @@ impl InRamSvmSimulator {
             }
         }
 
-        let sim_result = if let Some((victim_tx, overrides)) = preblock_victim {
+        let sim_result = if let Some((victim_tx, overrides)) = eff_preblock_victim {
             let mut guard = CowOverlayGuard::new(
                 &mut svm,
                 &self.synced_accounts,
@@ -1120,11 +1369,11 @@ impl InRamSvmSimulator {
                     };
                 }
             }
-            let res = guard.svm.simulate_transaction(tx.clone());
+            let res = guard.svm.simulate_transaction(eff_tx.clone());
             guard.rollback();
             res
         } else {
-            svm.simulate_transaction(tx.clone())
+            svm.simulate_transaction(eff_tx.clone())
         };
 
         match sim_result {
@@ -1892,5 +2141,299 @@ mod tests {
             sim.svm.lock().get_account(&shared_acct).map(|a| a.lamports),
             Some(7_777_777)
         );
+    }
+
+    #[test]
+    fn litesvm_accepts_oversized_v0_twin_gt_1232_bytes_in_ram() {
+        use solana_sdk::{
+            compute_budget::ComputeBudgetInstruction,
+            hash::Hash,
+            message::{v0::Message as V0Message, VersionedMessage},
+            system_instruction,
+        };
+
+        let sim = InRamSvmSimulator::new_empty();
+        let mut store = AccountStore::with_max_slot_lag(2);
+        let payer = Pubkey::new_unique();
+
+        // Build a 0-ALT `v0` transaction referencing 45 unique static accounts (> 38 LiteSVM
+        // FILTER_SIZE and > 1,232 B v0 UDP packet cap, while staying <= 64 account locks):
+        // payer + 42 distinct transfer destinations + ComputeBudget + SystemProgram.
+        let mut ixs = Vec::with_capacity(45);
+        ixs.push(ComputeBudgetInstruction::set_compute_unit_limit(200_000));
+        ixs.push(ComputeBudgetInstruction::set_compute_unit_price(10_000));
+        ixs.push(ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(512 * 1024));
+        for _ in 0..42 {
+            let dest = Pubkey::new_unique();
+            store.track(dest.to_bytes());
+            store.upsert_with_full_meta(
+                dest.to_bytes(),
+                100,
+                1,
+                None,
+                solana_sdk::system_program::ID.to_bytes(),
+                1_000_000,
+                &[],
+            );
+            ixs.push(system_instruction::transfer(&payer, &dest, 1_000));
+        }
+        store.advance_watermark(100);
+
+        let msg = V0Message::try_compile(&payer, &ixs, &[], Hash::new_unique()).unwrap();
+        assert!(
+            msg.account_keys.len() > LITESVM_MAX_STATIC_KEYS,
+            "test must exercise synthetic ALT compression (> 38 static keys), got {}",
+            msg.account_keys.len()
+        );
+        let oversized_vtx = VersionedTransaction {
+            signatures: vec![solana_sdk::signature::Signature::default()],
+            message: VersionedMessage::V0(msg),
+        };
+        let serialized_len = bincode::serialize(&oversized_vtx).unwrap().len();
+        assert!(
+            serialized_len > 1_232,
+            "ephemeral v0 twin must strictly exceed 1,232 B, got {serialized_len} B"
+        );
+
+        let outcome = sim.simulate_v0_from_store_with_payer_lamports(
+            &oversized_vtx,
+            &store,
+            &[],
+            SIM_MEASURE_CU_CAP,
+            10_000_000,
+        );
+        assert!(
+            matches!(outcome, InRamSvmOutcome::Ok { units_consumed, .. } if units_consumed > 0),
+            "litesvm 0.6.1 must execute oversized (>1232 B) v0 twin in RAM without panic/wire-size rejection, got: {outcome:?}"
+        );
+        assert!(
+            !sim.synced_alts.lock().contains_key(&SYNTH_INRAM_ALT_PK),
+            "synthetic in-RAM ALT must never pollute synced_alts cache"
+        );
+
+        // Second oversized v0 twin with a different destination pubkey + an existing real ALT
+        // must also remap all indices accurately without hitting stale synthetic ALT state.
+        let dest2 = Pubkey::new_unique();
+        let existing_alt_dest = Pubkey::new_unique();
+        let existing_alt = AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: vec![existing_alt_dest],
+        };
+        let mut ixs2 = ixs[..44].to_vec();
+        ixs2.push(system_instruction::transfer(&payer, &dest2, 2_500));
+        ixs2.push(system_instruction::transfer(&payer, &existing_alt_dest, 3_000));
+        let msg2 = V0Message::try_compile(
+            &payer,
+            &ixs2,
+            std::slice::from_ref(&existing_alt),
+            Hash::new_unique(),
+        )
+        .unwrap();
+        assert!(msg2.account_keys.len() > LITESVM_MAX_STATIC_KEYS);
+        assert_eq!(msg2.address_table_lookups.len(), 1);
+        let oversized_vtx2 = VersionedTransaction {
+            signatures: vec![solana_sdk::signature::Signature::default()],
+            message: VersionedMessage::V0(msg2),
+        };
+        let outcome2 = sim.simulate_v0_from_store_with_payer_lamports(
+            &oversized_vtx2,
+            &store,
+            &[existing_alt],
+            SIM_MEASURE_CU_CAP,
+            10_000_000,
+        );
+        assert!(
+            matches!(outcome2, InRamSvmOutcome::Ok { units_consumed, .. } if units_consumed > 0),
+            "second oversized v0 twin (with existing ALT + synthetic ALT) must succeed cleanly, got: {outcome2:?}"
+        );
+    }
+
+    #[test]
+    fn litesvm_oversized_v0_edge_cases_37_38_39_64_multi_alt_and_cow_rollback() {
+        use solana_sdk::{
+            compute_budget::ComputeBudgetInstruction,
+            hash::Hash,
+            instruction::AccountMeta,
+            message::{v0::Message as V0Message, VersionedMessage},
+            signature::Signature,
+            system_instruction, sysvar,
+        };
+
+        let make_store = |dests: &[Pubkey]| {
+            let mut store = AccountStore::with_max_slot_lag(2);
+            for d in dests {
+                store.track(d.to_bytes());
+                store.upsert_with_full_meta(
+                    d.to_bytes(),
+                    100,
+                    1,
+                    None,
+                    system_program::ID.to_bytes(),
+                    1_000_000,
+                    &[],
+                );
+            }
+            store.advance_watermark(100);
+            store
+        };
+
+        let sim = InRamSvmSimulator::new_empty();
+        let payer = Pubkey::new_unique();
+
+        // 1. Exact 37-static-key (<= 38) 0-ALT tx exceeding 1,232 B via repeated instructions,
+        //    plus 38 (boundary), 39 (first compressed), and 64 (MAX_TX_ACCOUNT_LOCKS) static keys.
+        for (n_dests, extra_dups) in [(34usize, 8usize), (35, 0), (36, 0), (61, 0)] {
+            let dests: Vec<Pubkey> = (0..n_dests).map(|_| Pubkey::new_unique()).collect();
+            let store = make_store(&dests);
+            let mut ixs = vec![
+                ComputeBudgetInstruction::set_compute_unit_limit(200_000),
+                ComputeBudgetInstruction::set_compute_unit_price(10_000),
+                ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(64 * 1024),
+            ];
+            for (idx, d) in dests.iter().enumerate() {
+                let mut t = system_instruction::transfer(&payer, d, 1_000);
+                if n_dests == 36 && idx == 0 {
+                    // Include SysvarInstructions / Rent / Clock (Kamino flashloan pattern)
+                    t.accounts.push(AccountMeta::new_readonly(sysvar::instructions::ID, false));
+                    t.accounts.push(AccountMeta::new_readonly(sysvar::rent::ID, false));
+                    t.accounts.push(AccountMeta::new_readonly(sysvar::clock::ID, false));
+                }
+                ixs.push(t);
+            }
+            for d in &dests[..extra_dups] {
+                ixs.push(system_instruction::transfer(&payer, d, 500));
+            }
+            let msg = V0Message::try_compile(&payer, &ixs, &[], Hash::new_unique()).unwrap();
+            let vtx = VersionedTransaction {
+                signatures: vec![Signature::default()],
+                message: VersionedMessage::V0(msg),
+            };
+            if n_dests == 34 || n_dests == 61 {
+                assert!(bincode::serialize(&vtx).unwrap().len() > 1_232);
+            }
+            let out = sim.simulate_v0_from_store_with_payer_lamports(
+                &vtx,
+                &store,
+                &[],
+                SIM_MEASURE_CU_CAP,
+                100_000_000,
+            );
+            assert!(
+                matches!(out, InRamSvmOutcome::Ok { .. }),
+                "n_dests={n_dests} failed: {out:?}"
+            );
+        }
+
+        // 2. CoW oversized victim (> 38 static keys) + oversized our_tx (> 38 static keys) +
+        //    2 existing real ALTs with BOTH writable and readonly lookups + static readonly accounts,
+        //    proving exact index remapping and complete CoW rollback isolation.
+        let dests: Vec<Pubkey> = (0..40).map(|_| Pubkey::new_unique()).collect();
+        let static_ro = Pubkey::new_unique();
+        let (alt1_w, alt1_r) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let (alt2_w, alt2_r) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let mut all = dests.clone();
+        all.extend_from_slice(&[static_ro, alt1_w, alt1_r, alt2_w, alt2_r]);
+        let store = make_store(&all);
+        let alt1 = AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: vec![alt1_w, alt1_r],
+        };
+        let alt2 = AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: vec![alt2_w, alt2_r],
+        };
+        let real_alts = [alt1, alt2];
+
+        // Oversized victim funds `payer` by +5_000_000 lamports.
+        let mut v_ixs = vec![ComputeBudgetInstruction::set_compute_unit_limit(200_000)];
+        for d in &dests {
+            v_ixs.push(system_instruction::transfer(&SYNTH_PREBLOCK_VICTIM_PK, d, 1_000));
+        }
+        v_ixs.push(system_instruction::transfer(
+            &SYNTH_PREBLOCK_VICTIM_PK,
+            &payer,
+            5_000_000,
+        ));
+        let v_msg =
+            V0Message::try_compile(&SYNTH_PREBLOCK_VICTIM_PK, &v_ixs, &[], Hash::new_unique())
+                .unwrap();
+        assert!(v_msg.account_keys.len() > LITESVM_MAX_STATIC_KEYS);
+        let victim_vtx = VersionedTransaction {
+            signatures: vec![Signature::default()],
+            message: VersionedMessage::V0(v_msg),
+        };
+        let overrides = vec![(
+            SYNTH_PREBLOCK_VICTIM_PK,
+            Account {
+                lamports: 100_000_000,
+                data: Vec::new(),
+                owner: system_program::ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )];
+
+        // Oversized our_tx transfers 4_000_000 lamports across alt1_w + alt2_w (only affordable if victim ran!).
+        let mut o_ixs = vec![ComputeBudgetInstruction::set_compute_unit_limit(200_000)];
+        for d in &dests {
+            let mut t = system_instruction::transfer(&payer, d, 1_000);
+            t.accounts.push(AccountMeta::new_readonly(static_ro, false));
+            o_ixs.push(t);
+        }
+        let mut t1 = system_instruction::transfer(&payer, &alt1_w, 2_000_000);
+        t1.accounts.push(AccountMeta::new_readonly(alt1_r, false));
+        o_ixs.push(t1);
+        let mut t2 = system_instruction::transfer(&payer, &alt2_w, 2_000_000);
+        t2.accounts.push(AccountMeta::new_readonly(alt2_r, false));
+        o_ixs.push(t2);
+        let o_msg =
+            V0Message::try_compile(&payer, &o_ixs, &real_alts, Hash::new_unique()).unwrap();
+        assert!(o_msg.account_keys.len() > LITESVM_MAX_STATIC_KEYS);
+        assert_eq!(o_msg.address_table_lookups.len(), 2);
+        assert_eq!(o_msg.address_table_lookups[0].writable_indexes.len(), 1);
+        assert_eq!(o_msg.address_table_lookups[0].readonly_indexes.len(), 1);
+        assert_eq!(o_msg.address_table_lookups[1].writable_indexes.len(), 1);
+        assert_eq!(o_msg.address_table_lookups[1].readonly_indexes.len(), 1);
+        let our_vtx = VersionedTransaction {
+            signatures: vec![Signature::default()],
+            message: VersionedMessage::V0(o_msg),
+        };
+
+        // Without victim: insufficient funds (500k < 4M).
+        let no_victim = sim.simulate_v0_from_store_with_payer_lamports(
+            &our_vtx,
+            &store,
+            &real_alts,
+            SIM_MEASURE_CU_CAP,
+            500_000,
+        );
+        assert!(matches!(no_victim, InRamSvmOutcome::RuntimeError { .. }));
+
+        // With oversized CoW victim: succeeds cleanly.
+        let with_victim = sim.simulate_v0_with_preblock_victim_from_store(
+            &victim_vtx,
+            &overrides,
+            &our_vtx,
+            &store,
+            &real_alts,
+            SIM_MEASURE_CU_CAP,
+            500_000,
+        );
+        assert!(
+            matches!(with_victim, InRamSvmOutcome::Ok { .. }),
+            "CoW oversized victim + 2-ALT our_tx must succeed: {with_victim:?}"
+        );
+
+        // After rollback: standalone our_tx must revert again (zero leaked victim balance).
+        let post_rollback = sim.simulate_v0_from_store_with_payer_lamports(
+            &our_vtx,
+            &store,
+            &real_alts,
+            SIM_MEASURE_CU_CAP,
+            500_000,
+        );
+        assert!(matches!(post_rollback, InRamSvmOutcome::RuntimeError { .. }));
+        assert!(!sim.synced_alts.lock().contains_key(&SYNTH_INRAM_ALT_PK));
+        assert!(!sim.synced_alts.lock().contains_key(&SYNTH_INRAM_VICTIM_ALT_PK));
     }
 }

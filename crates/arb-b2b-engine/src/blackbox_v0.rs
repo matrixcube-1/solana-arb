@@ -74,8 +74,12 @@ pub struct SwqosBuildConfig {
     pub max_priority_fee_lamports: Option<u64>,
     /// Optional zero-RPC local pool p90 priority-fee floor (lamports), clamped by mode & budget caps.
     pub local_pool_p90_prio_lamports: Option<u64>,
+    /// Optional zero-RPC per-pool p90 priority-fee rate floor (`µL/CU`), preferred over `local_pool_p90_prio_lamports`.
+    pub local_pool_p90_micro_per_cu: Option<u64>,
     /// Whether the target slot leader accepts block-engine tips (`true` required to attach whale tip).
     pub leader_block_engine_ok: bool,
+    /// Arrival slot leader client implementation inferred from `getClusterNodes`.
+    pub leader_client_kind: arb_network::LeaderClientKind,
     /// Emit zero-alloc SIMD-0385 Transaction v1 (`0x81`, `<= 4,096 B`) wire payload instead of v0.
     pub tx_v1_egress_enabled: bool,
 }
@@ -1947,6 +1951,7 @@ fn compile_v0_message_with_cache(
         jitodontfront,
         router_program_id_opt,
         inline_close_wsol_ata,
+        false,
     )
     .map(|(msg, _, _, _)| msg)
 }
@@ -1971,6 +1976,7 @@ fn compile_v0_message_and_core_ixs_with_cache(
     jitodontfront: bool,
     router_program_id_opt: Option<Pubkey>,
     inline_close_wsol_ata: bool,
+    allow_oversized_v0_twin: bool,
 ) -> Option<(
     solana_sdk::message::v0::Message,
     Vec<solana_sdk::instruction::Instruction>,
@@ -2292,7 +2298,7 @@ fn compile_v0_message_and_core_ixs_with_cache(
     }
     let wire_len = exact_v0_message_size(&msg);
 
-    if wire_len > MAX_TX_SIZE {
+    if !allow_oversized_v0_twin && wire_len > MAX_TX_SIZE {
         // Queue only shared protocol/pool/vault/array pubkeys (and persistent canonical wSOL/USDC ATAs),
         // never ephemeral partner revshare/tip recipients, jitodontfront marker, or non-canonical ATAs.
         if let Some(tx_miss) = alt_miss_tx {
@@ -2351,7 +2357,20 @@ fn compile_v0_message_and_core_ixs_with_cache(
         None
     };
 
-    Some((msg, core_ixs, loaded_data_limit, core_borrow_idx_opt))
+    let returned_loaded_data_limit = if allow_oversized_v0_twin {
+        estimate_loaded_accounts_data_size_limit_bytes(
+            &payer_pk,
+            &core_ixs,
+            exact_store,
+            &[],
+            &user_atas,
+            router_program_id_opt,
+        )
+    } else {
+        loaded_data_limit
+    };
+
+    Some((msg, core_ixs, returned_loaded_data_limit, core_borrow_idx_opt))
 }
 
 /// Encode an unsigned `v0::Message` for zero-cost `simulateTransaction` (`sigVerify: false`).
@@ -3574,14 +3593,13 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                 jdf,
                 router_program_id_opt,
                 solver_cfg.inline_close_wsol_ata,
+                v1_egress,
             )?;
         if v1_egress {
             // Ephemeral `v0` LiteSVM twin (retains `repay_ix.data[16] = core_borrow_idx + 3`).
+            // Do NOT gate on v0 `MAX_TX_SIZE` (1,232 B); v1 enforces `<= 4,096 B` inside
+            // `compile_v1_tx_from_core_ixs_inner` without requiring ALTs.
             let num_sigs = usize::from(msg.header.num_required_signatures).max(1);
-            let wire_len = arb_executor::exact_v0_message_size(&msg);
-            if wire_len > MAX_TX_SIZE {
-                return None;
-            }
             let vtx = VersionedTransaction {
                 signatures: vec![Signature::default(); num_sigs],
                 message: VersionedMessage::V0(msg),
@@ -4002,11 +4020,17 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                 let ev_prio_cap = compute_ev_prio_cap(surplus_after_tip, k_ev_raw);
                 ev_prio_cap.min(effective_mode_cap).min(max_budget_prio)
             };
-            // Optional zero-RPC local pool p90 priority-fee floor (strictly clamped).
-            if let Some(p90_floor) = sc.local_pool_p90_prio_lamports {
-                let clamped_floor = p90_floor.min(effective_mode_cap).min(max_budget_prio);
-                if clamped_floor > final_prio_budget && swqos_tip < 1_000_000 {
-                    final_prio_budget = clamped_floor;
+            // Optional zero-RPC local pool p90 priority-fee floor (preferring per-pool µL/CU, strictly clamped).
+            if swqos_tip < 1_000_000 && final_prio_budget > 0 {
+                let p90_floor_opt = sc
+                    .local_pool_p90_micro_per_cu
+                    .map(|p90_micro| priority_fee_lamports_int(eff_cu, p90_micro))
+                    .or(sc.local_pool_p90_prio_lamports);
+                if let Some(p90_floor) = p90_floor_opt {
+                    let clamped_floor = p90_floor.min(effective_mode_cap).min(max_budget_prio);
+                    if clamped_floor > final_prio_budget {
+                        final_prio_budget = clamped_floor;
+                    }
                 }
             }
             swqos_prio_budget_lamports = final_prio_budget;

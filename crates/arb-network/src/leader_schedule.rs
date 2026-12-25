@@ -45,11 +45,12 @@ pub enum LeaderGeoFallback {
 }
 
 /// Validator client implementation inferred from `getClusterNodes` (`clientId` + `version`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LeaderClientKind {
     Agave,
     Frankendancer,
     Firedancer,
+    #[default]
     Unknown,
 }
 
@@ -346,6 +347,46 @@ impl LeaderScheduleTracker {
             (slot, 0)
         };
         self.is_jito_leader_window(target_slot, lookahead)
+    }
+
+    /// Resolve the arrival slot leader's [`LeaderClientMeta`] using the same handoff cutoff
+    /// (`slot_ms - 55`) as [`Self::is_jito_arrival_slot`], looking up the scheduled identity in
+    /// `slot_leaders` -> `client_meta_by_identity` (zero Kobe/Jito calls).
+    #[inline]
+    pub fn arrival_leader_client_meta(
+        &self,
+        slot: u64,
+        slot_elapsed_ms: u64,
+        slot_ms: u64,
+    ) -> Option<LeaderClientMeta> {
+        let snap = self.inner.load();
+        if snap.slot_leaders.is_empty() {
+            return None;
+        }
+        let cutoff_ms = slot_ms.saturating_sub(55);
+        let target_slot = if slot_elapsed_ms >= cutoff_ms {
+            slot.saturating_add(1)
+        } else {
+            slot
+        };
+        if target_slot < snap.start_slot {
+            return None;
+        }
+        let idx = usize::try_from(target_slot - snap.start_slot).ok()?;
+        let leader = snap.slot_leaders.get(idx).filter(|l| !l.is_empty())?;
+        self.client_meta_by_identity.load().get(leader).copied()
+    }
+
+    /// Zero-Kobe check of whether the arrival slot leader runs a Jito/BAM block-engine client.
+    #[inline]
+    pub fn is_block_engine_capable_slot(
+        &self,
+        slot: u64,
+        slot_elapsed_ms: u64,
+        slot_ms: u64,
+    ) -> Option<bool> {
+        self.arrival_leader_client_meta(slot, slot_elapsed_ms, slot_ms)
+            .map(|m| m.is_jito_or_bam_client)
     }
 
     #[inline]
@@ -2670,5 +2711,128 @@ mod tests {
         let empty = parse_leader_client_meta(&json!({}));
         assert_eq!(empty.kind, LeaderClientKind::Unknown);
         assert!(!empty.is_jito_or_bam_client);
+    }
+
+    #[test]
+    fn arrival_leader_client_meta_and_block_engine_capable_slot_cover_all_clients_and_handoff() {
+        let tracker = LeaderScheduleTracker::new();
+        // Empty schedule -> None
+        assert_eq!(tracker.arrival_leader_client_meta(500, 100, 400), None);
+        assert_eq!(tracker.is_block_engine_capable_slot(500, 100, 400), None);
+
+        // Zero Kobe / Jito identities populated: pure getClusterNodes client meta classification!
+        tracker.update(LeaderScheduleSnapshot {
+            start_slot: 500,
+            slot_leaders: vec![
+                "LeaderAgave".into(),         // 500
+                "LeaderFrankendancer".into(), // 501
+                "LeaderFiredancer".into(),    // 502
+                "LeaderJitoLabs".into(),      // 503
+                "LeaderAgaveBam".into(),      // 504
+                "LeaderFireBam".into(),       // 505
+                "LeaderUnknownMeta".into(),   // 506 (missing from client_meta_by_identity)
+            ],
+            jito_identities: HashSet::new(),
+            updated_at_ms: 1,
+        });
+        let mut metas = HashMap::new();
+        metas.insert(
+            "LeaderAgave".into(),
+            parse_leader_client_meta(&json!({"clientId": "Agave", "version": "3.0.1"})),
+        );
+        metas.insert(
+            "LeaderFrankendancer".into(),
+            parse_leader_client_meta(&json!({"clientId": 2, "version": "0.600.0"})),
+        );
+        metas.insert(
+            "LeaderFiredancer".into(),
+            parse_leader_client_meta(&json!({"clientId": 5, "version": "0.700.0"})),
+        );
+        metas.insert(
+            "LeaderJitoLabs".into(),
+            parse_leader_client_meta(&json!({"clientId": "JitoLabs", "version": "2.2.1"})),
+        );
+        metas.insert(
+            "LeaderAgaveBam".into(),
+            parse_leader_client_meta(&json!({"clientId": "AgaveBam", "version": "3.0.2"})),
+        );
+        metas.insert(
+            "LeaderFireBam".into(),
+            parse_leader_client_meta(&json!({"clientId": "FireBAM", "version": "0.800.1"})),
+        );
+        tracker.update_leader_client_metas(metas);
+
+        // Non-block-engine clients
+        assert_eq!(
+            tracker.arrival_leader_client_meta(500, 100, 400),
+            Some(LeaderClientMeta {
+                kind: LeaderClientKind::Agave,
+                is_jito_or_bam_client: false,
+            })
+        );
+        assert_eq!(tracker.is_block_engine_capable_slot(500, 100, 400), Some(false));
+
+        assert_eq!(
+            tracker.arrival_leader_client_meta(501, 100, 400),
+            Some(LeaderClientMeta {
+                kind: LeaderClientKind::Frankendancer,
+                is_jito_or_bam_client: false,
+            })
+        );
+        assert_eq!(tracker.is_block_engine_capable_slot(501, 100, 400), Some(false));
+
+        assert_eq!(
+            tracker.arrival_leader_client_meta(502, 100, 400),
+            Some(LeaderClientMeta {
+                kind: LeaderClientKind::Firedancer,
+                is_jito_or_bam_client: false,
+            })
+        );
+        assert_eq!(tracker.is_block_engine_capable_slot(502, 100, 400), Some(false));
+
+        // Block-engine capable clients: JitoLabs, AgaveBam, FireBAM
+        assert_eq!(
+            tracker.arrival_leader_client_meta(503, 100, 400),
+            Some(LeaderClientMeta {
+                kind: LeaderClientKind::Agave,
+                is_jito_or_bam_client: true,
+            })
+        );
+        assert_eq!(tracker.is_block_engine_capable_slot(503, 100, 400), Some(true));
+
+        assert_eq!(
+            tracker.arrival_leader_client_meta(504, 100, 400),
+            Some(LeaderClientMeta {
+                kind: LeaderClientKind::Agave,
+                is_jito_or_bam_client: true,
+            })
+        );
+        assert_eq!(tracker.is_block_engine_capable_slot(504, 100, 400), Some(true));
+
+        assert_eq!(
+            tracker.arrival_leader_client_meta(505, 100, 400),
+            Some(LeaderClientMeta {
+                kind: LeaderClientKind::Firedancer,
+                is_jito_or_bam_client: true,
+            })
+        );
+        assert_eq!(tracker.is_block_engine_capable_slot(505, 100, 400), Some(true));
+
+        // Handoff cutoff (`400 - 55 = 345 ms`): slot 502 (Firedancer, false) -> slot 503 (JitoLabs, true)
+        assert_eq!(tracker.is_block_engine_capable_slot(502, 344, 400), Some(false));
+        assert_eq!(
+            tracker.arrival_leader_client_meta(502, 345, 400),
+            Some(LeaderClientMeta {
+                kind: LeaderClientKind::Agave,
+                is_jito_or_bam_client: true,
+            })
+        );
+        assert_eq!(tracker.is_block_engine_capable_slot(502, 345, 400), Some(true));
+
+        // Unknown leader (missing metadata) and out-of-range slot -> None
+        assert_eq!(tracker.arrival_leader_client_meta(506, 100, 400), None);
+        assert_eq!(tracker.is_block_engine_capable_slot(506, 100, 400), None);
+        assert_eq!(tracker.arrival_leader_client_meta(499, 100, 400), None);
+        assert_eq!(tracker.is_block_engine_capable_slot(507, 100, 400), None);
     }
 }
