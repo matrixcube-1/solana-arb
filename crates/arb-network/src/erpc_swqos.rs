@@ -80,18 +80,153 @@ pub fn parse_ping_rtt_us(stdout: &str) -> Option<u64> {
     whole.checked_mul(1_000)?.checked_add(frac_us)
 }
 
-async fn probe_icmp_rtt_us(ip: IpAddr) -> Option<u64> {
-    let fut = tokio::process::Command::new("ping")
-        .args(["-n", "-c", "1", "-W", "1", &ip.to_string()])
-        .output();
-    let out = tokio::time::timeout(Duration::from_millis(1500), fut)
-        .await
-        .ok()?
-        .ok()?;
-    if !out.status.success() {
+#[cfg(target_os = "linux")]
+fn icmp_checksum_rfc1071(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u32::from(u16::from_be_bytes([data[i], data[i + 1]]));
+        i += 2;
+    }
+    if i < data.len() {
+        sum += u32::from(u16::from(data[i]) << 8);
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+#[cfg(target_os = "linux")]
+async fn probe_icmp_rtt_us(ip: IpAddr, seq: u16) -> Option<u64> {
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::unix::AsyncFd;
+
+    static WARNED_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+    let (domain, proto, is_v6) = match ip {
+        IpAddr::V4(_) => (libc::AF_INET, libc::IPPROTO_ICMP, false),
+        IpAddr::V6(_) => (libc::AF_INET6, libc::IPPROTO_ICMPV6, true),
+    };
+    let raw_fd = unsafe {
+        libc::socket(
+            domain,
+            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            proto,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+            && !WARNED_UNAVAILABLE.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                error = %err,
+                "[ERPC-SWQOS] Fork-free ICMP probe disabled (check net.ipv4.ping_group_range)"
+            );
+        }
         return None;
     }
-    parse_ping_rtt_us(&String::from_utf8_lossy(&out.stdout))
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let connect_rc = match ip {
+        IpAddr::V4(v4) => {
+            let sa = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: 0,
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_be_bytes(v4.octets()).to_be(),
+                },
+                sin_zero: [0; 8],
+            };
+            unsafe {
+                libc::connect(
+                    raw_fd,
+                    (&sa as *const libc::sockaddr_in).cast(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            }
+        }
+        IpAddr::V6(v6) => {
+            let sa = libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                sin6_port: 0,
+                sin6_flowinfo: 0,
+                sin6_addr: libc::in6_addr {
+                    s6_addr: v6.octets(),
+                },
+                sin6_scope_id: 0,
+            };
+            unsafe {
+                libc::connect(
+                    raw_fd,
+                    (&sa as *const libc::sockaddr_in6).cast(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            }
+        }
+    };
+    if connect_rc < 0 {
+        return None;
+    }
+
+    #[allow(deprecated)]
+    let Ok(afd) = AsyncFd::new(fd) else {
+        return None;
+    };
+
+    let nonce: [u8; 8] = (*b"SOLARB01");
+    let seq_be = seq.to_be_bytes();
+    let mut req = [0u8; 16];
+    req[0] = if is_v6 { 128 } else { 8 }; // ICMPv6 / ICMPv4 Echo Request
+    req[4..6].copy_from_slice(&0x5357u16.to_be_bytes());
+    req[6..8].copy_from_slice(&seq_be);
+    req[8..16].copy_from_slice(&nonce);
+    if !is_v6 {
+        let csum = icmp_checksum_rfc1071(&req);
+        req[2..4].copy_from_slice(&csum.to_be_bytes());
+    }
+
+    let t0 = Instant::now();
+    let sent = unsafe { libc::send(raw_fd, req.as_ptr().cast(), req.len(), 0) };
+    if sent < 0 {
+        return None;
+    }
+
+    let expected_type = if is_v6 { 129u8 } else { 0u8 };
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1_500);
+    let mut buf = [0u8; 128];
+    loop {
+        let Ok(Ok(mut guard)) = tokio::time::timeout_at(deadline, afd.readable()).await else {
+            return None;
+        };
+        loop {
+            let n = unsafe { libc::recv(raw_fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    guard.clear_ready();
+                    break;
+                }
+                return None;
+            }
+            let n = n as usize;
+            // Match `seq_be + nonce` ignoring kernel-overwritten ICMP echo identifier.
+            if n >= 16 && buf[0] == expected_type && buf[6..8] == seq_be && buf[8..16] == nonce {
+                return Some((t0.elapsed().as_micros() as u64).max(1));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn probe_icmp_rtt_us(_ip: IpAddr, _seq: u16) -> Option<u64> {
+    use std::sync::atomic::AtomicBool;
+    static WARNED_NON_LINUX: AtomicBool = AtomicBool::new(false);
+    if !WARNED_NON_LINUX.swap(true, Ordering::Relaxed) {
+        tracing::warn!("[ERPC-SWQOS] Fork-free ICMP probe unavailable on non-Linux; using SDK RTT snapshot");
+    }
+    None
 }
 
 #[inline]
@@ -141,6 +276,15 @@ impl ErpcSwqosRail {
     /// Open the single persistent connection. Any configuration or handshake failure is
     /// returned to the caller, which keeps running on its other rails.
     pub async fn connect(cfg: &ErpcSwqosConfig) -> Result<Self, String> {
+        Self::connect_with_probe_handle(cfg, None).await
+    }
+
+    /// Open the persistent SWQoS QUIC connection, optionally offloading the periodic
+    /// 5 s fork-free ICMP RTT probe onto `probe_handle` so it never runs on `fra-exec-rt`.
+    pub async fn connect_with_probe_handle(
+        cfg: &ErpcSwqosConfig,
+        probe_handle: Option<tokio::runtime::Handle>,
+    ) -> Result<Self, String> {
         cfg.validate().map_err(|e| e.to_string())?;
         if !cfg.enabled {
             return Err("erpc_swqos is disabled".to_string());
@@ -170,24 +314,34 @@ impl ErpcSwqosRail {
         let live_rtt_us = Arc::new(AtomicU64::new(u64::MAX));
         let live_rtt_updated_ms = Arc::new(AtomicU64::new(0));
         if let Some(ip) = client.connections().into_iter().next().map(|c| c.address.ip()) {
-            if let Some(us) = probe_icmp_rtt_us(ip).await {
-                live_rtt_us.store(us, Ordering::Relaxed);
-                live_rtt_updated_ms.store(monotonic_ms(boot), Ordering::Relaxed);
-            }
             let rtt_w = Arc::downgrade(&live_rtt_us);
             let ts_w = Arc::downgrade(&live_rtt_updated_ms);
-            tokio::spawn(async move {
+            let probe_task = async move {
+                let mut seq: u16 = 1;
+                if let (Some(rtt_a), Some(ts_a)) = (rtt_w.upgrade(), ts_w.upgrade()) {
+                    if let Some(us) = probe_icmp_rtt_us(ip, seq).await {
+                        rtt_a.store(us, Ordering::Relaxed);
+                        ts_a.store(monotonic_ms(boot), Ordering::Relaxed);
+                    }
+                    seq = seq.wrapping_add(1).max(1);
+                }
                 loop {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     let (Some(rtt_a), Some(ts_a)) = (rtt_w.upgrade(), ts_w.upgrade()) else {
                         break;
                     };
-                    if let Some(us) = probe_icmp_rtt_us(ip).await {
+                    if let Some(us) = probe_icmp_rtt_us(ip, seq).await {
                         rtt_a.store(us, Ordering::Relaxed);
                         ts_a.store(monotonic_ms(boot), Ordering::Relaxed);
                     }
+                    seq = seq.wrapping_add(1).max(1);
                 }
-            });
+            };
+            if let Some(h) = probe_handle {
+                h.spawn(probe_task);
+            } else {
+                tokio::spawn(probe_task);
+            }
         }
         Ok(Self {
             client,
@@ -229,8 +383,8 @@ impl ErpcSwqosRail {
     }
 
     /// Hand already-signed bytes to QUIC. Never retried: a late arbitrage is worthless.
+    /// `erpc_sdk::swqos::Swqos::send` performs wire validation internally.
     pub async fn send(&self, raw_tx_bytes: Vec<u8>) -> Result<(), String> {
-        Self::validate_wire_for_send(&raw_tx_bytes)?;
         self.client
             .send(raw_tx_bytes)
             .await
@@ -331,5 +485,43 @@ mod tests {
             Some(12_000)
         );
         assert_eq!(parse_ping_rtt_us("100% packet loss"), None);
+    }
+
+    #[test]
+    fn precheck_signed_tx_accepts_simd0385_v1_and_rejects_zero_sig_or_bad_mask() {
+        let build_v1 = |mask: u32, n_ixs: u8, n_addr: u8, sig_byte: u8| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.push(0x81);
+            b.push(1); // num_required_signatures
+            b.push(0); // num_readonly_signed
+            b.push(1); // num_readonly_unsigned
+            b.extend_from_slice(&mask.to_le_bytes());
+            b.extend_from_slice(&[0x55; 32]); // recent_blockhash
+            b.push(n_ixs);
+            b.push(n_addr);
+            for i in 0..n_addr {
+                b.extend_from_slice(&[i + 1; 32]);
+            }
+            // config values for mask = 0x0F: priority_fee(u64) + cu_limit(u32) + loaded_data(u32)
+            b.extend_from_slice(&123_456u64.to_le_bytes());
+            b.extend_from_slice(&150_000u32.to_le_bytes());
+            b.extend_from_slice(&655_360u32.to_le_bytes());
+            for i in 0..n_ixs {
+                b.push(n_addr - 1); // prog_idx
+                b.push(1); // 1 account
+                b.extend_from_slice(&2u16.to_le_bytes()); // 2 bytes data
+                let _ = i;
+            }
+            for _ in 0..n_ixs {
+                b.push(0); // account index 0
+                b.extend_from_slice(&[0xAA, 0xBB]);
+            }
+            b.extend_from_slice(&[sig_byte; 64]);
+            b
+        };
+        assert!(precheck_signed_tx(&build_v1(0x0F, 1, 2, 0x11)).is_ok());
+        assert!(precheck_signed_tx(&build_v1(0x0F, 2, 3, 0x22)).is_ok());
+        assert!(precheck_signed_tx(&build_v1(0x0F, 1, 2, 0x00)).is_err());
+        assert!(precheck_signed_tx(&build_v1(0x01, 1, 2, 0x11)).is_err());
     }
 }

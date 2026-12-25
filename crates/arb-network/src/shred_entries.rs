@@ -18,7 +18,39 @@ pub struct ShredTxSlice<'a> {
     pub writable_unsigned_end: usize,
 }
 
+/// Zero-`unsafe` compact offset index for one parsed transaction inside `ShredBatch::entries`,
+/// enabling `O(1)` reconstruction of [`ShredTxSlice`] without re-walking the batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShredTxIndex {
+    pub tx_start: u32,
+    pub tx_end: u32,
+    pub keys_start: u32,
+    pub num_keys: u16,
+    pub writable_signed_end: u8,
+    pub num_req_sigs: u8,
+    pub writable_unsigned_end: u8,
+}
+
 impl<'a> ShredTxSlice<'a> {
+    /// Reconstruct a [`ShredTxSlice`] in `O(1)` from a previously validated [`ShredTxIndex`].
+    #[inline]
+    pub fn from_index(entries: &'a [u8], idx: &ShredTxIndex) -> Option<Self> {
+        let raw_tx = entries.get(idx.tx_start as usize..idx.tx_end as usize)?;
+        let num_keys = usize::from(idx.num_keys);
+        let keys_len = num_keys.checked_mul(32)?;
+        let keys_start = idx.keys_start as usize;
+        let keys_end = keys_start.checked_add(keys_len)?;
+        let keys_bytes = entries.get(keys_start..keys_end)?;
+        Some(Self {
+            raw_tx,
+            keys_bytes,
+            num_keys,
+            writable_signed_end: usize::from(idx.writable_signed_end),
+            num_req_sigs: usize::from(idx.num_req_sigs),
+            writable_unsigned_end: usize::from(idx.writable_unsigned_end),
+        })
+    }
+
     #[inline]
     pub fn key_at(&self, idx: usize) -> Option<[u8; 32]> {
         if idx >= self.num_keys {
@@ -285,6 +317,55 @@ where
     Ok(total_txs)
 }
 
+/// Validate and index every transaction inside an `Entry.entries` payload in a single pass
+/// (zero `unsafe`). Returns `None` if parsing fails or offsets overflow `u32`/`u16`/`u8`.
+pub fn index_shred_txs(entries: &[u8]) -> Option<Vec<ShredTxIndex>> {
+    let base = entries.as_ptr() as usize;
+    let mut out = Vec::new();
+    let mut overflow = false;
+    let res = for_each_shred_tx(entries, |sl| {
+        if overflow {
+            return;
+        }
+        let tx_start = sl.raw_tx.as_ptr() as usize;
+        let keys_start = sl.keys_bytes.as_ptr() as usize;
+        let (Some(rel_tx_start), Some(rel_tx_end), Some(rel_keys_start)) = (
+            tx_start.checked_sub(base).and_then(|v| u32::try_from(v).ok()),
+            tx_start
+                .checked_sub(base)
+                .and_then(|v| v.checked_add(sl.raw_tx.len()))
+                .and_then(|v| u32::try_from(v).ok()),
+            keys_start.checked_sub(base).and_then(|v| u32::try_from(v).ok()),
+        ) else {
+            overflow = true;
+            return;
+        };
+        let (Ok(num_keys), Ok(ws), Ok(rs), Ok(wu)) = (
+            u16::try_from(sl.num_keys),
+            u8::try_from(sl.writable_signed_end),
+            u8::try_from(sl.num_req_sigs),
+            u8::try_from(sl.writable_unsigned_end),
+        ) else {
+            overflow = true;
+            return;
+        };
+        out.push(ShredTxIndex {
+            tx_start: rel_tx_start,
+            tx_end: rel_tx_end,
+            keys_start: rel_keys_start,
+            num_keys,
+            writable_signed_end: ws,
+            num_req_sigs: rs,
+            writable_unsigned_end: wu,
+        });
+    });
+    if res.is_ok() && !overflow {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// Zero-allocation visitor over every wire transaction in an `Entry.entries` batch.
 pub fn for_each_shred_tx<'a, F>(entries: &'a [u8], f: F) -> Result<usize, &'static str>
 where
@@ -421,6 +502,14 @@ mod tests {
         assert_eq!(cnt, 1);
         // req=2, ro_s=1 -> idx 0 writable signed, idx 1 readonly signed, idx 2 writable unsigned:
         assert_eq!(writable, vec![[0x11; 32], [0x33; 32]]);
+
+        let entries_v1 = sample_entries_v1();
+        let idxs = index_shred_txs(&entries_v1).unwrap();
+        assert_eq!(idxs.len(), 1);
+        let sl = ShredTxSlice::from_index(&entries_v1, &idxs[0]).unwrap();
+        assert_eq!(sl.num_keys, 3);
+        assert_eq!(sl.raw_tx[0], 0x81);
+        assert_eq!(sl.key_at(2), Some([0x33; 32]));
     }
 
     #[test]

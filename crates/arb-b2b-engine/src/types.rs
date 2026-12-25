@@ -748,6 +748,30 @@ pub enum EvalTrigger<'a> {
         client_tx_bytes: &'a [u8],
         policy: B2bBidPolicy,
     },
+    /// Already-decoded pre-block client swap batch (eliminates redundant Shred decode).
+    PreBlockDecodedSwap {
+        batch: &'a crate::client_tx_decoder::DecodedClientSwapBatch,
+        policy: B2bBidPolicy,
+    },
+}
+
+impl<'a> EvalTrigger<'a> {
+    #[inline]
+    pub fn policy(&self) -> B2bBidPolicy {
+        match self {
+            Self::MintUpdated { policy, .. }
+            | Self::PreBlockClientSwap { policy, .. }
+            | Self::PreBlockDecodedSwap { policy, .. } => *policy,
+        }
+    }
+
+    #[inline]
+    pub fn is_preblock_shred(&self) -> bool {
+        matches!(
+            self,
+            Self::PreBlockClientSwap { .. } | Self::PreBlockDecodedSwap { .. }
+        )
+    }
 }
 
 /// Signed V0 transaction verified `<= 1232` bytes and `<= 64` Agave account locks.

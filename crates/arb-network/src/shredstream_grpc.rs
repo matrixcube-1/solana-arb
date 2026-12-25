@@ -8,11 +8,18 @@
 #[cfg(not(feature = "grpc"))]
 use tokio::sync::{mpsc, watch};
 
-/// Raw shred entry batch: `slot` + still-serialized `entries` payload.
+use crate::shred_entries::ShredTxIndex;
+
+/// Raw shred entry batch: `slot` + still-serialized `entries` payload + optional pre-parsed metadata.
 #[derive(Debug, Clone)]
 pub struct ShredBatch {
     pub slot: u64,
     pub entries: Vec<u8>,
+    pub tx_index: Option<Vec<ShredTxIndex>>,
+    pub fec_set_index: Option<u32>,
+    pub max_shred_index: Option<u32>,
+    pub reference_tick: Option<u8>,
+    pub last_in_slot: bool,
 }
 
 #[cfg(feature = "grpc")]
@@ -121,6 +128,7 @@ mod imp {
                 break;
             };
             let entry = item.map_err(|e| format!("stream: {e}"))?;
+            crate::shred_dirty::observe_slot_first_seen_global(entry.slot);
             n += 1;
             if n == 1 || n % 5_000 == 0 {
                 info!("[SHRED] {} entries streamed (slot {})", n, entry.slot);
@@ -128,6 +136,11 @@ mod imp {
             match sender.try_send(ShredBatch {
                 slot: entry.slot,
                 entries: entry.entries,
+                tx_index: None,
+                fec_set_index: None,
+                max_shred_index: None,
+                reference_tick: None,
+                last_in_slot: false,
             }) {
                 Ok(()) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {

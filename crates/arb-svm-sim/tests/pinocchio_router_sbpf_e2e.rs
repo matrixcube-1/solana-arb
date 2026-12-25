@@ -260,6 +260,53 @@ fn compiled_pinocchio_router_sbpf_passes_size_rent_and_litesvm_guard_execution()
         }
         other => panic!("expected IncompleteState for unloaded Upgradeable program, got {other:?}"),
     }
+    // 4) Privilege escalation: signer_mask demands signer on non-signer `source_ata`
+    //    must be rejected by `sol_invoke_signed_c` with `PrivilegeEscalation` when
+    //    the real sBPF runtime executes `invoke_unchecked`.
+    let raydium_v4_id =
+        solana_sdk::pubkey!("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
+    assert!(sim.load_program_elf(raydium_v4_id, &elf_bytes));
+    store.upsert_with_full_meta(
+        raydium_v4_id.to_bytes(),
+        100,
+        1,
+        None,
+        solana_sdk::bpf_loader_upgradeable::ID.to_bytes(),
+        1,
+        &[],
+    );
+    let mut wire_priv = encode_two_hop_wire(0, 50_000_000, 10_000, 0, 3);
+    wire_priv[28 + 9..28 + 13].copy_from_slice(&0b0001u32.to_le_bytes()); // acct_indices[0] = 1 = source_ata (non-signer)
+    let ix_priv = Instruction {
+        program_id: router_id,
+        accounts: vec![
+            AccountMeta::new(payer.pubkey(), true),
+            AccountMeta::new(source_ata, false),
+            AccountMeta::new(mid_ata, false),
+            AccountMeta::new_readonly(raydium_v4_id, false),
+        ],
+        data: wire_priv,
+    };
+    let msg_priv =
+        V0Message::try_compile(&payer.pubkey(), &[ix_priv], &[], Hash::new_unique()).unwrap();
+    let tx_priv =
+        VersionedTransaction::try_new(VersionedMessage::V0(msg_priv), &[&payer]).unwrap();
+    match sim.simulate_v0_from_store_with_payer_lamports(
+        &tx_priv,
+        &store,
+        &[],
+        100_000,
+        250_000_000,
+    ) {
+        InRamSvmOutcome::RuntimeError { err, .. } => {
+            assert!(
+                err.contains("PrivilegeEscalation"),
+                "expected PrivilegeEscalation from sol_invoke_signed_c, got: {err}"
+            );
+            println!("[SBPF E2E] PrivilegeEscalation guard verified: {err}");
+        }
+        other => panic!("expected RuntimeError(PrivilegeEscalation) from sol_invoke_signed_c, got {other:?}"),
+    }
 }
 
 

@@ -69,6 +69,7 @@ min_profit_margin_lamports = 15000
 # Stage-1 safe default -> flip dry_run=false + live_enabled=true + pinocchio_router_enabled=true after Dry-Run GO.
 dry_run = true
 live_enabled = false
+tx_v1_egress_enabled = false
 
 exact_quotes = true
 exact_array_radius = 4

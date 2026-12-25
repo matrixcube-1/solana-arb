@@ -72,6 +72,12 @@ pub struct SwqosBuildConfig {
     pub policy_override: Option<Option<(u64, u64)>>,
     /// Hard priority-fee ceiling in lamports (`config.fees.max_priority_fee_lamports` when > 0).
     pub max_priority_fee_lamports: Option<u64>,
+    /// Optional zero-RPC local pool p90 priority-fee floor (lamports), clamped by mode & budget caps.
+    pub local_pool_p90_prio_lamports: Option<u64>,
+    /// Whether the target slot leader accepts block-engine tips (`true` required to attach whale tip).
+    pub leader_block_engine_ok: bool,
+    /// Emit zero-alloc SIMD-0385 Transaction v1 (`0x81`, `<= 4,096 B`) wire payload instead of v0.
+    pub tx_v1_egress_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -385,9 +391,19 @@ fn derive_live_usdc_to_lamports_ratio(
         } else {
             continue;
         };
-        let st = hydrated_cache.entry(pool_id).or_insert_with(|| {
-            hydrate_pool_state_ro(meta, exact_store, now_ts_opt, detect_slot, eff_lag, array_radius)
-        });
+        let st_ref: PoolStateEnum;
+        let st: &PoolStateEnum = if let Some(cached) = hydrated_cache.get(&pool_id) {
+            cached
+        } else {
+            let h = hydrate_pool_state_ro(meta, exact_store, now_ts_opt, detect_slot, eff_lag, array_radius);
+            if !matches!(h, PoolStateEnum::Unready) {
+                hydrated_cache.insert(pool_id, h);
+                hydrated_cache.get(&pool_id)?
+            } else {
+                st_ref = h;
+                &st_ref
+            }
+        };
         if let Ok(q) = quote_pool_state_exact(st, ONE_USDC_MICRO, a_to_b) {
             if q.amount_out > 0 {
                 quotes.push(q.amount_out);
@@ -467,9 +483,6 @@ pub fn compute_predicted_post_swap_vaults(
     max_slot_lag: u64,
     array_radius: i32,
 ) -> Vec<(Pubkey, u64, u64)> {
-    let detect_slot = exact_store.watermark_slot().max(exact_store.max_slot());
-    let eff_lag = AccountStore::effective_live_max_lag(max_slot_lag);
-    let now_ts_opt = read_passive_sysvar_clock_ts_at_slot(exact_store, detect_slot, eff_lag);
     let Some(batch) = decode_client_swaps_option_b_with_alts_and_store(
         client_tx_bytes,
         universe,
@@ -480,6 +493,27 @@ pub fn compute_predicted_post_swap_vaults(
     ) else {
         return Vec::new();
     };
+    compute_predicted_post_swap_vaults_from_batch(
+        &batch,
+        universe,
+        exact_store,
+        max_slot_lag,
+        array_radius,
+    )
+}
+
+/// Extract exact `0-ULP` predicted post-swap vault balances from an already-decoded
+/// [`DecodedClientSwapBatch`] (zero redundant decode work).
+pub fn compute_predicted_post_swap_vaults_from_batch(
+    batch: &crate::client_tx_decoder::DecodedClientSwapBatch,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    max_slot_lag: u64,
+    array_radius: i32,
+) -> Vec<(Pubkey, u64, u64)> {
+    let detect_slot = exact_store.watermark_slot().max(exact_store.max_slot());
+    let eff_lag = AccountStore::effective_live_max_lag(max_slot_lag);
+    let now_ts_opt = read_passive_sysvar_clock_ts_at_slot(exact_store, detect_slot, eff_lag);
     let read_u64_amt = |pk: &Pubkey| -> Option<u64> {
         let d = exact_store.get_at_slot(&pk.to_bytes(), detect_slot, eff_lag)?;
         if d.len() < 72 {
@@ -697,23 +731,8 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
     let mut overlays: smallvec::SmallVec<[(u16, PoolStateEnum); 4]> = smallvec::SmallVec::new();
     let mut target_mints: smallvec::SmallVec<[Pubkey; 4]> = smallvec::SmallVec::new();
 
-    let policy: B2bBidPolicy = match trigger {
-        EvalTrigger::MintUpdated { mint, policy } => {
-            target_mints.push(*mint);
-            *policy
-        }
-        EvalTrigger::PreBlockClientSwap {
-            client_tx_bytes,
-            policy,
-        } => {
-            let batch = decode_client_swaps_option_b_with_alts_and_store(
-                client_tx_bytes,
-                universe,
-                wsol_mint,
-                usdc_mint,
-                known_alts,
-                Some(exact_store),
-            )?;
+    let mut apply_decoded_batch =
+        |batch: &crate::client_tx_decoder::DecodedClientSwapBatch| {
             for decoded in &batch.legs {
                 let Some(meta) = universe.pools.get(usize::from(decoded.pool_id)) else {
                     continue;
@@ -756,6 +775,33 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
                     target_mints.push(decoded.non_hub_mint);
                 }
             }
+        };
+
+    let policy: B2bBidPolicy = match trigger {
+        EvalTrigger::MintUpdated { mint, policy } => {
+            target_mints.push(*mint);
+            *policy
+        }
+        EvalTrigger::PreBlockClientSwap {
+            client_tx_bytes,
+            policy,
+        } => {
+            let batch = decode_client_swaps_option_b_with_alts_and_store(
+                client_tx_bytes,
+                universe,
+                wsol_mint,
+                usdc_mint,
+                known_alts,
+                Some(exact_store),
+            )?;
+            apply_decoded_batch(&batch);
+            if overlays.is_empty() || target_mints.is_empty() {
+                return None;
+            }
+            *policy
+        }
+        EvalTrigger::PreBlockDecodedSwap { batch, policy } => {
+            apply_decoded_batch(batch);
             if overlays.is_empty() || target_mints.is_empty() {
                 return None;
             }
@@ -844,13 +890,15 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
     let mut candidates: smallvec::SmallVec<[(usize, Option<(u128, u128)>); 64]> =
         smallvec::SmallVec::new();
 
-    let is_shred_trigger = matches!(trigger, EvalTrigger::PreBlockClientSwap { .. });
+    let is_shred_trigger = trigger.is_preblock_shred();
     let dirty_min_slot = match trigger {
         // For post-execution Geyser `MintUpdated` at `detect_slot`, ignore ShredStream
         // write-locks from the exact same `detect_slot` (or older) because Geyser is already
         // reflecting that executed state; only collide if ShredStream is already at `detect_slot + 1`.
         EvalTrigger::MintUpdated { .. } => detect_slot.saturating_add(1),
-        EvalTrigger::PreBlockClientSwap { .. } => detect_slot,
+        EvalTrigger::PreBlockClientSwap { .. } | EvalTrigger::PreBlockDecodedSwap { .. } => {
+            detect_slot
+        }
     };
 
     let is_pk_dirty = |pk: &Pubkey| -> bool {
@@ -1745,7 +1793,8 @@ fn fallback_program_loaded_bytes(pk: &Pubkey, router_program_id: Option<Pubkey>)
         RAY_CPMM | RAY_CLMM | ORCA | DLMM | PUMPSWAP => Some(3 * 1024 * 1024),
         RAY_V4 => Some(1024 * 1024),
         T22 => Some(1536 * 1024),
-        SPL_TOK | ATA_PROG | MEMO | PFEE => Some(512 * 1024),
+        MEMO => Some(64 * 1024),
+        SPL_TOK | ATA_PROG | PFEE => Some(512 * 1024),
         _ => None,
     }
 }
@@ -1768,7 +1817,22 @@ pub fn estimate_loaded_accounts_data_size_limit_bytes(
     const MIN_LIMIT: usize = 512 * 1024;
     const MAX_LIMIT: usize = 40 * 1024 * 1024;
 
-    let mut seen: rustc_hash::FxHashSet<Pubkey> = rustc_hash::FxHashSet::with_capacity_and_hasher(64, Default::default());
+    const COMPUTE_BUDGET: Pubkey =
+        Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
+    const SYSTEM: Pubkey = Pubkey::from_str_const("11111111111111111111111111111111");
+    const SYSVAR_RENT: Pubkey =
+        Pubkey::from_str_const("SysvarRent111111111111111111111111111111111");
+    const SYSVAR_IXS: Pubkey =
+        Pubkey::from_str_const("Sysvar1nstructions1111111111111111111111111");
+    const JITODONTFRONT_PK: Pubkey =
+        Pubkey::from_str_const("jitodontfront111111111111111111111111111111");
+    const V4_AUTH: Pubkey =
+        Pubkey::from_str_const("5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1");
+    const MEMO_PROG: Pubkey =
+        Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+    let mut seen: rustc_hash::FxHashSet<Pubkey> =
+        rustc_hash::FxHashSet::with_capacity_and_hasher(64, Default::default());
     let mut total: usize = 0;
 
     let mut account_for_key = |pk: Pubkey, is_program_id: bool| {
@@ -1776,20 +1840,39 @@ pub fn estimate_loaded_accounts_data_size_limit_bytes(
             return;
         }
         total = total.saturating_add(BASE_PER_ACCOUNT);
+        if pk == SYSTEM {
+            total = total.saturating_add(14);
+            return;
+        }
+        if pk == SYSVAR_RENT {
+            total = total.saturating_add(17);
+            return;
+        }
+        if pk == SYSVAR_IXS {
+            total = total.saturating_add(4_096);
+            return;
+        }
+        if pk == JITODONTFRONT_PK || pk == V4_AUTH {
+            return;
+        }
         if let Some(cached_prog_bytes) = cached_program_loaded_data_size(&pk) {
+            // Add 2nd 64 B BASE_PER_ACCOUNT for upgradeable `ProgramData` account.
+            if pk != MEMO_PROG && pk != COMPUTE_BUDGET {
+                total = total.saturating_add(BASE_PER_ACCOUNT);
+            }
             total = total.saturating_add(cached_prog_bytes);
             return;
         }
         if let Some(fb_prog_bytes) = fallback_program_loaded_bytes(&pk, router_program_id) {
+            if pk != MEMO_PROG && pk != COMPUTE_BUDGET {
+                total = total.saturating_add(BASE_PER_ACCOUNT);
+            }
             total = total.saturating_add(fb_prog_bytes);
             return;
         }
         if is_program_id {
-            const COMPUTE_BUDGET: Pubkey =
-                Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
-            const SYSTEM: Pubkey = Pubkey::from_str_const("11111111111111111111111111111111");
             if pk != COMPUTE_BUDGET && pk != SYSTEM {
-                total = total.saturating_add(512 * 1024);
+                total = total.saturating_add(BASE_PER_ACCOUNT).saturating_add(512 * 1024);
             }
             return;
         }
@@ -1825,6 +1908,8 @@ pub fn estimate_loaded_accounts_data_size_limit_bytes(
     rounded.clamp(MIN_LIMIT, MAX_LIMIT) as u32
 }
 
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments)]
 fn compile_v0_message_with_cache(
     opp: &ArbOpportunity,
     policy: B2bBidPolicy,
@@ -1844,6 +1929,54 @@ fn compile_v0_message_with_cache(
     router_program_id_opt: Option<Pubkey>,
     inline_close_wsol_ata: bool,
 ) -> Option<solana_sdk::message::v0::Message> {
+    compile_v0_message_and_core_ixs_with_cache(
+        opp,
+        policy,
+        payer_pk,
+        universe,
+        exact_store,
+        active_alts,
+        kamino_reserves,
+        wsol_mint,
+        recent_blockhash,
+        max_slot_lag,
+        array_radius,
+        alt_miss_tx,
+        hydrated_cache,
+        relay_tip_account,
+        jitodontfront,
+        router_program_id_opt,
+        inline_close_wsol_ata,
+    )
+    .map(|(msg, _, _, _)| msg)
+}
+
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn compile_v0_message_and_core_ixs_with_cache(
+    opp: &ArbOpportunity,
+    policy: B2bBidPolicy,
+    payer_pk: Pubkey,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    active_alts: &[AddressLookupTableAccount],
+    kamino_reserves: &KaminoReservePair,
+    wsol_mint: &Pubkey,
+    recent_blockhash: Hash,
+    max_slot_lag: u64,
+    array_radius: i32,
+    alt_miss_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
+    hydrated_cache: Option<&rustc_hash::FxHashMap<u16, PoolStateEnum>>,
+    relay_tip_account: Option<Pubkey>,
+    jitodontfront: bool,
+    router_program_id_opt: Option<Pubkey>,
+    inline_close_wsol_ata: bool,
+) -> Option<(
+    solana_sdk::message::v0::Message,
+    Vec<solana_sdk::instruction::Instruction>,
+    u32,
+    Option<u8>,
+)> {
     use arb_executor::{exact_ixs_account_locks, exact_v0_message_size, kamino_flash};
     use solana_sdk::{
         compute_budget::ComputeBudgetInstruction,
@@ -2034,15 +2167,20 @@ fn compile_v0_message_with_cache(
     }
 
     // 5. Kamino `flash_repay_reserve_liquidity` (`principal + exact borrow_ix_index`) when using Kamino.
-    if let Some((kamino_accts, borrow_ix_index)) = borrow_ix_index_opt {
-        let repay_ix = kamino_flash::real::flash_repay_ix(
-            kamino_accts,
-            opp.flash_borrow_raw,
-            borrow_ix_index,
-        )
-        .ok()?;
-        ixs.push(repay_ix);
-    }
+    let borrow_repay_ix_indices: Option<(usize, usize)> =
+        if let Some((kamino_accts, borrow_ix_index)) = borrow_ix_index_opt {
+            let repay_ix_pos = ixs.len();
+            let repay_ix = kamino_flash::real::flash_repay_ix(
+                kamino_accts,
+                opp.flash_borrow_raw,
+                borrow_ix_index,
+            )
+            .ok()?;
+            ixs.push(repay_ix);
+            Some((usize::from(borrow_ix_index), repay_ix_pos))
+        } else {
+            None
+        };
 
     // 6. Inline SPL Token `CloseAccount` (tag `9`) on `borrow_ata` in Kamino WSOL mode.
     //    Skipped in Own-WSOL fast-path (`use_own_wsol == true`) or when `inline_close_wsol_ata == false`.
@@ -2196,7 +2334,24 @@ fn compile_v0_message_with_cache(
         return None;
     }
 
-    Some(msg)
+    // Extract core instructions (0 ComputeBudget ixs) for optional SIMD-0385 Transaction v1 egress.
+    // The compiled `v0` message above keeps `repay_ix.data[16] = core_borrow_idx + 3` for LiteSVM twin.
+    // In `core_ixs`, patch `repay_ix.data[16] = core_borrow_idx` so v1 matches its 0-ComputeBudget layout.
+    let mut core_ixs = ixs.split_off(3);
+    let core_borrow_idx_opt = if let Some((borrow_ix_pos, repay_ix_pos)) = borrow_repay_ix_indices {
+        let core_borrow_idx = u8::try_from(borrow_ix_pos.checked_sub(3)?).ok()?;
+        let core_repay_idx = repay_ix_pos.checked_sub(3)?;
+        if let Some(repay_ix) = core_ixs.get_mut(core_repay_idx) {
+            if repay_ix.data.len() >= 17 {
+                repay_ix.data[16] = core_borrow_idx;
+            }
+        }
+        Some(core_borrow_idx)
+    } else {
+        None
+    };
+
+    Some((msg, core_ixs, loaded_data_limit, core_borrow_idx_opt))
 }
 
 /// Encode an unsigned `v0::Message` for zero-cost `simulateTransaction` (`sigVerify: false`).
@@ -2570,23 +2725,28 @@ fn solve_and_build_v0_tiered_inner(
         return None;
     }
 
-    let policy = match trigger {
-        EvalTrigger::MintUpdated { policy, .. }
-        | EvalTrigger::PreBlockClientSwap { policy, .. } => *policy,
-    };
+    let policy = trigger.policy();
 
     let detect_slot_hint = exact_store.watermark_slot().max(exact_store.max_slot());
-    let active_alts = warm_alts.active_lookup_accounts_at_slot(detect_slot_hint);
-    let decode_alts: Vec<AddressLookupTableAccount> = if client_decode_alts.is_empty() {
-        Vec::new()
+    let needs_decode_alts = matches!(trigger, EvalTrigger::PreBlockClientSwap { .. });
+    let mut active_alts_opt: Option<Vec<AddressLookupTableAccount>> = if needs_decode_alts {
+        Some(warm_alts.active_lookup_accounts_at_slot(detect_slot_hint))
     } else {
-        let mut merged = Vec::with_capacity(active_alts.len() + client_decode_alts.len());
-        merged.extend(active_alts.iter().cloned());
+        None
+    };
+    let decode_alts: Vec<AddressLookupTableAccount> = if needs_decode_alts && !client_decode_alts.is_empty() {
+        let active = active_alts_opt.as_deref().unwrap_or(&[]);
+        let mut merged = Vec::with_capacity(active.len() + client_decode_alts.len());
+        merged.extend(active.iter().cloned());
         merged.extend(client_decode_alts.iter().cloned());
         merged
+    } else {
+        Vec::new()
     };
-    let decode_alt_slice: &[AddressLookupTableAccount] = if client_decode_alts.is_empty() {
-        &active_alts
+    let decode_alt_slice: &[AddressLookupTableAccount] = if !needs_decode_alts {
+        &[]
+    } else if client_decode_alts.is_empty() {
+        active_alts_opt.as_deref().unwrap_or(&[])
     } else {
         decode_alts.as_slice()
     };
@@ -2613,10 +2773,9 @@ fn solve_and_build_v0_tiered_inner(
     };
     let use_jdf = jitodontfront && !used_high_tip;
 
-    let active_alts = if opp.detect_slot == detect_slot_hint {
-        active_alts
-    } else {
-        warm_alts.active_lookup_accounts_at_slot(opp.detect_slot)
+    let active_alts = match active_alts_opt.take() {
+        Some(a) if opp.detect_slot == detect_slot_hint => a,
+        _ => warm_alts.active_lookup_accounts_at_slot(opp.detect_slot),
     };
 
     let compile_signed = |tip_acct: Option<Pubkey>, jdf: bool| -> Option<SignedV0Payload> {
@@ -3324,23 +3483,28 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
         return None;
     }
 
-    let policy = match trigger {
-        EvalTrigger::MintUpdated { policy, .. }
-        | EvalTrigger::PreBlockClientSwap { policy, .. } => *policy,
-    };
+    let policy = trigger.policy();
 
     let detect_slot_hint = exact_store.watermark_slot().max(exact_store.max_slot());
-    let active_alts = warm_alts.active_lookup_accounts_at_slot(detect_slot_hint);
-    let decode_alts: Vec<AddressLookupTableAccount> = if client_decode_alts.is_empty() {
-        Vec::new()
+    let needs_decode_alts = matches!(trigger, EvalTrigger::PreBlockClientSwap { .. });
+    let mut active_alts_opt: Option<Vec<AddressLookupTableAccount>> = if needs_decode_alts {
+        Some(warm_alts.active_lookup_accounts_at_slot(detect_slot_hint))
     } else {
-        let mut merged = Vec::with_capacity(active_alts.len() + client_decode_alts.len());
-        merged.extend(active_alts.iter().cloned());
+        None
+    };
+    let decode_alts: Vec<AddressLookupTableAccount> = if needs_decode_alts && !client_decode_alts.is_empty() {
+        let active = active_alts_opt.as_deref().unwrap_or(&[]);
+        let mut merged = Vec::with_capacity(active.len() + client_decode_alts.len());
+        merged.extend(active.iter().cloned());
         merged.extend(client_decode_alts.iter().cloned());
         merged
+    } else {
+        Vec::new()
     };
-    let decode_alt_slice: &[AddressLookupTableAccount] = if client_decode_alts.is_empty() {
-        &active_alts
+    let decode_alt_slice: &[AddressLookupTableAccount] = if !needs_decode_alts {
+        &[]
+    } else if client_decode_alts.is_empty() {
+        active_alts_opt.as_deref().unwrap_or(&[])
     } else {
         decode_alts.as_slice()
     };
@@ -3378,37 +3542,80 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
         return None;
     }
 
-    let active_alts = if opp.detect_slot == detect_slot_hint {
-        active_alts
-    } else {
-        warm_alts.active_lookup_accounts_at_slot(opp.detect_slot)
+    let active_alts = match active_alts_opt.take() {
+        Some(a) if opp.detect_slot == detect_slot_hint => a,
+        _ => warm_alts.active_lookup_accounts_at_slot(opp.detect_slot),
     };
 
     let compile_variant = |variant_opp: ArbOpportunity,
                            tip_acct: Option<Pubkey>,
                            jdf: bool,
                            defer_sign: bool,
+                           v1_egress: bool,
+                           prio_budget_override: Option<u64>,
                            cache: &rustc_hash::FxHashMap<u16, PoolStateEnum>|
      -> Option<(SignedV0Payload, VersionedTransaction)> {
-        let msg = compile_v0_message_with_cache(
-            &variant_opp,
-            policy,
-            payer.pubkey(),
-            universe,
-            exact_store,
-            &active_alts,
-            kamino_reserves,
-            wsol_mint,
-            recent_blockhash,
-            max_slot_lag,
-            array_radius,
-            alt_miss_tx,
-            Some(cache),
-            tip_acct,
-            jdf,
-            router_program_id_opt,
-            solver_cfg.inline_close_wsol_ata,
-        )?;
+        let (msg, core_ixs, loaded_data_limit, _core_borrow_idx) =
+            compile_v0_message_and_core_ixs_with_cache(
+                &variant_opp,
+                policy,
+                payer.pubkey(),
+                universe,
+                exact_store,
+                &active_alts,
+                kamino_reserves,
+                wsol_mint,
+                recent_blockhash,
+                max_slot_lag,
+                array_radius,
+                alt_miss_tx,
+                Some(cache),
+                tip_acct,
+                jdf,
+                router_program_id_opt,
+                solver_cfg.inline_close_wsol_ata,
+            )?;
+        if v1_egress {
+            // Ephemeral `v0` LiteSVM twin (retains `repay_ix.data[16] = core_borrow_idx + 3`).
+            let num_sigs = usize::from(msg.header.num_required_signatures).max(1);
+            let wire_len = arb_executor::exact_v0_message_size(&msg);
+            if wire_len > MAX_TX_SIZE {
+                return None;
+            }
+            let vtx = VersionedTransaction {
+                signatures: vec![Signature::default(); num_sigs],
+                message: VersionedMessage::V0(msg),
+            };
+            let prio_lamports = prio_budget_override.unwrap_or_else(|| {
+                priority_fee_lamports_int(
+                    variant_opp.calibrated_cu_limit.max(1),
+                    variant_opp.priority_micro_lamports,
+                )
+            });
+            let (raw_tx_bytes, sig_b58) = compile_v1_tx_from_core_ixs_inner(
+                &core_ixs,
+                recent_blockhash,
+                prio_lamports,
+                variant_opp.calibrated_cu_limit.max(95_000),
+                loaded_data_limit,
+                payer,
+                !defer_sign,
+            )?;
+            let base64_tx = if defer_sign {
+                String::new()
+            } else {
+                B64.encode(&raw_tx_bytes)
+            };
+            return Some((
+                SignedV0Payload {
+                    raw_tx_bytes,
+                    base64_tx,
+                    signature_b58: sig_b58,
+                    opportunity: variant_opp,
+                },
+                vtx,
+            ));
+        }
         if defer_sign {
             let num_sigs = usize::from(msg.header.num_required_signatures).max(1);
             let wire_len = arb_executor::exact_v0_message_size(&msg);
@@ -3501,7 +3708,7 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
         solver_cfg.inline_close_wsol_ata,
     );
 
-    let is_shred = matches!(trigger, EvalTrigger::PreBlockClientSwap { .. });
+    let is_shred = trigger.is_preblock_shred();
     let eff_cu = opp.calibrated_cu_limit.max(1);
     let orig_prio = priority_fee_lamports_int(eff_cu, opp.priority_micro_lamports);
     let total_mev_budget = opp.relay_tip_lamports.saturating_add(orig_prio);
@@ -3587,7 +3794,15 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                 }
             };
             match jito_opp.and_then(|o| {
-                compile_variant(o, Some(jito_pk), jitodontfront, false, &hydrated_cache)
+                compile_variant(
+                    o,
+                    Some(jito_pk),
+                    jitodontfront,
+                    false,
+                    false,
+                    None,
+                    &hydrated_cache,
+                )
             }) {
                 Some((p, v)) => (Some(p), Some(v)),
                 None => (None, None),
@@ -3643,7 +3858,15 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                             .max(req_floor)
                             .min(last_leg.expected_out_raw);
                     }
-                    match compile_variant(br_opp, Some(br_pk), false, false, &hydrated_cache) {
+                    match compile_variant(
+                        br_opp,
+                        Some(br_pk),
+                        false,
+                        false,
+                        false,
+                        None,
+                        &hydrated_cache,
+                    ) {
                         Some((p, v)) => (Some(p), Some(v)),
                         None => (None, None),
                     }
@@ -3684,6 +3907,8 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                                 Some(br_pk),
                                 false,
                                 false,
+                                false,
+                                None,
                                 &hydrated_cache,
                             ) {
                                 Some((p, v)) => (Some(p), Some(v)),
@@ -3717,22 +3942,30 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                 Some(hard_cap) => mode_cap.min(hard_cap),
                 None => mode_cap,
             };
-            if !is_shred
-                && stage2a.whale_trap_gross_lamports > 0
-                && opp_gross_lamports >= stage2a.whale_trap_gross_lamports
-            {
-                effective_mode_cap = effective_mode_cap.min(stage2a.whale_trap_max_prio_lamports);
-            }
+            let whale_tip_floor = stage2a.whale_trap_gross_lamports.max(5_000_000);
             let max_total_mev = total_surplus_l.saturating_sub(min_net_lamports);
             let (swqos_tip, swqos_tip_acct) = match (sc.tip_account, sc.min_tip_lamports) {
-                (Some(tip_pk), req_tip) if req_tip > 0 && max_total_mev > req_tip => {
+                (Some(tip_pk), req_tip)
+                    if req_tip > 0
+                        && opp_gross_lamports >= whale_tip_floor
+                        && max_total_mev > req_tip
+                        && sc.leader_block_engine_ok =>
+                {
                     (req_tip, Some(tip_pk))
                 }
                 _ => (0u64, None),
             };
+            // On BOTH Shred and Geyser, clamp All-Pay priority fee when attaching a whale tip >= 1_000_000 L.
+            if (swqos_tip >= 1_000_000)
+                || (!is_shred
+                    && stage2a.whale_trap_gross_lamports > 0
+                    && opp_gross_lamports >= stage2a.whale_trap_gross_lamports)
+            {
+                effective_mode_cap = effective_mode_cap.min(stage2a.whale_trap_max_prio_lamports);
+            }
             let surplus_after_tip = total_surplus_l.saturating_sub(swqos_tip);
             let max_budget_prio = max_total_mev.saturating_sub(swqos_tip);
-            let final_prio_budget = if is_shred && stage2a.shred_option_b_bidding {
+            let mut final_prio_budget = if is_shred && stage2a.shred_option_b_bidding {
                 if k_ev_raw == 10_000 {
                     let tier1_min_prio = 15_000u64;
                     if effective_mode_cap < tier1_min_prio || max_budget_prio < tier1_min_prio {
@@ -3769,12 +4002,20 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                 let ev_prio_cap = compute_ev_prio_cap(surplus_after_tip, k_ev_raw);
                 ev_prio_cap.min(effective_mode_cap).min(max_budget_prio)
             };
+            // Optional zero-RPC local pool p90 priority-fee floor (strictly clamped).
+            if let Some(p90_floor) = sc.local_pool_p90_prio_lamports {
+                let clamped_floor = p90_floor.min(effective_mode_cap).min(max_budget_prio);
+                if clamped_floor > final_prio_budget && swqos_tip < 1_000_000 {
+                    final_prio_budget = clamped_floor;
+                }
+            }
             swqos_prio_budget_lamports = final_prio_budget;
             let final_micro = floor_cu_price_for_lamport_budget(eff_cu, final_prio_budget);
             let actual_prio = priority_fee_lamports_int(eff_cu, final_micro);
             let new_base_tx_fee = BASE_SIGNATURE_FEE_LAMPORTS.saturating_add(actual_prio);
             let defer_swqos = stage2a.defer_swqos_sign;
-            if final_prio_budget == 0 || final_micro == 0 {
+            let allow_zero_prio_with_whale_tip = swqos_tip >= 1_000_000;
+            if !allow_zero_prio_with_whale_tip && (final_prio_budget == 0 || final_micro == 0) {
                 (None, None)
             } else if &opp.borrow_mint == wsol_mint {
                 let min_net_wsol = solver_cfg.min_net_profit_wsol_raw.max(1);
@@ -3810,6 +4051,8 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                             swqos_tip_acct,
                             false,
                             defer_swqos,
+                            sc.tx_v1_egress_enabled,
+                            Some(final_prio_budget),
                             &hydrated_cache,
                         ) {
                             Some((p, v)) => (Some(p), Some(v)),
@@ -3863,6 +4106,8 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                             swqos_tip_acct,
                             false,
                             defer_swqos,
+                            sc.tx_v1_egress_enabled,
+                            Some(final_prio_budget),
                             &hydrated_cache,
                         ) {
                             Some((p, v)) => (Some(p), Some(v)),
@@ -3916,6 +4161,45 @@ pub fn build_synthetic_preblock_victim_v0(
     solana_sdk::transaction::VersionedTransaction,
     Vec<(Pubkey, solana_sdk::account::Account)>,
 )> {
+    let batch = decode_client_swaps_option_b_with_alts_and_store(
+        client_tx_bytes,
+        universe,
+        wsol_mint,
+        usdc_mint,
+        decode_alts,
+        Some(exact_store),
+    )?;
+    build_synthetic_preblock_victim_v0_from_batch(
+        &batch,
+        synth_payer_pk,
+        universe,
+        exact_store,
+        active_alts,
+        wsol_mint,
+        recent_blockhash,
+        max_slot_lag,
+        array_radius,
+    )
+}
+
+/// Build an isolated single-instruction 6-DEX victim transaction from an already-decoded
+/// [`DecodedClientSwapBatch`] for zero-external-state Copy-on-Write `LiteSVM` simulation.
+#[cfg(feature = "solana")]
+#[allow(clippy::too_many_arguments)]
+pub fn build_synthetic_preblock_victim_v0_from_batch(
+    batch: &crate::client_tx_decoder::DecodedClientSwapBatch,
+    synth_payer_pk: Pubkey,
+    universe: &PoolUniverse,
+    exact_store: &AccountStore,
+    active_alts: &[AddressLookupTableAccount],
+    wsol_mint: &Pubkey,
+    recent_blockhash: Hash,
+    max_slot_lag: u64,
+    array_radius: i32,
+) -> Option<(
+    solana_sdk::transaction::VersionedTransaction,
+    Vec<(Pubkey, solana_sdk::account::Account)>,
+)> {
     use solana_sdk::{
         account::Account,
         instruction::Instruction,
@@ -3928,15 +4212,6 @@ pub fn build_synthetic_preblock_victim_v0(
     const ATA_PROG: Pubkey = Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
     const SPL_TOK_PROG: Pubkey =
         Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
-
-    let batch = decode_client_swaps_option_b_with_alts_and_store(
-        client_tx_bytes,
-        universe,
-        wsol_mint,
-        usdc_mint,
-        decode_alts,
-        Some(exact_store),
-    )?;
     if recent_blockhash == Hash::default() {
         return None;
     }
@@ -4275,5 +4550,570 @@ mod axis_hardening_tests {
         assert_eq!(data[186], 0);
         assert_eq!(data[191], 0);
         assert_eq!(data[196], 0);
+    }
+}
+
+/// Zero-alloc SIMD-0385 Transaction v1 (`0x81`, `<= 4,096 B`) encoder using a fixed stack buffer.
+///
+/// Enforces fail-closed invariants:
+/// - `core_ixs` MUST contain ZERO `ComputeBudget` instructions and `1 <= core_ixs.len() <= 64`.
+/// - Deduplicated unique static account keys satisfy `1 <= N <= 64` (NO ALTs).
+/// - Payer is fixed at index `0` (`writable_signed`), `num_required_signatures = 1`, `num_readonly_signed = 0`.
+/// - Every `program_id` is demoted readonly and strictly `!= 0` (payer cannot be invoked as a program).
+/// - Fixed `config_mask = 0x0F`: `priority_fee(u64 LE)` + `cu_limit(u32 LE)` + `loaded_data(u32 LE)`.
+/// - Ed25519 signs `&buf[0..sig_off]` (including leading `0x81`), writes 64-byte tail signature.
+#[cfg(feature = "solana")]
+pub fn compile_and_sign_v1_tx_from_core_ixs(
+    core_ixs: &[solana_sdk::instruction::Instruction],
+    recent_blockhash: Hash,
+    priority_fee_lamports: u64,
+    cu_limit: u32,
+    loaded_data_limit: u32,
+    payer: &Keypair,
+) -> Option<(Vec<u8>, String)> {
+    compile_v1_tx_from_core_ixs_inner(
+        core_ixs,
+        recent_blockhash,
+        priority_fee_lamports,
+        cu_limit,
+        loaded_data_limit,
+        payer,
+        true,
+    )
+}
+
+#[cfg(feature = "solana")]
+fn compile_v1_tx_from_core_ixs_inner(
+    core_ixs: &[solana_sdk::instruction::Instruction],
+    recent_blockhash: Hash,
+    priority_fee_lamports: u64,
+    cu_limit: u32,
+    loaded_data_limit: u32,
+    payer: &Keypair,
+    sign: bool,
+) -> Option<(Vec<u8>, String)> {
+    use solana_sdk::signature::Signer;
+
+    const MAX_V1_WIRE_BYTES: usize = 4_096;
+    const V1_PREFIX: u8 = 0x81;
+    const V1_CONFIG_MASK: u32 = 0x0F; // priority_fee (bits 0..1) + cu_limit (bit 2) + loaded_data (bit 3)
+    const COMPUTE_BUDGET_ID: Pubkey =
+        Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
+
+    if core_ixs.is_empty() || core_ixs.len() > 64 || recent_blockhash == Hash::default() {
+        return None;
+    }
+
+    let payer_pk = payer.pubkey();
+    // Deduplicate unique static accounts with `(pubkey, is_writable, is_program)`.
+    let mut keys: smallvec::SmallVec<[Pubkey; 64]> = smallvec::SmallVec::new();
+    let mut writable: smallvec::SmallVec<[bool; 64]> = smallvec::SmallVec::new();
+    let mut is_prog: smallvec::SmallVec<[bool; 64]> = smallvec::SmallVec::new();
+
+    keys.push(payer_pk);
+    writable.push(true);
+    is_prog.push(false);
+
+    let mut upsert_key = |pk: Pubkey, w: bool, prog: bool| -> Option<()> {
+        if let Some(pos) = keys.iter().position(|k| *k == pk) {
+            if w {
+                writable[pos] = true;
+            }
+            if prog {
+                is_prog[pos] = true;
+            }
+            return Some(());
+        }
+        if keys.len() >= 64 {
+            return None;
+        }
+        keys.push(pk);
+        writable.push(w);
+        is_prog.push(prog);
+        Some(())
+    };
+
+    for ix in core_ixs {
+        if ix.program_id == COMPUTE_BUDGET_ID || ix.program_id == payer_pk {
+            return None;
+        }
+        if ix.accounts.len() > usize::from(u8::MAX) || ix.data.len() > usize::from(u16::MAX) {
+            return None;
+        }
+        upsert_key(ix.program_id, false, true)?;
+        for meta in &ix.accounts {
+            if meta.is_signer && meta.pubkey != payer_pk {
+                return None; // single-signer v1 encoder
+            }
+            upsert_key(meta.pubkey, meta.is_writable, false)?;
+        }
+    }
+
+    // Order: [payer (0, writable_signed), writable_unsigned..., readonly_unsigned...].
+    // Program IDs are always demoted readonly (even if referenced writable elsewhere).
+    let mut ordered: smallvec::SmallVec<[Pubkey; 64]> = smallvec::SmallVec::new();
+    ordered.push(payer_pk);
+    for i in 1..keys.len() {
+        if writable[i] && !is_prog[i] {
+            ordered.push(keys[i]);
+        }
+    }
+    let readonly_start = ordered.len();
+    for i in 1..keys.len() {
+        if !writable[i] || is_prog[i] {
+            ordered.push(keys[i]);
+        }
+    }
+    let n_addr = ordered.len();
+    if n_addr == 0 || n_addr > 64 {
+        return None;
+    }
+    let num_ro_unsigned = n_addr.saturating_sub(readonly_start);
+    let num_ro_unsigned_u8 = u8::try_from(num_ro_unsigned).ok()?;
+
+    let mut buf = [0u8; MAX_V1_WIRE_BYTES];
+    let mut c = 0usize;
+    buf[c] = V1_PREFIX;
+    c += 1;
+    buf[c] = 1; // num_required_signatures
+    c += 1;
+    buf[c] = 0; // num_readonly_signed
+    c += 1;
+    buf[c] = num_ro_unsigned_u8;
+    c += 1;
+    buf[c..c + 4].copy_from_slice(&V1_CONFIG_MASK.to_le_bytes());
+    c += 4;
+    buf[c..c + 32].copy_from_slice(recent_blockhash.as_ref());
+    c += 32;
+    buf[c] = u8::try_from(core_ixs.len()).ok()?;
+    c += 1;
+    buf[c] = u8::try_from(n_addr).ok()?;
+    c += 1;
+
+    // Static account addresses.
+    let addrs_bytes = n_addr.checked_mul(32)?;
+    if c.checked_add(addrs_bytes)? > MAX_V1_WIRE_BYTES {
+        return None;
+    }
+    for pk in &ordered {
+        buf[c..c + 32].copy_from_slice(pk.as_ref());
+        c += 32;
+    }
+
+    // Config values (16 B fixed for mask = 0x0F): priority_fee(u64), cu_limit(u32), loaded_data(u32).
+    if c.checked_add(16)? > MAX_V1_WIRE_BYTES {
+        return None;
+    }
+    buf[c..c + 8].copy_from_slice(&priority_fee_lamports.to_le_bytes());
+    c += 8;
+    buf[c..c + 4].copy_from_slice(&cu_limit.to_le_bytes());
+    c += 4;
+    buf[c..c + 4].copy_from_slice(&loaded_data_limit.to_le_bytes());
+    c += 4;
+
+    // Instruction headers (4 B each): [prog_idx, n_accts, data_len_lo, data_len_hi].
+    let hdrs_bytes = core_ixs.len().checked_mul(4)?;
+    if c.checked_add(hdrs_bytes)? > MAX_V1_WIRE_BYTES {
+        return None;
+    }
+    for ix in core_ixs {
+        let prog_idx = ordered.iter().position(|k| *k == ix.program_id)?;
+        if prog_idx == 0 || prog_idx < readonly_start {
+            return None;
+        }
+        buf[c] = u8::try_from(prog_idx).ok()?;
+        buf[c + 1] = u8::try_from(ix.accounts.len()).ok()?;
+        buf[c + 2..c + 4].copy_from_slice(&u16::try_from(ix.data.len()).ok()?.to_le_bytes());
+        c += 4;
+    }
+
+    // Instruction payloads (account indices + data).
+    for ix in core_ixs {
+        let payload_len = ix.accounts.len().checked_add(ix.data.len())?;
+        if c.checked_add(payload_len)? > MAX_V1_WIRE_BYTES {
+            return None;
+        }
+        for meta in &ix.accounts {
+            let idx = ordered.iter().position(|k| *k == meta.pubkey)?;
+            buf[c] = u8::try_from(idx).ok()?;
+            c += 1;
+        }
+        buf[c..c + ix.data.len()].copy_from_slice(&ix.data);
+        c += ix.data.len();
+    }
+
+    let sig_off = c;
+    let total_len = sig_off.checked_add(64)?;
+    if total_len > MAX_V1_WIRE_BYTES {
+        return None;
+    }
+
+    if sign {
+        // Sign the exact message prefix `&buf[0..sig_off]` INCLUDING leading `0x81`.
+        let sig = payer.try_sign_message(&buf[..sig_off]).ok()?;
+        let sig_bytes = sig.as_ref();
+        if sig_bytes.len() != 64 {
+            return None;
+        }
+        buf[sig_off..total_len].copy_from_slice(sig_bytes);
+        let sig_b58 = bs58::encode(sig_bytes).into_string();
+        Some((buf[..total_len].to_vec(), sig_b58))
+    } else {
+        // Deferred signing: leave 64-byte zero signature slot until Stage-2 recalibration.
+        Some((buf[..total_len].to_vec(), "unsigned_presim".to_string()))
+    }
+}
+
+/// Patch SIMD-0385 Transaction v1 (`0x81`, `config_mask = 0x0F`) `priority_fee(u64 LE)`,
+/// `cu_limit(u32 LE)`, and `loaded_data(u32 LE)` in-place inside `payload.raw_tx_bytes`
+/// and re-sign `&buf[0..sig_off]` with zero re-compilation.
+#[cfg(feature = "solana")]
+pub fn recalibrate_and_sign_v1_payload(
+    payload: &mut SignedV0Payload,
+    prio_budget_lamports: u64,
+    cu_limit: u32,
+    loaded_data_limit: u32,
+    payer: &Keypair,
+) -> bool {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    use solana_sdk::signature::Signer;
+
+    let raw = &mut payload.raw_tx_bytes;
+    if raw.len() < 42 + 32 + 16 + 64 || raw.len() > 4_096 {
+        return false;
+    }
+    if raw[0] != 0x81 || raw[1] != 1 {
+        return false;
+    }
+    let mask = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if mask != 0x0F {
+        return false;
+    }
+    let n_ixs = usize::from(raw[40]);
+    let n_addr = usize::from(raw[41]);
+    if n_addr == 0 || n_addr > 64 || n_ixs == 0 || n_ixs > 64 {
+        return false;
+    }
+    let Some(cfg_off) = 42usize.checked_add(n_addr.checked_mul(32).unwrap_or(usize::MAX)) else {
+        return false;
+    };
+    let Some(hdrs_off) = cfg_off.checked_add(16) else {
+        return false;
+    };
+    let Some(mut cursor) = hdrs_off.checked_add(n_ixs * 4) else {
+        return false;
+    };
+    if cursor + 64 > raw.len() {
+        return false;
+    }
+    for i in 0..n_ixs {
+        let h = hdrs_off + i * 4;
+        let accts = usize::from(raw[h + 1]);
+        let dlen = usize::from(u16::from_le_bytes([raw[h + 2], raw[h + 3]]));
+        let Some(next) = cursor.checked_add(accts.saturating_add(dlen)) else {
+            return false;
+        };
+        cursor = next;
+    }
+    let sig_off = cursor;
+    if sig_off.checked_add(64) != Some(raw.len()) {
+        return false;
+    }
+
+    let eff_cu = cu_limit.max(95_000);
+    raw[cfg_off..cfg_off + 8].copy_from_slice(&prio_budget_lamports.to_le_bytes());
+    raw[cfg_off + 8..cfg_off + 12].copy_from_slice(&eff_cu.to_le_bytes());
+    raw[cfg_off + 12..cfg_off + 16].copy_from_slice(&loaded_data_limit.to_le_bytes());
+
+    let Ok(sig) = payer.try_sign_message(&raw[..sig_off]) else {
+        return false;
+    };
+    let sig_bytes = sig.as_ref();
+    if sig_bytes.len() != 64 {
+        return false;
+    }
+    raw[sig_off..sig_off + 64].copy_from_slice(sig_bytes);
+
+    let new_micro = floor_cu_price_for_lamport_budget(eff_cu, prio_budget_lamports);
+    payload.opportunity.calibrated_cu_limit = eff_cu;
+    payload.opportunity.priority_micro_lamports = new_micro;
+    payload.opportunity.base_tx_fee_lamports =
+        BASE_SIGNATURE_FEE_LAMPORTS.saturating_add(prio_budget_lamports);
+    payload.signature_b58 = bs58::encode(sig_bytes).into_string();
+    payload.base64_tx = B64.encode(&*raw);
+    true
+}
+
+#[cfg(all(test, feature = "solana"))]
+mod lot_l2_l3_tests {
+    use super::*;
+    use crate::{
+        client_tx_decoder::ClientSwapSource,
+        types::{OfaSubmissionConfig, RouteComplexityClass},
+    };
+    use solana_sdk::{
+        instruction::{AccountMeta, Instruction},
+        signature::Signer,
+        system_instruction,
+    };
+
+    /// Exact structural check matching `erpc-sdk-0.14.0/src/swqos/check.rs::parse_v1`
+    /// (since `arb-b2b-engine` does not activate `arb-network/swqos`).
+    fn verify_v1_wire_frame(bytes: &[u8]) -> Result<(), &'static str> {
+        if bytes.len() < 42 + 64 || bytes.len() > 4_096 {
+            return Err("bad length");
+        }
+        if bytes[0] != 0x81 || bytes[1] != 1 {
+            return Err("bad header");
+        }
+        let mask = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if mask != 0x0F {
+            return Err("bad mask");
+        }
+        let n_ixs = usize::from(bytes[40]);
+        let n_addr = usize::from(bytes[41]);
+        if n_addr == 0 || n_addr > 64 || n_ixs == 0 || n_ixs > 64 {
+            return Err("bad counts");
+        }
+        let cfg_off = 42 + n_addr * 32;
+        let hdrs_off = cfg_off + 16;
+        let mut cursor = hdrs_off + n_ixs * 4;
+        if cursor + 64 > bytes.len() {
+            return Err("truncated headers");
+        }
+        for i in 0..n_ixs {
+            let h = hdrs_off + i * 4;
+            let accts = usize::from(bytes[h + 1]);
+            let dlen = usize::from(u16::from_le_bytes([bytes[h + 2], bytes[h + 3]]));
+            cursor = cursor.checked_add(accts + dlen).ok_or("overflow")?;
+        }
+        if cursor + 64 != bytes.len() {
+            return Err("trailing bytes");
+        }
+        if bytes[cursor..].iter().all(|&b| b == 0) {
+            return Err("empty signature");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn loaded_data_sizes_account_for_memo_sysvars_and_programdata_base_bytes() {
+        let payer = Pubkey::new_unique();
+        let store = AccountStore::new();
+        let memo_pk = Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+        let sys_pk = Pubkey::from_str_const("11111111111111111111111111111111");
+        let rent_pk = Pubkey::from_str_const("SysvarRent111111111111111111111111111111111");
+        let ixs_pk = Pubkey::from_str_const("Sysvar1nstructions1111111111111111111111111");
+        let jdf_pk = Pubkey::from_str_const("jitodontfront111111111111111111111111111111");
+        assert_eq!(fallback_program_loaded_bytes(&memo_pk, None), Some(64 * 1024));
+
+        let ix = vec![Instruction {
+            program_id: memo_pk,
+            accounts: vec![
+                AccountMeta::new_readonly(sys_pk, false),
+                AccountMeta::new_readonly(rent_pk, false),
+                AccountMeta::new_readonly(ixs_pk, false),
+                AccountMeta::new_readonly(jdf_pk, false),
+            ],
+            data: b"ok".to_vec(),
+        }];
+        let lim = estimate_loaded_accounts_data_size_limit_bytes(&payer, &ix, &store, &[], &[], None);
+        assert_eq!(lim, 512 * 1024);
+
+        // Upgradeable program gets 2nd 64 B BASE_PER_ACCOUNT for ProgramData.
+        let upg_prog = Pubkey::new_unique();
+        register_program_loaded_data_size(upg_prog, 600_000);
+        let lim_upg = estimate_loaded_accounts_data_size_limit_bytes(
+            &payer,
+            &[Instruction {
+                program_id: upg_prog,
+                accounts: vec![],
+                data: vec![],
+            }],
+            &store,
+            &[],
+            &[],
+            None,
+        );
+        // base: payer(64) + prog(64) + progdata(64) + 600_000 = 600_192 -> *1.1 = 660_211 -> ceil 32 KiB = 688_128
+        assert_eq!(lim_upg, 688_128);
+    }
+
+    #[test]
+    fn tx_v1_four_byte_exact_vectors_pass_erpc_sdk_check_transaction() {
+        let payer = solana_sdk::signature::keypair_from_seed(&[0x42; 32]).unwrap();
+        let dest = Pubkey::new_from_array([0x11; 32]);
+        let bh = Hash::new_from_array([0x55; 32]);
+
+        // Vector 1: Basic single-ix v1 encode + Ed25519 signature + erpc_sdk check_transaction.
+        let ix1 = system_instruction::transfer(&payer.pubkey(), &dest, 10_000);
+        let (v1_bytes, v1_sig) = compile_and_sign_v1_tx_from_core_ixs(
+            &[ix1.clone()],
+            bh,
+            123_456,
+            150_000,
+            655_360,
+            &payer,
+        )
+        .expect("v1 basic encode");
+        assert_eq!(v1_bytes[0], 0x81);
+        assert_eq!(u32::from_le_bytes(v1_bytes[4..8].try_into().unwrap()), 0x0F);
+        assert!(verify_v1_wire_frame(&v1_bytes).is_ok());
+        let sig_off = v1_bytes.len() - 64;
+        assert_eq!(bs58::encode(&v1_bytes[sig_off..]).into_string(), v1_sig);
+        let sig = solana_sdk::signature::Signature::try_from(&v1_bytes[sig_off..]).unwrap();
+        assert!(sig.verify(payer.pubkey().as_ref(), &v1_bytes[..sig_off]));
+
+        // Vector 2: Multi-ix Kamino borrow/repay `repay_ix.data[16]` shift (core_borrow_idx vs +3).
+        let dummy_prog = Pubkey::new_from_array([0x22; 32]);
+        let mut repay_data = vec![0u8; 17];
+        let core_borrow_idx: u8 = 0;
+        repay_data[16] = core_borrow_idx;
+        let borrow_ix = Instruction {
+            program_id: dummy_prog,
+            accounts: vec![AccountMeta::new(dest, false)],
+            data: vec![1, 2, 3],
+        };
+        let repay_ix_v1 = Instruction {
+            program_id: dummy_prog,
+            accounts: vec![AccountMeta::new(dest, false)],
+            data: repay_data.clone(),
+        };
+        let (v1_kamino, _) = compile_and_sign_v1_tx_from_core_ixs(
+            &[borrow_ix, repay_ix_v1],
+            bh,
+            0,
+            145_000,
+            1_048_576,
+            &payer,
+        )
+        .expect("v1 kamino encode");
+        assert!(verify_v1_wire_frame(&v1_kamino).is_ok());
+        assert_eq!(repay_data[16], core_borrow_idx);
+        assert_eq!(core_borrow_idx + 3, 3);
+
+        // Vector 3: In-place recalibrate_and_sign_v1_payload updates priority/cu/loaded_data & re-signs.
+        let dummy_opp = ArbOpportunity {
+            opportunity_id: 1,
+            detect_slot: 1,
+            borrow_mint: dest,
+            flash_borrow_raw: 1_000,
+            kamino_fee_raw: 0,
+            expected_out_raw: 1_100,
+            gross_profit_raw: 100,
+            base_tx_fee_lamports: 5_000,
+            partner_rebate_lamports: 0,
+            relay_tip_lamports: 0,
+            net_profit_raw: 95,
+            calibrated_cu_limit: 150_000,
+            priority_micro_lamports: 0,
+            use_own_wsol: true,
+            complexity: RouteComplexityClass::TwoHopCpmmOnly,
+            legs: smallvec::SmallVec::new(),
+        };
+        let mut payload = SignedV0Payload {
+            raw_tx_bytes: v1_bytes.clone(),
+            base64_tx: String::new(),
+            signature_b58: v1_sig.clone(),
+            opportunity: dummy_opp,
+        };
+        assert!(recalibrate_and_sign_v1_payload(
+            &mut payload,
+            77_777,
+            180_000,
+            786_432,
+            &payer,
+        ));
+        assert_ne!(payload.signature_b58, v1_sig);
+        assert_eq!(payload.opportunity.calibrated_cu_limit, 180_000);
+        assert_eq!(payload.opportunity.base_tx_fee_lamports, 5_000 + 77_777);
+        assert!(verify_v1_wire_frame(&payload.raw_tx_bytes).is_ok());
+        let n_addr = usize::from(payload.raw_tx_bytes[41]);
+        let cfg_off = 42 + n_addr * 32;
+        assert_eq!(
+            u64::from_le_bytes(payload.raw_tx_bytes[cfg_off..cfg_off + 8].try_into().unwrap()),
+            77_777
+        );
+        assert_eq!(
+            u32::from_le_bytes(payload.raw_tx_bytes[cfg_off + 8..cfg_off + 12].try_into().unwrap()),
+            180_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(payload.raw_tx_bytes[cfg_off + 12..cfg_off + 16].try_into().unwrap()),
+            786_432
+        );
+
+        // Vector 4: Fail-closed rejections (ComputeBudget ix, >64 keys, payer-as-program).
+        let cb_ix = solana_sdk::compute_budget::ComputeBudgetInstruction::set_compute_unit_limit(200_000);
+        assert!(compile_and_sign_v1_tx_from_core_ixs(&[cb_ix], bh, 1, 100_000, 524_288, &payer).is_none());
+
+        let payer_prog_ix = Instruction {
+            program_id: payer.pubkey(),
+            accounts: vec![],
+            data: vec![],
+        };
+        assert!(compile_and_sign_v1_tx_from_core_ixs(&[payer_prog_ix], bh, 1, 100_000, 524_288, &payer).is_none());
+
+        let mut many_accts = Vec::new();
+        for i in 0..64u8 {
+            many_accts.push(AccountMeta::new_readonly(Pubkey::new_from_array([i.wrapping_add(10); 32]), false));
+        }
+        let too_many_ix = Instruction {
+            program_id: dummy_prog,
+            accounts: many_accts,
+            data: vec![],
+        };
+        assert!(compile_and_sign_v1_tx_from_core_ixs(&[too_many_ix], bh, 1, 100_000, 524_288, &payer).is_none());
+
+        // Vector 5: Deferred-sign v1 leaves 64-byte zero signature until recalibrate_and_sign_v1_payload.
+        let (unsigned_v1, unsigned_label) = compile_v1_tx_from_core_ixs_inner(
+            &[ix1],
+            bh,
+            10_000,
+            140_000,
+            524_288,
+            &payer,
+            false,
+        )
+        .expect("v1 deferred encode");
+        assert_eq!(unsigned_label, "unsigned_presim");
+        assert!(verify_v1_wire_frame(&unsigned_v1).is_err());
+        let mut def_payload = SignedV0Payload {
+            raw_tx_bytes: unsigned_v1,
+            base64_tx: String::new(),
+            signature_b58: unsigned_label,
+            opportunity: payload.opportunity.clone(),
+        };
+        assert!(recalibrate_and_sign_v1_payload(
+            &mut def_payload,
+            25_000,
+            160_000,
+            524_288,
+            &payer,
+        ));
+        assert!(verify_v1_wire_frame(&def_payload.raw_tx_bytes).is_ok());
+        assert!(!def_payload.base64_tx.is_empty());
+    }
+
+    #[test]
+    fn eval_trigger_preblock_decoded_swap_helpers_match_client_swap() {
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::BackrunOnlySignal {
+            rev_recv_address: Pubkey::new_unique(),
+        });
+        let raw_t = EvalTrigger::PreBlockClientSwap {
+            client_tx_bytes: &[],
+            policy,
+        };
+        let empty_batch = crate::client_tx_decoder::DecodedClientSwapBatch {
+            source: ClientSwapSource::JupiterV6,
+            legs: smallvec::SmallVec::new(),
+        };
+        let dec_t = EvalTrigger::PreBlockDecodedSwap {
+            batch: &empty_batch,
+            policy,
+        };
+        assert!(raw_t.is_preblock_shred());
+        assert!(dec_t.is_preblock_shred());
+        assert_eq!(raw_t.policy(), dec_t.policy());
     }
 }

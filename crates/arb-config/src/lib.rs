@@ -726,6 +726,9 @@ pub struct ExecutionConfig {
     /// ever submitting on-chain.
     #[serde(default)]
     pub simulate_in_dry_run: bool,
+    /// Enable zero-alloc SIMD-0385 Transaction v1 (`0x81`) egress encoding (`false` default).
+    #[serde(default)]
+    pub tx_v1_egress_enabled: bool,
     /// [F6 FIX] Budget of explicitly-addressed (non-ALT) accounts per TX.
     #[serde(default)]
     pub max_accounts_per_tx: usize,
@@ -2608,6 +2611,7 @@ mod tests {
             stale_pool_ttl_ms: 60_000,
             simulate_before_send: false,
             simulate_in_dry_run: false,
+            tx_v1_egress_enabled: false,
             max_accounts_per_tx: 0,
             jitodontfront_enabled: false,
             hot_window_ms: 2000,

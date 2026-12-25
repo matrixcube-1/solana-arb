@@ -22,9 +22,12 @@
 
 use anyhow::{bail, Context, Result};
 use arb_b2b_engine::{
-    build_synthetic_preblock_victim_v0, compute_predicted_post_swap_vaults,
-    decode_client_swaps_option_b_with_alts_and_store, extract_v0_alt_table_keys,
-    for_each_v0_alt_resolved_key, new_shared_pool_universe, recalibrate_and_sign_v0_payload,
+    build_synthetic_preblock_victim_v0, build_synthetic_preblock_victim_v0_from_batch,
+    compute_predicted_post_swap_vaults, compute_predicted_post_swap_vaults_from_batch,
+    decode_client_swaps_option_b_with_alts_and_store,
+    decode_client_swaps_option_b_with_arc_alts_and_store, extract_v0_alt_table_keys,
+    for_each_v0_alt_resolved_key_arc, new_shared_pool_universe, recalibrate_and_sign_v0_payload,
+    recalibrate_and_sign_v1_payload, v0_tx_has_unresolved_writable_alt_arc,
     solve_and_build_v0_multi_rail_stage2a,
     solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache, PoolStateEnum,
     v0_tx_has_unresolved_writable_alt, ShredSolveProfile,
@@ -196,34 +199,55 @@ struct DispatchedPending {
 }
 
 struct F3FeeOracle {
-    samples: std::collections::VecDeque<u64>,
+    samples: std::collections::VecDeque<(u64, u64)>, // (slot, fee_lamports)
     cap: usize,
+    ttl_slots: u64,
 }
 
 impl F3FeeOracle {
     fn new(cap: usize) -> Self {
+        let eff_cap = cap.clamp(8, 64);
         Self {
-            samples: std::collections::VecDeque::with_capacity(cap.max(8)),
-            cap: cap.max(8),
+            samples: std::collections::VecDeque::with_capacity(eff_cap),
+            cap: eff_cap,
+            ttl_slots: 64,
         }
     }
 
-    fn record_sample(&mut self, fee_lamports: u64) {
+    fn record_sample_at_slot(&mut self, slot: u64, fee_lamports: u64) {
         if fee_lamports == 0 {
             return;
+        }
+        while let Some(&(s, _)) = self.samples.front() {
+            if slot > 0 && s > 0 && slot.saturating_sub(s) > self.ttl_slots {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
         }
         if self.samples.len() >= self.cap {
             self.samples.pop_front();
         }
-        self.samples.push_back(fee_lamports);
+        self.samples.push_back((slot, fee_lamports));
     }
 
-    /// Winsorized p90 fee estimate resisting single-sample spoofing spikes (`> 3x` median).
-    fn winsorized_p90_lamports(&self) -> u64 {
-        if self.samples.is_empty() {
+    #[allow(dead_code)]
+    fn record_sample(&mut self, fee_lamports: u64) {
+        self.record_sample_at_slot(0, fee_lamports);
+    }
+
+    /// Winsorized p90 fee estimate resisting single-sample spoofing spikes (`> 3x` median)
+    /// and evicting entries older than `64` slots when `cur_slot > 0`.
+    fn winsorized_p90_lamports_at_slot(&self, cur_slot: u64) -> u64 {
+        let mut sorted: Vec<u64> = self
+            .samples
+            .iter()
+            .filter(|(s, _)| cur_slot == 0 || *s == 0 || cur_slot.saturating_sub(*s) <= self.ttl_slots)
+            .map(|(_, f)| *f)
+            .collect();
+        if sorted.is_empty() {
             return 0;
         }
-        let mut sorted: Vec<u64> = self.samples.iter().copied().collect();
         sorted.sort_unstable();
         let median = sorted[sorted.len() / 2];
         let ceil = median.saturating_mul(3).max(median);
@@ -235,6 +259,64 @@ impl F3FeeOracle {
         let idx = (sorted.len().saturating_sub(1) * 9) / 10;
         sorted[idx]
     }
+
+    #[allow(dead_code)]
+    fn winsorized_p90_lamports(&self) -> u64 {
+        self.winsorized_p90_lamports_at_slot(0)
+    }
+}
+
+/// Zero-RPC extraction of priority fee (lamports) from SIMD-0385 v1 (`0x81`), v0 (`0x80`), or Legacy wire TX.
+fn extract_tx_priority_fee_lamports(raw_tx: &[u8]) -> Option<u64> {
+    if raw_tx.first() == Some(&0x81) {
+        let mask = u32::from_le_bytes(raw_tx.get(4..8)?.try_into().ok()?);
+        if (mask & 0b11) != 0b11 {
+            return None;
+        }
+        let n_addr = usize::from(*raw_tx.get(41)?);
+        let cfg_off = 42usize.checked_add(n_addr.checked_mul(32)?)?;
+        let fee = u64::from_le_bytes(raw_tx.get(cfg_off..cfg_off + 8)?.try_into().ok()?);
+        return (fee > 0).then_some(fee);
+    }
+    // Parse v0 / Legacy ComputeBudget SetComputeUnitLimit (tag 2) + SetComputeUnitPrice (tag 3).
+    const CB_BYTES: [u8; 32] =
+        Pubkey::from_str_const("ComputeBudget111111111111111111111111111111").to_bytes();
+    let mut c = 0usize;
+    let n_sigs = arb_network::shred_dirty::read_compact_u16(raw_tx, &mut c)?;
+    c = c.checked_add(n_sigs.checked_mul(64)?)?;
+    if raw_tx.get(c) == Some(&0x80) {
+        c += 1;
+    }
+    c = c.checked_add(3)?;
+    let n_keys = arb_network::shred_dirty::read_compact_u16(raw_tx, &mut c)?;
+    let keys_start = c;
+    c = c.checked_add(n_keys.checked_mul(32)?)?.checked_add(32)?;
+    let n_ixs = arb_network::shred_dirty::read_compact_u16(raw_tx, &mut c)?;
+    let mut cu_limit: u64 = 200_000;
+    let mut cu_price_micro: Option<u64> = None;
+    for _ in 0..n_ixs.min(64) {
+        let pid_idx = usize::from(*raw_tx.get(c)?);
+        c += 1;
+        let a_len = arb_network::shred_dirty::read_compact_u16(raw_tx, &mut c)?;
+        c = c.checked_add(a_len)?;
+        let d_len = arb_network::shred_dirty::read_compact_u16(raw_tx, &mut c)?;
+        let data = raw_tx.get(c..c.checked_add(d_len)?)?;
+        c += d_len;
+        if pid_idx < n_keys {
+            let ko = keys_start + pid_idx * 32;
+            if raw_tx.get(ko..ko + 32) == Some(&CB_BYTES[..]) {
+                if data.len() == 5 && data[0] == 2 {
+                    cu_limit = u64::from(u32::from_le_bytes(data[1..5].try_into().ok()?));
+                } else if data.len() == 9 && data[0] == 3 {
+                    cu_price_micro = Some(u64::from_le_bytes(data[1..9].try_into().ok()?));
+                }
+            }
+        }
+    }
+    let micro = cu_price_micro?;
+    let fee = ((u128::from(cu_limit) * u128::from(micro)).div_ceil(1_000_000))
+        .min(u128::from(u64::MAX)) as u64;
+    (fee > 0).then_some(fee)
 }
 
 struct ShutdownSignals {
@@ -1032,12 +1114,57 @@ fn enqueue_backfill_keys(
     }
 }
 
+static GEYSER_RESET_GEN: AtomicU64 = AtomicU64::new(0);
+static RPC_BACKFILL_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Extract parent `pool_pk` from known Anchor TickArray / BinArray account layouts
+/// so dynamic array mutations invalidate only the owning pool instead of clearing all states.
+#[inline]
+fn extract_parent_pool_from_array_bytes(data: &[u8]) -> Option<[u8; 32]> {
+    // Raydium CLMM TickArrayState: disc[0..8], pool_id[8..40]
+    const CLMM_TA_DISC: [u8; 8] = [192, 155, 85, 205, 49, 249, 129, 42];
+    // Orca Whirlpool FixedTickArray: disc[0..8], start_tick[8..12], whirlpool[12..44] (len 9988)
+    const WHIRL_FIXED_DISC: [u8; 8] = [69, 97, 189, 190, 110, 7, 66, 187];
+    // Orca Whirlpool DynamicTickArray: disc[0..8], start_tick[8..12], whirlpool[12..44]
+    const WHIRL_DYN_DISC: [u8; 8] = [17, 216, 246, 142, 225, 199, 218, 56];
+    // Meteora DLMM BinArray: disc[0..8], index[8..16], version[16], padding[17..24], lb_pair[24..56]
+    const DLMM_BIN_DISC: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
+    // Raydium CLMM BitmapExtension: disc[0..8], pool_id[8..40]
+    const CLMM_EXT_DISC: [u8; 8] = [60, 150, 36, 219, 97, 128, 139, 153];
+    // Meteora DLMM BitmapExtension: disc[0..8], lb_pair[8..40]
+    const DLMM_EXT_DISC: [u8; 8] = [80, 111, 124, 113, 55, 237, 18, 5];
+
+    let disc: [u8; 8] = data.get(..8)?.try_into().ok()?;
+    let off = if disc == CLMM_TA_DISC || disc == CLMM_EXT_DISC || disc == DLMM_EXT_DISC {
+        8usize
+    } else if disc == WHIRL_FIXED_DISC {
+        // FixedTickArray (9988 B): disc[0..8], start_tick[8..12], ticks[12..9956], whirlpool[9956..9988].
+        if data.len() != 9_988 {
+            return None;
+        }
+        9_956usize
+    } else if disc == WHIRL_DYN_DISC {
+        12usize
+    } else if disc == DLMM_BIN_DISC {
+        24usize
+    } else {
+        return None;
+    };
+    data.get(off..off + 32)?.try_into().ok()
+}
+
 /// Thread-local (`fra-brain-rt`) persistent hydrated `PoolStateEnum` cache with exact
 /// reverse-index invalidation on every Geyser commit (`0` stale states, never stores virtual overlays).
 struct PersistentPoolStateCache {
+    universe_epoch_id: u64,
     universe_ptr: usize,
+    last_reset_gen: u64,
+    last_backfill_gen: u64,
     states: FxHashMap<u16, PoolStateEnum>,
     acct_to_pools: FxHashMap<[u8; 32], Vec<u16>>,
+    pool_pk_to_pid: FxHashMap<[u8; 32], u16>,
+    clock_sensitive_pids: Vec<u16>,
+    owner_to_pids: FxHashMap<[u8; 32], Vec<u16>>,
     dex_and_fee_owners: FxHashSet<[u8; 32]>,
 }
 
@@ -1058,25 +1185,54 @@ impl PersistentPoolStateCache {
             }
         }
         Self {
+            universe_epoch_id: u64::MAX,
             universe_ptr: 0,
+            last_reset_gen: 0,
+            last_backfill_gen: 0,
             states: FxHashMap::default(),
             acct_to_pools: FxHashMap::default(),
+            pool_pk_to_pid: FxHashMap::default(),
+            clock_sensitive_pids: Vec::new(),
+            owner_to_pids: FxHashMap::default(),
             dex_and_fee_owners,
         }
     }
 
     fn sync_universe(&mut self, snap: &PoolUniverse) {
+        let cur_reset = GEYSER_RESET_GEN.load(Ordering::Acquire);
+        let cur_bf = RPC_BACKFILL_GEN.load(Ordering::Acquire);
+        if cur_reset != self.last_reset_gen || cur_bf != self.last_backfill_gen {
+            self.last_reset_gen = cur_reset;
+            self.last_backfill_gen = cur_bf;
+            self.states.clear();
+        }
         let ptr = snap as *const PoolUniverse as usize;
-        if ptr == self.universe_ptr {
+        if snap.epoch_id == self.universe_epoch_id && ptr == self.universe_ptr {
             return;
         }
+        self.universe_epoch_id = snap.epoch_id;
         self.universe_ptr = ptr;
         self.states.clear();
         self.acct_to_pools.clear();
+        self.pool_pk_to_pid.clear();
+        self.clock_sensitive_pids.clear();
+        self.owner_to_pids.clear();
+        const PUMPSWAP_GLOBAL_CFG: &str = "ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCVXvJKqw";
+        const PUMPSWAP_FEE_CFG: &str = "5PHirr8joyTMp9JMm6nW7hNDVyEYdkzDqazxPD7RaTjx";
+        let ps_global_b = arb_quote_exact::pda::from_b58(PUMPSWAP_GLOBAL_CFG);
+        let ps_fee_b = arb_quote_exact::pda::from_b58(PUMPSWAP_FEE_CFG);
         for (idx, meta) in snap.pools.iter().enumerate() {
             let Ok(pid) = u16::try_from(idx) else {
                 break;
             };
+            self.pool_pk_to_pid.insert(meta.pool_pk.to_bytes(), pid);
+            self.owner_to_pids
+                .entry(meta.program_id.to_bytes())
+                .or_default()
+                .push(pid);
+            if matches!(meta.dex, ExecutableDex::MeteoraDlmm | ExecutableDex::RaydiumClmm) {
+                self.clock_sensitive_pids.push(pid);
+            }
             let mut add = |pk: Pubkey| {
                 let entry = self.acct_to_pools.entry(pk.to_bytes()).or_default();
                 if !entry.contains(&pid) {
@@ -1093,6 +1249,38 @@ impl PersistentPoolStateCache {
             if let Some(cfg) = meta.amm_config {
                 add(cfg);
             }
+            match meta.dex {
+                ExecutableDex::RaydiumClmm => {
+                    let (ext, _) = Pubkey::find_program_address(
+                        &[b"pool_tick_array_bitmap_extension", meta.pool_pk.as_ref()],
+                        &meta.program_id,
+                    );
+                    add(ext);
+                }
+                ExecutableDex::MeteoraDlmm => {
+                    let (ext, _) = Pubkey::find_program_address(
+                        &[b"bitmap", meta.pool_pk.as_ref()],
+                        &meta.program_id,
+                    );
+                    add(ext);
+                }
+                ExecutableDex::PumpSwap => {
+                    add(meta.token_a_mint);
+                    if let Some(gb) = ps_global_b {
+                        let entry = self.acct_to_pools.entry(gb).or_default();
+                        if !entry.contains(&pid) {
+                            entry.push(pid);
+                        }
+                    }
+                    if let Some(fb) = ps_fee_b {
+                        let entry = self.acct_to_pools.entry(fb).or_default();
+                        if !entry.contains(&pid) {
+                            entry.push(pid);
+                        }
+                    }
+                }
+                _ => {}
+            }
             for arr in &meta.prewarmed_arrays {
                 add(*arr);
             }
@@ -1100,12 +1288,20 @@ impl PersistentPoolStateCache {
     }
 
     #[inline]
-    fn invalidate_update(&mut self, pubkey_b58: &str, pk_bytes: &[u8; 32], owner: &[u8; 32]) {
+    fn invalidate_update(
+        &mut self,
+        pubkey_b58: &str,
+        pk_bytes: &[u8; 32],
+        owner: &[u8; 32],
+        data: &[u8],
+    ) {
         if self.states.is_empty() {
             return;
         }
         if pubkey_b58 == SYSVAR_CLOCK_B58 {
-            self.states.clear();
+            for &pid in &self.clock_sensitive_pids {
+                self.states.remove(&pid);
+            }
             return;
         }
         if let Some(pids) = self.acct_to_pools.get(pk_bytes) {
@@ -1113,8 +1309,24 @@ impl PersistentPoolStateCache {
                 self.states.remove(pid);
             }
         } else if self.dex_and_fee_owners.contains(owner) {
-            // Unindexed DEX/fee account mutated (e.g. tick array outside prewarmed set) -> safe clear.
-            self.states.clear();
+            if let Some(parent_pk) = extract_parent_pool_from_array_bytes(data) {
+                if let Some(&pid) = self.pool_pk_to_pid.get(&parent_pk) {
+                    self.acct_to_pools
+                        .entry(*pk_bytes)
+                        .or_default()
+                        .push(pid);
+                    self.states.remove(&pid);
+                    return;
+                }
+            }
+            if let Some(owner_pids) = self.owner_to_pids.get(owner) {
+                for pid in owner_pids {
+                    self.states.remove(pid);
+                }
+            } else {
+                // Unknown fee/global owner (e.g. PumpSwap pfee) -> safe clear.
+                self.states.clear();
+            }
         }
     }
 
@@ -1145,13 +1357,14 @@ fn drain_and_commit_geyser_updates(
     backfill_tx: Option<&mpsc::Sender<Vec<Pubkey>>>,
     in_flight_backfill: &PlRwLock<FxHashSet<Pubkey>>,
     force_flush: bool,
+    max_try_recv: usize,
     mut pool_cache_opt: Option<&mut PersistentPoolStateCache>,
 ) -> Option<(u64, u64)> {
     let now = Instant::now();
     if let Some(first) = first_opt {
         coalescer.push(first, now);
     }
-    for _ in 0..511 {
+    for _ in 0..max_try_recv {
         let Ok(upd) = exact_meta_rx.try_recv() else {
             break;
         };
@@ -1168,6 +1381,7 @@ fn drain_and_commit_geyser_updates(
     if ready.is_empty() {
         if dropped > 0 {
             store_ing.write().reset_watermark();
+            GEYSER_RESET_GEN.fetch_add(1, Ordering::Release);
         }
         return None;
     }
@@ -1180,6 +1394,7 @@ fn drain_and_commit_geyser_updates(
         let mut st = store_ing.write();
         if dropped > 0 {
             st.reset_watermark();
+            GEYSER_RESET_GEN.fetch_add(1, Ordering::Release);
         }
         for upd in ready {
             observe_slot_first_seen(upd.slot);
@@ -1196,7 +1411,7 @@ fn drain_and_commit_geyser_updates(
             } else if upd.pubkey == payer_wsol_ata_b58 {
                 update_own_wsol_ata_balance(own_wsol_bal, upd.lamports, &upd.data);
             }
-            st.upsert_if_tracked_with_full_meta(
+            let upserted = st.upsert_if_tracked_with_full_meta(
                 &upd.pubkey,
                 upd.slot,
                 upd.write_version,
@@ -1215,8 +1430,10 @@ fn drain_and_commit_geyser_updates(
                 );
             }
             if let Some(pk_b) = arb_quote_exact::pda::from_b58(&upd.pubkey) {
-                if let Some(pc) = pool_cache_opt.as_deref_mut() {
-                    pc.invalidate_update(&upd.pubkey, &pk_b, &upd.owner);
+                if upserted {
+                    if let Some(pc) = pool_cache_opt.as_deref_mut() {
+                        pc.invalidate_update(&upd.pubkey, &pk_b, &upd.owner, &upd.data);
+                    }
                 }
                 dirty_ing.ack_geyser_tx(
                     &pk_b,
@@ -1524,6 +1741,9 @@ async fn hydrate_missing_accounts_into_store(
                 }
             }
         }
+    }
+    if hydrated > 0 || marked_absent > 0 {
+        RPC_BACKFILL_GEN.fetch_add(1, Ordering::Release);
     }
     (hydrated, marked_absent)
 }
@@ -1968,6 +2188,9 @@ fn rewrite_signed_v0_for_sim_payer(
     use solana_sdk::message::VersionedMessage;
     use solana_sdk::transaction::VersionedTransaction;
 
+    if signed.raw_tx_bytes.first() == Some(&0x81) {
+        return None; // SIMD-0385 Transaction v1 uses static keys; v0 canary rewrite not applicable.
+    }
     let mut vtx: VersionedTransaction = bincode::deserialize(&signed.raw_tx_bytes).ok()?;
     if real_payer != sim_payer {
         let ata_prog = Pubkey::from_str_const(ATA_PROGRAM_STR);
@@ -2523,6 +2746,9 @@ fn estimate_realistic_v0_tx_bytes(
         message::{v0::Message as V0Msg, VersionedMessage},
         transaction::VersionedTransaction,
     };
+    if raw_tx_bytes.first() == Some(&0x81) {
+        return Some(raw_tx_bytes.len()); // SIMD-0385 Transaction v1 never uses ALTs.
+    }
     let vtx: VersionedTransaction = bincode::deserialize(raw_tx_bytes).ok()?;
     let VersionedMessage::V0(msg) = vtx.message else {
         return Some(raw_tx_bytes.len());
@@ -2659,7 +2885,7 @@ fn extract_first_tx_sig(raw_tx: &[u8]) -> Option<[u8; 64]> {
     if raw_tx.first().copied() == Some(0x81) {
         let n_sigs = usize::from(*raw_tx.get(1)?);
         let sigs_bytes = n_sigs.checked_mul(64)?;
-        if n_sigs == 0 || n_sigs > 20 || raw_tx.len() < 42usize.saturating_add(sigs_bytes) {
+        if n_sigs == 0 || n_sigs > 64 || raw_tx.len() < 42usize.saturating_add(sigs_bytes) {
             return None;
         }
         let start = raw_tx.len() - sigs_bytes;
@@ -2901,6 +3127,9 @@ fn is_shadow_alt_pk(pk: &Pubkey) -> bool {
 }
 
 fn tx_uses_shadow_alt(raw_tx_bytes: &[u8]) -> bool {
+    if raw_tx_bytes.first() == Some(&0x81) {
+        return false; // SIMD-0385 Transaction v1 uses static keys only (zero ALTs).
+    }
     let Ok(tx) = bincode::deserialize::<solana_sdk::transaction::VersionedTransaction>(raw_tx_bytes)
     else {
         return false;
@@ -3028,11 +3257,63 @@ enum DryInramVerdict {
     IncompleteState,
 }
 
+/// Extract the calibrated `loaded_accounts_data_size_limit` (u32 LE) from a SIMD-0385
+/// Transaction v1 (`0x81`, `config_mask = 0x0F`) payload so in-place CU/priority recalibration
+/// preserves the original page-aligned limit.
+fn extract_v1_loaded_data_limit(raw: &[u8]) -> Option<u32> {
+    if raw.len() < 42 + 32 + 16 + 64 || raw[0] != 0x81 {
+        return None;
+    }
+    let mask = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if mask != 0x0F {
+        return None;
+    }
+    let n_addr = usize::from(raw[41]);
+    if n_addr == 0 || n_addr > 64 {
+        return None;
+    }
+    let cfg_off = 42usize.checked_add(n_addr.checked_mul(32)?)?;
+    let end = cfg_off.checked_add(16)?;
+    if end + 64 > raw.len() {
+        return None;
+    }
+    Some(u32::from_le_bytes([
+        raw[cfg_off + 12],
+        raw[cfg_off + 13],
+        raw[cfg_off + 14],
+        raw[cfg_off + 15],
+    ]))
+}
+
+#[inline]
+fn recalibrate_and_sign_payload(
+    payload: &mut SignedV0Payload,
+    vtx: &mut VersionedTransaction,
+    cu_limit: u32,
+    prio_budget_lamports: u64,
+    payer: &Keypair,
+) -> bool {
+    if payload.raw_tx_bytes.first() == Some(&0x81) {
+        let loaded_data_limit =
+            extract_v1_loaded_data_limit(&payload.raw_tx_bytes).unwrap_or(512 * 1024);
+        recalibrate_and_sign_v1_payload(
+            payload,
+            prio_budget_lamports,
+            cu_limit,
+            loaded_data_limit,
+            payer,
+        )
+    } else {
+        recalibrate_and_sign_v0_payload(payload, vtx, cu_limit, prio_budget_lamports, payer)
+    }
+}
+
 fn run_dry_run_inram_svm_check(
     inram_svm: Option<&Arc<InRamSvmSimulator>>,
     store: &Arc<PlRwLock<AccountStore>>,
     warm_alts: &Arc<LockFreeWarmAltCache>,
     signed: &SignedV0Payload,
+    sim_vtx: Option<&VersionedTransaction>,
     legacy_spl_counts: (u32, u32),
     route: &str,
     source: &str,
@@ -3069,22 +3350,37 @@ fn run_dry_run_inram_svm_check(
         let st_guard = store.read();
         let alt_tables = warm_alts.load().active_lookup_accounts_at_slot(slot);
         if let Some((victim_vtx, overrides)) = preblock_victim_opt {
-            match bincode::deserialize::<VersionedTransaction>(&signed.raw_tx_bytes) {
-                Ok(our_vtx) => sim.simulate_v0_with_preblock_victim_from_store(
+            let owned_vtx;
+            let our_vtx_opt = if let Some(twin) = sim_vtx {
+                Some(twin)
+            } else {
+                owned_vtx = bincode::deserialize::<VersionedTransaction>(&signed.raw_tx_bytes).ok();
+                owned_vtx.as_ref()
+            };
+            match our_vtx_opt {
+                Some(our_vtx) => sim.simulate_v0_with_preblock_victim_from_store(
                     victim_vtx,
                     overrides,
-                    &our_vtx,
+                    our_vtx,
                     &st_guard,
                     &alt_tables,
                     SIM_MEASURE_CU_CAP,
                     500_000_000,
                 ),
-                Err(_) => InRamSvmOutcome::IncompleteState {
+                None => InRamSvmOutcome::IncompleteState {
                     reason: "failed bincode deserialization of VersionedTransaction".to_string(),
                     missing_keys: Vec::new(),
                     sim_us: 0,
                 },
             }
+        } else if let Some(twin) = sim_vtx {
+            sim.simulate_v0_from_store_with_payer_lamports(
+                twin,
+                &st_guard,
+                &alt_tables,
+                SIM_MEASURE_CU_CAP,
+                500_000_000,
+            )
         } else {
             sim.simulate_v0_bytes_from_store_with_payer_lamports(
                 &signed.raw_tx_bytes,
@@ -4358,7 +4654,9 @@ async fn submit_blockrazor_and_record(
 
 #[allow(clippy::too_many_arguments)]
 async fn submit_erpc_swqos_and_record(
-    rail: &ErpcSwqosRail,
+    rail: &Arc<ErpcSwqosRail>,
+    exec_handle: &tokio::runtime::Handle,
+    diag_handle: &tokio::runtime::Handle,
     tel_cl: &TelemetryHandle,
     rec_cl: &mpsc::Sender<DispatchedPending>,
     infl_cl: &AtomicUsize,
@@ -4389,7 +4687,16 @@ async fn submit_erpc_swqos_and_record(
         );
         return;
     }
-    match rail.send(signed.raw_tx_bytes.clone()).await {
+    let rail_send = Arc::clone(rail);
+    let raw_send = signed.raw_tx_bytes.clone();
+    let send_res = match exec_handle
+        .spawn(async move { rail_send.send(raw_send).await })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => Err(format!("exec_rt send join: {e}")),
+    };
+    match send_res {
         Ok(()) => {
             let quic_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
             ofa_sent_cl.fetch_add(1, Ordering::Relaxed);
@@ -4422,7 +4729,7 @@ async fn submit_erpc_swqos_and_record(
                 sig = %signed.signature_b58,
                 "[ERPC SWQOS SENT] Signed V0 handed to staked QUIC"
             );
-            tokio::spawn(simulate_v0_post_send_diag(
+            diag_handle.spawn(simulate_v0_post_send_diag(
                 sim_cl,
                 rpc_cl,
                 signed.base64_tx.clone(),
@@ -4937,7 +5244,11 @@ fn main() -> Result<()> {
 
             let rt_enabled = config.rt.enabled;
             let brain_cpu = config.rt.brain_cpu;
+            let net_cpu = config.rt.network_cpu;
+            let exec_cpu = config.rt.execution_cpu;
+            let brain_prio = config.rt.brain_priority;
             let prefault_bytes = config.rt.prefault_stack_bytes;
+            let io_excl = [brain_cpu, net_cpu, exec_cpu];
 
             let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
             rt_builder
@@ -4951,22 +5262,66 @@ fn main() -> Result<()> {
             }
             rt_builder.on_thread_start(move || {
                 if rt_enabled {
-                    let _ = arb_rt::pin_thread_to_cpus_except(brain_cpu);
+                    let _ = arb_rt::pin_thread_to_cpus_except_slice(&io_excl);
                     let _ = arb_rt::set_sched_other();
                 }
             });
 
             let runtime = rt_builder.build()?;
+            let io_handle = runtime.handle().clone();
             if rt_enabled {
-                let _ = arb_rt::pin_thread_to_cpus_except(brain_cpu);
+                let _ = arb_rt::pin_thread_to_cpus_except_slice(&io_excl);
                 let _ = arb_rt::set_sched_other();
             }
-            runtime.block_on(run_frankfurt_b2b_engine(config_path, config))
+
+            // Dedicated 1-worker QUIC / SWQoS execution runtime pinned to `execution_cpu`.
+            let exec_idx = Arc::new(AtomicUsize::new(0));
+            let exec_idx_cl = Arc::clone(&exec_idx);
+            let mut exec_builder = tokio::runtime::Builder::new_multi_thread();
+            exec_builder
+                .worker_threads(1)
+                .thread_name("fra-exec-rt")
+                .enable_all();
+            if rt_enabled && prefault_bytes > 0 {
+                let clamped = prefault_bytes.min(arb_rt::MAX_PREFAULT_STACK_BYTES);
+                exec_builder
+                    .thread_stack_size(clamped.saturating_add(arb_rt::STACK_HEADROOM_BYTES));
+            }
+            exec_builder.on_thread_start(move || {
+                let idx = exec_idx_cl.fetch_add(1, Ordering::Relaxed);
+                if rt_enabled {
+                    if idx == 0 {
+                        let _ = arb_rt::pin_thread_to_cpu(exec_cpu);
+                        if prefault_bytes > 0 {
+                            arb_rt::prefault_stack(prefault_bytes);
+                        }
+                        let _ = arb_rt::set_sched_fifo(brain_prio.saturating_sub(5).max(1));
+                    } else {
+                        let _ = arb_rt::pin_thread_to_cpus_except_slice(&io_excl);
+                        let _ = arb_rt::set_sched_other();
+                    }
+                }
+            });
+            let exec_rt = exec_builder.build()?;
+            let exec_handle = exec_rt.handle().clone();
+            let res = runtime.block_on(run_frankfurt_b2b_engine(
+                config_path,
+                config,
+                io_handle,
+                exec_handle,
+            ));
+            exec_rt.shutdown_timeout(Duration::from_secs(2));
+            res
         }
     }
 }
 
-async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Result<()> {
+async fn run_frankfurt_b2b_engine(
+    config_path: String,
+    config: AppConfig,
+    io_handle: tokio::runtime::Handle,
+    exec_handle: tokio::runtime::Handle,
+) -> Result<()> {
     let dry_run = effective_dry_run(&config);
     info!("╔══════════════════════════════════════════════════════════════════════╗");
     info!("║  SOLANA-ARB FRANKFURT — BLACK-BOX 0-ULP KAMINO B2B + KOLIBRIO OFA    ║");
@@ -5010,6 +5365,15 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     // 1. Dedicated OS-thread Telemetry + TUI Worker
     let (telemetry, telemetry_thread) = spawn_offcore_telemetry_worker(TelemetryWorkerConfig {
         excluded_brain_cpu: config.rt.enabled.then_some(config.rt.brain_cpu),
+        excluded_cpus: if config.rt.enabled {
+            vec![
+                config.rt.brain_cpu,
+                config.rt.network_cpu,
+                config.rt.execution_cpu,
+            ]
+        } else {
+            Vec::new()
+        },
         wal_jsonl_path: (!config.b2b.monitor.wal_jsonl_path.is_empty())
             .then(|| PathBuf::from(&config.b2b.monitor.wal_jsonl_path)),
         sqlite_sql_log_path: (!config.b2b.monitor.sqlite_sql_log_path.is_empty())
@@ -5616,11 +5980,16 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     enum PreBlockShredEvent {
         DecodedSwap {
             slot: u64,
+            universe_epoch_id: u64,
             tx_sig8: Option<u64>,
-            raw_tx: Vec<u8>,
+            tx_sig_full: Option<[u8; 64]>,
+            decoded_batch: arb_b2b_engine::DecodedClientSwapBatch,
             writable_watched: Vec<[u8; 32]>,
-            client_decode_alts: Vec<AddressLookupTableAccount>,
             decode_source: Option<ClientSwapSource>,
+            fec_set_index: Option<u32>,
+            max_shred_index: Option<u32>,
+            reference_tick: Option<u8>,
+            last_in_slot: bool,
         },
         UndecodedDirty {
             slot: u64,
@@ -5783,6 +6152,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 for (pid, sz) in sim_cl.loaded_program_data_sizes() {
                     arb_b2b_engine::blackbox_v0::register_program_loaded_data_size(pid, sz);
                 }
+                arb_b2b_engine::blackbox_v0::register_program_loaded_data_size(
+                    Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"),
+                    64 * 1024,
+                );
                 info!(
                     spl_loaded,
                     uses_legacy_bundled_tokenkeg = sim_cl.uses_legacy_bundled_tokenkeg(),
@@ -5857,7 +6230,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         }
     }
 
-    let client_alt_cache: Arc<PlRwLock<FxHashMap<Pubkey, AddressLookupTableAccount>>> =
+    let client_alt_cache: Arc<PlRwLock<FxHashMap<Pubkey, Arc<AddressLookupTableAccount>>>> =
         Arc::new(PlRwLock::new(FxHashMap::default()));
     const CLIENT_ALT_CACHE_TSV_PATH: &str = "/var/lib/solana-arb/client_alts.tsv";
     if let Ok(raw_tsv) = std::fs::read_to_string(CLIENT_ALT_CACHE_TSV_PATH) {
@@ -5875,7 +6248,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 .filter_map(|s| Pubkey::from_str(s.trim()).ok())
                 .collect();
             if !addresses.is_empty() && guard.len() < 32_768 {
-                guard.insert(key, AddressLookupTableAccount { key, addresses });
+                guard.insert(key, Arc::new(AddressLookupTableAccount { key, addresses }));
             }
         }
         info!(
@@ -5971,7 +6344,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         }
                                         evict_order.push_back(pk);
                                     }
-                                    guard.insert(pk, acc);
+                                    guard.insert(pk, Arc::new(acc));
                                 }
                                 if extended_existing || guard.len() / 64 > prev_len / 64 {
                                     persist_snapshot = Some(
@@ -6101,14 +6474,22 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                 verify_sig: config.erpc.udp_shreds_verify_sig,
                 allow_unscheduled_boot: true,
                 so_rcvbuf_bytes: 134_217_728,
+                busy_poll_us: if config.rt.enabled { 50 } else { 0 },
             };
             let tr_udp = Arc::clone(&leader_tracker);
             let st_udp = Arc::clone(&udp_shred_stats);
             let tx_udp = shred_batch_tx.clone();
             let rx_udp = shutdown_rx.clone();
+            let udp_rt_enabled = config.rt.enabled;
+            let udp_net_cpu = config.rt.network_cpu;
+            let udp_prio = config.rt.brain_priority.saturating_sub(10).max(1);
             std::thread::Builder::new()
                 .name("fra-shred-udp".to_string())
                 .spawn(move || {
+                    if udp_rt_enabled {
+                        let _ = arb_rt::pin_thread_to_cpu(udp_net_cpu);
+                        let _ = arb_rt::set_sched_fifo(udp_prio);
+                    }
                     run_udp_shreds_receiver(udp_cfg, tr_udp, st_udp, tx_udp, rx_udp);
                 })
                 .context("spawn fra-shred-udp thread")?;
@@ -6184,6 +6565,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         let shred_ch_drop_shred = Arc::clone(&shred_ch_drop_total);
         let shred_q_shred = Arc::clone(&shred_preblock_queued);
         let leader_tracker_shred = Arc::clone(&leader_tracker);
+        let fee_oracle_shred = Arc::clone(&fee_oracle);
         let mut dec_s_rx = shutdown_rx.clone();
         bg_tasks.push(tokio::spawn(async move {
             let mut bad_batches = 0u64;
@@ -6202,10 +6584,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             continue;
                         }
                         let snap = uni_shred.load();
-                        if let Err(_stage) = for_each_shred_tx(&batch.entries, |tx_slice| {
+                        let mut handle_shred_tx = |tx_slice: arb_network::shred_entries::ShredTxSlice<'_>| {
                             let touches_static_watched = tx_slice.touches_any(|k| watch_ro.contains(k));
                             let v0_alts = extract_v0_alt_table_keys(tx_slice.raw_tx);
-                            let mut matched_client_alts: Vec<AddressLookupTableAccount> = Vec::new();
+                            let mut matched_client_alts: Vec<Arc<AddressLookupTableAccount>> =
+                                Vec::new();
                             let mut has_known_client_alt = false;
                             let mut client_alt_misses = 0u64;
                             if !v0_alts.is_empty() {
@@ -6253,7 +6636,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             let mut touches_retail_router_alt = false;
                             let mut touches_mev_noise_alt = false;
                             if !matched_client_alts.is_empty() {
-                                for_each_v0_alt_resolved_key(
+                                for_each_v0_alt_resolved_key_arc(
                                     tx_slice.raw_tx,
                                     &matched_client_alts,
                                     |k, is_writable| {
@@ -6283,6 +6666,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             }
                             if touches_static_watched || !writable_watched.is_empty() || touches_alt_pool {
                                 watched_txs_shred.fetch_add(1, Ordering::Relaxed);
+                                if let Some(fee_l) = extract_tx_priority_fee_lamports(tx_slice.raw_tx) {
+                                    if let Some(mut fo) = fee_oracle_shred.try_write() {
+                                        fo.record_sample_at_slot(batch.slot, fee_l);
+                                    }
+                                }
                             }
                             let touches_retail_router = touches_retail_router_alt
                                 || tx_slice.touches_any(|k| retail_router_progs.contains(k));
@@ -6306,7 +6694,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 || !matched_client_alts.is_empty()
                             {
                                 let st_try = store_shred.try_read();
-                                decode_client_swaps_option_b_with_alts_and_store(
+                                decode_client_swaps_option_b_with_arc_alts_and_store(
                                     tx_slice.raw_tx,
                                     &snap,
                                     &wsol_mint,
@@ -6341,11 +6729,12 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             } else if writable_watched.is_empty() {
                                 return;
                             }
-                            let tx_sig8: Option<u64> = extract_first_tx_sig(tx_slice.raw_tx)
+                            let tx_sig_full: Option<[u8; 64]> = extract_first_tx_sig(tx_slice.raw_tx);
+                            let tx_sig8: Option<u64> = tx_sig_full
                                 .and_then(|s| s[..8].try_into().ok())
                                 .map(u64::from_le_bytes);
                             let has_unresolved_w_alt = client_alt_misses > 0
-                                && v0_tx_has_unresolved_writable_alt(
+                                && v0_tx_has_unresolved_writable_alt_arc(
                                     tx_slice.raw_tx,
                                     &matched_client_alts,
                                 );
@@ -6355,16 +6744,20 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 && (writable_watched.len() >= 2
                                     || (has_unresolved_w_alt && !writable_watched.is_empty()));
                             let decode_source = pre_decoded.as_ref().map(|b| b.source);
-                            let should_dispatch_preblock = pre_decoded.is_some();
-                            if should_dispatch_preblock {
+                            if let Some(decoded_batch) = pre_decoded {
                                 touches_pool_shred.fetch_add(1, Ordering::Relaxed);
                                 match preblock_tx_cl.try_send(PreBlockShredEvent::DecodedSwap {
                                     slot: batch.slot,
+                                    universe_epoch_id: snap.epoch_id,
                                     tx_sig8,
-                                    raw_tx: tx_slice.raw_tx.to_vec(),
+                                    tx_sig_full,
+                                    decoded_batch,
                                     writable_watched,
-                                    client_decode_alts: matched_client_alts,
                                     decode_source,
+                                    fec_set_index: batch.fec_set_index,
+                                    max_shred_index: batch.max_shred_index,
+                                    reference_tick: batch.reference_tick,
+                                    last_in_slot: batch.last_in_slot,
                                 }) {
                                     Ok(()) => {
                                         shred_q_shred.fetch_add(1, Ordering::AcqRel);
@@ -6411,7 +6804,33 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     }
                                 }
                             }
-                        }) {
+                        };
+                        let walk_res: std::result::Result<(), &'static str> =
+                            if let Some(ref idxs) = batch.tx_index {
+                                let mut ok = true;
+                                for idx in idxs {
+                                    if let Some(sl) =
+                                        arb_network::shred_entries::ShredTxSlice::from_index(
+                                            &batch.entries,
+                                            idx,
+                                        )
+                                    {
+                                        handle_shred_tx(sl);
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok {
+                                    Ok(())
+                                } else {
+                                    for_each_shred_tx(&batch.entries, &mut handle_shred_tx)
+                                        .map(|_| ())
+                                }
+                            } else {
+                                for_each_shred_tx(&batch.entries, &mut handle_shred_tx).map(|_| ())
+                            };
+                        if walk_res.is_err() {
                             bad_batches = bad_batches.saturating_add(1);
                             shred_bad_batches_shred.fetch_add(1, Ordering::Relaxed);
                             if bad_batches <= 5 || bad_batches % 100 == 0 {
@@ -6998,10 +7417,21 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
             }
         }
     }
-    // Rail 3: ERPC SWQoS QUIC (autonomous persistent Frankfurt connection, 0 tip by default).
+    // Rail 3: ERPC SWQoS QUIC (autonomous persistent Frankfurt connection on `exec_rt`, ICMP probe on `io_rt`).
     let mut swqos_rail: Option<Arc<ErpcSwqosRail>> = None;
     if !dry_run && config.erpc_swqos.enabled {
-        match ErpcSwqosRail::connect(&config.erpc_swqos).await {
+        let sw_cfg_boot = config.erpc_swqos.clone();
+        let probe_h = io_handle.clone();
+        let conn_res = match exec_handle
+            .spawn(async move {
+                ErpcSwqosRail::connect_with_probe_handle(&sw_cfg_boot, Some(probe_h)).await
+            })
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => Err(format!("exec_rt join: {e}")),
+        };
+        match conn_res {
             Ok(rail) => {
                 let conns = rail.connection_summaries();
                 info!(
@@ -7072,10 +7502,12 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
     let (exact_meta_tx, mut exact_meta_rx) = mpsc::channel::<ExactAccountUpdate>(262_144);
     let exact_drops = Arc::new(AtomicU64::new(0));
     let io_handle = tokio::runtime::Handle::current();
+    let exec_handle_brain = exec_handle.clone();
     let brain_rt_enabled = config.rt.enabled;
     let brain_cpu = config.rt.brain_cpu;
     let brain_prio = config.rt.brain_priority;
     let brain_prefault = config.rt.prefault_stack_bytes;
+    let tx_v1_egress_enabled = config.execution.tx_v1_egress_enabled;
     let brain_thread = {
         let store_ing = Arc::clone(&exact_store);
         let drops_ing = Arc::clone(&exact_drops);
@@ -7240,36 +7672,44 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                     let mut last_eval_slot_by_mint: HashMap<Pubkey, (u64, u64)> = HashMap::new();
                     let mut pair_slot_dedup: FxHashMap<[u16; 4], u64> = FxHashMap::default();
                     let mut persistent_pool_cache = PersistentPoolStateCache::new();
+                    let mut pending_geyser_meta: Option<(u64, u64)> = None;
+                    let mut pending_geyser_mints: Vec<Pubkey> = Vec::with_capacity(32);
                     let mut seen_shred_sigs: std::collections::VecDeque<[u8; 64]> =
                         std::collections::VecDeque::with_capacity(4_096);
                     let mut seen_shred_sig_set: HashSet<[u8; 64]> = HashSet::with_capacity(4_096);
                     loop {
                         let flush_deadline = geyser_coalescer.next_flush_deadline();
-                        let wake = tokio::select! {
-                            biased;
-                            _ = s_rx.changed() => {
-                                if *s_rx.borrow() { break; }
-                                continue;
-                            }
-                            maybe_shred = preblock_rx.recv(), if !preblock_rx_closed => {
-                                match maybe_shred {
-                                    Some(item) => BrainWake::Shred(item),
-                                    None => {
-                                        preblock_rx_closed = true;
-                                        continue;
+                        let wake = if pending_geyser_meta.is_some()
+                            && shred_q_ing.load(Ordering::Acquire) == 0
+                        {
+                            BrainWake::GeyserFlush
+                        } else {
+                            tokio::select! {
+                                biased;
+                                _ = s_rx.changed() => {
+                                    if *s_rx.borrow() { break; }
+                                    continue;
+                                }
+                                maybe_shred = preblock_rx.recv(), if !preblock_rx_closed => {
+                                    match maybe_shred {
+                                        Some(item) => BrainWake::Shred(item),
+                                        None => {
+                                            preblock_rx_closed = true;
+                                            continue;
+                                        }
                                     }
                                 }
-                            }
-                            maybe_first = exact_meta_rx.recv() => {
-                                let Some(item) = maybe_first else { break; };
-                                BrainWake::Geyser(item)
-                            }
-                            _ = async {
-                                if let Some(dl) = flush_deadline {
-                                    tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                                maybe_first = exact_meta_rx.recv() => {
+                                    let Some(item) = maybe_first else { break; };
+                                    BrainWake::Geyser(item)
                                 }
-                            }, if flush_deadline.is_some() => {
-                                BrainWake::GeyserFlush
+                                _ = async {
+                                    if let Some(dl) = flush_deadline {
+                                        tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                                    }
+                                }, if flush_deadline.is_some() => {
+                                    BrainWake::GeyserFlush
+                                }
                             }
                         };
 
@@ -7298,6 +7738,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     Some(&backfill_tx_ing),
                                     &in_flight_bf_ing,
                                     false,
+                                    511,
                                     Some(&mut persistent_pool_cache),
                                 ) else {
                                     continue;
@@ -7317,7 +7758,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 touched_mints.clear();
                                 let snap = uni_ing.load();
                                 persistent_pool_cache.sync_universe(&snap);
-                                let Some((bs, bw)) = drain_and_commit_geyser_updates(
+                                let drained = drain_and_commit_geyser_updates(
                                     None,
                                     &mut exact_meta_rx,
                                     &mut geyser_coalescer,
@@ -7337,8 +7778,19 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     Some(&backfill_tx_ing),
                                     &in_flight_bf_ing,
                                     false,
+                                    511,
                                     Some(&mut persistent_pool_cache),
-                                ) else {
+                                );
+                                let merged = match (pending_geyser_meta.take(), drained) {
+                                    (Some((s1, w1)), Some((s2, w2))) => Some((s1.max(s2), w1.max(w2))),
+                                    (a, b) => a.or(b),
+                                };
+                                for pm in pending_geyser_mints.drain(..) {
+                                    if !touched_mints.contains(&pm) {
+                                        touched_mints.push(pm);
+                                    }
+                                }
+                                let Some((bs, bw)) = merged else {
                                     continue;
                                 };
                                 if touched_mints.is_empty() {
@@ -7369,11 +7821,16 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             }
                             BrainWake::Shred(PreBlockShredEvent::DecodedSwap {
                                 slot: shred_slot,
+                                universe_epoch_id,
                                 tx_sig8: shred_sig8_u64,
-                                raw_tx,
+                                tx_sig_full: shred_sig_opt,
+                                decoded_batch,
                                 writable_watched,
-                                client_decode_alts,
                                 decode_source,
+                                fec_set_index: _shred_fec_set_index,
+                                max_shred_index: _shred_max_shred_index,
+                                reference_tick,
+                                last_in_slot,
                             }) => {
                                 let decoded_ok = decode_source.is_some();
                                 let _shred_queue_guard =
@@ -7381,6 +7838,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 touched_mints.clear();
                                 let snap = uni_ing.load();
                                 persistent_pool_cache.sync_universe(&snap);
+                                // Guard against stale universe epoch IDs across hot-reloads.
+                                let epoch_ok = snap.epoch_id == universe_epoch_id;
                                 // Drain ONLY completed coalesced Geyser transactions BEFORE Shred evaluation
                                 // so `AccountStore` advances cleanly without partial-transaction state tearing.
                                 let drained_meta = drain_and_commit_geyser_updates(
@@ -7403,6 +7862,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     Some(&backfill_tx_ing),
                                     &in_flight_bf_ing,
                                     false,
+                                    64,
                                     Some(&mut persistent_pool_cache),
                                 );
                                 if let Some(ref lt) = leader_tracker_ing {
@@ -7474,10 +7934,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 < MAX_CONCURRENT_HTTP_SUBMITS
                                             && (br_ready || swqos_ready || ofa_ready)
                                     };
-                                    if !gate_ok {
+                                    if !gate_ok || !epoch_ok {
                                         shred_gate_ing.fetch_add(1, Ordering::Relaxed);
                                     } else {
-                                        let shred_sig_opt = extract_first_tx_sig(&raw_tx);
                                         let _shred_sig8: Option<[u8; 8]> =
                                             shred_sig_opt.and_then(|s| s[..8].try_into().ok());
                                         let (cur_slot, already_applied_in_store) = {
@@ -7536,8 +7995,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             }
                                             let t0 = Instant::now();
                                             let bh = Hash::new_from_array(bh_bytes);
-                                            let trigger = EvalTrigger::PreBlockClientSwap {
-                                                client_tx_bytes: &raw_tx,
+                                            let trigger = EvalTrigger::PreBlockDecodedSwap {
+                                                batch: &decoded_batch,
                                                 policy: B2bBidPolicy::SelfOriginatingOfa(ofa_mode),
                                             };
                                             let mut eval_cfg = solver_cfg;
@@ -7609,7 +8068,11 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                 None
                                             };
                                             if !has_intra_slot_shred_lock(shred_slot, &writable_watched) {
-                                            let shred_elapsed_ms = global_slot_elapsed_ms(shred_slot);
+                                            let reference_tick_poh_ms = reference_tick
+                                                .map(|t| (u64::from(t).saturating_mul(400)) / 64)
+                                                .unwrap_or(0);
+                                            let shred_elapsed_ms = global_slot_elapsed_ms(shred_slot)
+                                                .max(reference_tick_poh_ms);
                                             let shred_tail_guard_ms = if preblock_skip_window_ms >= 400 {
                                                 80
                                             } else {
@@ -7621,9 +8084,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             {
                                                 shred_gate_ing.fetch_add(1, Ordering::Relaxed);
                                             } else {
-                                            let _f3_winsor_floor = fee_oracle_ing
+                                            let f3_winsor_floor = fee_oracle_ing
                                                 .try_read()
-                                                .map(|o| o.winsorized_p90_lamports())
+                                                .map(|o| o.winsorized_p90_lamports_at_slot(shred_slot))
                                                 .unwrap_or(0);
                                             let shred_jito_confirmed = leader_tracker_ing
                                                 .as_deref()
@@ -7659,7 +8122,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             } else {
                                                 global_prio_cap
                                             };
-                                            let shred_swqos_policy: Option<(u64, u64)> =
+                                            let shred_swqos_policy: Option<(u64, u64)> = if last_in_slot {
+                                                None // Skip All-Pay SWQoS on final shred of slot.
+                                            } else {
                                                 match leader_tracker_ing.as_deref() {
                                                     Some(t) => t
                                                         .arrival_leader_swqos_stage2a_policy(
@@ -7673,13 +8138,18 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         .map(|k_bps| (k_bps, eff_shred_swqos_cap)),
                                                     None if fail_closed_on_unknown_rtt => None,
                                                     None => Some((10_000u64, eff_shred_swqos_cap)),
-                                                };
+                                                }
+                                            };
                                             if swqos_cfg_shred.is_some() && shred_swqos_policy.is_none() {
                                                 leader_geo_skips_ing.fetch_add(1, Ordering::Relaxed);
                                             }
                                             if let Some(ref mut sc) = swqos_cfg_shred {
                                                 sc.policy_override = Some(shred_swqos_policy);
                                                 sc.max_priority_fee_lamports = Some(eff_shred_swqos_cap);
+                                                sc.local_pool_p90_prio_lamports =
+                                                    (f3_winsor_floor > 0).then_some(f3_winsor_floor);
+                                                sc.leader_block_engine_ok = shred_jito_confirmed;
+                                                sc.tx_v1_egress_enabled = tx_v1_egress_enabled;
                                             }
                                             let shred_inram_ready = !dry_run
                                                 && shredstream_live_send
@@ -7725,7 +8195,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     &st_ro,
                                                     &dirty_ing,
                                                     &alt_guard,
-                                                    &client_decode_alts,
+                                                    &[],
                                                     bh,
                                                     &kamino_ing,
                                                     &payer_ing,
@@ -7785,22 +8255,13 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     let alt_guard = alts_ing.load();
                                                     let active_alts = alt_guard
                                                         .active_lookup_accounts_at_slot(shred_slot);
-                                                    let mut dec_alts = Vec::with_capacity(
-                                                        active_alts.len()
-                                                            + client_decode_alts.len(),
-                                                    );
-                                                    dec_alts.extend(active_alts.iter().cloned());
-                                                    dec_alts
-                                                        .extend(client_decode_alts.iter().cloned());
-                                                    build_synthetic_preblock_victim_v0(
-                                                        &raw_tx,
+                                                    build_synthetic_preblock_victim_v0_from_batch(
+                                                        &decoded_batch,
                                                         SYNTH_PREBLOCK_VICTIM_PK,
                                                         &snap,
                                                         &st_ro,
-                                                        &dec_alts,
                                                         &active_alts,
                                                         &wsol_mint,
-                                                        &usdc_mint,
                                                         bh,
                                                         max_slot_lag,
                                                         array_radius,
@@ -7949,9 +8410,17 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                                 dual.legacy_spl_cu_counts,
                                                                                 sim.uses_legacy_bundled_tokenkeg(),
                                                                             );
-                                                                            // Preserve 25k-35k CU headroom for final Kamino `flash_repay` CPI on Kamino routes.
+                                                                            // Replace old flat 225k floor with calibrated mode floors.
                                                                             let outbound_cu_limit = if !sw_p.opportunity.use_own_wsol {
-                                                                                raw_outbound_cu_limit.max(225_000)
+                                                                                let is_cp = matches!(
+                                                                                    sw_p.opportunity.complexity,
+                                                                                    arb_b2b_engine::RouteComplexityClass::TwoHopCpmmOnly
+                                                                                );
+                                                                                if is_cp {
+                                                                                    raw_outbound_cu_limit.max(145_000)
+                                                                                } else {
+                                                                                    raw_outbound_cu_limit.saturating_add(5_000).max(150_000)
+                                                                                }
                                                                             } else {
                                                                                 raw_outbound_cu_limit
                                                                             };
@@ -7986,7 +8455,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                             ) =
                                                                                 dual.tx_swqos_vtx
                                                                             {
-                                                                                if recalibrate_and_sign_v0_payload(
+                                                                                if recalibrate_and_sign_payload(
                                                                                     sw_p,
                                                                                     sw_vtx,
                                                                                     outbound_cu_limit as u32,
@@ -8136,10 +8605,14 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                         let sim_cl = sim_http_ing.clone();
                                                                         let rpc_cl = rpc_url_ing.clone();
                                                                         let route_lbl = route.clone();
+                                                                        let exec_cl = exec_handle_brain.clone();
+                                                                        let diag_cl = io_handle.clone();
                                                                         io_handle.spawn(async move {
                                                                             let _swqos_guard = swqos_task_guard;
                                                                             submit_erpc_swqos_and_record(
                                                                                 &rail_cl,
+                                                                                &exec_cl,
+                                                                                &diag_cl,
                                                                                 &tel_cl,
                                                                                 &rec_cl,
                                                                                 &infl_cl,
@@ -8358,18 +8831,10 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                 && dry_primary.opportunity.flash_borrow_raw <= 55_000_000;
                                                         let pred_vaults = {
                                                             let st_ro = store_ing.read();
-                                                            let mut dec_alts_pv = Vec::with_capacity(
-                                                                active_alts_snap.len() + client_decode_alts.len(),
-                                                            );
-                                                            dec_alts_pv.extend(active_alts_snap.iter().cloned());
-                                                            dec_alts_pv.extend(client_decode_alts.iter().cloned());
-                                                            compute_predicted_post_swap_vaults(
-                                                                &raw_tx,
+                                                            compute_predicted_post_swap_vaults_from_batch(
+                                                                &decoded_batch,
                                                                 &snap,
                                                                 &st_ro,
-                                                                &dec_alts_pv,
-                                                                &wsol_mint,
-                                                                &usdc_mint,
                                                                 max_slot_lag,
                                                                 array_radius,
                                                             )
@@ -8419,11 +8884,19 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             wsol_mint,
                                                             dry_out_atas,
                                                         );
+                                                        let dry_sim_vtx = if dual.tx_swqos.is_some() {
+                                                            dual.tx_swqos_vtx.as_ref()
+                                                        } else if dual.tx_br.is_some() {
+                                                            dual.tx_br_vtx.as_ref()
+                                                        } else {
+                                                            dual.tx_jito_vtx.as_ref()
+                                                        };
                                                         let (_, dry_verdict) = run_dry_run_inram_svm_check(
                                                             inram_svm_ing.as_ref(),
                                                             &store_ing,
                                                             &alts_ing,
                                                             &dry_primary,
+                                                            dry_sim_vtx,
                                                             dual.legacy_spl_cu_counts,
                                                             &route,
                                                             "SHRED",
@@ -8467,10 +8940,26 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                         shred_sig8_u64,
                                     );
                                 }
-                                let Some((bs, bw)) = drained_meta else {
+                                let merged_meta = match (pending_geyser_meta.take(), drained_meta) {
+                                    (Some((s1, w1)), Some((s2, w2))) => Some((s1.max(s2), w1.max(w2))),
+                                    (a, b) => a.or(b),
+                                };
+                                for pm in pending_geyser_mints.drain(..) {
+                                    if !touched_mints.contains(&pm) {
+                                        touched_mints.push(pm);
+                                    }
+                                }
+                                let Some((bs, bw)) = merged_meta else {
                                     continue;
                                 };
                                 if touched_mints.is_empty() {
+                                    continue;
+                                }
+                                // If more Shreds are still queued behind this one, defer Geyser eval
+                                // to `BrainWake::GeyserFlush` so Shreds drain first with zero dropped mints.
+                                if shred_q_ing.load(Ordering::Acquire) > 1 {
+                                    pending_geyser_meta = Some((bs, bw));
+                                    pending_geyser_mints.extend(touched_mints.drain(..));
                                     continue;
                                 }
                                 (snap, bs, bw)
@@ -8697,6 +9186,13 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                 if let Some(ref mut sc) = swqos_cfg_geyser {
                                     sc.policy_override = Some(geyser_swqos_policy);
                                     sc.max_priority_fee_lamports = Some(eff_geyser_swqos_cap);
+                                    let f_p90_g = fee_oracle_ing
+                                        .try_read()
+                                        .map(|o| o.winsorized_p90_lamports_at_slot(batch_slot))
+                                        .unwrap_or(0);
+                                    sc.local_pool_p90_prio_lamports = (f_p90_g > 0).then_some(f_p90_g);
+                                    sc.leader_block_engine_ok = geyser_jito_confirmed;
+                                    sc.tx_v1_egress_enabled = tx_v1_egress_enabled;
                                 }
                                 let stage2a_policy = Stage2aExecutionPolicy {
                                     min_gross_profit_lamports,
@@ -8740,34 +9236,44 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                     )
                                 };
                                 if let Some(mut dual) = dual_opt {
-                                    let Some(primary_ref) = (if dry_run && swqos_cfg_enabled {
-                                        dual.tx_swqos
-                                            .as_ref()
-                                            .or(dual.tx_jito.as_ref())
-                                            .or(dual.tx_br.as_ref())
-                                    } else {
-                                        dual.tx_jito
-                                            .as_ref()
-                                            .or(dual.tx_br.as_ref())
-                                            .or(dual.tx_swqos.as_ref())
-                                    }) else {
-                                        continue;
-                                    };
+                                    let (primary_ref, primary_is_swqos) =
+                                        if dry_run && swqos_cfg_enabled {
+                                            if let Some(sw) = dual.tx_swqos.as_ref() {
+                                                (sw, true)
+                                            } else if let Some(j) = dual.tx_jito.as_ref() {
+                                                (j, false)
+                                            } else if let Some(b) = dual.tx_br.as_ref() {
+                                                (b, false)
+                                            } else {
+                                                continue;
+                                            }
+                                        } else if let Some(j) = dual.tx_jito.as_ref() {
+                                            (j, false)
+                                        } else if let Some(b) = dual.tx_br.as_ref() {
+                                            (b, false)
+                                        } else if let Some(sw) = dual.tx_swqos.as_ref() {
+                                            (sw, true)
+                                        } else {
+                                            continue;
+                                        };
                                     let solve_us =
                                         u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                                     let route = format_route_label(&snap, primary_ref);
                                     if dry_run {
                                         let mut signed = primary_ref.clone();
-                                        let mut dry_vtx_opt = if swqos_cfg_enabled && dual.tx_swqos_vtx.is_some() {
+                                        let mut dry_vtx_opt = if primary_is_swqos {
                                             dual.tx_swqos_vtx.clone()
+                                        } else if dual.tx_jito.is_some() {
+                                            dual.tx_jito_vtx.clone()
                                         } else {
-                                            dual.tx_jito_vtx.clone().or_else(|| dual.tx_br_vtx.clone())
+                                            dual.tx_br_vtx.clone()
                                         };
                                         let (dry_inram_cal, _) = run_dry_run_inram_svm_check(
                                             inram_svm_ing.as_ref(),
                                             &store_ing,
                                             &alts_ing,
                                             &signed,
+                                            dry_vtx_opt.as_ref(),
                                             dual.legacy_spl_cu_counts,
                                             &route,
                                             "GEYSER",
@@ -8788,11 +9294,22 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                             if max_outbound_cu_limit == 0
                                                 || proj_cu <= u64::from(max_outbound_cu_limit)
                                             {
-                                                let _ = recalibrate_and_sign_v0_payload(
+                                                let dry_prio_budget = if primary_is_swqos {
+                                                    dual.swqos_prio_budget_lamports
+                                                } else {
+                                                    (u128::from(
+                                                        signed.opportunity.calibrated_cu_limit,
+                                                    ) * u128::from(
+                                                        signed.opportunity.priority_micro_lamports,
+                                                    ))
+                                                    .div_ceil(1_000_000)
+                                                        as u64
+                                                };
+                                                let _ = recalibrate_and_sign_payload(
                                                     &mut signed,
                                                     dry_vtx,
                                                     proj_cu as u32,
-                                                    dual.swqos_prio_budget_lamports,
+                                                    dry_prio_budget,
                                                     &payer_ing,
                                                 );
                                             }
@@ -8851,11 +9368,38 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     >= min_sol_lamports
                                                     && wal_lamports_ing.load(Ordering::Relaxed) > 0
                                                 {
-                                                    Some(signed.base64_tx.clone())
+                                                    if signed.raw_tx_bytes.first() == Some(&0x81) {
+                                                        dry_vtx_opt
+                                                            .as_ref()
+                                                            .and_then(|v| {
+                                                                bincode::serialize(v).ok()
+                                                            })
+                                                            .map(|b| B64.encode(&b))
+                                                    } else {
+                                                        Some(signed.base64_tx.clone())
+                                                    }
                                                 } else if let Some(sim_pk) = sim_payer_override {
-                                                    rewrite_signed_v0_for_sim_payer(
-                                                        &signed, payer_pk, sim_pk,
-                                                    )
+                                                    if signed.raw_tx_bytes.first() == Some(&0x81) {
+                                                        dry_vtx_opt
+                                                            .as_ref()
+                                                            .and_then(|v| {
+                                                                bincode::serialize(v).ok()
+                                                            })
+                                                            .and_then(|b| {
+                                                                let mut twin_payload =
+                                                                    signed.clone();
+                                                                twin_payload.raw_tx_bytes = b;
+                                                                rewrite_signed_v0_for_sim_payer(
+                                                                    &twin_payload,
+                                                                    payer_pk,
+                                                                    sim_pk,
+                                                                )
+                                                            })
+                                                    } else {
+                                                        rewrite_signed_v0_for_sim_payer(
+                                                            &signed, payer_pk, sim_pk,
+                                                        )
+                                                    }
                                                 } else {
                                                     None
                                                 };
@@ -9159,7 +9703,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                 if let (Some(ref mut sw_p), Some(ref mut sw_vtx)) =
                                                                     (dual.tx_swqos.as_mut(), dual.tx_swqos_vtx.as_mut())
                                                                 {
-                                                                    if !recalibrate_and_sign_v0_payload(
+                                                                    if !recalibrate_and_sign_payload(
                                                                         sw_p,
                                                                         sw_vtx,
                                                                         outbound_cu_limit as u32,
@@ -10057,7 +10601,9 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                     geyser_inram_passed_units_swqos;
                                                 let already_tried_inram =
                                                     geyser_inram_attempted_swqos;
-                                                io_handle.spawn(async move {
+                                                let exec_cl = exec_handle_brain.clone();
+                                                                                let diag_cl = io_handle.clone();
+                                                                                io_handle.spawn(async move {
                                                     let _presim_guard = presim_guard;
                                                     let claim_swqos = || -> bool {
                                                         if swqos_on_shred
@@ -10128,6 +10674,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                         );
                                                         submit_erpc_swqos_and_record(
                                                             &rail_cl,
+                                                            &exec_cl,
+                                                            &diag_cl,
                                                             &tel_cl,
                                                             &rec_cl,
                                                             &infl_cl,
@@ -10212,7 +10760,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                     if let Some(ref mut sw_vtx) =
                                                                         swqos_vtx_opt
                                                                     {
-                                                                        if !recalibrate_and_sign_v0_payload(
+                                                                        if !recalibrate_and_sign_payload(
                                                                             &mut tx_swqos,
                                                                             sw_vtx,
                                                                             outbound_cu_limit as u32,
@@ -10252,6 +10800,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                     );
                                                                     submit_erpc_swqos_and_record(
                                                                         &rail_cl,
+                                                                        &exec_cl,
+                                                                        &diag_cl,
                                                                         &tel_cl,
                                                                         &rec_cl,
                                                                         &infl_cl,
@@ -10334,7 +10884,25 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             }
                                                         }
                                                     }
-                                                    let rpc_sim_b64 = if tx_swqos.base64_tx.is_empty() {
+                                                    let rpc_sim_b64 = if tx_swqos.raw_tx_bytes.first() == Some(&0x81) {
+                                                        match swqos_vtx_opt
+                                                            .as_ref()
+                                                            .and_then(|v| bincode::serialize(v).ok())
+                                                        {
+                                                            Some(bytes) => B64.encode(&bytes),
+                                                            None => {
+                                                                sg_abort_cl.fetch_add(
+                                                                    1,
+                                                                    Ordering::Relaxed,
+                                                                );
+                                                                geyser_presim_rej_cl.fetch_add(
+                                                                    1,
+                                                                    Ordering::Relaxed,
+                                                                );
+                                                                return;
+                                                            }
+                                                        }
+                                                    } else if tx_swqos.base64_tx.is_empty() {
                                                         B64.encode(&tx_swqos.raw_tx_bytes)
                                                     } else {
                                                         tx_swqos.base64_tx.clone()
@@ -10374,7 +10942,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                                 return;
                                                             }
                                                             if let Some(ref mut sw_vtx) = swqos_vtx_opt {
-                                                                if !recalibrate_and_sign_v0_payload(
+                                                                if !recalibrate_and_sign_payload(
                                                                     &mut tx_swqos,
                                                                     sw_vtx,
                                                                     rpc_outbound_cu as u32,
@@ -10405,6 +10973,8 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                                                             );
                                                             submit_erpc_swqos_and_record(
                                                                 &rail_cl,
+                                                                &exec_cl,
+                                                                &diag_cl,
                                                                 &tel_cl,
                                                                 &rec_cl,
                                                                 &infl_cl,
@@ -10622,6 +11192,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                         {
                             let mut st = store_geys.write();
                             st.reset_watermark();
+                            GEYSER_RESET_GEN.fetch_add(1, Ordering::Release);
                         }
                         tokio::select! {
                             _ = s_rx.changed() => {
@@ -11118,7 +11689,7 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
                             ) {
                                 let _ = calt_refresh_ws.try_send(*tbl_pk);
                             }
-                            list.push(acc.clone());
+                            list.push((*acc).clone());
                         } else {
                             let _ = calt_req_ws.try_send(*tbl_pk);
                         }
@@ -11926,6 +12497,13 @@ async fn run_frankfurt_b2b_engine(config_path: String, config: AppConfig) -> Res
         Err(e) => {
             warn!("[SHUTDOWN] Failed awaiting fra-brain-rt join: {}", e);
         }
+    }
+    if let Some(rail_close) = swqos_rail.clone() {
+        let _ = exec_handle
+            .spawn(async move {
+                rail_close.close().await;
+            })
+            .await;
     }
     match tokio::task::spawn_blocking(move || telemetry_thread.join()).await {
         Ok(Ok(())) => {
@@ -13566,27 +14144,114 @@ mod tests {
         // Prewarmed tick array invalidates exact pool_id=0 only.
         cache.states.insert(0, PoolStateEnum::Unready);
         cache.states.insert(1, PoolStateEnum::Unready);
-        cache.invalidate_update(&arr0.to_string(), &arr0.to_bytes(), &[0u8; 32]);
+        cache.invalidate_update(&arr0.to_string(), &arr0.to_bytes(), &[0u8; 32], &[]);
         assert!(!cache.states.contains_key(&0));
         assert!(cache.states.contains_key(&1));
 
-        // Unknown account owned by RaydiumCLMM clears all states conservatively.
+        // Unknown account owned by RaydiumCLMM falls back to clearing all RaydiumCLMM pools (pool 0)
+        // while leaving unrelated owner states intact.
         cache.states.insert(0, PoolStateEnum::Unready);
+        cache.states.insert(99, PoolStateEnum::Unready);
         let clmm_owner = arb_quote_exact::pda::from_b58(arb_quote_exact::pda::RAYDIUM_CLMM).unwrap();
         let unknown_pk = Pubkey::new_unique();
-        cache.invalidate_update(&unknown_pk.to_string(), &unknown_pk.to_bytes(), &clmm_owner);
-        assert!(cache.states.is_empty());
+        cache.invalidate_update(&unknown_pk.to_string(), &unknown_pk.to_bytes(), &clmm_owner, &[]);
+        assert!(!cache.states.contains_key(&0));
+        assert!(cache.states.contains_key(&99));
 
-        // SysvarClock update clears all states conservatively.
+        // SysvarClock update surgically clears clock-sensitive pools (CLMM = pool 0) only.
         cache.states.insert(0, PoolStateEnum::Unready);
+        cache.states.insert(99, PoolStateEnum::Unready);
         let clk_b = arb_quote_exact::pda::from_b58(SYSVAR_CLOCK_B58).unwrap();
-        cache.invalidate_update(SYSVAR_CLOCK_B58, &clk_b, &[0u8; 32]);
-        assert!(cache.states.is_empty());
+        cache.invalidate_update(SYSVAR_CLOCK_B58, &clk_b, &[0u8; 32], &[]);
+        assert!(!cache.states.contains_key(&0));
+        assert!(cache.states.contains_key(&99));
 
         // Unrelated non-DEX account does NOT evict cached state.
         cache.states.insert(0, PoolStateEnum::Unready);
         let unrelated = Pubkey::new_unique();
-        cache.invalidate_update(&unrelated.to_string(), &unrelated.to_bytes(), &[9u8; 32]);
+        cache.invalidate_update(&unrelated.to_string(), &unrelated.to_bytes(), &[9u8; 32], &[]);
         assert!(cache.states.contains_key(&0));
+    }
+
+    #[test]
+    fn extract_parent_pool_from_array_bytes_matches_all_six_anchor_layouts() {
+        let pool_pk = [0xABu8; 32];
+
+        // Raydium CLMM TickArrayState: disc[0..8], pool_id[8..40]
+        let mut clmm_ta = vec![0u8; 10_240];
+        clmm_ta[..8].copy_from_slice(&[192, 155, 85, 205, 49, 249, 129, 42]);
+        clmm_ta[8..40].copy_from_slice(&pool_pk);
+        assert_eq!(extract_parent_pool_from_array_bytes(&clmm_ta), Some(pool_pk));
+
+        // Raydium CLMM BitmapExtension: disc[0..8], pool_id[8..40]
+        let mut clmm_ext = vec![0u8; 1_832];
+        clmm_ext[..8].copy_from_slice(&[60, 150, 36, 219, 97, 128, 139, 153]);
+        clmm_ext[8..40].copy_from_slice(&pool_pk);
+        assert_eq!(extract_parent_pool_from_array_bytes(&clmm_ext), Some(pool_pk));
+
+        // Orca Whirlpool FixedTickArray (9988 B): whirlpool[9956..9988], NOT [12..44]!
+        let mut whirl_fixed = vec![0u8; 9_988];
+        whirl_fixed[..8].copy_from_slice(&[69, 97, 189, 190, 110, 7, 66, 187]);
+        whirl_fixed[12..44].copy_from_slice(&[0x11u8; 32]); // tick #0 noise
+        whirl_fixed[9_956..9_988].copy_from_slice(&pool_pk);
+        assert_eq!(extract_parent_pool_from_array_bytes(&whirl_fixed), Some(pool_pk));
+        assert_eq!(extract_parent_pool_from_array_bytes(&whirl_fixed[..500]), None);
+
+        // Orca Whirlpool DynamicTickArray: disc[0..8], start_tick[8..12], whirlpool[12..44]
+        let mut whirl_dyn = vec![0u8; 148];
+        whirl_dyn[..8].copy_from_slice(&[17, 216, 246, 142, 225, 199, 218, 56]);
+        whirl_dyn[12..44].copy_from_slice(&pool_pk);
+        assert_eq!(extract_parent_pool_from_array_bytes(&whirl_dyn), Some(pool_pk));
+
+        // Meteora DLMM BinArray: disc[0..8], ..., lb_pair[24..56]
+        let mut dlmm_bin = vec![0u8; 10_136];
+        dlmm_bin[..8].copy_from_slice(&[92, 142, 92, 220, 5, 148, 70, 181]);
+        dlmm_bin[24..56].copy_from_slice(&pool_pk);
+        assert_eq!(extract_parent_pool_from_array_bytes(&dlmm_bin), Some(pool_pk));
+
+        // Meteora DLMM BitmapExtension: disc[0..8], lb_pair[8..40]
+        let mut dlmm_ext = vec![0u8; 1_576];
+        dlmm_ext[..8].copy_from_slice(&[80, 111, 124, 113, 55, 237, 18, 5]);
+        dlmm_ext[8..40].copy_from_slice(&pool_pk);
+        assert_eq!(extract_parent_pool_from_array_bytes(&dlmm_ext), Some(pool_pk));
+    }
+
+    #[test]
+    fn extract_tx_priority_fee_lamports_handles_v1_v0_and_legacy() {
+        // v1 (0x81) with mask = 0x0F, 1 address, priority_fee = 77_777 lamports.
+        let mut v1 = vec![0u8; 42 + 32 + 16 + 64];
+        v1[0] = 0x81;
+        v1[1] = 1;
+        v1[4..8].copy_from_slice(&0x0Fu32.to_le_bytes());
+        v1[40] = 0;
+        v1[41] = 1;
+        v1[74..82].copy_from_slice(&77_777u64.to_le_bytes());
+        assert_eq!(extract_tx_priority_fee_lamports(&v1), Some(77_777));
+
+        // v0 with ComputeBudget SetComputeUnitLimit(150_000) + SetComputeUnitPrice(100_000 microL/CU) => 15_000 L.
+        let payer = Keypair::new();
+        let bh = Hash::new_unique();
+        let ixs = vec![
+            solana_sdk::compute_budget::ComputeBudgetInstruction::set_compute_unit_limit(150_000),
+            solana_sdk::compute_budget::ComputeBudgetInstruction::set_compute_unit_price(100_000),
+        ];
+        let v0_msg = solana_sdk::message::v0::Message::try_compile(&payer.pubkey(), &ixs, &[], bh).unwrap();
+        let v0_tx = solana_sdk::transaction::VersionedTransaction::try_new(
+            solana_sdk::message::VersionedMessage::V0(v0_msg),
+            &[&payer],
+        )
+        .unwrap();
+        let v0_bytes = bincode::serialize(&v0_tx).unwrap();
+        assert_eq!(extract_tx_priority_fee_lamports(&v0_bytes), Some(15_000));
+
+        // Legacy tx with same ComputeBudget instructions.
+        let leg_msg = solana_sdk::message::Message::new(&ixs, Some(&payer.pubkey()));
+        let leg_tx = solana_sdk::transaction::VersionedTransaction::try_new(
+            solana_sdk::message::VersionedMessage::Legacy(leg_msg),
+            &[&payer],
+        )
+        .unwrap();
+        let leg_bytes = bincode::serialize(&leg_tx).unwrap();
+        assert_eq!(extract_tx_priority_fee_lamports(&leg_bytes), Some(15_000));
     }
 }

@@ -481,23 +481,37 @@ fn error_codes_0x100_0x200_0x300_0x301_enforced_accurately() {
         assert!(execute_with_invoker(&router_id, &views, &fix.wire, &invoker).is_err());
     }
 
-    // Check PinocchioCpiInvoker real 0x100+i mapping when writable account is borrowed before CPI!
+    // Check `invoke_hop_cpi` returns Custom(0x100 + i) on invalid hop acct_count bounds,
+    // and check `execute_with_invoker` propagates Custom(0x100 + i) from leg 0 and leg 1
+    // (on-chain `invoke_unchecked` delegates borrow/privilege enforcement to `sol_invoke_signed_c`).
     {
         let mut fix = TwoHopFixture::new(1_000_000, 1_000_000, 50_000, 1_000_010, true, false);
         let views = fix.views();
-        // Borrow pool_0 (index 5, writable in leg 0) so pinocchio::cpi::invoke_with_bounds returns AccountBorrowFailed!
-        let _held_borrow = views[5].try_borrow().unwrap();
-        let err = execute(&router_id, &views, &fix.wire).unwrap_err();
-        assert_eq!(err, ProgramError::Custom(ERR_SWAP_CPI_BASE)); // 0x100 + 0
+        let bad_leg = LegView {
+            dex_variant: 0,
+            a_to_b: 1,
+            prog_idx: 3,
+            in_ata_idx: 1,
+            out_ata_idx: 2,
+            writable_mask: 0,
+            signer_mask: 0,
+            acct_count: 0,
+            acct_indices: [0u8; 32],
+        };
+        assert_eq!(
+            arb_pinocchio_router::router::invoke_hop_cpi(0, &views, &bad_leg, &[]),
+            Err(ProgramError::Custom(ERR_SWAP_CPI_BASE))
+        );
+        assert_eq!(
+            arb_pinocchio_router::router::invoke_hop_cpi(1, &views, &bad_leg, &[]),
+            Err(ProgramError::Custom(ERR_SWAP_CPI_BASE + 1))
+        );
     }
     {
         let mut fix = TwoHopFixture::new(1_000_000, 1_000_000, 50_000, 1_000_010, true, false);
         let views = fix.views();
-        let _held_borrow = views[6].try_borrow().unwrap(); // pool_1 in leg 1
-        // On host without actual CPI balance mutation, leg 0 produces delta=0 -> 0x200 first.
-        // Let's test 0x101 via an invoker that passes leg 0 and uses real invoke_hop_cpi on leg 1!
-        struct Leg0MockLeg1Real;
-        impl HopInvoker for Leg0MockLeg1Real {
+        struct Leg0OkLeg1Fail;
+        impl HopInvoker for Leg0OkLeg1Fail {
             fn invoke_hop(
                 &self,
                 leg_idx: u32,
@@ -509,11 +523,11 @@ fn error_codes_0x100_0x200_0x300_0x301_enforced_accurately() {
                     MockHopInvoker::new(vec![MockLegAction::Success { out_delta: 500_000 }])
                         .invoke_hop(0, accounts, leg, ix_data)
                 } else {
-                    arb_pinocchio_router::router::invoke_hop_cpi(leg_idx, accounts, leg, ix_data)
+                    Err(ProgramError::Custom(ERR_SWAP_CPI_BASE + 1))
                 }
             }
         }
-        let err = execute_with_invoker(&router_id, &views, &fix.wire, &Leg0MockLeg1Real).unwrap_err();
+        let err = execute_with_invoker(&router_id, &views, &fix.wire, &Leg0OkLeg1Fail).unwrap_err();
         assert_eq!(err, ProgramError::Custom(ERR_SWAP_CPI_BASE + 1)); // 0x101
     }
 
@@ -810,17 +824,8 @@ fn rejects_malformed_wire_whitelist_aliasing_owner_and_privilege_escalation() {
         );
     }
 
-    // 7. Privilege escalation: signer_mask demands signer on non-signer account
-    {
-        let mut fix = TwoHopFixture::new(1_000_000, 1_000_000, 50_000, 1_000_010, true, false);
-        // Set bit 1 in leg 0 signer_mask (acct_indices[1] = 1 = source_ata, not signer)
-        fix.wire[28 + 9..28 + 13].copy_from_slice(&0b0010u32.to_le_bytes());
-        let views = fix.views();
-        assert_eq!(
-            execute(&router_id, &views, &fix.wire),
-            Err(ProgramError::Custom(ERR_INVALID_INPUT))
-        );
-    }
+    // 7. Privilege escalation test moved to `crates/arb-svm-sim/tests/pinocchio_router_sbpf_e2e.rs`
+    //    because `invoke_unchecked` delegates signer/writable escalation enforcement to `sol_invoke_signed_c`.
 
     // 8. Wrong signer aliasing: an unrelated account signs while `source_owner` is NOT a signer
     {

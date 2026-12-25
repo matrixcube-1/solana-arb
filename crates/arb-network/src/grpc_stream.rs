@@ -627,7 +627,6 @@ async fn connect_and_stream(
         if let Some(update) = msg.update_oneof {
             if let UpdateOneof::BlockMeta(ref bm) = update {
                 crate::shred_dirty::observe_slot_first_seen_global(bm.slot);
-                crate::shred_dirty::observe_slot_first_seen_global(bm.slot.saturating_add(1));
                 let height = bm.block_height.as_ref().map(|h| h.block_height).unwrap_or(0);
                 crate::shred_dirty::global_blockhash_cache().store_b58(
                     bm.slot,
@@ -691,7 +690,15 @@ async fn connect_and_stream(
                                             .map(|g| g.contains(&pk_b))
                                     })
                                     .unwrap_or(false);
-                                    is_tracked_pk || is_compact_pool_or_cfg
+                                    let exact_meta_active = exact_control
+                                        .as_ref()
+                                        .and_then(|c| c.exact_meta_tx.as_ref())
+                                        .is_some();
+                                    if exact_meta_active && feed.exact_tracked.is_some() {
+                                        is_tracked_pk
+                                    } else {
+                                        is_tracked_pk || is_compact_pool_or_cfg
+                                    }
                                 } else {
                                     false
                                 }

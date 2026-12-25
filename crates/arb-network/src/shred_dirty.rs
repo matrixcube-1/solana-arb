@@ -13,15 +13,119 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// Monotonic clock in milliseconds since process boot, offset by `+1` so `0` strictly means unset.
 #[inline]
-fn now_mono_slot_ms() -> u64 {
+pub fn now_mono_slot_ms() -> u64 {
     static BOOT: OnceLock<Instant> = OnceLock::new();
-    u64::try_from(BOOT.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+    u64::try_from(BOOT.get_or_init(Instant::now).elapsed().as_millis())
+        .unwrap_or(u64::MAX - 1)
+        .saturating_add(1)
 }
+
+const SLOT_LOCK_BIT: u64 = 1u64 << 63;
 
 fn global_slot_seen_ring() -> &'static [(AtomicU64, AtomicU64); 128] {
     static RING: OnceLock<[(AtomicU64, AtomicU64); 128]> = OnceLock::new();
     RING.get_or_init(|| std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0))))
+}
+
+/// Torn-free seqlock read of `t0` for `expected_slot` from a single ring bucket.
+#[inline]
+fn read_bucket_t0(bucket: &(AtomicU64, AtomicU64), expected_slot: u64) -> Option<u64> {
+    for _ in 0..4 {
+        let s1 = bucket.0.load(Ordering::Acquire);
+        if s1 != expected_slot {
+            return None;
+        }
+        let t0 = bucket.1.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let s2 = bucket.0.load(Ordering::Relaxed);
+        if s1 == s2 {
+            return (t0 > 0).then_some(t0);
+        }
+    }
+    None
+}
+
+/// Anchor monotonic `t0` (ms, `>= 1`) for `slot` at `observed_ms`, using a per-bucket
+/// `SLOT_LOCK_BIT` CAS spinlock to prevent torn `(slot, t0)` pairs and ignoring backward
+/// `cur > slot` ring collisions. Tightens `t0` downward whenever `cur == slot && anchor < old_t0`.
+#[inline]
+pub fn observe_slot_first_seen_global_at(slot: u64, observed_ms: u64, allow_backdate: bool) {
+    if slot == 0 || (slot & SLOT_LOCK_BIT) != 0 {
+        return;
+    }
+    let now = observed_ms.max(1);
+    let ring = global_slot_seen_ring();
+    let bucket = &ring[(slot as usize) & 127];
+
+    // Fast lock-free check when already anchored with an earlier or equal timestamp.
+    let mut anchor_ms = now;
+    if allow_backdate {
+        for delta in 1u64..=4 {
+            let Some(prev_slot) = slot.checked_sub(delta) else {
+                break;
+            };
+            if prev_slot == 0 {
+                break;
+            }
+            let prev_b = &ring[(prev_slot as usize) & 127];
+            if let Some(prev_t0) = read_bucket_t0(prev_b, prev_slot) {
+                let extrap = prev_t0.saturating_add(delta.saturating_mul(400));
+                // Clamp back-dating to at most 380 ms before `now` so delayed blocks never over-age.
+                anchor_ms = now.min(extrap).max(now.saturating_sub(380)).max(1);
+                break;
+            }
+        }
+    }
+
+    let cur_fast = bucket.0.load(Ordering::Acquire);
+    if cur_fast != 0 && (cur_fast & SLOT_LOCK_BIT) == 0 {
+        if cur_fast > slot {
+            return;
+        }
+        if cur_fast == slot {
+            if let Some(old_t0) = read_bucket_t0(bucket, slot) {
+                if old_t0 <= anchor_ms {
+                    return;
+                }
+            }
+        }
+    }
+
+    // Acquire per-bucket lock bit via CAS.
+    let locked_val = loop {
+        let cur = bucket.0.load(Ordering::Relaxed);
+        if (cur & SLOT_LOCK_BIT) != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        if cur > slot {
+            return;
+        }
+        if bucket
+            .0
+            .compare_exchange_weak(
+                cur,
+                cur | SLOT_LOCK_BIT,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            break cur;
+        }
+    };
+
+    if locked_val == slot {
+        let old_t0 = bucket.1.load(Ordering::Relaxed);
+        if old_t0 == 0 || anchor_ms < old_t0 {
+            bucket.1.store(anchor_ms, Ordering::Relaxed);
+        }
+    } else if locked_val < slot {
+        bucket.1.store(anchor_ms, Ordering::Relaxed);
+    }
+    bucket.0.store(slot, Ordering::Release);
 }
 
 /// Anchor monotonic `t0` (ms) for `slot` on its earliest physical observation (ShredStream,
@@ -29,50 +133,30 @@ fn global_slot_seen_ring() -> &'static [(AtomicU64, AtomicU64); 128] {
 /// cadence (`1 <= delta <= 4`, max `380 ms` back-date) when watched accounts were quiet early in `slot`.
 #[inline]
 pub fn observe_slot_first_seen_global(slot: u64) {
-    if slot == 0 {
-        return;
-    }
-    let ring = global_slot_seen_ring();
-    let bucket = &ring[(slot as usize) & 127];
-    if bucket.0.load(Ordering::Acquire) == slot {
-        return;
-    }
-    let now = now_mono_slot_ms();
-    let mut anchor_ms = now;
-    for delta in 1u64..=4 {
-        let Some(prev_slot) = slot.checked_sub(delta) else {
-            break;
-        };
-        if prev_slot == 0 {
-            break;
-        }
-        let prev_b = &ring[(prev_slot as usize) & 127];
-        if prev_b.0.load(Ordering::Acquire) == prev_slot {
-            let prev_t0 = prev_b.1.load(Ordering::Relaxed);
-            if prev_t0 > 0 {
-                let extrap = prev_t0.saturating_add(delta.saturating_mul(400));
-                // Clamp back-dating to at most 380 ms before `now` so delayed blocks never over-age.
-                anchor_ms = now.min(extrap).max(now.saturating_sub(380));
-                break;
-            }
-        }
-    }
-    bucket.1.store(anchor_ms, Ordering::Relaxed);
-    bucket.0.store(slot, Ordering::Release);
+    observe_slot_first_seen_global_at(slot, now_mono_slot_ms(), true);
 }
 
 /// Exact monotonic elapsed milliseconds since `slot` began (`0` if `slot` has not been observed).
+/// Uses torn-free seqlock verification (`b1.load(Relaxed); fence(Acquire); b0.load(Relaxed)`).
 #[inline]
 pub fn global_slot_elapsed_ms(slot: u64) -> u64 {
-    if slot == 0 {
+    if slot == 0 || (slot & SLOT_LOCK_BIT) != 0 {
         return 0;
     }
     let bucket = &global_slot_seen_ring()[(slot as usize) & 127];
-    if bucket.0.load(Ordering::Acquire) == slot {
-        now_mono_slot_ms().saturating_sub(bucket.1.load(Ordering::Relaxed))
-    } else {
-        0
+    for _ in 0..4 {
+        let s1 = bucket.0.load(Ordering::Acquire);
+        if s1 != slot {
+            return 0;
+        }
+        let t0 = bucket.1.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let s2 = bucket.0.load(Ordering::Relaxed);
+        if s1 == s2 && t0 > 0 {
+            return now_mono_slot_ms().saturating_sub(t0);
+        }
     }
+    0
 }
 
 #[inline]
@@ -770,5 +854,26 @@ mod tests {
         assert!(dirty.is_dirty_checked(&pk, 800, Some(800), |_, _| true));
         assert!(!dirty.is_dirty_checked(&pk, 801, Some(801), |_, _| false));
         assert!(!dirty.is_dirty_checked(&pk, 800, Some(801), |_, _| false));
+    }
+
+    #[test]
+    fn slot_first_seen_cas_tightens_and_ignores_backward_collisions() {
+        let base_slot = 900_000_000u64 + (now_mono_slot_ms() & 0x7FFF) * 128;
+        let now = now_mono_slot_ms();
+        assert!(now >= 1);
+
+        // Anchor later timestamp first, then tighten downward with an earlier observation.
+        observe_slot_first_seen_global_at(base_slot, now.saturating_add(50), false);
+        let b = &global_slot_seen_ring()[(base_slot as usize) & 127];
+        assert_eq!(b.0.load(Ordering::Acquire), base_slot);
+        let t_late = b.1.load(Ordering::Relaxed);
+        observe_slot_first_seen_global_at(base_slot, now.saturating_add(10), false);
+        let t_early = b.1.load(Ordering::Relaxed);
+        assert!(t_early < t_late, "expected anchor to tighten: {t_early} < {t_late}");
+
+        // Backward collision (same bucket, lower slot) must be ignored.
+        observe_slot_first_seen_global_at(base_slot - 128, now, false);
+        assert_eq!(b.0.load(Ordering::Acquire), base_slot);
+        assert_eq!(b.1.load(Ordering::Relaxed), t_early);
     }
 }

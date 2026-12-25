@@ -44,12 +44,96 @@ pub enum LeaderGeoFallback {
     Far,
 }
 
+/// Validator client implementation inferred from `getClusterNodes` (`clientId` + `version`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaderClientKind {
+    Agave,
+    Frankendancer,
+    Firedancer,
+    Unknown,
+}
+
+/// Client metadata extracted from `getClusterNodes` for leader-aware routing & tip policies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaderClientMeta {
+    pub kind: LeaderClientKind,
+    pub is_jito_or_bam_client: bool,
+}
+
+impl Default for LeaderClientMeta {
+    fn default() -> Self {
+        Self {
+            kind: LeaderClientKind::Unknown,
+            is_jito_or_bam_client: false,
+        }
+    }
+}
+
+/// Parse `clientId` and `version` fields of a `getClusterNodes` JSON entry into [`LeaderClientMeta`].
+pub fn parse_leader_client_meta(node: &serde_json::Value) -> LeaderClientMeta {
+    let cid_u64 = node.get("clientId").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    });
+    let cid_str = node
+        .get("clientId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let version = node
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+
+    let is_jito_or_bam_client = matches!(cid_u64, Some(1 | 6))
+        || cid_str.eq_ignore_ascii_case("JitoLabs")
+        || cid_str.eq_ignore_ascii_case("AgaveBam")
+        || cid_str.eq_ignore_ascii_case("FireBAM");
+
+    let kind = match cid_u64 {
+        Some(2) => LeaderClientKind::Frankendancer,
+        Some(5) => LeaderClientKind::Firedancer,
+        Some(0 | 1 | 3 | 4 | 6) => LeaderClientKind::Agave,
+        _ => {
+            if cid_str.eq_ignore_ascii_case("HarmonicFiredancer")
+                || cid_str.eq_ignore_ascii_case("FireBAM")
+                || cid_str.eq_ignore_ascii_case("Firedancer")
+            {
+                LeaderClientKind::Firedancer
+            } else if cid_str.eq_ignore_ascii_case("Frankendancer") {
+                LeaderClientKind::Frankendancer
+            } else if cid_str.eq_ignore_ascii_case("HarmonicAgave")
+                || cid_str.eq_ignore_ascii_case("Agave")
+                || cid_str.eq_ignore_ascii_case("AgaveBam")
+                || cid_str.eq_ignore_ascii_case("JitoLabs")
+                || cid_str.eq_ignore_ascii_case("SolanaLabs")
+            {
+                LeaderClientKind::Agave
+            } else if version.starts_with("0.") {
+                // Frankendancer / Firedancer versioning convention (`0.x.y`).
+                LeaderClientKind::Frankendancer
+            } else if !version.is_empty() {
+                LeaderClientKind::Agave
+            } else {
+                LeaderClientKind::Unknown
+            }
+        }
+    };
+
+    LeaderClientMeta {
+        kind,
+        is_jito_or_bam_client,
+    }
+}
+
 /// Lock-free hot-path tracker for upcoming Jito leader slots.
 #[derive(Debug, Default)]
 pub struct LeaderScheduleTracker {
     inner: ArcSwap<LeaderScheduleSnapshot>,
     rtt_us_by_identity: ArcSwap<HashMap<String, u64>>,
     geo_fallback_by_identity: ArcSwap<HashMap<String, LeaderGeoFallback>>,
+    client_meta_by_identity: ArcSwap<HashMap<String, LeaderClientMeta>>,
     live_slot_hint: AtomicU64,
 }
 
@@ -88,6 +172,15 @@ impl LeaderScheduleTracker {
 
     pub fn update_leader_rtts(&self, rtts: HashMap<String, u64>) {
         self.rtt_us_by_identity.store(Arc::new(rtts));
+    }
+
+    pub fn update_leader_client_metas(&self, metas: HashMap<String, LeaderClientMeta>) {
+        self.client_meta_by_identity.store(Arc::new(metas));
+    }
+
+    #[inline]
+    pub fn leader_client_meta(&self, identity: &str) -> Option<LeaderClientMeta> {
+        self.client_meta_by_identity.load().get(identity).copied()
     }
 
     #[inline]
@@ -1256,7 +1349,7 @@ pub async fn run_leader_schedule_poller_with_fallback(
                             )
                             .await;
                             match (primary_res, fb_rtt.as_deref()) {
-                                (Ok(m), _) if !m.is_empty() => Ok(m),
+                                (Ok((m, cm)), _) if !m.is_empty() || !cm.is_empty() => Ok((m, cm)),
                                 (_, Some(fb)) => {
                                     fb_cn_flag.store(true, std::sync::atomic::Ordering::Release);
                                     probe_upcoming_leader_rtts_cached(
@@ -1272,7 +1365,10 @@ pub async fn run_leader_schedule_poller_with_fallback(
                             }
                         };
                         busy_cl.store(false, std::sync::atomic::Ordering::Release);
-                        if let Ok(new_rtts) = res {
+                        if let Ok((new_rtts, client_metas)) = res {
+                            if !client_metas.is_empty() {
+                                tr_rtt.update_leader_client_metas(client_metas);
+                            }
                             let failed_ts = Instant::now();
                             if let Ok(mut ng) = neg_cache_cl.lock() {
                                 ng.retain(|_, ts| failed_ts.duration_since(*ts) < NEGATIVE_RTT_TTL);
@@ -1639,7 +1735,7 @@ async fn post_json_with_429_backoff(
 async fn fetch_cluster_node_addrs_map(
     client: &reqwest::Client,
     rpc_url: &str,
-) -> std::result::Result<HashMap<String, ClusterProbeTargets>, String> {
+) -> std::result::Result<(HashMap<String, ClusterProbeTargets>, HashMap<String, LeaderClientMeta>), String> {
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -1647,19 +1743,21 @@ async fn fetch_cluster_node_addrs_map(
     });
     let val: serde_json::Value = post_json_with_429_backoff(client, rpc_url, &body).await?;
     let Some(nodes) = val.get("result").and_then(|r| r.as_array()) else {
-        return Ok(HashMap::new());
+        return Ok((HashMap::new(), HashMap::new()));
     };
     let mut map = HashMap::with_capacity(nodes.len());
+    let mut metas = HashMap::with_capacity(nodes.len());
     for node in nodes {
         let Some(pk) = node.get("pubkey").and_then(|v| v.as_str()) else {
             continue;
         };
+        metas.insert(pk.to_string(), parse_leader_client_meta(node));
         let targets = extract_cluster_probe_targets(node);
         if !targets.tcp_addrs.is_empty() || !targets.quic_addrs.is_empty() {
             map.insert(pk.to_string(), targets);
         }
     }
-    Ok(map)
+    Ok((map, metas))
 }
 
 async fn probe_upcoming_leader_rtts_cached(
@@ -1668,9 +1766,9 @@ async fn probe_upcoming_leader_rtts_cached(
     target_identities: &HashSet<String>,
     addrs_cache: &tokio::sync::Mutex<Option<(Instant, HashMap<String, ClusterProbeTargets>)>>,
     cache_ttl: Duration,
-) -> std::result::Result<HashMap<String, u64>, String> {
+) -> std::result::Result<(HashMap<String, u64>, HashMap<String, LeaderClientMeta>), String> {
     if target_identities.is_empty() {
-        return Ok(HashMap::new());
+        return Ok((HashMap::new(), HashMap::new()));
     }
     let cached_opt = {
         let guard = addrs_cache.lock().await;
@@ -1679,13 +1777,13 @@ async fn probe_upcoming_leader_rtts_cached(
             _ => None,
         }
     };
-    let addr_map = if let Some(cached) = cached_opt {
-        cached
+    let (addr_map, client_metas) = if let Some(cached) = cached_opt {
+        (cached, HashMap::new())
     } else {
-        let fresh = fetch_cluster_node_addrs_map(client, rpc_url).await?;
+        let (fresh, metas) = fetch_cluster_node_addrs_map(client, rpc_url).await?;
         let mut guard = addrs_cache.lock().await;
         *guard = Some((Instant::now(), fresh.clone()));
-        fresh
+        (fresh, metas)
     };
     let sem = Arc::new(tokio::sync::Semaphore::new(64));
     let mut handles = Vec::with_capacity(target_identities.len());
@@ -1731,7 +1829,7 @@ async fn probe_upcoming_leader_rtts_cached(
             out.insert(pk, rtt_us);
         }
     }
-    Ok(out)
+    Ok((out, client_metas))
 }
 
 async fn fetch_jito_validators(
@@ -2537,5 +2635,40 @@ mod tests {
         assert_eq!(&pkt[15..23], &scid);
         assert!(is_quic_version_negotiation_reply(&[0x80, 0, 0, 0, 0, 8, 1]));
         assert!(!is_quic_version_negotiation_reply(&[0xC0, 0, 0, 0, 1, 8, 1]));
+    }
+
+    #[test]
+    fn parse_leader_client_meta_classifies_numeric_string_and_version_fallbacks() {
+        let fd = parse_leader_client_meta(&json!({"clientId": 5, "version": "0.700.0"}));
+        assert_eq!(fd.kind, LeaderClientKind::Firedancer);
+        assert!(!fd.is_jito_or_bam_client);
+
+        let frank = parse_leader_client_meta(&json!({"clientId": 2, "version": "0.600.0"}));
+        assert_eq!(frank.kind, LeaderClientKind::Frankendancer);
+        assert!(!frank.is_jito_or_bam_client);
+
+        let jito = parse_leader_client_meta(&json!({"clientId": 1, "version": "2.2.1"}));
+        assert_eq!(jito.kind, LeaderClientKind::Agave);
+        assert!(jito.is_jito_or_bam_client);
+
+        let bam_str = parse_leader_client_meta(&json!({"clientId": "FireBAM", "version": "0.800.1"}));
+        assert_eq!(bam_str.kind, LeaderClientKind::Firedancer);
+        assert!(bam_str.is_jito_or_bam_client);
+
+        let harm_agave = parse_leader_client_meta(&json!({"clientId": "HarmonicAgave", "version": "3.0.1"}));
+        assert_eq!(harm_agave.kind, LeaderClientKind::Agave);
+        assert!(!harm_agave.is_jito_or_bam_client);
+
+        let harm_fd = parse_leader_client_meta(&json!({"clientId": "HarmonicFiredancer", "version": "0.801.0"}));
+        assert_eq!(harm_fd.kind, LeaderClientKind::Firedancer);
+        assert!(!harm_fd.is_jito_or_bam_client);
+
+        let ver_fallback = parse_leader_client_meta(&json!({"version": "0.502.3"}));
+        assert_eq!(ver_fallback.kind, LeaderClientKind::Frankendancer);
+        assert!(!ver_fallback.is_jito_or_bam_client);
+
+        let empty = parse_leader_client_meta(&json!({}));
+        assert_eq!(empty.kind, LeaderClientKind::Unknown);
+        assert!(!empty.is_jito_or_bam_client);
     }
 }

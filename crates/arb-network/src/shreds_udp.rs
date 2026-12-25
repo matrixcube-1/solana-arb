@@ -19,8 +19,8 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use crate::leader_schedule::LeaderScheduleTracker;
-use crate::shred_dirty::observe_slot_first_seen_global;
-use crate::shred_entries::for_each_shred_tx;
+use crate::shred_dirty::{now_mono_slot_ms, observe_slot_first_seen_global_at};
+use crate::shred_entries::{for_each_shred_tx, index_shred_txs};
 use crate::shredstream_grpc::ShredBatch;
 
 /// Maximum UDP datagram payload accepted for an Agave shred.
@@ -75,6 +75,8 @@ pub struct ShredUdpConfig {
     pub verify_sig: bool,
     pub allow_unscheduled_boot: bool,
     pub so_rcvbuf_bytes: usize,
+    /// Linux `SO_BUSY_POLL` spin window in microseconds (`0` = disabled).
+    pub busy_poll_us: u32,
 }
 
 impl Default for ShredUdpConfig {
@@ -86,6 +88,7 @@ impl Default for ShredUdpConfig {
             verify_sig: true,
             allow_unscheduled_boot: true,
             so_rcvbuf_bytes: DEFAULT_SO_RCVBUF_BYTES,
+            busy_poll_us: 0,
         }
     }
 }
@@ -792,7 +795,15 @@ impl SlotShredState {
                         entries.extend_from_slice(&sh.payload);
                     }
                 }
-                if for_each_shred_tx(&entries, |_| ()).is_ok() {
+                let mut valid_tx_index = None;
+                let parsed_ok = match index_shred_txs(&entries) {
+                    Some(idxs) => {
+                        valid_tx_index = Some(idxs);
+                        true
+                    }
+                    None => for_each_shred_tx(&entries, |_| ()).is_ok(),
+                };
+                if parsed_ok {
                     self.emitted_up_to = Some(end_idx as u32);
                     self.last_complete_idx = Some(end_idx as u32);
                     self.resync_attempted_up_to = None;
@@ -800,6 +811,11 @@ impl SlotShredState {
                     out.push(ShredBatch {
                         slot: self.slot,
                         entries,
+                        tx_index: valid_tx_index,
+                        fec_set_index: Some(end_sh.fec_set_index),
+                        max_shred_index: Some(end_idx as u32),
+                        reference_tick: Some(end_sh.flags & 0x3F),
+                        last_in_slot: (end_sh.flags & 0xC0) == 0xC0,
                     });
                     emitted_this = true;
                     break;
@@ -875,6 +891,17 @@ impl ShredUdpAssembler {
         tracker: Option<&LeaderScheduleTracker>,
         stats: &ShredUdpStats,
     ) -> Vec<ShredBatch> {
+        self.ingest_packet_at(pkt, tracker, stats, now_mono_slot_ms())
+    }
+
+    /// Process a single raw UDP shred datagram with an explicit monotonic receipt timestamp `rx_ms`.
+    pub fn ingest_packet_at(
+        &mut self,
+        pkt: &[u8],
+        tracker: Option<&LeaderScheduleTracker>,
+        stats: &ShredUdpStats,
+        rx_ms: u64,
+    ) -> Vec<ShredBatch> {
         let Some(parsed) = parse_merkle_shred(pkt) else {
             stats.parse_rejected.fetch_add(1, Ordering::Relaxed);
             return Vec::new();
@@ -889,9 +916,6 @@ impl ShredUdpAssembler {
         {
             stats.out_of_window.fetch_add(1, Ordering::Relaxed);
             return Vec::new();
-        }
-        if parsed.slot > self.highest_seen_slot {
-            self.highest_seen_slot = parsed.slot;
         }
 
         let verify_sig = self.verify_sig;
@@ -966,6 +990,14 @@ impl ShredUdpAssembler {
         if parsed.sig != fec.verified_sig_root.0 || parsed.merkle_root != fec.verified_sig_root.1 {
             stats.sig_rejected.fetch_add(1, Ordering::Relaxed);
             return Vec::new();
+        }
+
+        // Security fix: anchor slot clock ONLY after Ed25519/FEC check passes; advance
+        // `self.highest_seen_slot` below once the mutable borrow on `slot_state` ends.
+        let is_first_data = matches!(parsed.kind, ShredKind::Data { .. }) && parsed.index == 0;
+        observe_slot_first_seen_global_at(parsed.slot, rx_ms, !is_first_data);
+        if let Some(t) = tracker {
+            t.observe_slot(parsed.slot);
         }
 
         let mut new_data_added = false;
@@ -1094,25 +1126,98 @@ impl ShredUdpAssembler {
             }
         }
 
-        if new_data_added {
-            // Only observe slot timestamps once a valid shred passed anti-DoS/sig checks.
-            observe_slot_first_seen_global(parsed.slot);
-            if let Some(t) = tracker {
-                t.observe_slot(parsed.slot);
-            }
+        let ready = if new_data_added {
             slot_state.collect_ready_segments(stats)
         } else {
             Vec::new()
+        };
+        if parsed.slot > self.highest_seen_slot {
+            self.highest_seen_slot = parsed.slot;
         }
+        ready
     }
 }
 
 // ============================================================================
-// OS Thread UDP Receiver (Linux `recvmmsg` batching + SO_RCVBUF 128 MiB)
+// OS Thread UDP Receiver (Linux `recvmmsg` batching + SO_RCVBUFFORCE + SO_BUSY_POLL)
 // ============================================================================
 
-#[cfg(unix)]
-fn configure_udp_rcvbuf(socket: &UdpSocket, requested_bytes: usize) -> usize {
+#[cfg(target_os = "linux")]
+fn configure_udp_socket_linux(socket: &UdpSocket, requested_bytes: usize, busy_poll_us: u32) -> usize {
+    use std::os::unix::io::AsRawFd;
+    const SO_RCVBUFFORCE_LINUX: libc::c_int = 33;
+    const SO_BUSY_POLL_LINUX: libc::c_int = 46;
+    const SO_PREFER_BUSY_POLL_LINUX: libc::c_int = 69;
+    const SO_BUSY_POLL_BUDGET_LINUX: libc::c_int = 70;
+
+    let fd = socket.as_raw_fd();
+    let req = requested_bytes.min(i32::MAX as usize) as libc::c_int;
+    unsafe {
+        let rc = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            SO_RCVBUFFORCE_LINUX,
+            (&req as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        if rc != 0 {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&req as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        if busy_poll_us > 0 {
+            let bp = busy_poll_us.min(i32::MAX as u32) as libc::c_int;
+            if libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                SO_BUSY_POLL_LINUX,
+                (&bp as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) != 0
+            {
+                let err = std::io::Error::last_os_error();
+                tracing::debug!(busy_poll_us, error = %err, "[SHRED-UDP] SO_BUSY_POLL unavailable");
+            }
+            let prefer: libc::c_int = 1;
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                SO_PREFER_BUSY_POLL_LINUX,
+                (&prefer as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let budget: libc::c_int = 64;
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                SO_BUSY_POLL_BUDGET_LINUX,
+                (&budget as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let mut actual: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&mut actual as *mut libc::c_int).cast(),
+            &mut len,
+        ) == 0
+            && actual > 0
+        {
+            return actual as usize;
+        }
+    }
+    0
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn configure_udp_socket_linux(socket: &UdpSocket, requested_bytes: usize, _busy_poll_us: u32) -> usize {
     use std::os::unix::io::AsRawFd;
     let fd = socket.as_raw_fd();
     let req = requested_bytes.min(i32::MAX as usize) as libc::c_int;
@@ -1142,7 +1247,7 @@ fn configure_udp_rcvbuf(socket: &UdpSocket, requested_bytes: usize) -> usize {
 }
 
 #[cfg(not(unix))]
-fn configure_udp_rcvbuf(_socket: &UdpSocket, _requested_bytes: usize) -> usize {
+fn configure_udp_socket_linux(_socket: &UdpSocket, _requested_bytes: usize, _busy_poll_us: u32) -> usize {
     0
 }
 
@@ -1167,7 +1272,7 @@ pub fn run_udp_shreds_receiver(
             return;
         }
     };
-    let actual_buf = configure_udp_rcvbuf(&socket, cfg.so_rcvbuf_bytes);
+    let actual_buf = configure_udp_socket_linux(&socket, cfg.so_rcvbuf_bytes, cfg.busy_poll_us);
     stats
         .kernel_rcvbuf_bytes
         .store(actual_buf as u64, Ordering::Relaxed);
@@ -1179,6 +1284,7 @@ pub fn run_udp_shreds_receiver(
         recovery_mode = ?cfg.recovery_mode,
         verify_sig = cfg.verify_sig,
         so_rcvbuf_bytes = actual_buf,
+        busy_poll_us = cfg.busy_poll_us,
         "[SHRED-UDP] ERPC Raw Shreds UDP receiver active"
     );
 
@@ -1271,6 +1377,7 @@ fn run_linux_recvmmsg_loop(
             continue;
         }
         let count = n as usize;
+        let rx_ms = now_mono_slot_ms();
         stats.rx_packets.fetch_add(count as u64, Ordering::Relaxed);
         for i in 0..count {
             let pkt_len = msgs[i].msg_len as usize;
@@ -1286,7 +1393,8 @@ fn run_linux_recvmmsg_loop(
                 stats.parse_rejected.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let batches = assembler.ingest_packet(&bufs[i][..pkt_len], Some(tracker), stats);
+            let batches =
+                assembler.ingest_packet_at(&bufs[i][..pkt_len], Some(tracker), stats, rx_ms);
             for b in batches {
                 if tx.try_send(b).is_err() {
                     stats.channel_dropped.fetch_add(1, Ordering::Relaxed);
@@ -1327,12 +1435,13 @@ fn run_portable_recv_loop(
     while !*shutdown.borrow() {
         match socket.recv_from(&mut buf) {
             Ok((len, addr)) => {
+                let rx_ms = now_mono_slot_ms();
                 stats.rx_packets.fetch_add(1, Ordering::Relaxed);
                 if !is_ip_allowed(&cfg.allow_ips, addr.ip()) {
                     stats.source_rejected.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                let batches = assembler.ingest_packet(&buf[..len], Some(tracker), stats);
+                let batches = assembler.ingest_packet_at(&buf[..len], Some(tracker), stats, rx_ms);
                 for b in batches {
                     if tx.try_send(b).is_err() {
                         stats.channel_dropped.fetch_add(1, Ordering::Relaxed);
@@ -1350,6 +1459,42 @@ fn run_portable_recv_loop(
                 tracing::warn!(error = %e, "[SHRED-UDP] recv_from error");
                 std::thread::sleep(Duration::from_millis(5));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn bad_ed25519_shred_does_not_advance_highest_seen_slot_and_busy_poll_defaults_zero() {
+        assert_eq!(ShredUdpConfig::default().busy_poll_us, 0);
+        let mut asm = ShredUdpAssembler::new(ShredUdpRecoveryMode::DataOnly, true, false);
+        let tracker = LeaderScheduleTracker::new();
+        let leader_b58 = bs58::encode([0x11u8; 32]).into_string();
+        let slot = 482_500_000u64;
+        tracker.update(crate::leader_schedule::LeaderScheduleSnapshot {
+            start_slot: slot,
+            slot_leaders: vec![leader_b58],
+            jito_identities: std::collections::HashSet::new(),
+            updated_at_ms: 1,
+        });
+        let stats = ShredUdpStats::default();
+        // Minimal valid Merkle data shred header (variant 0x80, proof_size=0, len=100, size=100).
+        let mut pkt = vec![0u8; 100];
+        pkt[64] = 0x80;
+        pkt[65..73].copy_from_slice(&slot.to_le_bytes());
+        pkt[73..77].copy_from_slice(&0u32.to_le_bytes());
+        pkt[79..83].copy_from_slice(&0u32.to_le_bytes());
+        pkt[86..88].copy_from_slice(&100u16.to_le_bytes());
+
+        let out = asm.ingest_packet_at(&pkt, Some(&tracker), &stats, 100);
+        assert!(out.is_empty());
+        #[cfg(feature = "grpc")]
+        {
+            assert_eq!(asm.highest_seen_slot, 0);
+            assert!(stats.sig_rejected.load(Ordering::Relaxed) >= 1);
         }
     }
 }

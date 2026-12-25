@@ -9,7 +9,8 @@ pub use blackbox_v0::{
     apply_jito_usdc_cost_guard, compute_dual_rail_fee_split, compute_ev_prio_cap,
     hydrate_pool_state_ro, read_passive_sysvar_clock_ts,
     solve_best_opportunity_int, solve_best_opportunity_int_with_alts,
-    compute_predicted_post_swap_vaults, verify_onchain_mint_orientation, ShredSolveProfile,
+    compute_predicted_post_swap_vaults, compute_predicted_post_swap_vaults_from_batch,
+    verify_onchain_mint_orientation, ShredSolveProfile,
     Stage2aExecutionPolicy,
     BLOCKRAZOR_CANNIBAL_GUARD_MAX_PRIO_LAMPORTS,
     BLOCKRAZOR_GEYSER_MAX_PRIORITY_FEE_LAMPORTS, BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS,
@@ -19,9 +20,11 @@ pub use blackbox_v0::{
 };
 #[cfg(feature = "solana")]
 pub use blackbox_v0::{
-    build_synthetic_preblock_victim_v0, compile_v0_message_for_opportunity,
+    build_synthetic_preblock_victim_v0, build_synthetic_preblock_victim_v0_from_batch,
+    compile_and_sign_v1_tx_from_core_ixs, compile_v0_message_for_opportunity,
     compile_v0_message_for_opportunity_with_relay, compile_v0_message_for_opportunity_with_router,
     count_legacy_tokenkeg_cpis, encode_unsigned_sim_v0_base64, recalibrate_and_sign_v0_payload,
+    recalibrate_and_sign_v1_payload,
     solve_and_build_v0, solve_and_build_v0_dual_jito_and_blockrazor,
     solve_and_build_v0_dual_jito_and_blockrazor_with_policy,
     solve_and_build_v0_dual_jito_and_blockrazor_with_router,
@@ -40,8 +43,10 @@ pub use blackbox_v0::{
 pub use client_tx_decoder::{
     decode_client_swap_bytes, decode_client_swap_bytes_with_alts,
     decode_client_swap_bytes_with_alts_and_store, decode_client_swaps_option_b_with_alts_and_store,
-    extract_v0_alt_table_keys, for_each_v0_alt_resolved_key, simulate_virtual_post_client_swap,
-    v0_tx_has_unresolved_writable_alt,
+    decode_client_swaps_option_b_with_arc_alts_and_store, extract_v0_alt_table_keys,
+    for_each_v0_alt_resolved_key, for_each_v0_alt_resolved_key_arc,
+    simulate_virtual_post_client_swap, v0_tx_has_unresolved_writable_alt,
+    v0_tx_has_unresolved_writable_alt_arc,
     ClientSwapSource, DecodedClientSwap, DecodedClientSwapBatch, COLD_CLIENT_ALT_SENTINEL,
 };
 pub use exact_int_solver::{
@@ -3952,6 +3957,7 @@ mod tests {
                 enabled: true,
                 tip_account: Some(erpc_tip),
                 min_tip_lamports: 1_000_000,
+                leader_block_engine_ok: true,
                 ..Default::default()
             }),
             Some(router_pk),
@@ -4216,6 +4222,306 @@ mod tests {
         assert_eq!(sw_usdc.opportunity.relay_tip_lamports, 0);
         assert!(sw_usdc.opportunity.priority_micro_lamports > 0);
         assert!(sw_usdc.opportunity.net_profit_raw >= 10_000);
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn tx_v1_egress_stage2a_end_to_end_kamino_shift_own_wsol_and_defer_sign() {
+        use arb_network::ShredDirtySet;
+        use arb_quote_exact::store::AccountStore;
+        use solana_sdk::{
+            message::VersionedMessage,
+            signature::{Signature, Signer},
+        };
+
+        let wsol = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+        let usdc = Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let meme = Pubkey::new_unique();
+        let spl_tok = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let cb_pk = Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
+        let kamino_pk = Pubkey::from_str_const("KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
+
+        let mk_v4 = |pool_pk: Pubkey,
+                     mint_a: Pubkey,
+                     mint_b: Pubkey,
+                     dec_a: u8,
+                     dec_b: u8,
+                     va: Pubkey,
+                     vb: Pubkey,
+                     ra: u64,
+                     rb: u64| {
+            let mut raw = vec![0u8; 752];
+            raw[0..8].copy_from_slice(&1u64.to_le_bytes());
+            raw[176..184].copy_from_slice(&25u64.to_le_bytes());
+            raw[184..192].copy_from_slice(&10_000u64.to_le_bytes());
+            raw[336..368].copy_from_slice(va.as_ref());
+            raw[368..400].copy_from_slice(vb.as_ref());
+            raw[400..432].copy_from_slice(mint_a.as_ref());
+            raw[432..464].copy_from_slice(mint_b.as_ref());
+            let mut sa = vec![0u8; 72];
+            sa[0..32].copy_from_slice(mint_a.as_ref());
+            sa[64..72].copy_from_slice(&ra.to_le_bytes());
+            let mut sb = vec![0u8; 72];
+            sb[0..32].copy_from_slice(mint_b.as_ref());
+            sb[64..72].copy_from_slice(&rb.to_le_bytes());
+            let meta = CuratedPoolMeta {
+                pool_pk,
+                pool_b58: pool_pk.to_string(),
+                dex: ExecutableDex::RaydiumV4,
+                program_id: ExecutableDex::RaydiumV4.program_id_str().parse().unwrap(),
+                token_a_mint: mint_a,
+                token_b_mint: mint_b,
+                token_a_program: spl_tok,
+                token_b_program: spl_tok,
+                decimals_a: dec_a,
+                decimals_b: dec_b,
+                vault_a: Some(va),
+                vault_b: Some(vb),
+                amm_config: None,
+                prewarmed_arrays: Vec::new(),
+                base_fee_ppm: 2_500,
+                empirical_leg_cu_p99: 36_000,
+                mev_score_scaled: 1,
+            };
+            (meta, raw, sa, sb)
+        };
+
+        let parse_v1_layout = |raw: &[u8]| -> (usize, usize, u32, Vec<(Pubkey, Vec<u8>)>, usize) {
+            assert_eq!(raw[0], 0x81);
+            assert_eq!(raw[1], 1);
+            assert_eq!(raw[2], 0);
+            let mask = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+            assert_eq!(mask, 0x0F);
+            assert!(raw.len() <= 4_096);
+            let n_ixs = usize::from(raw[40]);
+            let n_addr = usize::from(raw[41]);
+            assert!((1..=64).contains(&n_addr));
+            assert!((1..=64).contains(&n_ixs));
+            let mut addrs = Vec::with_capacity(n_addr);
+            for i in 0..n_addr {
+                let s = 42 + i * 32;
+                addrs.push(Pubkey::new_from_array(raw[s..s + 32].try_into().unwrap()));
+            }
+            let cfg_off = 42 + n_addr * 32;
+            let loaded_data =
+                u32::from_le_bytes(raw[cfg_off + 12..cfg_off + 16].try_into().unwrap());
+            let hdrs_off = cfg_off + 16;
+            let mut cursor = hdrs_off + n_ixs * 4;
+            let mut ixs = Vec::with_capacity(n_ixs);
+            for i in 0..n_ixs {
+                let h = hdrs_off + i * 4;
+                let prog_idx = usize::from(raw[h]);
+                assert_ne!(prog_idx, 0);
+                let prog_pk = addrs[prog_idx];
+                assert_ne!(prog_pk, cb_pk, "v1 must contain 0 ComputeBudget instructions");
+                let accts = usize::from(raw[h + 1]);
+                let dlen = usize::from(u16::from_le_bytes([raw[h + 2], raw[h + 3]]));
+                let data = raw[cursor + accts..cursor + accts + dlen].to_vec();
+                cursor += accts + dlen;
+                ixs.push((prog_pk, data));
+            }
+            assert_eq!(cursor + 64, raw.len());
+            (cfg_off, cursor, loaded_data, ixs, n_ixs)
+        };
+
+        let payer = solana_sdk::signer::keypair::keypair_from_seed(&[0x88u8; 32]).unwrap();
+        let mk_kamino = |mint: Pubkey| arb_executor::KaminoFlashAccounts {
+            user_authority: payer.pubkey().to_string(),
+            lending_market_authority: Pubkey::new_unique().to_string(),
+            lending_market: Pubkey::new_unique().to_string(),
+            reserve: Pubkey::new_unique().to_string(),
+            reserve_liquidity_mint: mint.to_string(),
+            reserve_source_liquidity: Pubkey::new_unique().to_string(),
+            user_destination_liquidity: Pubkey::new_unique().to_string(),
+            reserve_liquidity_fee_receiver: Pubkey::new_unique().to_string(),
+        };
+        let reserves = arb_executor::KaminoReservePair {
+            wsol: mk_kamino(wsol),
+            usdc: mk_kamino(usdc),
+        };
+        let warm = arb_executor::WarmAltSnapshot::default();
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
+            rev_recv_address: payer.pubkey(),
+            priority_micro_lamports: 0,
+        });
+        let router_pk = Pubkey::new_unique();
+        let p_a = Pubkey::new_unique();
+        let p_b = Pubkey::new_unique();
+        let (va0, vb0, va1, vb1) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let (m0, r0, va0_d, vb0_d) =
+            mk_v4(p_a, wsol, meme, 9, 6, va0, vb0, 500_000_000, 500_000_000);
+        let (m1, r1, va1_d, vb1_d) =
+            mk_v4(p_b, wsol, meme, 9, 6, va1, vb1, 480_000_000, 500_000_000);
+        let uni = PoolUniverse::from_curated_pools(
+            1, 1, vec![m0, m1], wsol, usdc, DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let mut store = AccountStore::with_max_slot_lag(2);
+        for (pk, d) in [
+            (p_a, r0), (va0, va0_d), (vb0, vb0_d),
+            (p_b, r1), (va1, va1_d), (vb1, vb1_d),
+        ] {
+            store.track(pk.to_bytes());
+            store.upsert(pk.to_bytes(), 100, &d);
+        }
+        store.advance_watermark(100);
+
+        // Case 1: Kamino flashloan + defer_swqos_sign=true + tx_v1_egress_enabled=true.
+        let kamino_cfg = SolverConfigInt {
+            own_wsol_balance_raw: 0,
+            pinocchio_router_enabled: true,
+            inter_leg_safety_ppm: 0,
+            adaptive_inter_leg_safety_max_ppm: 0,
+            inter_leg_atomic_guard: 0,
+            min_net_profit_wsol_raw: 15_000,
+            relay_tip_share_bps: 8_500,
+            relay_tip_min_protocol_lamports: 1_000,
+            relay_tip_floor_lamports: 0,
+            relay_tip_max_lamports: 500_000_000,
+            ..SolverConfigInt::default()
+        };
+        let stage2a_def = Stage2aExecutionPolicy {
+            defer_swqos_sign: true,
+            ..Default::default()
+        };
+        let sw_cfg_v1 = Some(SwqosBuildConfig {
+            enabled: true,
+            tip_account: None,
+            min_tip_lamports: 0,
+            tx_v1_egress_enabled: true,
+            ..Default::default()
+        });
+        let mut cache = rustc_hash::FxHashMap::default();
+        let res_kamino = solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &kamino_cfg,
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            None,
+            sw_cfg_v1,
+            Some(router_pk),
+            stage2a_def,
+            None,
+            None,
+            None,
+            &mut cache,
+        )
+        .expect("Stage2a Kamino + v1 egress must succeed");
+        let mut sw_k = res_kamino.tx_swqos.expect("tx_swqos must be Some");
+        let vtx_k = res_kamino.tx_swqos_vtx.expect("tx_swqos_vtx v0 twin must be Some");
+        assert!(!sw_k.opportunity.use_own_wsol);
+        assert_eq!(sw_k.signature_b58, "unsigned_presim");
+        assert!(sw_k.base64_tx.is_empty());
+
+        let (cfg_off, sig_off, orig_loaded_data, v1_ixs, _) = parse_v1_layout(&sw_k.raw_tx_bytes);
+        assert!(sw_k.raw_tx_bytes[sig_off..].iter().all(|&b| b == 0));
+        // Verify Kamino repay_ix.data[16] shift: v1 = core_borrow_idx, v0 twin = core_borrow_idx + 3.
+        let v1_kamino_ixs: Vec<(usize, &Vec<u8>)> = v1_ixs
+            .iter()
+            .enumerate()
+            .filter(|(_, (pk, _))| *pk == kamino_pk)
+            .map(|(i, (_, d))| (i, d))
+            .collect();
+        assert_eq!(v1_kamino_ixs.len(), 2, "expected borrow + repay");
+        let core_borrow_idx = v1_kamino_ixs[0].0 as u8;
+        assert_eq!(v1_kamino_ixs[1].1[16], core_borrow_idx);
+        let VersionedMessage::V0(twin_msg) = &vtx_k.message else {
+            panic!("expected v0 LiteSVM twin");
+        };
+        let twin_kamino_ixs: Vec<(usize, &Vec<u8>)> = twin_msg
+            .instructions
+            .iter()
+            .enumerate()
+            .filter(|(_, ix)| twin_msg.account_keys[usize::from(ix.program_id_index)] == kamino_pk)
+            .map(|(i, ix)| (i, &ix.data))
+            .collect();
+        assert_eq!(twin_kamino_ixs.len(), 2);
+        assert_eq!(twin_kamino_ixs[0].0 as u8, core_borrow_idx + 3);
+        assert_eq!(twin_kamino_ixs[1].1[16], core_borrow_idx + 3);
+
+        // Recalibrate and sign deferred v1 payload in-place, preserving loaded_data_limit.
+        assert!(recalibrate_and_sign_v1_payload(
+            &mut sw_k,
+            42_000,
+            165_000,
+            orig_loaded_data,
+            &payer,
+        ));
+        assert!(!sw_k.base64_tx.is_empty());
+        assert_eq!(
+            u64::from_le_bytes(sw_k.raw_tx_bytes[cfg_off..cfg_off + 8].try_into().unwrap()),
+            42_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(sw_k.raw_tx_bytes[cfg_off + 8..cfg_off + 12].try_into().unwrap()),
+            165_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(sw_k.raw_tx_bytes[cfg_off + 12..cfg_off + 16].try_into().unwrap()),
+            orig_loaded_data
+        );
+        let sig = Signature::try_from(&sw_k.raw_tx_bytes[sig_off..]).unwrap();
+        assert!(sig.verify(payer.pubkey().as_ref(), &sw_k.raw_tx_bytes[..sig_off]));
+
+        // Case 2: Own-WSOL + defer_swqos_sign=false + tx_v1_egress_enabled=true.
+        let own_cfg = SolverConfigInt {
+            own_wsol_balance_raw: 20_000_000,
+            ..kamino_cfg
+        };
+        let res_own = solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &own_cfg,
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            None,
+            sw_cfg_v1,
+            Some(router_pk),
+            Stage2aExecutionPolicy::default(),
+            None,
+            None,
+            None,
+            &mut cache,
+        )
+        .expect("Stage2a Own-WSOL + v1 egress must succeed");
+        let sw_own = res_own.tx_swqos.expect("tx_swqos must be Some");
+        assert!(sw_own.opportunity.use_own_wsol);
+        assert!(!sw_own.base64_tx.is_empty());
+        let (_, own_sig_off, _, own_ixs, _) = parse_v1_layout(&sw_own.raw_tx_bytes);
+        assert!(own_ixs.iter().all(|(pk, _)| *pk != kamino_pk));
+        let own_sig = Signature::try_from(&sw_own.raw_tx_bytes[own_sig_off..]).unwrap();
+        assert!(own_sig.verify(payer.pubkey().as_ref(), &sw_own.raw_tx_bytes[..own_sig_off]));
     }
 
     #[test]
@@ -4757,6 +5063,7 @@ mod tests {
             min_tip_lamports: 0,
             policy_override: Some(Some((11_500, 45_000))),
             max_priority_fee_lamports: Some(45_000),
+            ..Default::default()
         };
         let own_res = solve_and_build_v0_multi_rail_stage2a(
             &EvalTrigger::MintUpdated { mint: meme, policy },
@@ -5014,6 +5321,7 @@ mod tests {
             min_tip_lamports: 0,
             policy_override: Some(Some((10_000, 200_000))),
             max_priority_fee_lamports: Some(200_000),
+            ..Default::default()
         };
         let t1 = solve_and_build_v0_multi_rail_stage2a_with_metrics(
             &EvalTrigger::PreBlockClientSwap {
@@ -5076,6 +5384,7 @@ mod tests {
             min_tip_lamports: 0,
             policy_override: Some(Some((15_000, 200_000))),
             max_priority_fee_lamports: Some(200_000),
+            ..Default::default()
         };
         let t2 = solve_and_build_v0_multi_rail_stage2a_with_metrics(
             &EvalTrigger::PreBlockClientSwap {
@@ -5115,6 +5424,7 @@ mod tests {
             min_tip_lamports: 0,
             policy_override: Some(None),
             max_priority_fee_lamports: Some(200_000),
+            ..Default::default()
         };
         let slow = solve_and_build_v0_multi_rail_stage2a_with_metrics(
             &EvalTrigger::PreBlockClientSwap {
