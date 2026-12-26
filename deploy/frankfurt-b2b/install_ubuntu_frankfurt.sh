@@ -12,14 +12,22 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
-echo "[0/8] Tuning Linux UDP receive buffers (128 MiB for ShredStream burst protection)..."
-sudo tee /etc/sysctl.d/99-solana-arb-udp.conf >/dev/null <<'EOF'
-net.core.rmem_max=134217728
-net.core.rmem_default=134217728
+echo "[0/8] Tuning Linux UDP receive buffers (256 MiB), busy_poll=50, ICMP ping_group_range & memlock..."
+sudo tee /etc/sysctl.d/99-solana-arb.conf >/dev/null <<'EOF'
+net.ipv4.ping_group_range = 0 2147483647
+net.core.rmem_max = 268435456
+net.core.rmem_default = 16777216
+net.core.wmem_max = 268435456
+net.core.wmem_default = 16777216
+net.core.optmem_max = 4194304
+net.core.netdev_max_backlog = 250000
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
+net.core.busy_read = 50
+net.core.busy_poll = 50
 EOF
-sudo sysctl -w net.core.rmem_max=134217728
-sudo sysctl -w net.core.rmem_default=134217728
-echo "  -> Verified UDP buffers: rmem_max=$(sysctl -n net.core.rmem_max), rmem_default=$(sysctl -n net.core.rmem_default)"
+sudo sysctl -p /etc/sysctl.d/99-solana-arb.conf >/dev/null || true
+echo "  -> Verified UDP buffers: rmem_max=$(sysctl -n net.core.rmem_max), busy_poll=$(sysctl -n net.core.busy_poll)"
 
 echo "[1/8] Installing Ubuntu build dependencies..."
 sudo apt-get update -qq
@@ -55,16 +63,22 @@ sudo mkdir -p /etc/solana-arb /var/lib/solana-arb/programs
 sudo chown -R "${RUN_USER}:${RUN_GROUP}" /etc/solana-arb /var/lib/solana-arb
 sudo chmod 750 /etc/solana-arb
 mkdir -p "${REPO_ROOT}/logs"
+sudo tee /etc/security/limits.d/99-solana-arb.conf >/dev/null <<EOF
+${RUN_USER} soft memlock unlimited
+${RUN_USER} hard memlock unlimited
+${RUN_USER} soft nofile 65536
+${RUN_USER} hard nofile 65536
+EOF
 
 if [[ ! -f /etc/solana-arb/env ]]; then
     cp deploy/frankfurt-b2b/env.example /etc/solana-arb/env
     chmod 600 /etc/solana-arb/env
     echo "  -> Created /etc/solana-arb/env (fill provider tokens before starting)."
 fi
-if [[ ! -f /etc/solana-arb/kolibrio.toml ]]; then
-    cp config.kolibrio.frankfurt.live_025sol.example.toml /etc/solana-arb/kolibrio.toml
-    chmod 640 /etc/solana-arb/kolibrio.toml
-    echo "  -> Created /etc/solana-arb/kolibrio.toml (Stage-1 safe default, 0.25 SOL + ERPC SWQoS)."
+if [[ ! -f /etc/solana-arb/config.toml ]]; then
+    cp config.kolibrio.frankfurt.live_025sol.example.toml /etc/solana-arb/config.toml
+    chmod 640 /etc/solana-arb/config.toml
+    echo "  -> Created /etc/solana-arb/config.toml (Stage-1 safe default, 0.25 SOL + Pure ERPC)."
 fi
 if [[ ! -f /etc/solana-arb/erpc-swqos-identity.json ]]; then
     solana-keygen new --no-bip39-passphrase --silent --outfile /etc/solana-arb/erpc-swqos-identity.json
@@ -75,40 +89,51 @@ else
     echo "  -> Existing ERPC SWQoS QUIC identity: $(solana-keygen pubkey /etc/solana-arb/erpc-swqos-identity.json)"
 fi
 
-echo "[5/8] Compiling Pinocchio on-chain sBPF router ELF..."
-cargo build-sbf --manifest-path crates/arb-pinocchio-router/Cargo.toml --features bpf-entrypoint --arch v0 --optimize-size
-SBPF_OUT="crates/arb-pinocchio-router/target/deploy/arb_pinocchio_router.so"
-if [[ ! -f "${SBPF_OUT}" ]]; then
-    echo "[FATAL] Expected compiled sBPF ELF not found at ${SBPF_OUT}" >&2
+echo "[5/8] Compiling Pinocchio on-chain sBPF router ELF (--locked)..."
+cargo-build-sbf --manifest-path crates/arb-pinocchio-router/Cargo.toml --arch v0 -- --locked --features bpf-entrypoint
+SBPF_OUT=""
+for cand in \
+    "crates/arb-pinocchio-router/target/sbpf-solana-solana/release/arb_pinocchio_router.so" \
+    "crates/arb-pinocchio-router/target/deploy/arb_pinocchio_router.so" \
+    "target/deploy/arb_pinocchio_router.so"; do
+    if [[ -f "${cand}" ]]; then
+        SBPF_OUT="${cand}"
+        break
+    fi
+done
+if [[ -z "${SBPF_OUT}" ]]; then
+    echo "[FATAL] Expected compiled sBPF ELF not found" >&2
     exit 1
 fi
 cp -f "${SBPF_OUT}" /var/lib/solana-arb/programs/arb_pinocchio_router.so
 chmod 644 /var/lib/solana-arb/programs/arb_pinocchio_router.so
 ELF_BYTES="$(stat -c%s /var/lib/solana-arb/programs/arb_pinocchio_router.so)"
 ELF_SHA256="$(sha256sum /var/lib/solana-arb/programs/arb_pinocchio_router.so | awk '{print $1}')"
-MAX_LEN_RENT_LAMPORTS=$(( ((128 + 45 + ELF_BYTES) * 6960) + ((128 + 36) * 6960) ))
+# SIMD-0437 Mainnet rent-exempt byte cost: 5,080 lamports/byte
+MAX_LEN_RENT_LAMPORTS=$(( ((128 + 45 + ELF_BYTES) * 5080) + ((128 + 36) * 5080) ))
 echo "  -> Installed /var/lib/solana-arb/programs/arb_pinocchio_router.so (${ELF_BYTES} B, sha256=${ELF_SHA256})"
-echo "  -> Exact --max-len Mainnet deploy rent: ${MAX_LEN_RENT_LAMPORTS} lamports"
+echo "  -> Exact --max-len Mainnet deploy rent (SIMD-0437 @ 5,080 L/B): ${MAX_LEN_RENT_LAMPORTS} lamports"
 
 echo "[6/8] Building native release binaries (--locked --features solana)..."
 RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native -C target-feature=-avx512ifma}" cargo build --release --locked \
     --bin frankfurt_b2b_engine --bin b2b_shadow_auditor --features solana
-sudo setcap 'cap_sys_nice,cap_ipc_lock=ep' "${REPO_ROOT}/target/release/frankfurt_b2b_engine" || true
+sudo setcap 'cap_sys_nice,cap_ipc_lock,cap_net_admin=ep' "${REPO_ROOT}/target/release/frankfurt_b2b_engine" || true
 
-echo "[7/8] Installing systemd unit solana-arb-frankfurt.service..."
+echo "[7/8] Installing systemd unit solana-arb-frankfurt.service (disabled by default)..."
 sudo cp deploy/frankfurt-b2b/solana-arb-frankfurt.service /etc/systemd/system/solana-arb-frankfurt.service
-sudo sed -i "s|^User=.*|User=${RUN_USER}|; s|^Group=.*|Group=${RUN_GROUP}|; s|^WorkingDirectory=.*|WorkingDirectory=${REPO_ROOT}|; s|^ExecStartPre=.*|ExecStartPre=${REPO_ROOT}/target/release/frankfurt_b2b_engine --check-only /etc/solana-arb/kolibrio.toml|; s|^ExecStart=.*|ExecStart=${REPO_ROOT}/target/release/frankfurt_b2b_engine /etc/solana-arb/kolibrio.toml|" \
+sudo sed -i "s|^User=.*|User=${RUN_USER}|; s|^Group=.*|Group=${RUN_GROUP}|; s|^WorkingDirectory=.*|WorkingDirectory=${REPO_ROOT}|; s|^ExecStartPre=.*|ExecStartPre=${REPO_ROOT}/target/release/frankfurt_b2b_engine --check-only /etc/solana-arb/config.toml|; s|^ExecStart=.*|ExecStart=${REPO_ROOT}/target/release/frankfurt_b2b_engine /etc/solana-arb/config.toml|" \
     /etc/systemd/system/solana-arb-frankfurt.service
 sudo systemctl daemon-reload
+sudo systemctl disable solana-arb-frankfurt.service >/dev/null 2>&1 || true
 
 echo "[8/8] Running zero-network --check-only readiness gate..."
 ./target/release/frankfurt_b2b_engine --check-only config.kolibrio.frankfurt.live_025sol.example.toml || true
 
 echo ""
 echo "Setup complete. Next steps:"
-echo "  1) Copy backed-up frankfurt_solver_keypair.json -> /etc/solana-arb/ (DO NOT restore old kolibrio.toml or risk_state_*.json!)"
+echo "  1) Copy backed-up frankfurt_solver_keypair.json -> /etc/solana-arb/ (DO NOT restore stale risk_state_*.json!)"
 echo "  2) Copy alt_tables.txt -> /var/lib/solana-arb/alt_tables.txt & decimals_store.tsv -> /var/lib/solana-arb/decimals_store.tsv"
 echo "  3) Register ERPC SWQoS QUIC pubkey ($(solana-keygen pubkey /etc/solana-arb/erpc-swqos-identity.json)) in dashboard.erpc.global"
-echo "  4) Whitelist this server's public IP on eRPC (grpc-fra1-1, shreds-fra6-1, edge, unlimited)"
-echo "  5) Run: set -a && source /etc/solana-arb/env && set +a && bash scripts/linux_kolibrio_preflight.sh /etc/solana-arb/kolibrio.toml"
-echo "  6) Test QUIC handshake: ./target/release/frankfurt_b2b_engine --check-swqos /etc/solana-arb/kolibrio.toml"
+echo "  4) Whitelist this server's public IP on eRPC (grpc-fra1-1, shreds-fra6-1 / Raw Shreds UDP UFW /32, edge, unlimited)"
+echo "  5) Run: set -a && source /etc/solana-arb/env && set +a && bash scripts/linux_erpc_preflight.sh /etc/solana-arb/config.toml --skip-build"
+echo "  6) Test QUIC handshake: ./target/release/frankfurt_b2b_engine --check-swqos /etc/solana-arb/config.toml"

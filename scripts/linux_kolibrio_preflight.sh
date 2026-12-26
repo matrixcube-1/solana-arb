@@ -131,11 +131,12 @@ if [[ -r /proc/self/status ]]; then
         CAP_EFF_DEC=$((16#${CAP_EFF_HEX}))
         HAS_SYS_NICE=$(( (CAP_EFF_DEC >> 23) & 1 ))
         HAS_IPC_LOCK=$(( (CAP_EFF_DEC >> 14) & 1 ))
-        echo "  - Shell CapEff      : 0x${CAP_EFF_HEX} (CAP_SYS_NICE=${HAS_SYS_NICE}, CAP_IPC_LOCK=${HAS_IPC_LOCK})"
-        if (( HAS_SYS_NICE == 0 )); then
-            echo "    [INFO] Shell lacks CAP_SYS_NICE (normal for non-root build shells)."
+        HAS_NET_ADMIN=$(( (CAP_EFF_DEC >> 12) & 1 ))
+        echo "  - Shell CapEff      : 0x${CAP_EFF_HEX} (CAP_SYS_NICE=${HAS_SYS_NICE}, CAP_IPC_LOCK=${HAS_IPC_LOCK}, CAP_NET_ADMIN=${HAS_NET_ADMIN})"
+        if (( HAS_SYS_NICE == 0 || HAS_NET_ADMIN == 0 )); then
+            echo "    [INFO] Shell lacks CAP_SYS_NICE/CAP_NET_ADMIN (normal for non-root build shells)."
             echo "           After building, grant file capabilities to the binary (or via systemd AmbientCapabilities):"
-            echo "             sudo setcap 'cap_sys_nice,cap_ipc_lock=ep' target/release/frankfurt_b2b_engine"
+            echo "             sudo setcap 'cap_sys_nice,cap_ipc_lock,cap_net_admin=ep' target/release/frankfurt_b2b_engine"
         fi
     fi
 fi
@@ -283,8 +284,8 @@ cat <<EOF
  PRE-FLIGHT COMPLETE — STAGE-1 SHADOW & STAGE-2 LIVE LAUNCH COMMANDS
 ================================================================================
 
-1) Grant Linux RT Capabilities to Release Binary (SCHED_FIFO + mlockall):
-   sudo setcap 'cap_sys_nice,cap_ipc_lock=ep' "${ENGINE_BIN}"
+1) Grant Linux RT & Network Capabilities to Release Binary (SCHED_FIFO + mlockall + SO_RCVBUFFORCE):
+   sudo setcap 'cap_sys_nice,cap_ipc_lock,cap_net_admin=ep' "${ENGINE_BIN}"
    getcap "${ENGINE_BIN}"
 
 2) Export Frankfurt Provider Credentials & Solver Keypair:

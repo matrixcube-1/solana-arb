@@ -14,7 +14,7 @@
 #   4. Builds the sBPF Pinocchio router (`arb_pinocchio_router.so`) and dumps the 11 Mainnet
 #      DEX / Kamino / SPL ELF fixtures for exact LiteSVM (`InRamSvmSimulator`) CU calibration.
 #   5. Builds `frankfurt_b2b_engine` (`--release --locked --features solana`) with AMD Zen AVX-512
-#      ifma-safe `RUSTFLAGS` and applies `CAP_SYS_NICE,CAP_IPC_LOCK` capabilities.
+#      ifma-safe `RUSTFLAGS` and applies `CAP_SYS_NICE,CAP_IPC_LOCK,CAP_NET_ADMIN` capabilities.
 #   6. Creates `/etc/solana-arb/` (Stage-1 `dry_run = true` safe default) and installs a
 #      disabled `solana-arb-frankfurt.service` systemd unit ready for `--check-only`.
 # ==============================================================================

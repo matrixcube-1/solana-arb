@@ -54,8 +54,8 @@ def build_mutants() -> list[MutantSpec]:
             "Inject unbound `undeclared_stage_dyn.min_gross_profit_lamports` in `build_synthetic_preblock_victim_v0`",
             lambda s: _sub_once(
                 s,
-                "let decoded = decode_client_swap_bytes_with_alts_and_store(",
-                "let _ = undeclared_stage_dyn.min_gross_profit_lamports;\n    let decoded = decode_client_swap_bytes_with_alts_and_store(",
+                "let batch = decode_client_swaps_option_b_with_alts_and_store(",
+                "let _ = undeclared_stage_dyn.min_gross_profit_lamports;\n    let batch = decode_client_swaps_option_b_with_alts_and_store(",
             ),
         ),
         MutantSpec(
@@ -63,11 +63,11 @@ def build_mutants() -> list[MutantSpec]:
             "E2",
             "crates/arb-b2b-engine/src/blackbox_v0.rs",
             ("V-E2.1",),
-            "Add unpropagated parameter `_dyn_extra: u8` to `build_synthetic_preblock_victim_v0`",
-            lambda s: _sub_once(
+            "Add unpropagated parameter `_dyn_extra: u8` to `build_synthetic_preblock_victim_v0_from_batch`",
+            lambda s: _re_sub_once(
                 s,
-                "array_radius: i32,\n) -> Option<(",
-                "array_radius: i32,\n    _dyn_extra: u8,\n) -> Option<(",
+                r"(pub fn build_synthetic_preblock_victim_v0_from_batch\([\s\S]{0,450}?array_radius: i32,)\r?\n(\) -> Option<\()",
+                r"\1\n    _dyn_extra: u8,\n\2",
             ),
         ),
         MutantSpec(
@@ -87,11 +87,11 @@ def build_mutants() -> list[MutantSpec]:
             "E1",
             "src/bin/frankfurt_b2b_engine.rs",
             ("V-E1.2",),
-            "Delete `dirty_ing.mark_write_locked` epilogue inside `BrainWake::Shred`",
+            "Delete `mark_shred_dirty_guarded` epilogue inside `BrainWake::Shred(DecodedSwap)`",
             lambda s: _re_sub_once(
                 s,
-                r"(for k in writable_watched\s*\{\s*)dirty_ing\.mark_write_locked\(&k, shred_slot\);",
-                r"\1// mutated_out",
+                r"mark_shred_dirty_guarded\(\s*&dirty_ing,\s*&st_ro,\s*&writable_watched,\s*shred_slot,\s*shred_sig8_u64,\s*\);",
+                "// mutated_out",
             ),
         ),
         MutantSpec(

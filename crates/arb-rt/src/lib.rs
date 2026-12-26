@@ -23,6 +23,9 @@ pub const STACK_HEADROOM_BYTES: usize = 2 * 1024 * 1024;
 /// allocates multi-MiB worker stacks and solver arenas.
 pub const MIN_SAFE_MLOCKALL_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Linux `<linux/capability.h>` bit index for `CAP_NET_ADMIN` (`SO_RCVBUFFORCE`, `SO_PREFER_BUSY_POLL`).
+pub const LINUX_CAP_NET_ADMIN: u32 = 12;
+
 /// Linux `<linux/capability.h>` bit index for `CAP_IPC_LOCK` (`mlockall` above `RLIMIT_MEMLOCK`).
 pub const LINUX_CAP_IPC_LOCK: u32 = 14;
 
@@ -508,6 +511,7 @@ pub struct RtPlatformReport {
     pub has_nohz_full: bool,
     pub has_cap_sys_nice: bool,
     pub has_cap_ipc_lock: bool,
+    pub has_cap_net_admin: bool,
     pub memlock_unlimited: bool,
     pub memlock_soft_bytes: Option<u64>,
 }
@@ -539,6 +543,7 @@ pub fn inspect_rt_platform() -> RtPlatformReport {
         let has_nohz_full = cmdline.contains("nohz_full=");
         let has_cap_sys_nice = linux_has_effective_cap(LINUX_CAP_SYS_NICE);
         let has_cap_ipc_lock = linux_has_effective_cap(LINUX_CAP_IPC_LOCK);
+        let has_cap_net_admin = linux_has_effective_cap(LINUX_CAP_NET_ADMIN);
 
         let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
         let (memlock_unlimited, memlock_soft_bytes) =
@@ -562,6 +567,7 @@ pub fn inspect_rt_platform() -> RtPlatformReport {
             has_nohz_full,
             has_cap_sys_nice,
             has_cap_ipc_lock,
+            has_cap_net_admin,
             memlock_unlimited,
             memlock_soft_bytes,
         }
@@ -579,6 +585,7 @@ pub fn inspect_rt_platform() -> RtPlatformReport {
             has_nohz_full: false,
             has_cap_sys_nice: false,
             has_cap_ipc_lock: false,
+            has_cap_net_admin: false,
             memlock_unlimited: false,
             memlock_soft_bytes: None,
         }
@@ -607,8 +614,8 @@ pub fn print_diagnostics() {
             "unknown".to_string()
         };
         info!(
-            "[RT] Privileges: CAP_SYS_NICE={} CAP_IPC_LOCK={} RLIMIT_MEMLOCK={}",
-            rep.has_cap_sys_nice, rep.has_cap_ipc_lock, memlock_desc
+            "[RT] Privileges: CAP_SYS_NICE={} CAP_IPC_LOCK={} CAP_NET_ADMIN={} RLIMIT_MEMLOCK={}",
+            rep.has_cap_sys_nice, rep.has_cap_ipc_lock, rep.has_cap_net_admin, memlock_desc
         );
     }
 
@@ -664,11 +671,12 @@ mod tests {
 Name:\tfrankfurt_b2b_engine
 State:\tR (running)
 CapInh:\t0000000000000000
-CapPrm:\t0000000000804000
-CapEff:\t0000000000804000
+CapPrm:\t0000000000805000
+CapEff:\t0000000000805000
 CapBnd:\t000001ffffffffff
 ";
         let mask = parse_linux_cap_eff(sample_status).expect("valid CapEff hex");
+        assert_ne!(mask & (1u64 << LINUX_CAP_NET_ADMIN), 0);
         assert_ne!(mask & (1u64 << LINUX_CAP_IPC_LOCK), 0);
         assert_ne!(mask & (1u64 << LINUX_CAP_SYS_NICE), 0);
         assert_eq!(parse_linux_cap_eff("Name:\tnocaps\n"), None);

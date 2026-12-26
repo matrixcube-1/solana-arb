@@ -111,11 +111,14 @@ def check_e1_shred_dex_filter(ir: RustSyntaxIR) -> list[Finding]:
 
 
 def check_e2_zero_aggregators(ir: RustSyntaxIR) -> list[Finding]:
-    """V-E2.4: No aggregator program IDs outside dex_registry metadata & negative tests."""
+    """V-E2.4: No aggregator program IDs in outbound execution/solver/router code (allowed strictly in inbound Shred victim decoding & dex_registry metadata)."""
     findings: list[Finding] = []
-    allowed_registry = {"crates/arb-graph-curator/src/dex_registry.rs"}
+    allowed_inbound_files = {
+        "crates/arb-graph-curator/src/dex_registry.rs",
+        "crates/arb-b2b-engine/src/client_tx_decoder.rs",
+    }
     for rel_path, pf in ir.files.items():
-        if rel_path in allowed_registry:
+        if rel_path in allowed_inbound_files:
             continue
         if rel_path.startswith("tests/") or "/tests/" in rel_path or "/examples/" in rel_path:
             continue
@@ -137,6 +140,12 @@ def check_e2_zero_aggregators(ir: RustSyntaxIR) -> list[Finding]:
                     continue
                 if rel_path == "crates/arb-executor/src/tx_builder.rs" and "DEX_ROUTER_PROGRAM" in raw_line:
                     continue
+                # Allow strictly inside the inbound `retail_router_progs` Shred prefilter set in `frankfurt_b2b_engine.rs`
+                if rel_path == "src/bin/frankfurt_b2b_engine.rs":
+                    ctx_before = pf.norm_src[max(0, pos - 360) : pos]
+                    decl_idx = ctx_before.rfind("let retail_router_progs:")
+                    if decl_idx != -1 and "collect()" not in ctx_before[decl_idx:]:
+                        continue
                 findings.append(
                     Finding(
                         probe_id="V-E2.4",
@@ -145,7 +154,7 @@ def check_e2_zero_aggregators(ir: RustSyntaxIR) -> list[Finding]:
                         file=rel_path,
                         line=line,
                         symbol=agg_name,
-                        message=f"Forbidden aggregator program ID ({agg_name}: {agg_id}) in production code",
+                        message=f"Forbidden aggregator program ID ({agg_name}: {agg_id}) in outbound production code",
                         evidence=raw_line.strip(),
                     )
                 )
@@ -452,12 +461,17 @@ def check_e6_pinocchio_wire_and_kamino(ir: RustSyntaxIR) -> list[Finding]:
                 )
             )
 
-    # V-E6.3: Dynamic Kamino borrow_ix_index
+    # V-E6.3: Dynamic Kamino borrow_ix_index + SIMD-0385 Transaction v1 (`0x81`) wire & recalibration parity
     if bb_pf:
-        comp = _find_fn_body(bb_pf, "compile_v0_message_with_cache")
+        comp = _find_fn_body(bb_pf, "compile_v0_message_and_core_ixs_with_cache") or _find_fn_body(
+            bb_pf, "compile_v0_message_with_cache"
+        )
         if comp:
             cline, cbody, _ = comp
-            if not re.search(r"let\s+borrow_ix_index\s*(?::\s*u8\s*)?=\s*u8::try_from\s*\(\s*ixs\.len\s*\(\s*\)\s*\)", cbody):
+            if not re.search(
+                r"let\s+borrow_ix_index\s*(?::\s*u8\s*)?=\s*u8::try_from\s*\(\s*ixs\.len\s*\(\s*\)\s*\)",
+                cbody,
+            ):
                 findings.append(
                     Finding(
                         probe_id="V-E6.3",
@@ -467,6 +481,36 @@ def check_e6_pinocchio_wire_and_kamino(ir: RustSyntaxIR) -> list[Finding]:
                         line=cline,
                         symbol="borrow_ix_index",
                         message="Kamino `borrow_ix_index` is not captured dynamically via `u8::try_from(ixs.len())`",
+                    )
+                )
+        v1_comp = _find_fn_body(bb_pf, "compile_v1_tx_from_core_ixs_inner") or _find_fn_body(
+            bb_pf, "compile_and_sign_v1_tx_from_core_ixs"
+        )
+        v1_recal = _find_fn_body(bb_pf, "recalibrate_and_sign_v1_payload")
+        if not v1_comp or not v1_recal:
+            findings.append(
+                Finding(
+                    probe_id="V-E6.3",
+                    stage="E6",
+                    severity="P1",
+                    file=bb_pf.rel_path,
+                    line=1,
+                    symbol="SIMD-0385_v1_0x81",
+                    message="Missing SIMD-0385 Transaction v1 (`0x81`) encoder (`compile_v1_tx_from_core_ixs_inner`) or in-place recalibrator (`recalibrate_and_sign_v1_payload`)",
+                )
+            )
+        else:
+            v1_line, v1_body, _ = v1_comp
+            if "V1_PREFIX" not in v1_body or "V1_CONFIG_MASK" not in v1_body:
+                findings.append(
+                    Finding(
+                        probe_id="V-E6.3",
+                        stage="E6",
+                        severity="P0",
+                        file=bb_pf.rel_path,
+                        line=v1_line,
+                        symbol="compile_v1_tx_from_core_ixs_inner",
+                        message="SIMD-0385 `compile_v1_tx_from_core_ixs_inner` missing `V1_PREFIX` (`0x81`) or `V1_CONFIG_MASK` (`0x0F`)",
                     )
                 )
 

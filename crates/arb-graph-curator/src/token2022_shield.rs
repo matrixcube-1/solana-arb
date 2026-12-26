@@ -24,9 +24,9 @@ const EXT_TRANSFER_FEE_CONFIG: u16 = 1;
 const EXT_MINT_CLOSE_AUTHORITY: u16 = 3;
 const EXT_DEFAULT_ACCOUNT_STATE: u16 = 6;
 const EXT_NON_TRANSFERABLE: u16 = 9;
+const EXT_INTEREST_BEARING_MINT: u16 = 10;
 const EXT_PERMANENT_DELEGATE: u16 = 12;
 const EXT_TRANSFER_HOOK: u16 = 14;
-const EXT_INTEREST_BEARING_MINT: u16 = 15;
 const EXT_METADATA_POINTER: u16 = 18;
 const EXT_TOKEN_METADATA: u16 = 19;
 const EXT_GROUP_POINTER: u16 = 20;
@@ -259,6 +259,26 @@ mod tests {
         unk.extend_from_slice(&[0u8; 8]);
         assert_eq!(
             inspect_mint_account_bytes(TOKEN_2022_PROGRAM_STR, &unk, false),
+            MintSafetyVerdict::Rejected("token2022_unknown_or_unsafe_extension")
+        );
+    }
+
+    #[test]
+    fn token2022_shield_accepts_interest_bearing_mint_10_and_rejects_transfer_hook_account_15() {
+        // spl-token-2022 ExtensionType::InterestBearingConfig == 10 (64-byte payload on Mint) -> SAFE
+        let mut ib_mint = make_base_token2022_mint();
+        ib_mint.extend_from_slice(&10u16.to_le_bytes());
+        ib_mint.extend_from_slice(&64u16.to_le_bytes());
+        ib_mint.extend_from_slice(&[0u8; 64]);
+        assert!(inspect_mint_account_bytes(TOKEN_2022_PROGRAM_STR, &ib_mint, false).is_safe());
+
+        // spl-token-2022 ExtensionType::TransferHookAccount == 15 (account-only extension) -> REJECTED on Mint
+        let mut bad_15 = make_base_token2022_mint();
+        bad_15.extend_from_slice(&15u16.to_le_bytes());
+        bad_15.extend_from_slice(&1u16.to_le_bytes());
+        bad_15.push(1);
+        assert_eq!(
+            inspect_mint_account_bytes(TOKEN_2022_PROGRAM_STR, &bad_15, false),
             MintSafetyVerdict::Rejected("token2022_unknown_or_unsafe_extension")
         );
     }

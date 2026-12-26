@@ -5332,7 +5332,7 @@ fn run_check_only(config_path: &str) -> Result<()> {
         effective_exact_max_slot_lag(config.execution.exact_max_slot_lag)
     );
     println!(
-        " Host / Linux RT  : {}/{} ({} CPUs, kernel={}, PREEMPT_RT={}) | rt.enabled={} (CPUs=[{},{},{}], prio={}, mlockall={}) | CAP_SYS_NICE={} CAP_IPC_LOCK={} RLIMIT_MEMLOCK={}",
+        " Host / Linux RT  : {}/{} ({} CPUs, kernel={}, PREEMPT_RT={}) | rt.enabled={} (CPUs=[brain={},net={},dec={},exec={}], prio={}, mlockall={}) | CAP_SYS_NICE={} CAP_IPC_LOCK={} CAP_NET_ADMIN={} RLIMIT_MEMLOCK={}",
         rt_rep.os,
         rt_rep.arch,
         rt_rep.online_cpus,
@@ -5341,11 +5341,13 @@ fn run_check_only(config_path: &str) -> Result<()> {
         config.rt.enabled,
         config.rt.brain_cpu,
         config.rt.network_cpu,
+        config.rt.decode_cpu.unwrap_or(config.rt.network_cpu),
         config.rt.execution_cpu,
         config.rt.brain_priority,
         config.rt.mlockall,
         rt_rep.has_cap_sys_nice,
         rt_rep.has_cap_ipc_lock,
+        rt_rep.has_cap_net_admin,
         memlock_str
     );
     if config.rt.enabled && config.rt.brain_cpu >= rt_rep.online_cpus {
@@ -5439,10 +5441,17 @@ fn main() -> Result<()> {
             let rt_enabled = config.rt.enabled;
             let brain_cpu = config.rt.brain_cpu;
             let net_cpu = config.rt.network_cpu;
+            let dec_cpu = config.rt.decode_cpu.unwrap_or(net_cpu);
             let exec_cpu = config.rt.execution_cpu;
             let brain_prio = config.rt.brain_priority;
             let prefault_bytes = config.rt.prefault_stack_bytes;
-            let io_excl = [brain_cpu, net_cpu, exec_cpu];
+            let io_excl: Vec<usize> = if dec_cpu == net_cpu {
+                vec![brain_cpu, net_cpu, exec_cpu]
+            } else {
+                vec![brain_cpu, net_cpu, dec_cpu, exec_cpu]
+            };
+            let io_excl_rt = io_excl.clone();
+            let io_excl_exec = io_excl.clone();
 
             let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
             rt_builder
@@ -5456,7 +5465,7 @@ fn main() -> Result<()> {
             }
             rt_builder.on_thread_start(move || {
                 if rt_enabled {
-                    let _ = arb_rt::pin_thread_to_cpus_except_slice(&io_excl);
+                    let _ = arb_rt::pin_thread_to_cpus_except_slice(&io_excl_rt);
                     let _ = arb_rt::set_sched_other();
                 }
             });
@@ -5491,7 +5500,7 @@ fn main() -> Result<()> {
                         }
                         let _ = arb_rt::set_sched_fifo(brain_prio.saturating_sub(5).max(1));
                     } else {
-                        let _ = arb_rt::pin_thread_to_cpus_except_slice(&io_excl);
+                        let _ = arb_rt::pin_thread_to_cpus_except_slice(&io_excl_exec);
                         let _ = arb_rt::set_sched_other();
                     }
                 }
@@ -5560,11 +5569,17 @@ async fn run_frankfurt_b2b_engine(
     let (telemetry, telemetry_thread) = spawn_offcore_telemetry_worker(TelemetryWorkerConfig {
         excluded_brain_cpu: config.rt.enabled.then_some(config.rt.brain_cpu),
         excluded_cpus: if config.rt.enabled {
-            vec![
+            let mut v = vec![
                 config.rt.brain_cpu,
                 config.rt.network_cpu,
                 config.rt.execution_cpu,
-            ]
+            ];
+            if let Some(dc) = config.rt.decode_cpu {
+                if !v.contains(&dc) {
+                    v.push(dc);
+                }
+            }
+            v
         } else {
             Vec::new()
         },
@@ -6677,13 +6692,19 @@ async fn run_frankfurt_b2b_engine(
             let rx_udp = shutdown_rx.clone();
             let udp_rt_enabled = config.rt.enabled;
             let udp_net_cpu = config.rt.network_cpu;
-            let udp_prio = config.rt.brain_priority.saturating_sub(10).max(1);
+            // Strictly outrank `fra-shred-dec` (`brain_priority - 10 = 80`) when co-located on `network_cpu`
+            // so `recvmmsg` packet drain immediately preempts heavy JUP6/ALT decode bursts.
+            let udp_prio = config.rt.brain_priority.saturating_sub(8).clamp(1, 99);
             std::thread::Builder::new()
                 .name("fra-shred-udp".to_string())
                 .spawn(move || {
                     if udp_rt_enabled {
                         let _ = arb_rt::pin_thread_to_cpu(udp_net_cpu);
                         let _ = arb_rt::set_sched_fifo(udp_prio);
+                        info!(
+                            "[RT] Dedicated OS thread fra-shred-udp active on CPU {} (SCHED_FIFO {})",
+                            udp_net_cpu, udp_prio
+                        );
                     }
                     run_udp_shreds_receiver(udp_cfg, tr_udp, st_udp, tx_udp, rx_udp);
                 })
@@ -6763,7 +6784,7 @@ async fn run_frankfurt_b2b_engine(
         let fee_oracle_shred = Arc::clone(&fee_oracle);
         let mut dec_s_rx = shutdown_rx.clone();
         let dec_rt_enabled = config.rt.enabled;
-        let dec_net_cpu = config.rt.network_cpu;
+        let dec_net_cpu = config.rt.decode_cpu.unwrap_or(config.rt.network_cpu);
         let dec_prio = config.rt.brain_priority.saturating_sub(10).clamp(1, 99);
         let dec_prefault = config.rt.prefault_stack_bytes;
         let mut dec_builder = std::thread::Builder::new().name("fra-shred-dec".to_string());

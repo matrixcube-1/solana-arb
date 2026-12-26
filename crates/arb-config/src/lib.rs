@@ -783,7 +783,8 @@ pub struct ExecutionConfig {
     #[serde(default = "default_max_open_intermediate_atas")]
     pub max_open_intermediate_atas: usize,
     /// Close payer's wSOL ATA inline inside the atomic arb V0 TX (`FlashRepay -> CloseWsolAta -> Tip`).
-    #[serde(default = "default_true")]
+    /// Defaults to `false` so persistent Own-WSOL ATAs are never accidentally closed when omitted.
+    #[serde(default)]
     pub inline_close_wsol_ata: bool,
     /// DEXes (e.g. `["meteora_dlmm"]`) that participate in graph scanning, exact sizing,
     /// Multi-ALT V0 compilation, and live Mainnet `simulateTransaction` verification,
@@ -874,7 +875,8 @@ pub struct ExecutionConfig {
     pub shred_swqos_tier2_max_prio_lamports: u64,
     /// When `false`, Geyser still updates `AccountStore`/balances/backfill in RAM,
     /// but skips outbound `+1` slot Geyser arbitrage evaluation & dispatch.
-    #[serde(default = "default_true")]
+    /// Defaults to `false` (fail-closed `+0` Shred-only profile unless explicitly armed).
+    #[serde(default)]
     pub geyser_send_enabled: bool,
     /// Minimum gross profit (lamports) required to co-send on public Jito (`0` = disabled).
     #[serde(default = "default_jito_min_gross_lamports")]
@@ -906,7 +908,7 @@ fn default_geyser_jito_only_gross_lamports() -> u64 {
 }
 
 fn default_shred_swqos_max_prio_lamports() -> u64 {
-    95_000
+    200_000
 }
 
 fn default_whale_trap_max_prio_lamports() -> u64 {
@@ -1593,7 +1595,7 @@ fn default_pyth_max_age() -> u64 {
     2000
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RtConfig {
     #[serde(default)]
@@ -1602,6 +1604,9 @@ pub struct RtConfig {
     pub brain_cpu: usize,
     #[serde(default = "default_network_cpu")]
     pub network_cpu: usize,
+    /// Optional dedicated core for `fra-shred-dec` on `>= 5`-core hosts (`None` = co-locate on `network_cpu` below `fra-shred-udp` FIFO priority).
+    #[serde(default)]
+    pub decode_cpu: Option<usize>,
     #[serde(default = "default_execution_cpu")]
     pub execution_cpu: usize,
     #[serde(default = "default_brain_priority")]
@@ -1612,14 +1617,29 @@ pub struct RtConfig {
     pub prefault_stack_bytes: usize,
 }
 
+impl Default for RtConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            brain_cpu: default_brain_cpu(),
+            network_cpu: default_network_cpu(),
+            decode_cpu: None,
+            execution_cpu: default_execution_cpu(),
+            brain_priority: default_brain_priority(),
+            mlockall: false,
+            prefault_stack_bytes: default_prefault_stack(),
+        }
+    }
+}
+
 fn default_brain_cpu() -> usize {
-    2
+    1
 }
 fn default_network_cpu() -> usize {
-    3
+    2
 }
 fn default_execution_cpu() -> usize {
-    4
+    3
 }
 fn default_brain_priority() -> i32 {
     90
@@ -3090,7 +3110,13 @@ stale_pool_ttl_ms=0"#,
         assert!((cfg.execution.inter_leg_safety_bps - 0.5).abs() < 1e-12);
         assert_eq!(cfg.execution.inter_leg_atomic_guard, 2);
         assert_eq!(cfg.execution.max_open_intermediate_atas, 6);
-        assert!(cfg.execution.inline_close_wsol_ata);
+        assert!(!cfg.execution.inline_close_wsol_ata);
+        assert!(!cfg.execution.geyser_send_enabled);
+        assert!(
+            cfg.execution.shred_swqos_max_prio_lamports
+                >= cfg.execution.shred_swqos_tier2_max_prio_lamports,
+            "Tier-1 Shred SWQoS cap must never default below Tier-2"
+        );
         assert!(cfg.execution.observe_only_dexes.is_empty());
         assert!(cfg.execution.alt_table_pubkeys.is_empty());
         assert!((cfg.execution.min_alt_extend_balance_sol - 0.060).abs() < 1e-12);
@@ -3316,6 +3342,35 @@ stale_pool_ttl_ms=0"#,
         assert_eq!(cfg.blockrazor.mode, "sandwichMitigation");
         assert!(cfg.blockrazor.revert_protection);
         assert!(cfg.erpc_swqos.send_on_shred);
+        assert_eq!(cfg.rt.decode_cpu, None);
+    }
+
+    #[test]
+    fn pure_erpc_safe_rust_defaults_and_optional_decode_cpu() {
+        let exec_def: ExecutionConfig = toml::from_str(
+            "max_slippage_bps=50\ntimeout_ms=250\ncompute_unit_limit=400000\ndry_run=true",
+        )
+        .expect("minimal ExecutionConfig parses");
+        assert!(!exec_def.inline_close_wsol_ata);
+        assert!(!exec_def.geyser_send_enabled);
+        assert_eq!(exec_def.shred_swqos_max_prio_lamports, 200_000);
+        assert_eq!(exec_def.shred_swqos_tier2_max_prio_lamports, 120_000);
+        assert!(exec_def.shred_swqos_max_prio_lamports > exec_def.shred_swqos_tier2_max_prio_lamports);
+
+        let rt_def: RtConfig = toml::from_str("").expect("empty RtConfig parses");
+        assert_eq!(rt_def.brain_cpu, 1);
+        assert_eq!(rt_def.network_cpu, 2);
+        assert_eq!(rt_def.decode_cpu, None);
+        assert_eq!(rt_def.execution_cpu, 3);
+        assert_eq!(RtConfig::default().brain_cpu, 1);
+        assert_eq!(RtConfig::default().network_cpu, 2);
+        assert_eq!(RtConfig::default().execution_cpu, 3);
+        assert_eq!(RtConfig::default().decode_cpu, None);
+
+        let rt_dec: RtConfig =
+            toml::from_str("enabled = true\ndecode_cpu = 4\n").expect("decode_cpu parses");
+        assert!(rt_dec.enabled);
+        assert_eq!(rt_dec.decode_cpu, Some(4));
     }
 }
 

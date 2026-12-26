@@ -298,8 +298,9 @@ pub fn global_confirmed_blockhash_cache() -> &'static Arc<LockFreeBlockhashCache
     GLOBAL_CONFIRMED.get_or_init(|| Arc::new(LockFreeBlockhashCache::new()))
 }
 
-/// Number of atomic buckets in [`ShredDirtySet`] (power of two: `131_072 * 8 B = 1 MiB`,
-/// keeping birthday-paradox collision probability `< 0.005%` across curated pool/vault sets).
+/// Number of 64-byte cache-line-aligned atomic buckets in [`ShredDirtySet`]
+/// (power of two: `131_072 * 64 B = 8 MiB`, keeping birthday-paradox collision
+/// probability `< 0.005%` across curated pool/vault sets with zero false sharing).
 pub const SHRED_DIRTY_BUCKETS: usize = 131_072;
 const SHRED_DIRTY_MASK: usize = SHRED_DIRTY_BUCKETS - 1;
 
@@ -317,6 +318,8 @@ struct DirtyBucket {
     lock: AtomicBool,
     state: UnsafeCell<BucketState>,
 }
+
+const _: () = assert!(std::mem::size_of::<DirtyBucket>() == 64);
 
 impl DirtyBucket {
     #[inline]

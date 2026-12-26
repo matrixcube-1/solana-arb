@@ -85,7 +85,7 @@ cargo test --locked --bin frankfurt_b2b_engine --features solana
 RUSTFLAGS="-C target-cpu=native -C target-feature=-avx512ifma" \
   cargo build --release --locked --bin frankfurt_b2b_engine --features solana
 
-sudo setcap 'cap_sys_nice,cap_ipc_lock=ep' ./target/release/frankfurt_b2b_engine
+sudo setcap 'cap_sys_nice,cap_ipc_lock,cap_net_admin=ep' ./target/release/frankfurt_b2b_engine
 ./target/release/frankfurt_b2b_engine --check-only /etc/solana-arb/dryrun_erpc.toml
 ```
 

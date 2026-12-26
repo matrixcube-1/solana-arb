@@ -30,14 +30,21 @@ def check_e1_select_drain_bypass(ir: RustSyntaxIR) -> list[Finding]:
     if not pf:
         return findings
 
-    arm = _find_select_arm(pf, "BrainWake::Shred(PreBlockShredSwap")
+    arm = (
+        _find_select_arm(pf, "BrainWake::Shred(PreBlockShredEvent::DecodedSwap")
+        or _find_select_arm(pf, "BrainWake::Shred(PreBlockShredSwap")
+    )
     if not arm:
         return findings
     open_b, body, _ = arm
 
     drain_pos = body.find("drain_and_commit_geyser_updates")
-    dirty_pos = body.find("mark_write_locked")
-    handoff_pos = body.find("let Some((bs, bw)) = drained_meta")
+    dirty_pos = body.find("mark_shred_dirty_guarded")
+    if dirty_pos == -1:
+        dirty_pos = body.find("mark_write_locked")
+    handoff_pos = body.find("let merged_meta =")
+    if handoff_pos == -1:
+        handoff_pos = body.find("let Some((bs, bw)) = drained_meta")
     if drain_pos == -1:
         return findings
     if dirty_pos == -1:
@@ -48,9 +55,9 @@ def check_e1_select_drain_bypass(ir: RustSyntaxIR) -> list[Finding]:
                 severity="P0",
                 file=pf.rel_path,
                 line=pf.offset_to_line(open_b + drain_pos),
-                symbol="mark_write_locked",
-                message="`BrainWake::Shred` missing `dirty_ing.mark_write_locked` epilogue mark",
-                evidence="missing mark_write_locked",
+                symbol="mark_shred_dirty_guarded",
+                message="`BrainWake::Shred` missing `mark_shred_dirty_guarded` / `mark_write_locked` epilogue mark",
+                evidence="missing mark_shred_dirty_guarded",
             )
         )
         return findings
@@ -86,7 +93,7 @@ def check_e1_select_drain_bypass(ir: RustSyntaxIR) -> list[Finding]:
                 evidence=pf.norm_src.splitlines()[line - 1].strip(),
             )
         )
-    if "mark_write_locked" not in body[drain_pos:]:
+    if "mark_shred_dirty_guarded" not in body[drain_pos:] and "mark_write_locked" not in body[drain_pos:]:
         findings.append(
             Finding(
                 probe_id="V-E1.2",
@@ -94,9 +101,9 @@ def check_e1_select_drain_bypass(ir: RustSyntaxIR) -> list[Finding]:
                 severity="P0",
                 file=pf.rel_path,
                 line=pf.offset_to_line(open_b + drain_pos),
-                symbol="mark_write_locked",
-                message="`BrainWake::Shred` missing `dirty_ing.mark_write_locked` epilogue mark",
-                evidence="missing mark_write_locked",
+                symbol="mark_shred_dirty_guarded",
+                message="`BrainWake::Shred` missing `mark_shred_dirty_guarded` epilogue mark",
+                evidence="missing mark_shred_dirty_guarded",
             )
         )
     return findings
@@ -228,7 +235,10 @@ def check_e4_shred_geyser_parity(ir: RustSyntaxIR) -> list[Finding]:
     pf = ir.files.get("src/bin/frankfurt_b2b_engine.rs")
     if not pf:
         return findings
-    arm = _find_select_arm(pf, "BrainWake::Shred(PreBlockShredSwap")
+    arm = (
+        _find_select_arm(pf, "BrainWake::Shred(PreBlockShredEvent::DecodedSwap")
+        or _find_select_arm(pf, "BrainWake::Shred(PreBlockShredSwap")
+    )
     if not arm:
         return findings
     open_b, sbody, _ = arm
@@ -286,7 +296,10 @@ def check_e5_shred_simgate_and_cow_isolation(ir: RustSyntaxIR) -> list[Finding]:
     if not pf:
         return findings
 
-    arm = _find_select_arm(pf, "BrainWake::Shred(PreBlockShredSwap")
+    arm = (
+        _find_select_arm(pf, "BrainWake::Shred(PreBlockShredEvent::DecodedSwap")
+        or _find_select_arm(pf, "BrainWake::Shred(PreBlockShredSwap")
+    )
     if arm:
         open_b, sbody, _ = arm
         # V-E5.2: Look at Live tx_swqos block inside BrainWake::Shred
@@ -333,13 +346,15 @@ def check_e5_shred_simgate_and_cow_isolation(ir: RustSyntaxIR) -> list[Finding]:
                     )
                 )
 
-    # V-E5.3: Ensure `PreBlockShredSwap.raw_tx` retail keys never feed `enqueue_backfill_keys`
+    # V-E5.3: Ensure 0-eviction `CowOverlayGuard` rollback + fallback `synced_guard.remove` + synthetic ALT compression
     svm_pf = ir.files.get("crates/arb-svm-sim/src/lib.rs")
     if svm_pf:
         for fd in svm_pf.fn_defs:
             if fd.name == "simulate_v0_internal":
                 sbody = svm_pf.masked_src[fd.body_start_byte : fd.body_end_byte]
-                if (".remove(&pk)" not in sbody and ".remove(pk)" not in sbody) or "store_backed_pks" not in sbody:
+                has_cow_rollback = "CowOverlayGuard" in sbody and "guard.rollback()" in sbody
+                has_remove_fallback = "synced_guard.remove(" in sbody
+                if not has_cow_rollback or not has_remove_fallback:
                     findings.append(
                         Finding(
                             probe_id="V-E5.3",
@@ -348,7 +363,7 @@ def check_e5_shred_simgate_and_cow_isolation(ir: RustSyntaxIR) -> list[Finding]:
                             file=svm_pf.rel_path,
                             line=fd.line,
                             symbol="simulate_v0_internal",
-                            message="CoW pre-block overlay missing `synced_accounts.remove` rollback isolation",
+                            message="CoW pre-block overlay missing `CowOverlayGuard::rollback` or `synced_accounts.remove` fallback isolation",
                         )
                     )
     return findings

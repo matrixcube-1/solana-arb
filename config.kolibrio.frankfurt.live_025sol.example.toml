@@ -4,9 +4,9 @@
 # ERPC SWQoS Premium QUIC (50 RPS, 0 tip) + Geyser gRPC + ShredStream / Raw Shreds UDP + Unlimited RPC
 # ==============================================================================
 # TOTAL TEST WALLET BUDGET ALLOCATION (0.250000 SOL = 250,000,000 lamports):
-#   1. Pinocchio Router deploy (`solana program deploy --max-len 15984`)  : ~0.1136 SOL         (15,984 B ELF measured, 100% recoverable via `solana program close`)
-#   2. Own-WSOL persistent ATA (`spl-token wrap 0.045` + 0.00204 SOL rent):  ~0.0470 SOL         (100% recoverable via `spl-token unwrap`; 0.030 wrap leaves ~0.104+ SOL cushion)
-#   3. At most 1 compact managed ALT + native SOL reserve cushion           :  ~0.0894 SOL         (>= 0.030 SOL min_hub_balance_sol, circuit-breaker max_daily_loss_sol = 0.015; note min_alt_extend_balance_sol = 0.105)
+#   1. Pinocchio Router deploy (`solana program deploy --max-len 15984`)  : ~0.0829 SOL         (SIMD-0437 @ 5,080 L/B on 15,984 B ELF, 100% recoverable via `solana program close`)
+#   2. Own-WSOL persistent ATA (`spl-token wrap 0.045` + 0.00149 SOL rent):  ~0.0465 SOL         (100% recoverable via `spl-token unwrap`; 0.030 wrap leaves ~0.135+ SOL cushion)
+#   3. At most 1 compact managed ALT + native SOL reserve cushion           :  ~0.1206 SOL         (>= 0.030 SOL min_hub_balance_sol, circuit-breaker max_daily_loss_sol = 0.015; note min_alt_extend_balance_sol = 0.105)
 #      - Trades <= 0.045 SOL run Own-WSOL Pinocchio (< 150k CU, 0 Kamino lock)
 #      - Larger trades automatically flash-borrow Kamino WSOL / USDC (0.1 bp)
 #
@@ -154,6 +154,8 @@ pyth_max_age_ms = 2000
 enabled = true
 brain_cpu = 1
 network_cpu = 2
+# Optional on >= 5-core hosts: dedicate core 4 to `fra-shred-dec` (defaults to `network_cpu` at FIFO 80 below `fra-shred-udp` FIFO 82):
+# decode_cpu = 4
 execution_cpu = 3
 brain_priority = 90
 mlockall = true

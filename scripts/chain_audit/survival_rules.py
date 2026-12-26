@@ -194,6 +194,23 @@ def check_e3_anti_tearing_and_bounded_caches(ir: RustSyntaxIR) -> list[Finding]:
                     )
                 )
 
+    # V-E3.5: Token-2022 TLV discriminant accuracy (`InterestBearingConfig == 10`, never `15`)
+    t22_pf = ir.files.get("crates/arb-graph-curator/src/token2022_shield.rs")
+    if t22_pf:
+        m_ib = re.search(r"const\s+EXT_INTEREST_BEARING_MINT\s*:\s*u16\s*=\s*(\d+)\s*;", t22_pf.masked_src)
+        if not m_ib or int(m_ib.group(1)) != 10:
+            findings.append(
+                Finding(
+                    probe_id="V-E3.5",
+                    stage="E3",
+                    severity="P1",
+                    file=t22_pf.rel_path,
+                    line=t22_pf.offset_to_line(m_ib.start()) if m_ib else 1,
+                    symbol="EXT_INTEREST_BEARING_MINT",
+                    message="`EXT_INTEREST_BEARING_MINT` must equal `10` (`spl-token-2022` `InterestBearingConfig`, not `15` `TransferHookAccount`)",
+                )
+            )
+
     return findings
 
 
@@ -217,17 +234,21 @@ def check_e4_solver_and_fee_oracle(ir: RustSyntaxIR) -> list[Finding]:
 
     eng_pf = ir.files.get("src/bin/frankfurt_b2b_engine.rs")
     if eng_pf:
-        # V-E4.4: Check if dynamic F3 fee oracle exists or is absent (#E6)
-        if "fee_oracle" not in eng_pf.masked_src and "winsor" not in eng_pf.masked_src.lower():
+        # V-E4.4: Check per-pool SIMD-0170 `PoolFeeOracle` (`winsorized_p90_micro_per_cu_for_pools_in_epoch` + non-blocking `try_write`)
+        if (
+            "PoolFeeOracle" not in eng_pf.masked_src
+            or "winsorized_p90_micro_per_cu_for_pools_in_epoch" not in eng_pf.masked_src
+            or "fee_oracle_shred.try_write()" not in eng_pf.masked_src
+        ):
             findings.append(
                 Finding(
                     probe_id="V-E4.4",
                     stage="E4",
-                    severity="P2",
+                    severity="P1",
                     file=eng_pf.rel_path,
-                    line=5280,
-                    symbol="F3FeeOracle",
-                    message="Stage-2 F3 anti-spoofing local CU-price contention oracle not yet wired (#E6)",
+                    line=200,
+                    symbol="PoolFeeOracle",
+                    message="Per-pool SIMD-0170 `PoolFeeOracle` (`winsorized_p90_micro_per_cu_for_pools_in_epoch` / `try_write`) missing or blocking",
                 )
             )
     return findings
@@ -275,7 +296,7 @@ def check_e6_close_guard_and_alt_ring(ir: RustSyntaxIR) -> list[Finding]:
     bb_pf = ir.files.get("crates/arb-b2b-engine/src/blackbox_v0.rs")
     if bb_pf:
         for fd in bb_pf.fn_defs:
-            if fd.name == "compile_v0_message_with_cache":
+            if fd.name in ("compile_v0_message_with_cache", "compile_v0_message_and_core_ixs_with_cache"):
                 body = bb_pf.masked_src[fd.body_start_byte : fd.body_end_byte]
                 for m in re.finditer(r"close_account\s*\(", body):
                     ctx = body[max(0, m.start() - 400) : m.start() + 200]
