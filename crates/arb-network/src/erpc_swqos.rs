@@ -175,7 +175,7 @@ async fn probe_icmp_rtt_us(ip: IpAddr, seq: u16) -> Option<u64> {
         return None;
     };
 
-    let nonce: [u8; 8] = (*b"SOLARB01");
+    let nonce: [u8; 8] = *b"SOLARB01";
     let seq_be = seq.to_be_bytes();
     let mut req = [0u8; 16];
     req[0] = if is_v6 { 128 } else { 8 }; // ICMPv6 / ICMPv4 Echo Request

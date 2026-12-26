@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::leader_schedule::LeaderScheduleTracker;
 use crate::shred_dirty::{now_mono_slot_ms, observe_slot_first_seen_global_at};
-use crate::shred_entries::{for_each_shred_tx, index_shred_txs};
+use crate::shred_entries::{for_each_shred_tx, index_shred_txs, is_zero_entry_block_marker};
 use crate::shredstream_grpc::ShredBatch;
 
 /// Maximum UDP datagram payload accepted for an Agave shred.
@@ -865,6 +865,16 @@ impl SlotShredState {
                         entries.extend_from_slice(sh.payload());
                     }
                 }
+                if is_zero_entry_block_marker(&entries) {
+                    // Valid Agave 0-entry tick or BlockHeader/BlockFooter marker (`n_entries == 0`,
+                    // e.g. 54 B header on shreds 0..=31 and 560/565 B footer at slot end): advance
+                    // segment cursor cleanly without dropping or stalling shreds 32..=95!
+                    self.emitted_up_to = Some(end_idx as u32);
+                    self.last_complete_idx = Some(end_idx as u32);
+                    self.resync_attempted_up_to = None;
+                    emitted_this = true;
+                    break;
+                }
                 let mut valid_tx_index = None;
                 let parsed_ok = match index_shred_txs(&entries) {
                     Some(idxs) => {
@@ -893,9 +903,17 @@ impl SlotShredState {
                     // Remember speculative resync end_idx so we never re-probe it on every shred.
                     self.resync_attempted_up_to = Some(end_idx as u32);
                 } else {
+                    // Contiguous segment bounded by DATA_FLAG_COMPLETE on both sides failed
+                    // parsing: count it ONCE and advance cursor so subsequent shreds in this
+                    // slot are never blinded or re-dropped on every incoming shred.
+                    self.emitted_up_to = Some(end_idx as u32);
+                    self.last_complete_idx = Some(end_idx as u32);
+                    self.resync_attempted_up_to = None;
                     stats
                         .segments_invalid_dropped
                         .fetch_add(1, Ordering::Relaxed);
+                    emitted_this = true;
+                    break;
                 }
             }
             if !emitted_this && self.last_complete_idx.is_none() {
@@ -1639,5 +1657,65 @@ mod security_tests {
         // Ensure recycled slot stores & reads new payloads cleanly.
         assert!(recycled.store_data_shred(0, 0, 0x40, b"fresh"));
         assert_eq!(recycled.data_shreds[0].as_ref().unwrap().payload(), b"fresh");
+    }
+
+    #[test]
+    fn agave_zero_entry_block_header_and_footer_advance_cursor_with_zero_seg_drop() {
+        let mut st = SlotShredState::new(486_247_394);
+        let stats = ShredUdpStats::default();
+
+        // Exact 54-byte Mainnet Agave BlockHeader marker prefix observed on shreds 0..=31:
+        let mut block_header = vec![0u8; 54];
+        block_header[8..16].copy_from_slice(&[0x01, 0x00, 0x01, 0x29, 0x00, 0x01, 0xe1, 0x8b]);
+        assert!(st.store_data_shred(0, 0, DATA_FLAG_COMPLETE, &block_header));
+        let b0 = st.collect_ready_segments(&stats);
+        assert!(b0.is_empty(), "0-entry BlockHeader emits no TX batch");
+        assert_eq!(
+            stats.segments_invalid_dropped.load(Ordering::Relaxed),
+            0,
+            "BlockHeader marker must NOT increment seg_drop"
+        );
+        assert_eq!(st.emitted_up_to, Some(0));
+        assert_eq!(st.last_complete_idx, Some(0));
+
+        // Immediately following segment (shred 1, e.g. shreds 32..=63) with a valid 1-entry tick:
+        // 1 entry: num_hashes (8B) + hash (32B) + n_txs=0 (8B) = 56 B total
+        let mut valid_entry = Vec::with_capacity(56);
+        valid_entry.extend_from_slice(&1u64.to_le_bytes()); // n_entries = 1
+        valid_entry.extend_from_slice(&1u64.to_le_bytes()); // num_hashes = 1
+        valid_entry.extend_from_slice(&[0xABu8; 32]); // hash
+        valid_entry.extend_from_slice(&0u64.to_le_bytes()); // n_txs = 0
+        assert!(st.store_data_shred(1, 1, DATA_FLAG_COMPLETE, &valid_entry));
+        let b1 = st.collect_ready_segments(&stats);
+        assert_eq!(
+            b1.len(),
+            1,
+            "top-of-block segment right after BlockHeader MUST emit immediately without 96-shred stall"
+        );
+        assert_eq!(stats.batches_emitted.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.segments_invalid_dropped.load(Ordering::Relaxed), 0);
+
+        // Exact 560-byte Mainnet Agave BlockFooter marker (`flags = 0x7f`):
+        let mut block_footer = vec![0u8; 560];
+        block_footer[8..14].copy_from_slice(&[0x01, 0x00, 0x00, 0x23, 0x02, 0x01]);
+        assert!(st.store_data_shred(2, 2, 0x7f, &block_footer));
+        let b2 = st.collect_ready_segments(&stats);
+        assert!(b2.is_empty());
+        assert_eq!(stats.segments_invalid_dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(st.last_complete_idx, Some(2));
+
+        // Truly malformed non-zero contiguous segment drops ONCE and does NOT block next valid segment:
+        let bad_seg = vec![0xFFu8; 32];
+        assert!(st.store_data_shred(3, 3, DATA_FLAG_COMPLETE, &bad_seg));
+        let b3 = st.collect_ready_segments(&stats);
+        assert!(b3.is_empty());
+        assert_eq!(stats.segments_invalid_dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(st.last_complete_idx, Some(3));
+
+        // Next valid segment at shred 4 emits cleanly AND seg_drop remains 1 (never re-dropped!):
+        assert!(st.store_data_shred(4, 4, DATA_FLAG_COMPLETE, &valid_entry));
+        let b4 = st.collect_ready_segments(&stats);
+        assert_eq!(b4.len(), 1);
+        assert_eq!(stats.segments_invalid_dropped.load(Ordering::Relaxed), 1);
     }
 }

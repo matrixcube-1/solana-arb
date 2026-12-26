@@ -366,6 +366,16 @@ pub fn index_shred_txs(entries: &[u8]) -> Option<Vec<ShredTxIndex>> {
     }
 }
 
+/// Returns `true` for a valid Agave `0`-entry segment or BlockMarker (`BlockHeader` / `BlockFooter`
+/// / `UpdateParent`, SIMD-0326 / Alpenglow) whose leading `u64` `n_entries` is `0`.
+///
+/// On Solana Mainnet, every slot opens with a 54-byte BlockHeader marker (`0000000000000000 0100...`)
+/// on shreds `0..=31` and closes with a 560/565-byte BlockFooter marker (`0000000000000000 0100...`).
+#[inline]
+pub fn is_zero_entry_block_marker(entries: &[u8]) -> bool {
+    entries.len() >= 8 && entries[..8] == [0u8; 8]
+}
+
 /// Zero-allocation visitor over every wire transaction in an `Entry.entries` batch.
 pub fn for_each_shred_tx<'a, F>(entries: &'a [u8], f: F) -> Result<usize, &'static str>
 where
