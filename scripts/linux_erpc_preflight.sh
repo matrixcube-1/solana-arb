@@ -69,10 +69,28 @@ TARGET_ROOT="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 ENGINE_BIN="${TARGET_ROOT}/release/frankfurt_b2b_engine"
 
 if (( SKIP_BUILD == 0 )); then
+    for tool in g++ cmake clang protoc pkg-config openssl; do
+        command -v "${tool}" >/dev/null 2>&1 || { echo "[FATAL] Missing required native build tool: ${tool}" >&2; exit 1; }
+    done
     RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native -C target-feature=-avx512ifma}" \
-        cargo build --release --locked --bin frankfurt_b2b_engine --features solana
+        cargo build --release --locked --bin frankfurt_b2b_engine --bin b2b_shadow_auditor --features solana
+    if command -v objdump >/dev/null 2>&1; then
+        if objdump -d "${ENGINE_BIN}" | grep -q "vpmadd52"; then
+            echo "[FATAL] Forbidden AVX-512 IFMA instruction (vpmadd52) detected in ${ENGINE_BIN}!" >&2
+            exit 1
+        fi
+        echo "[OK] check-no-vpmadd52 verified on ${ENGINE_BIN}"
+    fi
     cargo test --manifest-path crates/arb-pinocchio-router/Cargo.toml --locked
-    cargo test --locked -p arb-rt -p arb-quote-exact -p arb-network -p arb-svm-sim -p arb-b2b-engine --features solana
+    cargo test --locked -p arb-config -p arb-rt -p arb-quote-exact -p arb-svm-sim -p arb-gate
+    cargo test --locked -p arb-network --features grpc,swqos
+    cargo test --locked -p arb-executor -p arb-b2b-engine --features arb-executor/solana,arb-b2b-engine/solana
+    cargo test --locked -p solana-arb --features solana --bin frankfurt_b2b_engine
+    if [[ -f /var/lib/solana-arb/programs/arb_pinocchio_router.so || -f crates/arb-pinocchio-router/target/sbpf-solana-solana/release/arb_pinocchio_router.so || -f target/deploy/arb_pinocchio_router.so ]]; then
+        PINOCCHIO_ROUTER_REQUIRE_SBPF=1 cargo test --locked -p arb-svm-sim --test pinocchio_router_sbpf_e2e
+    else
+        echo "[WARN] Pinocchio sBPF ELF not staged yet — skipping PINOCCHIO_ROUTER_REQUIRE_SBPF=1 check"
+    fi
 fi
 
 [[ -x "${ENGINE_BIN}" ]] || { echo "[FATAL] Binary missing: ${ENGINE_BIN}" >&2; exit 1; }

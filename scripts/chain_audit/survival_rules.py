@@ -341,6 +341,77 @@ def check_e6_close_guard_and_alt_ring(ir: RustSyntaxIR) -> list[Finding]:
                 message="`AltManager` lacks `deactivate_lookup_table` / `close_lookup_table` ring recycling (`#E5`, stalls >48h at MAX_MANAGED_ALTS)",
             )
         )
+
+    # V-E6.5: Kamino live reserve & lending-market kill-switches + non-bleed USDC fee
+    kf_pf = ir.files.get("crates/arb-executor/src/kamino_flash.rs")
+    if kf_pf:
+        for req_sym in (
+            "KaminoLendingMarketLiveState",
+            "KaminoReserveLiveState",
+            "KAMINO_LENDING_MARKET_DISCRIMINATOR",
+            "KAMINO_RESERVE_DISCRIMINATOR",
+            "KAMINO_FLASH_LOAN_DISABLED_SF",
+            "is_flash_loan_enabled",
+        ):
+            if req_sym not in kf_pf.masked_src:
+                findings.append(
+                    Finding(
+                        probe_id="V-E6.5",
+                        stage="E6",
+                        severity="P0",
+                        file=kf_pf.rel_path,
+                        line=60,
+                        symbol=req_sym,
+                        message=f"`kamino_flash.rs` missing live Kamino safety guard `{req_sym}`",
+                    )
+                )
+    if bb_pf:
+        found_clamp = False
+        for fd in bb_pf.fn_defs:
+            if fd.name == "clamp_solver_config_to_live_kamino_state":
+                found_clamp = True
+                body = bb_pf.masked_src[fd.body_start_byte : fd.body_end_byte]
+                if (
+                    "orig_usdc_base" not in body
+                    or "resolve_live_kamino_reserve_limit_and_fee" not in body
+                    or "kamino_fee_usdc_ppm" not in body
+                ):
+                    findings.append(
+                        Finding(
+                            probe_id="V-E6.5",
+                            stage="E6",
+                            severity="P0",
+                            file=bb_pf.rel_path,
+                            line=fd.line,
+                            symbol="clamp_solver_config_to_live_kamino_state",
+                            message="`clamp_solver_config_to_live_kamino_state` missing `orig_usdc_base` non-bleed fee guard or live reserve clamp",
+                        )
+                    )
+        if not found_clamp:
+            findings.append(
+                Finding(
+                    probe_id="V-E6.5",
+                    stage="E6",
+                    severity="P0",
+                    file=bb_pf.rel_path,
+                    line=2500,
+                    symbol="clamp_solver_config_to_live_kamino_state",
+                    message="`blackbox_v0.rs` missing `clamp_solver_config_to_live_kamino_state`",
+                )
+            )
+    eng_pf = ir.files.get("src/bin/frankfurt_b2b_engine.rs")
+    if eng_pf and "clamp_solver_config_to_live_kamino_state" not in eng_pf.masked_src:
+        findings.append(
+            Finding(
+                probe_id="V-E6.5",
+                stage="E6",
+                severity="P0",
+                file=eng_pf.rel_path,
+                line=1,
+                symbol="clamp_solver_config_to_live_kamino_state",
+                message="`frankfurt_b2b_engine.rs` does not wire `clamp_solver_config_to_live_kamino_state`",
+            )
+        )
     return findings
 
 
@@ -460,6 +531,155 @@ def check_e7_config_and_quic_watchdog(ir: RustSyntaxIR) -> list[Finding]:
                     break
             if serve_checked:
                 break
+
+    # V-E7.5: RPC Failover distinct-from-primary guard (`ERPC_EDGE_KEY` != primary) & plan-unsupported codes
+    if eng_pf:
+        found_rf = False
+        for fd in eng_pf.fn_defs:
+            if fd.name == "resolve_failover_rpc_url_with_edge_key":
+                found_rf = True
+                body = eng_pf.masked_src[fd.body_start_byte : fd.body_end_byte]
+                has_edge_env_distinct = bool(
+                    re.search(r"edge\.trim_end_matches\([^)]*\)\s*!=\s*primary_norm", body)
+                )
+                if not has_edge_env_distinct or "edge_norm != primary_norm" not in body:
+                    findings.append(
+                        Finding(
+                            probe_id="V-E7.5",
+                            stage="E7",
+                            severity="P0",
+                            file=eng_pf.rel_path,
+                            line=fd.line,
+                            symbol="resolve_failover_rpc_url_with_edge_key",
+                            message="`resolve_failover_rpc_url_with_edge_key` missing distinct-from-primary Edge check (`!= primary_norm`)",
+                        )
+                    )
+        if not found_rf:
+            findings.append(
+                Finding(
+                    probe_id="V-E7.5",
+                    stage="E7",
+                    severity="P0",
+                    file=eng_pf.rel_path,
+                    line=2740,
+                    symbol="resolve_failover_rpc_url_with_edge_key",
+                    message="`frankfurt_b2b_engine.rs` missing `resolve_failover_rpc_url_with_edge_key` failover deduplication",
+                )
+            )
+        if "-32601" not in eng_pf.masked_src or "-32011" not in eng_pf.masked_src:
+            findings.append(
+                Finding(
+                    probe_id="V-E7.5",
+                    stage="E7",
+                    severity="P1",
+                    file=eng_pf.rel_path,
+                    line=2685,
+                    symbol="RpcFailoverGuard::is_plan_unsupported",
+                    message="`RpcFailoverGuard::is_plan_unsupported` missing `-32601` / `-32011` ERPC plan-restriction detection",
+                )
+            )
+
+    # V-E7.6: Live boot parity (env keys, router ELF, outbound rails), whale_trap deadspot, Linux RT prefault & ICMP EPOLLET drain
+    if eng_pf:
+        for boot_fn in ("validate_live_env_keys", "validate_live_router_prereqs", "validate_live_outbound_rails"):
+            call_pat = rf"(?<!fn )\b{boot_fn}\s*\("
+            if not re.search(call_pat, eng_pf.masked_src):
+                findings.append(
+                    Finding(
+                        probe_id="V-E7.6",
+                        stage="E7",
+                        severity="P0",
+                        file=eng_pf.rel_path,
+                        line=5225,
+                        symbol=boot_fn,
+                        message=f"`frankfurt_b2b_engine.rs` does not call `{boot_fn}` on live boot path",
+                    )
+                )
+        main_fd = next((fd for fd in eng_pf.fn_defs if fd.name == "main"), None)
+        if main_fd:
+            mbody = eng_pf.masked_src[main_fd.body_start_byte : main_fd.body_end_byte]
+            for boot_fn in ("validate_live_env_keys(", "validate_live_router_prereqs("):
+                if boot_fn not in mbody:
+                    findings.append(
+                        Finding(
+                            probe_id="V-E7.6",
+                            stage="E7",
+                            severity="P0",
+                            file=eng_pf.rel_path,
+                            line=main_fd.line,
+                            symbol=boot_fn.rstrip("("),
+                            message=f"`main()` omits `{boot_fn.rstrip('(')}` checked by `--check-only`",
+                        )
+                    )
+        if "is_inram_svm_ready_for_router(" not in eng_pf.masked_src or "router_elf_ready" not in eng_pf.masked_src:
+            findings.append(
+                Finding(
+                    probe_id="V-E7.6",
+                    stage="E7",
+                    severity="P0",
+                    file=eng_pf.rel_path,
+                    line=6160,
+                    symbol="is_inram_svm_ready_for_router",
+                    message="`frankfurt_b2b_engine.rs` missing router ELF `has_program` gate on `boot_ready` / `shred_inram_ready`",
+                )
+            )
+
+    if cfg_pf:
+        vlr = next((fd for fd in cfg_pf.fn_defs if fd.name == "validate_live_ready"), None)
+        if vlr:
+            vbody = cfg_pf.masked_src[vlr.body_start_byte : vlr.body_end_byte]
+            if "whale_trap_gross_lamports" not in vbody or "whale_trap_max_prio_lamports" not in vbody:
+                findings.append(
+                    Finding(
+                        probe_id="V-E7.6",
+                        stage="E7",
+                        severity="P1",
+                        file=cfg_pf.rel_path,
+                        line=vlr.line,
+                        symbol="validate_live_ready",
+                        message="`validate_live_ready` missing Pure-ERPC Geyser `whale_trap` zero-prio deadspot guard",
+                    )
+                )
+
+    rt_pf = ir.files.get("crates/arb-rt/src/lib.rs")
+    if rt_pf:
+        pf_fd = next((fd for fd in rt_pf.fn_defs if fd.name == "prefault_stack"), None)
+        if pf_fd:
+            pbody = rt_pf.masked_src[pf_fd.body_start_byte : pf_fd.body_end_byte]
+            if "touch_pages(rem_pages)" not in pbody or "prefault_plan(" not in pbody:
+                findings.append(
+                    Finding(
+                        probe_id="V-E7.6",
+                        stage="E7",
+                        severity="P1",
+                        file=rt_pf.rel_path,
+                        line=pf_fd.line,
+                        symbol="prefault_stack",
+                        message="`arb_rt::prefault_stack` missing `prefault_plan` / `touch_pages(rem_pages)` for `<64 KiB` and tail pages",
+                    )
+                )
+
+    ls_pf = ir.files.get("crates/arb-network/src/leader_schedule.rs")
+    if ls_pf:
+        icmp_fd = next((fd for fd in ls_pf.fn_defs if fd.name == "probe_icmp_rtt_us"), None)
+        if icmp_fd:
+            ibody = ls_pf.masked_src[icmp_fd.body_start_byte : icmp_fd.body_end_byte]
+            if (
+                "ErrorKind::WouldBlock" not in ibody
+                or "is_matching_icmp_echo_reply(" not in ibody
+                or "guard.clear_ready()" not in ibody
+            ):
+                findings.append(
+                    Finding(
+                        probe_id="V-E7.6",
+                        stage="E7",
+                        severity="P1",
+                        file=ls_pf.rel_path,
+                        line=icmp_fd.line,
+                        symbol="probe_icmp_rtt_us",
+                        message="`probe_icmp_rtt_us` missing `EPOLLET` `WouldBlock` drain loop before `guard.clear_ready()`",
+                    )
+                )
 
     return findings
 
@@ -694,6 +914,107 @@ def check_e10_treasury_reaper_and_scripts(
                 message="`scripts/analyze_capture_journal.py` expects legacy schema and cannot parse `frankfurt_b2b_engine` WAL (`V0Dispatched`/`ExecutionReconciled`)",
             )
         )
+
+    # V-E10.4: #E2 dust ATA reaper canonical WSOL+USDC hub protection & equity conservation
+    if conf_pf and "fn reclaim_dust_intermediate_atas_excluding_mints_with_read_rpc" not in conf_pf.masked_src:
+        findings.append(
+            Finding(
+                probe_id="V-E10.4",
+                stage="E10",
+                severity="P0",
+                file=conf_pf.rel_path,
+                line=1,
+                symbol="reclaim_dust_intermediate_atas_excluding_mints_with_read_rpc",
+                message="`confirmation.rs` missing `reclaim_dust_intermediate_atas_excluding_mints_with_read_rpc` hub-mint guard",
+            )
+        )
+    if eng_pf:
+        if (
+            "protected_hub_mints = [wsol_mint, usdc_mint]" not in eng_pf.masked_src
+            or "apply_reclaimed_ata_hygiene(" not in eng_pf.masked_src
+            or "effective_initial_equity_lamports(" not in eng_pf.masked_src
+        ):
+            findings.append(
+                Finding(
+                    probe_id="V-E10.4",
+                    stage="E10",
+                    severity="P0",
+                    file=eng_pf.rel_path,
+                    line=6970,
+                    symbol="protected_hub_mints",
+                    message="`#E2` dust ATA reaper missing canonical `[wsol_mint, usdc_mint]` protection or equity conservation hook",
+                )
+            )
+        if "wal_hyg.store(" in eng_pf.masked_src:
+            pos = eng_pf.masked_src.find("wal_hyg.store(")
+            findings.append(
+                Finding(
+                    probe_id="V-E10.4",
+                    stage="E10",
+                    severity="P0",
+                    file=eng_pf.rel_path,
+                    line=eng_pf.offset_to_line(pos),
+                    symbol="wal_hyg.store",
+                    message="`#E2/#E8` hygiene task writes non-monotonic `wal_hyg.store(...)` instead of `update_native_wal_monotonic`",
+                )
+            )
+
+    # V-E10.5: #E8 Own-WSOL reserve preservation & atomic RAM sync + P0-1 ALT solvency (24-key wire batch)
+    alt_pf = ir.files.get("crates/arb-executor/src/alt_manager.rs")
+    if alt_pf:
+        for sym in ("ALT_TX_FEE_LAMPORTS", "estimate_alt_provisioning_cost_lamports", "max_affordable_alt_keys"):
+            if sym not in alt_pf.masked_src:
+                findings.append(
+                    Finding(
+                        probe_id="V-E10.5",
+                        stage="E10",
+                        severity="P0",
+                        file=alt_pf.rel_path,
+                        line=230,
+                        symbol=sym,
+                        message=f"`alt_manager.rs` missing wire-accurate ALT solvency helper `{sym}`",
+                    )
+                )
+    if eng_pf:
+        has_live_alt_plan = any(
+            not eng_pf.is_in_test(m.start())
+            for m in re.finditer(r"(?<!fn )\bplan_affordable_alt_batch\s*\(", eng_pf.masked_src)
+        )
+        if not has_live_alt_plan or "MIN_NEW_ALT_BATCH_KEYS" not in eng_pf.masked_src:
+            findings.append(
+                Finding(
+                    probe_id="V-E10.5",
+                    stage="E10",
+                    severity="P0",
+                    file=eng_pf.rel_path,
+                    line=11710,
+                    symbol="plan_affordable_alt_batch",
+                    message="`frankfurt_b2b_engine.rs` ALT worker missing `plan_affordable_alt_batch` solvency & anti-fragmentation guard",
+                )
+            )
+        has_live_e8_reserve = any(
+            not eng_pf.is_in_test(m.start())
+            for m in re.finditer(r"(?<!fn )\bcompute_e8_wsol_reserve_lamports\s*\(", eng_pf.masked_src)
+        )
+        e8_pos = eng_pf.masked_src.find("maybe_rebalance_wsol_to_native_ephemeral_detailed_with_read_rpc(")
+        e8_win = eng_pf.masked_src[max(0, e8_pos - 400) : min(len(eng_pf.masked_src), e8_pos + 1200)] if e8_pos != -1 else ""
+        if (
+            not has_live_e8_reserve
+            or e8_pos == -1
+            or "compute_e8_wsol_reserve_lamports(" not in e8_win
+            or "own_wsol_hyg.fetch_min(rep.post_wsol_lamports" not in e8_win
+        ):
+            findings.append(
+                Finding(
+                    probe_id="V-E10.5",
+                    stage="E10",
+                    severity="P0",
+                    file=eng_pf.rel_path,
+                    line=7010,
+                    symbol="compute_e8_wsol_reserve_lamports",
+                    message="`#E8` rebalancer missing dynamic Own-WSOL reserve preservation or atomic `own_wsol_hyg.fetch_min` RAM sync",
+                )
+            )
 
     return findings
 

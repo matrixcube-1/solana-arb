@@ -1000,6 +1000,14 @@ pub mod real {
         .await
     }
 
+    /// Detailed outcome of a `#E8` ephemeral WSOL -> Native SOL rebalance transaction.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct WsolRebalanceReport {
+        pub signature: String,
+        pub unwrapped_lamports: u64,
+        pub post_wsol_lamports: u64,
+    }
+
     pub async fn maybe_rebalance_wsol_to_native_ephemeral_with_read_rpc(
         rpc: &RpcClient,
         read_rpc: &RpcClient,
@@ -1008,6 +1016,26 @@ pub mod real {
         target_native_sol: f64,
         min_wsol_reserve_lamports: u64,
     ) -> Result<Option<String>, String> {
+        maybe_rebalance_wsol_to_native_ephemeral_detailed_with_read_rpc(
+            rpc,
+            read_rpc,
+            payer_kp,
+            min_native_sol,
+            target_native_sol,
+            min_wsol_reserve_lamports,
+        )
+        .await
+        .map(|opt| opt.map(|r| r.signature))
+    }
+
+    pub async fn maybe_rebalance_wsol_to_native_ephemeral_detailed_with_read_rpc(
+        rpc: &RpcClient,
+        read_rpc: &RpcClient,
+        payer_kp: &solana_sdk::signer::keypair::Keypair,
+        min_native_sol: f64,
+        target_native_sol: f64,
+        min_wsol_reserve_lamports: u64,
+    ) -> Result<Option<WsolRebalanceReport>, String> {
         use solana_sdk::instruction::{AccountMeta, Instruction};
         use solana_sdk::signer::Signer;
         let payer = payer_kp.pubkey();
@@ -1118,7 +1146,11 @@ pub mod real {
         let sig = send_and_confirm_via_statuses(rpc, &tx, last_valid_bh, Duration::from_secs(45))
             .await
             .map_err(|e| format!("ephemeral wsol rebalance tx: {e}"))?;
-        Ok(Some(sig.to_string()))
+        Ok(Some(WsolRebalanceReport {
+            signature: sig.to_string(),
+            unwrapped_lamports: unwrap_lamports,
+            post_wsol_lamports: raw_wsol.saturating_sub(unwrap_lamports),
+        }))
     }
 
     /// Safe wrapper delegating to [`maybe_rebalance_wsol_to_native_ephemeral`]:

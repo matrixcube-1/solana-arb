@@ -1629,6 +1629,12 @@ fn icmp_checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+#[inline]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn is_matching_icmp_echo_reply(pkt: &[u8], expected_seq: u16) -> bool {
+    pkt.len() >= 8 && pkt[0] == 0 && u16::from_be_bytes([pkt[6], pkt[7]]) == expected_seq
+}
+
 #[cfg(target_os = "linux")]
 async fn probe_icmp_rtt_us(ip: std::net::Ipv4Addr, seq: u16, timeout: Duration) -> Option<u64> {
     use std::os::unix::io::{FromRawFd, OwnedFd};
@@ -1687,23 +1693,25 @@ async fn probe_icmp_rtt_us(ip: std::net::Ipv4Addr, seq: u16, timeout: Duration) 
         let Ok(Ok(mut guard)) = tokio::time::timeout_at(deadline, afd.readable()).await else {
             return None;
         };
-        let n = unsafe { libc::recv(raw_fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock {
-                guard.clear_ready();
-                continue;
+        // Edge-triggered `AsyncFd` contract: drain all queued datagrams until `WouldBlock`
+        // before calling `guard.clear_ready()` so queued matching replies are never stalled.
+        loop {
+            let n = unsafe { libc::recv(raw_fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    guard.clear_ready();
+                    break;
+                }
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
             }
-            return None;
-        }
-        let n = n as usize;
-        if n >= 8 && buf[0] == 0 {
-            let r_seq = u16::from_be_bytes([buf[6], buf[7]]);
-            if r_seq == seq {
+            if is_matching_icmp_echo_reply(&buf[..n as usize], seq) {
                 return Some((t0.elapsed().as_micros() as u64).max(1));
             }
         }
-        guard.clear_ready();
     }
 }
 
@@ -2834,5 +2842,19 @@ mod tests {
         assert_eq!(tracker.is_block_engine_capable_slot(506, 100, arb_config::DEFAULT_SLOT_DURATION_MS), None);
         assert_eq!(tracker.arrival_leader_client_meta(499, 100, arb_config::DEFAULT_SLOT_DURATION_MS), None);
         assert_eq!(tracker.is_block_engine_capable_slot(507, 100, arb_config::DEFAULT_SLOT_DURATION_MS), None);
+    }
+
+    #[test]
+    fn p1_1_icmp_echo_reply_matcher_ignores_non_echo_and_wrong_seq() {
+        let mut ok_pkt = [0u8; 16];
+        ok_pkt[0] = 0; // ICMP Echo Reply
+        ok_pkt[6..8].copy_from_slice(&42u16.to_be_bytes());
+        assert!(is_matching_icmp_echo_reply(&ok_pkt, 42));
+        assert!(!is_matching_icmp_echo_reply(&ok_pkt, 43));
+
+        let mut wrong_type = ok_pkt;
+        wrong_type[0] = 3; // Destination Unreachable
+        assert!(!is_matching_icmp_echo_reply(&wrong_type, 42));
+        assert!(!is_matching_icmp_echo_reply(&ok_pkt[..7], 42));
     }
 }

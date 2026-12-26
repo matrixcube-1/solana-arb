@@ -228,24 +228,65 @@ pub const ALT_RENT_LAMPORTS_PER_BYTE: u64 = 5_080;
 pub const ALT_HEADER_RENT_LAMPORTS: u64 = (128 + 56) * ALT_RENT_LAMPORTS_PER_BYTE; // 934_720
 pub const ALT_ADDR_RENT_LAMPORTS: u64 = 32 * ALT_RENT_LAMPORTS_PER_BYTE; // 162_560
 pub const ALT_META_SIZE: usize = 56;
+/// Wire-accurate ALT create/extend TX fee (`5_000` base sig + `5_000` priority fee @ `25_000 uL/CU * 200_000 CU`).
+pub const ALT_TX_FEE_LAMPORTS: u64 = 10_000;
 
-/// Estimate total SOL spent (recoverable rent + 5,000-lamport base TX fees) to
-/// create and/or extend an ALT with `num_new_addresses`.
-pub fn estimate_alt_provisioning_cost_sol(needs_new_table: bool, num_new_addresses: usize) -> f64 {
-    let create_rent = if needs_new_table {
-        ALT_HEADER_RENT_LAMPORTS + 5_000
+/// Estimate total lamports spent (recoverable rent + wire-accurate TX fees using
+/// [`EXTEND_WIRE_SAFE_BATCH`] = 24 keys/TX) to create and/or extend an ALT with
+/// `num_new_addresses`.
+pub fn estimate_alt_provisioning_cost_lamports(
+    needs_new_table: bool,
+    num_new_addresses: usize,
+) -> u64 {
+    let create_cost = if needs_new_table {
+        ALT_HEADER_RENT_LAMPORTS.saturating_add(ALT_TX_FEE_LAMPORTS)
     } else {
         0
     };
     let ext_batches = if num_new_addresses == 0 {
         0
     } else {
-        num_new_addresses.div_ceil(EXTEND_BATCH_LIMIT) as u64
+        num_new_addresses.div_ceil(EXTEND_WIRE_SAFE_BATCH) as u64
     };
-    let ext_rent = (num_new_addresses as u64)
+    let ext_cost = (num_new_addresses as u64)
         .saturating_mul(ALT_ADDR_RENT_LAMPORTS)
-        .saturating_add(ext_batches.saturating_mul(5_000));
-    (create_rent.saturating_add(ext_rent)) as f64 / 1_000_000_000.0
+        .saturating_add(ext_batches.saturating_mul(ALT_TX_FEE_LAMPORTS));
+    create_cost.saturating_add(ext_cost)
+}
+
+/// Estimate total SOL spent (recoverable rent + wire-accurate TX fees) to
+/// create and/or extend an ALT with `num_new_addresses`.
+pub fn estimate_alt_provisioning_cost_sol(needs_new_table: bool, num_new_addresses: usize) -> f64 {
+    estimate_alt_provisioning_cost_lamports(needs_new_table, num_new_addresses) as f64
+        / 1_000_000_000.0
+}
+
+/// Exact `O(1)` solver for the largest number of ALT keys `k <= max_keys.min(ALT_MAX_ADDRESSES)`
+/// whose total provisioning cost fits within `cur_bal_lamports - reserve_lamports`.
+pub fn max_affordable_alt_keys(
+    cur_bal_lamports: u64,
+    reserve_lamports: u64,
+    needs_new_table: bool,
+    max_keys: usize,
+) -> usize {
+    let cap = max_keys.min(ALT_MAX_ADDRESSES);
+    if cap == 0 || cur_bal_lamports <= reserve_lamports {
+        return 0;
+    }
+    let budget = cur_bal_lamports - reserve_lamports;
+    let create_cost = if needs_new_table {
+        ALT_HEADER_RENT_LAMPORTS.saturating_add(ALT_TX_FEE_LAMPORTS)
+    } else {
+        0
+    };
+    if budget < create_cost {
+        return 0;
+    }
+    let mut k = (((budget - create_cost) / ALT_ADDR_RENT_LAMPORTS) as usize).min(cap);
+    while k > 0 && estimate_alt_provisioning_cost_lamports(needs_new_table, k) > budget {
+        k -= 1;
+    }
+    k
 }
 
 /// Zero-dependency parser for an on-chain Solana `AddressLookupTable` account
@@ -1894,16 +1935,59 @@ mod tests {
     fn test_estimate_alt_provisioning_cost_and_sidecar_roundtrip() {
         let zero = estimate_alt_provisioning_cost_sol(false, 0);
         assert_eq!(zero, 0.0);
+        assert_eq!(estimate_alt_provisioning_cost_lamports(false, 0), 0);
 
+        // 30 keys chunks into 2 wire-safe batches of 24 keys (`EXTEND_WIRE_SAFE_BATCH`).
         let ext_30 = estimate_alt_provisioning_cost_sol(false, 30);
-        let expected_30 = (30 * ALT_ADDR_RENT_LAMPORTS + 5_000) as f64 / 1e9;
-        assert!((ext_30 - expected_30).abs() < 1e-12);
+        let expected_30_l = 30 * ALT_ADDR_RENT_LAMPORTS + 2 * ALT_TX_FEE_LAMPORTS;
+        assert_eq!(estimate_alt_provisioning_cost_lamports(false, 30), expected_30_l);
+        assert!((ext_30 - (expected_30_l as f64 / 1e9)).abs() < 1e-12);
 
         let create_and_35 = estimate_alt_provisioning_cost_sol(true, 35);
-        let expected_35 =
-            (ALT_HEADER_RENT_LAMPORTS + 5_000 + 35 * ALT_ADDR_RENT_LAMPORTS + 2 * 5_000) as f64
-                / 1e9;
-        assert!((create_and_35 - expected_35).abs() < 1e-12);
+        let expected_35_l = ALT_HEADER_RENT_LAMPORTS
+            + ALT_TX_FEE_LAMPORTS
+            + 35 * ALT_ADDR_RENT_LAMPORTS
+            + 2 * ALT_TX_FEE_LAMPORTS;
+        assert_eq!(estimate_alt_provisioning_cost_lamports(true, 35), expected_35_l);
+        assert!((create_and_35 - (expected_35_l as f64 / 1e9)).abs() < 1e-12);
+
+        // 256 keys = 1 create TX + 11 wire-safe extend TXs (ceil(256/24) = 11) = 42_670_080 L.
+        assert_eq!(
+            estimate_alt_provisioning_cost_lamports(true, ALT_MAX_ADDRESSES),
+            42_670_080
+        );
+
+        // P0-1 0.25 SOL exact solvency boundaries:
+        // Post Pinocchio (~83.06M) + Own-WSOL (46.49M) + USDC ATA (1.49M) = 118_962_440 L native.
+        // At 0.075 SOL reserve (75M L): full 256-key ALT fits cleanly (budget 43.96M >= 42.67M).
+        assert_eq!(
+            max_affordable_alt_keys(118_962_440, 75_000_000, true, 256),
+            256
+        );
+        // At 0.105 SOL reserve (105M L): fits exact 79 prioritized keys instead of starving to 0!
+        let k_105 = max_affordable_alt_keys(118_962_440, 105_000_000, true, 256);
+        assert_eq!(k_105, 79);
+        assert!(
+            estimate_alt_provisioning_cost_lamports(true, k_105) <= 118_962_440 - 105_000_000
+        );
+        assert!(
+            estimate_alt_provisioning_cost_lamports(true, k_105 + 1) > 118_962_440 - 105_000_000
+        );
+        // Budget below create header cost => 0 keys.
+        assert_eq!(
+            max_affordable_alt_keys(75_500_000, 75_000_000, true, 256),
+            0
+        );
+        // Exact equality budget == cost(24) => 24 keys.
+        let exact_24 = estimate_alt_provisioning_cost_lamports(true, 24);
+        assert_eq!(
+            max_affordable_alt_keys(75_000_000 + exact_24, 75_000_000, true, 256),
+            24
+        );
+        assert_eq!(
+            max_affordable_alt_keys(75_000_000 + exact_24 - 1, 75_000_000, true, 256),
+            23
+        );
 
         let dir = std::env::temp_dir().join(format!(
             "arb_alt_sidecar_test_{}",

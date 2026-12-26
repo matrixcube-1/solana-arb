@@ -13,7 +13,7 @@ from scripts.chain_audit import EXIT_BLIND_SPOT, EXIT_PASS
 from scripts.chain_audit.cli import load_repo_snapshot, run_audit
 
 
-def test_core_audit_green_all_stages_bounded_proven_and_34_dynamite_killed():
+def test_core_audit_green_all_stages_bounded_proven_and_42_dynamite_killed():
     before_sha = load_repo_snapshot(REPO_ROOT).tree_sha256()
     report, code = run_audit(
         repo_root=REPO_ROOT,
@@ -37,8 +37,8 @@ def test_core_audit_green_all_stages_bounded_proven_and_34_dynamite_killed():
     bad_proofs = [p for p in report.proofs if p.status not in ("PROVEN", "BOUNDED_PROVEN")]
     assert not bad_proofs, f"Unproven claims: {bad_proofs}"
 
-    # Verify 34/34 Dynamite kill matrix with zero blind spots
+    # Verify 42/42 Dynamite kill matrix with zero blind spots
     assert report.dynamite is not None
     assert report.dynamite.fs_unchanged
-    assert report.dynamite.total == 34
-    assert report.dynamite.killed == 34, f"Blind spots: {report.dynamite.blind_spots}"
+    assert report.dynamite.total == 42
+    assert report.dynamite.killed == 42, f"Blind spots: {report.dynamite.blind_spots}"

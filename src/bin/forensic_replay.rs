@@ -846,7 +846,7 @@ async fn replay_jsonl(client: &reqwest::Client, url: &str, path: &str) -> Result
 
 #[tokio::main]
 async fn main() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let args: Vec<String> = std::env::args().collect();
     let url = rpc_url();
     let client = reqwest::Client::builder()

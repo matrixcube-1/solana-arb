@@ -45,9 +45,10 @@ use arb_config::{
 };
 use arb_executor::alt_manager::ALT_DEACTIVATION_COOLDOWN_SLOTS;
 use arb_executor::{
-    estimate_alt_provisioning_cost_sol, kamino_flash, load_keypair_path,
-    parse_onchain_alt_account_readonly, AltManager, LockFreeWarmAltCache, WarmAltSnapshot,
-    ALT_MAX_ADDRESSES, MAX_TX_SIZE,
+    estimate_alt_provisioning_cost_lamports, kamino_flash, load_keypair_path,
+    max_affordable_alt_keys, parse_onchain_alt_account_readonly, AltManager,
+    LockFreeWarmAltCache, WarmAltSnapshot, ALT_MAX_ADDRESSES, ALT_TX_FEE_LAMPORTS,
+    EXTEND_WIRE_SAFE_BATCH, MAX_TX_SIZE,
 };
 use arb_gate::RiskManager;
 use arb_graph_curator::{
@@ -2735,29 +2736,111 @@ impl RpcFailoverGuard {
     }
 }
 
-/// Resolve `AUTO_PUBLIC_FALLBACK` RPC URL without leaking any secret:
-/// 1) `config.erpc.edge_rpc_endpoint` (expanded, no `{`),
-/// 2) env `ERPC_EDGE_KEY` -> `https://edge.erpc.global?api-key=<KEY>`,
+/// Resolve `AUTO_PUBLIC_FALLBACK` RPC URL without leaking any secret (testable pure helper):
+/// 1) `config.erpc.edge_rpc_endpoint` (expanded, no `{`, distinct from primary),
+/// 2) `edge_env_key` (`ERPC_EDGE_KEY`) -> `https://edge.erpc.global?api-key=<KEY>` (distinct from primary),
 /// 3) `config.network.rpc_url` (no `{`, distinct from primary),
 /// 4) `https://api.mainnet-beta.solana.com`.
-fn resolve_failover_rpc_url(config: &AppConfig, primary_rpc_url: &str) -> String {
+fn resolve_failover_rpc_url_with_edge_key(
+    config: &AppConfig,
+    primary_rpc_url: &str,
+    edge_env_key: Option<&str>,
+) -> String {
+    let primary_norm = primary_rpc_url.trim().trim_end_matches('/');
     if config.erpc.enabled && !config.erpc.edge_rpc_endpoint.trim().is_empty() {
         let edge = config.effective_edge_rpc_url();
-        if !edge.is_empty() && !edge.contains('{') && edge != primary_rpc_url {
+        let edge_norm = edge.trim().trim_end_matches('/');
+        if !edge_norm.is_empty() && !edge_norm.contains('{') && edge_norm != primary_norm {
             return edge;
         }
     }
-    if let Ok(key) = std::env::var("ERPC_EDGE_KEY") {
-        let k = key.trim();
-        if !k.is_empty() {
-            return format!("https://edge.erpc.global?api-key={k}");
+    if let Some(k) = edge_env_key.map(str::trim).filter(|k| !k.is_empty()) {
+        let edge = format!("https://edge.erpc.global?api-key={k}");
+        if edge.trim_end_matches('/') != primary_norm {
+            return edge;
         }
     }
     let net_url = config.network.rpc_url.trim();
-    if !net_url.is_empty() && !net_url.contains('{') && net_url != primary_rpc_url {
+    if !net_url.is_empty()
+        && !net_url.contains('{')
+        && net_url.trim_end_matches('/') != primary_norm
+    {
         return net_url.to_string();
     }
     PUBLIC_SOLANA_FALLBACK_RPC.to_string()
+}
+
+fn resolve_failover_rpc_url(config: &AppConfig, primary_rpc_url: &str) -> String {
+    let edge_key = std::env::var("ERPC_EDGE_KEY").ok();
+    resolve_failover_rpc_url_with_edge_key(config, primary_rpc_url, edge_key.as_deref())
+}
+
+/// Minimum keys required before creating a brand-new ALT table on a tight budget,
+/// preventing rent fragmentation across half-empty tables (`EXTEND_WIRE_SAFE_BATCH = 24`).
+const MIN_NEW_ALT_BATCH_KEYS: usize = EXTEND_WIRE_SAFE_BATCH;
+
+/// Compute the largest affordable prefix of `candidate_keys` and its exact total lamport
+/// requirement (`reserve_lamports + provisioning_cost`) using `EXTEND_WIRE_SAFE_BATCH` (24)
+/// and `ALT_TX_FEE_LAMPORTS` (`10_000` L/TX).
+///
+/// Returns `None` when `0` keys are affordable OR when creating a brand-new table on a tight
+/// budget cannot fund at least `MIN_NEW_ALT_BATCH_KEYS` (`24` keys).
+fn plan_affordable_alt_batch(
+    cur_bal_lamports: u64,
+    reserve_lamports: u64,
+    needs_new_table: bool,
+    candidate_keys: usize,
+) -> Option<(usize, u64)> {
+    if candidate_keys == 0 {
+        return None;
+    }
+    let affordable = max_affordable_alt_keys(
+        cur_bal_lamports,
+        reserve_lamports,
+        needs_new_table,
+        candidate_keys,
+    );
+    if affordable == 0 {
+        return None;
+    }
+    if needs_new_table
+        && affordable < MIN_NEW_ALT_BATCH_KEYS
+        && max_affordable_alt_keys(
+            cur_bal_lamports,
+            reserve_lamports,
+            true,
+            MIN_NEW_ALT_BATCH_KEYS,
+        ) < MIN_NEW_ALT_BATCH_KEYS
+    {
+        return None;
+    }
+    let cost = estimate_alt_provisioning_cost_lamports(needs_new_table, affordable);
+    Some((affordable, reserve_lamports.saturating_add(cost)))
+}
+
+const E8_SURVIVAL_WSOL_RESERVE_LAMPORTS: u64 = 5_000_000;
+const E8_MAX_PROTECTED_OWN_WSOL_LAMPORTS: u64 = 100_000_000;
+
+/// Dynamic WSOL reserve floor for the `#E8` WSOL -> Native SOL rebalancer.
+///
+/// When `own_wsol_enabled` is armed and native SOL is healthy (`>= min_hub_balance_lamports`,
+/// e.g. `0.030 SOL`), preserve the boot `Own-WSOL` fast-path capital (capped at `0.10 SOL`, floor
+/// `0.005 SOL`) so `#E8` only sweeps surplus arbitrage profits above the fast-path capital.
+/// When native SOL drops below `min_hub_balance_lamports` (survival mode), drop the floor to
+/// `5_000_000 L` (`0.005 SOL`) to rescue native gas and prevent shutdown.
+fn compute_e8_wsol_reserve_lamports(
+    own_wsol_enabled: bool,
+    boot_own_wsol_lamports: u64,
+    cur_native_lamports: u64,
+    min_hub_balance_lamports: u64,
+) -> u64 {
+    if own_wsol_enabled && cur_native_lamports >= min_hub_balance_lamports {
+        boot_own_wsol_lamports
+            .min(E8_MAX_PROTECTED_OWN_WSOL_LAMPORTS)
+            .max(E8_SURVIVAL_WSOL_RESERVE_LAMPORTS)
+    } else {
+        E8_SURVIVAL_WSOL_RESERVE_LAMPORTS
+    }
 }
 
 // `derive_pumpswap_fee_accounts`, `collect_prioritized_alt_keys`, `build_realistic_p2_static_alt`,
@@ -3060,6 +3143,41 @@ const fn effective_simgate_retry_ms(_config: &AppConfig) -> u64 {
     0
 }
 
+fn validate_live_env_keys(config: &AppConfig, dry_run: bool) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
+    let erpc_key_missing = config.erpc.enabled
+        && !config.erpc.api_key_env.trim().is_empty()
+        && config.erpc.resolve_api_key().trim().is_empty();
+    let pinax_jwt_missing = config.b2b.enabled
+        && !config.b2b.pinax_jwt_env.trim().is_empty()
+        && config.b2b.resolve_pinax_jwt().trim().is_empty();
+    if erpc_key_missing {
+        if !dry_run {
+            bail!(
+                "Stage-2 live validation failed: {} is unset/empty",
+                config.erpc.api_key_env
+            );
+        }
+        warnings.push(format!(
+            "{} is unset — export it before Stage-2 live launch",
+            config.erpc.api_key_env
+        ));
+    }
+    if pinax_jwt_missing {
+        if !dry_run {
+            bail!(
+                "Stage-2 live validation failed: {} is unset/empty",
+                config.b2b.pinax_jwt_env
+            );
+        }
+        warnings.push(format!(
+            "{} is unset — Pinax curation will degrade to native DEX feeds",
+            config.b2b.pinax_jwt_env
+        ));
+    }
+    Ok(warnings)
+}
+
 fn validate_live_router_prereqs(config: &AppConfig, dry_run: bool) -> Result<()> {
     if !dry_run && config.execution.pinocchio_router_enabled {
         let pk = Pubkey::from_str(config.execution.pinocchio_router_program_id.trim())
@@ -3078,6 +3196,31 @@ fn validate_live_router_prereqs(config: &AppConfig, dry_run: bool) -> Result<()>
         }
     }
     Ok(())
+}
+
+fn validate_live_outbound_rails(
+    dry_run: bool,
+    has_ofa: bool,
+    has_jito: bool,
+    has_br: bool,
+    has_swqos: bool,
+) -> Result<()> {
+    if !dry_run && !has_ofa && !has_jito && !has_br && !has_swqos {
+        bail!(
+            "Stage-2 Live boot aborted: 0 outbound execution rails armed (erpc_swqos/ofa/jito/blockrazor all disabled or failed to connect)"
+        );
+    }
+    Ok(())
+}
+
+#[inline]
+fn is_inram_svm_ready_for_router(
+    sim: &InRamSvmSimulator,
+    router_program_id_opt: Option<Pubkey>,
+) -> bool {
+    sim.is_boot_ready()
+        && sim.loaded_program_count() > 0
+        && router_program_id_opt.map_or(true, |rpk| sim.has_program(&rpk))
 }
 
 fn init_inram_svm_for_startup(enabled: bool) -> Option<Arc<InRamSvmSimulator>> {
@@ -4817,35 +4960,8 @@ fn run_check_only(config_path: &str) -> Result<()> {
             .as_ref()
             .map_err(|e| anyhow::anyhow!("Stage-2 live validation failed: {}", e))?;
     }
-    let erpc_key_missing = config.erpc.enabled
-        && !config.erpc.api_key_env.trim().is_empty()
-        && config.erpc.resolve_api_key().trim().is_empty();
-    let pinax_jwt_missing = config.b2b.enabled
-        && !config.b2b.pinax_jwt_env.trim().is_empty()
-        && config.b2b.resolve_pinax_jwt().trim().is_empty();
-    if erpc_key_missing {
-        if !dry_run {
-            bail!(
-                "Stage-2 live validation failed: {} is unset/empty",
-                config.erpc.api_key_env
-            );
-        }
-        println!(
-            " [WARN] {} is unset — export it before Stage-2 live launch",
-            config.erpc.api_key_env
-        );
-    }
-    if pinax_jwt_missing {
-        if !dry_run {
-            bail!(
-                "Stage-2 live validation failed: {} is unset/empty",
-                config.b2b.pinax_jwt_env
-            );
-        }
-        println!(
-            " [WARN] {} is unset — Pinax curation will degrade to native DEX feeds",
-            config.b2b.pinax_jwt_env
-        );
+    for w in validate_live_env_keys(&config, dry_run)? {
+        println!(" [WARN] {}", w);
     }
 
     // 1. Validate canonical WSOL & USDC hub mints
@@ -5229,6 +5345,10 @@ fn main() -> Result<()> {
             if !dry_run {
                 config.validate_live_ready()?;
             }
+            for w in validate_live_env_keys(&config, dry_run)? {
+                warn!("[BOOT ENV] {}", w);
+            }
+            validate_live_router_prereqs(&config, dry_run)?;
             if !config.execution.kill_switch_path.is_empty()
                 && Path::new(&config.execution.kill_switch_path).exists()
             {
@@ -6108,6 +6228,14 @@ async fn run_frankfurt_b2b_engine(
                 );
             }
             Err(e) => {
+                if !dry_run {
+                    bail!(
+                        "[INRAM-SVM] Failed loading Pinocchio router ELF {} for live program {}: {}",
+                        elf_path.display(),
+                        router_pk,
+                        e
+                    );
+                }
                 warn!(
                     program = %router_pk,
                     elf_path = %elf_path.display(),
@@ -6162,8 +6290,15 @@ async fn run_frankfurt_b2b_engine(
                         Some(Path::new("/var/lib/solana-arb/programs")),
                     )
                     .await;
-                if loaded > 0 {
+                let router_elf_ready =
+                    router_program_id_opt.map_or(true, |rpk| sim_cl.has_program(&rpk));
+                if loaded > 0 && router_elf_ready {
                     sim_cl.set_boot_ready(true);
+                } else if !router_elf_ready {
+                    error!(
+                        router = ?router_program_id_opt,
+                        "[INRAM-SVM] Pinocchio router ELF missing after preload — keeping boot_ready=false"
+                    );
                 }
                 let spl_loaded = sim_cl
                     .fetch_and_cache_mainnet_programs(
@@ -6963,6 +7098,13 @@ async fn run_frankfurt_b2b_engine(
             .unwrap_or_else(|| Arc::clone(&rpc_client));
         let payer_hyg = Arc::clone(&payer);
         let wal_hyg = Arc::clone(&wallet_lamports);
+        let wal_slot_hyg = Arc::clone(&wallet_lamports_slot);
+        let own_wsol_hyg = Arc::clone(&own_wsol_balance_raw);
+        let payer_wsol_ata_hyg = payer_wsol_ata;
+        let own_wsol_enabled_hyg = config.execution.own_wsol_enabled;
+        let boot_own_wsol_hyg = init_own_wsol_raw;
+        let min_hub_bal_lamports_hyg =
+            (config.risk.min_hub_balance_sol.max(0.0) * 1_000_000_000.0).round() as u64;
         let atas_hyg = Arc::clone(&known_open_atas);
         let preboot_atas_hyg = Arc::clone(&preboot_open_atas);
         let store_hyg = Arc::clone(&exact_store);
@@ -7004,7 +7146,8 @@ async fn run_frankfurt_b2b_engine(
                                     &session_pnl_hyg,
                                 );
                                 if let Ok(fresh_bal) = rpc_hyg.get_balance(&payer_hyg.pubkey()).await {
-                                    wal_hyg.store(fresh_bal, Ordering::Relaxed);
+                                    let slot_w = store_hyg.read().watermark_slot();
+                                    update_native_wal_monotonic(&wal_hyg, &wal_slot_hyg, slot_w, fresh_bal);
                                 }
                                 if let Some(ref err) = rep.partial_err {
                                     debug!(closed, reclaimed, err = %err, "[HYGIENE #E2] Partial dust ATA reclaim landed before RPC error");
@@ -7015,19 +7158,54 @@ async fn run_frankfurt_b2b_engine(
                             Ok(_) => {}
                             Err(e) => debug!("[HYGIENE #E2] ATA reaper skipped: {}", e),
                         }
-                        match arb_executor::confirmation::real::maybe_rebalance_wsol_to_native_ephemeral_with_read_rpc(
+                        let cur_native_for_e8 = wal_hyg.load(Ordering::Acquire);
+                        let e8_wsol_reserve = compute_e8_wsol_reserve_lamports(
+                            own_wsol_enabled_hyg,
+                            boot_own_wsol_hyg,
+                            cur_native_for_e8,
+                            min_hub_bal_lamports_hyg,
+                        );
+                        match arb_executor::confirmation::real::maybe_rebalance_wsol_to_native_ephemeral_detailed_with_read_rpc(
                             &rpc_hyg,
                             &rpc_hyg_read,
                             &payer_hyg,
                             min_native_sol_hyg,
                             target_native_sol_hyg,
-                            5_000_000,
+                            e8_wsol_reserve,
                         ).await {
-                            Ok(Some(sig)) => {
-                                info!(sig = %sig, "[HYGIENE #E8] Ephemeral WSOL -> Native SOL rebalance landed");
-                                if let Ok(fresh_bal) = rpc_hyg.get_balance(&payer_hyg.pubkey()).await {
-                                    wal_hyg.store(fresh_bal, Ordering::Relaxed);
+                            Ok(Some(rep)) => {
+                                own_wsol_hyg.fetch_min(rep.post_wsol_lamports, Ordering::AcqRel);
+                                session_pnl_hyg.fetch_sub(
+                                    arb_b2b_engine::exact_int_solver::BASE_SIGNATURE_FEE_LAMPORTS as i64,
+                                    Ordering::Relaxed,
+                                );
+                                if let Ok(wsol_acc) = rpc_hyg.get_account(&payer_wsol_ata_hyg).await {
+                                    if wsol_acc.data.len() >= 72 {
+                                        if let Ok(arr) = <[u8; 8]>::try_from(&wsol_acc.data[64..72]) {
+                                            let onchain_wsol = u64::from_le_bytes(arr);
+                                            if onchain_wsol <= rep.post_wsol_lamports {
+                                                own_wsol_hyg.fetch_min(onchain_wsol, Ordering::AcqRel);
+                                                let slot_w = store_hyg.read().watermark_slot();
+                                                store_hyg.write().upsert(
+                                                    payer_wsol_ata_hyg.to_bytes(),
+                                                    slot_w,
+                                                    &wsol_acc.data,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
+                                if let Ok(fresh_bal) = rpc_hyg.get_balance(&payer_hyg.pubkey()).await {
+                                    let slot_w = store_hyg.read().watermark_slot();
+                                    update_native_wal_monotonic(&wal_hyg, &wal_slot_hyg, slot_w, fresh_bal);
+                                }
+                                info!(
+                                    sig = %rep.signature,
+                                    unwrapped_lamports = rep.unwrapped_lamports,
+                                    post_wsol_lamports = rep.post_wsol_lamports,
+                                    e8_wsol_reserve,
+                                    "[HYGIENE #E8] Ephemeral WSOL -> Native SOL rebalance landed"
+                                );
                             }
                             Ok(None) => {}
                             Err(e) => debug!("[HYGIENE #E8] WSOL->SOL rebalance skipped: {}", e),
@@ -7588,6 +7766,13 @@ async fn run_frankfurt_b2b_engine(
             Err(e) => warn!("[ERPC SWQOS] Disabled at boot: {e}"),
         }
     }
+    validate_live_outbound_rails(
+        dry_run,
+        ofa_pair.is_some(),
+        jito_direct_enabled,
+        br_client_opt.is_some(),
+        swqos_rail.is_some(),
+    )?;
     let swqos_interval_ms = swqos_rail
         .as_ref()
         .map(|_| swqos_interval_ms_from_cfg(&config.erpc_swqos));
@@ -8344,8 +8529,10 @@ async fn run_frankfurt_b2b_engine(
                                             let shred_inram_ready = !dry_run
                                                 && shredstream_live_send
                                                 && inram_svm_ing.as_ref().is_some_and(|s| {
-                                                    s.is_boot_ready()
-                                                        && s.loaded_program_count() > 0
+                                                    is_inram_svm_ready_for_router(
+                                                        s,
+                                                        router_program_id_opt,
+                                                    )
                                                 });
                                             let shred_stage2b_policy = Stage2aExecutionPolicy {
                                                 min_gross_profit_lamports,
@@ -8438,8 +8625,10 @@ async fn run_frankfurt_b2b_engine(
                                                 let victim_bundle_opt = if inram_svm_ing
                                                     .as_ref()
                                                     .is_some_and(|s| {
-                                                        s.is_boot_ready()
-                                                            && s.loaded_program_count() > 0
+                                                        is_inram_svm_ready_for_router(
+                                                            s,
+                                                            router_program_id_opt,
+                                                        )
                                                     }) {
                                                     let st_ro = store_ing.read();
                                                     let alt_guard = alts_ing.load();
@@ -9834,7 +10023,10 @@ async fn run_frankfurt_b2b_engine(
                                                     sim.sync_verified_absent_set(&global_rpc_confirmed_absent_pks().read());
                                                     LAST_SYNCED_ABS_GEN.store(cur_gen, Ordering::Relaxed);
                                                 }
-                                                if sim.is_boot_ready() && sim.loaded_program_count() > 0 {
+                                                if is_inram_svm_ready_for_router(
+                                                    sim,
+                                                    router_program_id_opt,
+                                                ) {
                                                     let target_kind: Option<(bool, bool)> = if dual
                                                         .tx_swqos
                                                         .as_ref()
@@ -10421,8 +10613,10 @@ async fn run_frankfurt_b2b_engine(
                                                         }
                                                         if let Some(ref sim) = inram_cl {
                                                             if !already_tried_inram
-                                                                && sim.is_boot_ready()
-                                                                && sim.loaded_program_count() > 0
+                                                                && is_inram_svm_ready_for_router(
+                                                                    sim,
+                                                                    router_program_id_opt,
+                                                                )
                                                             {
                                                                 let inram_out = {
                                                                     let st_guard = store_cl.read();
@@ -10992,8 +11186,10 @@ async fn run_frankfurt_b2b_engine(
                                                     };
                                                     if let Some(ref sim) = inram_cl {
                                                         if !already_tried_inram
-                                                            && sim.is_boot_ready()
-                                                            && sim.loaded_program_count() > 0
+                                                            && is_inram_svm_ready_for_router(
+                                                                sim,
+                                                                router_program_id_opt,
+                                                            )
                                                         {
                                                             let inram_out = {
                                                                 let st_guard = store_cl.read();
@@ -11517,12 +11713,19 @@ async fn run_frankfurt_b2b_engine(
         let effective_reserve_sol = config
             .execution
             .min_alt_extend_balance_sol
-            .max(0.08)
+            .max(0.06)
             .max(config.risk.min_hub_balance_sol.max(0.0));
+        let reserve_lamports = (effective_reserve_sol * 1_000_000_000.0).round() as u64;
+        // Stage-1 Dry-Run parity: cap virtual `0x5A` shadow ALTs to 1 table (<= 256 keys) when
+        // `simulate_in_dry_run=true` so dry-run compression matches exact Stage-2A 0.25 SOL reality.
+        let max_shadow_alts: usize = if simulate_in_dry_run {
+            1
+        } else {
+            MAX_MANAGED_ALTS
+        };
         let mut s_rx = shutdown_rx.clone();
 
         bg_tasks.push(tokio::spawn(async move {
-            const MAX_SHADOW_ALTS: usize = 16;
             let mut backoff_secs: u64 = 15;
             let mut shadow_alt_tables: Vec<Vec<Pubkey>> = vec![Vec::new()];
             let mut shadow_last_log_keys: usize = 0;
@@ -11561,7 +11764,7 @@ async fn run_frankfurt_b2b_engine(
                                     .last()
                                     .is_some_and(|t| t.len() >= ALT_MAX_ADDRESSES)
                                 {
-                                    if shadow_alt_tables.len() >= MAX_SHADOW_ALTS {
+                                    if shadow_alt_tables.len() >= max_shadow_alts {
                                         continue;
                                     }
                                     shadow_alt_tables.push(Vec::new());
@@ -11712,10 +11915,6 @@ async fn run_frankfurt_b2b_engine(
                             continue;
                         }
 
-                        let est_cost_sol =
-                            estimate_alt_provisioning_cost_sol(needs_new_table, target_keys.len());
-                        let required_lamports =
-                            ((effective_reserve_sol + est_cost_sol) * 1_000_000_000.0) as u64;
                         let cur_bal_lamports = match rpc_alt.get_balance(&payer_alt.pubkey()).await {
                             Ok(bal) => bal,
                             Err(e) => {
@@ -11728,6 +11927,41 @@ async fn run_frankfurt_b2b_engine(
                                 continue;
                             }
                         };
+
+                        let Some((affordable_keys, mut required_lamports)) =
+                            plan_affordable_alt_batch(
+                                cur_bal_lamports,
+                                reserve_lamports,
+                                needs_new_table,
+                                target_keys.len(),
+                            )
+                        else {
+                            let full_req = reserve_lamports.saturating_add(
+                                estimate_alt_provisioning_cost_lamports(
+                                    needs_new_table,
+                                    target_keys.len(),
+                                ),
+                            );
+                            warn!(
+                                "[ALT] Skipping on-chain ALT extension ({} candidate keys, new_table={}): balance {} lamports cannot safely fund batch above reserve {} lamports (full req {} lamports)",
+                                target_keys.len(),
+                                needs_new_table,
+                                cur_bal_lamports,
+                                reserve_lamports,
+                                full_req
+                            );
+                            continue;
+                        };
+                        if affordable_keys < target_keys.len() {
+                            info!(
+                                "[ALT] Budgeting on-chain ALT extension: truncating {} -> {} highest-priority keys to stay above {} lamports reserve (balance={})",
+                                target_keys.len(),
+                                affordable_keys,
+                                reserve_lamports,
+                                cur_bal_lamports
+                            );
+                            target_keys.truncate(affordable_keys);
+                        }
 
                         // Step 2: Rotate coldest table only when saturated (`owned_count >= MAX_MANAGED_ALTS`)
                         // AND funded to immediately create the replacement (`cur_bal >= required`).
@@ -11888,6 +12122,17 @@ async fn run_frankfurt_b2b_engine(
                                 if let Some(ref rec) = active_rec_opt {
                                     let room = ALT_MAX_ADDRESSES.saturating_sub(rec.len);
                                     target_keys = new_keys.into_iter().take(room).collect();
+                                    if let Some((aff, req)) = plan_affordable_alt_batch(
+                                        cur_bal_lamports,
+                                        reserve_lamports,
+                                        false,
+                                        target_keys.len(),
+                                    ) {
+                                        target_keys.truncate(aff);
+                                        required_lamports = req;
+                                    } else {
+                                        target_keys.clear();
+                                    }
                                 }
                             }
                         }
@@ -11948,7 +12193,7 @@ async fn run_frankfurt_b2b_engine(
                                     apply_alt_table_rent_delta(
                                         0,
                                         table_lamports,
-                                        arb_b2b_engine::exact_int_solver::BASE_SIGNATURE_FEE_LAMPORTS,
+                                        ALT_TX_FEE_LAMPORTS,
                                         &alt_rent_cl,
                                         &session_pnl_alt,
                                     );
@@ -12030,11 +12275,12 @@ async fn run_frankfurt_b2b_engine(
                                 } else {
                                     pre_table_lamports
                                 };
-                                let batch_txs = (target_keys.len().max(1)).div_ceil(24) as u64;
+                                let batch_txs =
+                                    (target_keys.len().max(1)).div_ceil(EXTEND_WIRE_SAFE_BATCH) as u64;
                                 apply_alt_table_rent_delta(
                                     pre_table_lamports,
                                     post_table_lamports,
-                                    batch_txs.saturating_mul(arb_b2b_engine::exact_int_solver::BASE_SIGNATURE_FEE_LAMPORTS),
+                                    batch_txs.saturating_mul(ALT_TX_FEE_LAMPORTS),
                                     &alt_rent_cl,
                                     &session_pnl_alt,
                                 );
@@ -12075,7 +12321,7 @@ async fn run_frankfurt_b2b_engine(
                                 apply_alt_table_rent_delta(
                                     pre_table_lamports,
                                     post_table_lamports,
-                                    arb_b2b_engine::exact_int_solver::BASE_SIGNATURE_FEE_LAMPORTS,
+                                    ALT_TX_FEE_LAMPORTS,
                                     &alt_rent_cl,
                                     &session_pnl_alt,
                                 );
@@ -14386,7 +14632,11 @@ mod tests {
         assert!(cfg.execution.simulate_in_dry_run);
         assert!(cfg.execution.own_wsol_enabled);
         assert!(!cfg.execution.inline_close_wsol_ata);
-        assert!(cfg.execution.min_alt_extend_balance_sol >= 0.10);
+        assert!(
+            cfg.execution.min_alt_extend_balance_sol >= 0.075
+                && cfg.execution.min_alt_extend_balance_sol <= 0.080,
+            "0.25 SOL profile reserve must allow 1 full 256-key ALT while keeping >= 0.075 SOL liquid"
+        );
         assert_eq!(cfg.risk.min_hub_balance_sol, 0.030);
         assert_eq!(cfg.risk.max_daily_loss_sol, 0.015);
         assert_eq!(cfg.risk.max_session_loss_lamports, 3_000_000);
@@ -15395,5 +15645,140 @@ mod tests {
             session_pnl.load(Ordering::Relaxed),
             "multi-cycle pre-boot + session ATA reap/re-open must conserve equity to 0 lamports"
         );
+    }
+
+    #[test]
+    fn p0_1_plan_affordable_alt_batch_fits_full_256_on_025sol_and_blocks_fragmented_second_table() {
+        // Exact 0.25 SOL post-deploy (~83.06M) + Own-WSOL (46.49M) + USDC ATA (1.49M) = 118.96M L.
+        let post_boot_bal: u64 = 118_962_440;
+        let reserve_075: u64 = 75_000_000;
+
+        // 1) Full 256-key ALT fits cleanly under 0.075 SOL reserve (leaves 76.29M L liquid).
+        let (k1, req1) = plan_affordable_alt_batch(post_boot_bal, reserve_075, true, 256)
+            .expect("1 full 256-key ALT must be affordable on 0.25 SOL wallet");
+        assert_eq!(k1, 256);
+        assert_eq!(req1, reserve_075 + 42_670_080);
+        assert!(post_boot_bal >= req1);
+        let after_first = post_boot_bal - (req1 - reserve_075);
+        assert_eq!(after_first, 76_292_360);
+
+        // 2) Second table immediately after first is blocked (budget 1.29M L -> 0 keys).
+        assert_eq!(
+            plan_affordable_alt_batch(after_first, reserve_075, true, 256),
+            None
+        );
+
+        // 3) Tight surplus (78M L -> 3M L above 75M reserve -> only 12 keys < 24) blocked by anti-fragmentation!
+        assert_eq!(
+            plan_affordable_alt_batch(78_000_000, reserve_075, true, 256),
+            None
+        );
+
+        // 4) Extending an EXISTING table with 3M L surplus still allows top-18 priority keys (0 new table rent).
+        let (ext_k, ext_req) = plan_affordable_alt_batch(78_000_000, reserve_075, false, 64)
+            .expect("existing ALT extension should truncate to affordable prefix");
+        assert_eq!(ext_k, 18);
+        assert!(ext_req <= 78_000_000);
+
+        // 5) Partial new table (>= 24 keys affordable, e.g. 95M L balance) truncates cleanly to affordable prefix.
+        let (part_k, part_req) = plan_affordable_alt_batch(95_000_000, reserve_075, true, 256)
+            .expect("95M L balance should fund partial new ALT >= 24 keys");
+        assert!((100..256).contains(&part_k));
+        assert!(part_req <= 95_000_000);
+    }
+
+    #[test]
+    fn p0_2_failover_rpc_never_duplicates_primary_edge_url() {
+        let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("config.kolibrio.frankfurt.live_025sol.example.toml");
+        let mut cfg = AppConfig::load(&cfg_path).expect("load 0.25 SOL profile");
+        cfg.erpc.enabled = true;
+        cfg.erpc.rpc_endpoint = "https://edge.erpc.global?api-key=secret123".into();
+        cfg.erpc.edge_rpc_endpoint = String::new();
+        cfg.network.rpc_url = "https://api.mainnet-beta.solana.com".into();
+
+        // When primary IS Edge with the same ERPC_EDGE_KEY, failover MUST NOT return primary!
+        let fb_same = resolve_failover_rpc_url_with_edge_key(
+            &cfg,
+            "https://edge.erpc.global?api-key=secret123",
+            Some("secret123"),
+        );
+        assert_eq!(fb_same, "https://api.mainnet-beta.solana.com");
+        assert_ne!(fb_same, "https://edge.erpc.global?api-key=secret123");
+
+        // When primary is Unlimited RPC node, failover picks Edge via ERPC_EDGE_KEY.
+        let fb_unlim = resolve_failover_rpc_url_with_edge_key(
+            &cfg,
+            "http://127.0.0.1:8899",
+            Some("secret123"),
+        );
+        assert_eq!(fb_unlim, "https://edge.erpc.global?api-key=secret123");
+
+        // Trailing-slash normalization on explicit edge_rpc_endpoint == primary.
+        cfg.erpc.edge_rpc_endpoint = "https://edge.erpc.global?api-key=secret123/".into();
+        let fb_slash = resolve_failover_rpc_url_with_edge_key(
+            &cfg,
+            "https://edge.erpc.global?api-key=secret123",
+            Some("secret123"),
+        );
+        assert_eq!(fb_slash, "https://api.mainnet-beta.solana.com");
+    }
+
+    #[test]
+    fn p0_3_e8_wsol_reserve_preserves_own_wsol_while_healthy_and_rescues_in_survival() {
+        let min_hub = 30_000_000; // 0.030 SOL
+        let boot_own_wsol = 45_000_000; // 0.045 SOL
+
+        // Healthy native balance (>= 0.030 SOL): protects full 0.045 SOL Own-WSOL fast-path capital.
+        assert_eq!(
+            compute_e8_wsol_reserve_lamports(true, boot_own_wsol, 40_000_000, min_hub),
+            45_000_000
+        );
+        // Large Own-WSOL balance is capped at 0.10 SOL protection so excess arb profits can rebalance.
+        assert_eq!(
+            compute_e8_wsol_reserve_lamports(true, 500_000_000, 40_000_000, min_hub),
+            100_000_000
+        );
+        // Survival mode (native < 0.030 SOL): drops reserve to 0.005 SOL to rescue gas & prevent shutdown.
+        assert_eq!(
+            compute_e8_wsol_reserve_lamports(true, boot_own_wsol, 29_999_999, min_hub),
+            5_000_000
+        );
+        // Own-WSOL disabled: always 0.005 SOL dust floor.
+        assert_eq!(
+            compute_e8_wsol_reserve_lamports(false, boot_own_wsol, 40_000_000, min_hub),
+            5_000_000
+        );
+    }
+
+    #[test]
+    fn p0_4_live_boot_parity_gates_env_rails_and_router_inram_readiness() {
+        // 1) Live outbound rails guard: 0 rails in live fails closed, dry_run passes, >=1 rail passes.
+        assert!(validate_live_outbound_rails(true, false, false, false, false).is_ok());
+        assert!(validate_live_outbound_rails(false, false, false, false, false).is_err());
+        assert!(validate_live_outbound_rails(false, false, false, false, true).is_ok());
+
+        // 2) Live env key parity: unset env var fails closed in live, warns in dry_run.
+        let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("config.kolibrio.frankfurt.live_025sol.example.toml");
+        let mut cfg = AppConfig::load(&cfg_path).expect("load 0.25 SOL profile");
+        cfg.erpc.enabled = true;
+        cfg.erpc.api_key = String::new();
+        cfg.erpc.api_key_env = "NONEXISTENT_P0_4_ERPC_KEY_TEST".into();
+        cfg.b2b.enabled = false;
+        let dry_warns = validate_live_env_keys(&cfg, true).expect("dry_run must warn, not fail");
+        assert_eq!(dry_warns.len(), 1);
+        assert!(validate_live_env_keys(&cfg, false).is_err());
+
+        // 3) Router ELF readiness gate: even if boot_ready=true and another ELF is loaded,
+        // `is_inram_svm_ready_for_router` must return false when `router_pk` is NOT loaded.
+        let sim = init_inram_svm_for_startup(true).expect("sim");
+        let missing_router_pk = Pubkey::new_unique();
+        assert!(!is_inram_svm_ready_for_router(&sim, None));
+        assert!(!is_inram_svm_ready_for_router(&sim, Some(missing_router_pk)));
+        sim.set_boot_ready(true);
+        // loaded_program_count() == 0 -> still false
+        assert!(!is_inram_svm_ready_for_router(&sim, None));
+        assert!(!is_inram_svm_ready_for_router(&sim, Some(missing_router_pk)));
     }
 }

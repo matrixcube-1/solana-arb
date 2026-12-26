@@ -28,7 +28,7 @@ pub const BPS_DENOM: u128 = 10_000;
 /// Base Solana Ed25519 signature fee (`5_000` lamports for 1 signer).
 pub const BASE_SIGNATURE_FEE_LAMPORTS: u64 = 5_000;
 
-/// Whale dislocation threshold in SOL lamports (`50 SOL = 50_000_000_000` lamports)
+/// Whale dislocation threshold in SOL lamports (`7.5 SOL = 7_500_000_000` lamports)
 /// or USDC micro-units (`7_500 USDC = 7_500_000_000`).
 pub const WHALE_BORROW_THRESHOLD_RAW: u64 = 7_500_000_000;
 

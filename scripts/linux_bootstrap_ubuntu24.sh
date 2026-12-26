@@ -11,10 +11,10 @@
 #   1. Installs OS build/runtime dependencies (clang, cmake, libssl, libcap2-bin).
 #   2. Configures non-root ICMP ping (`net.ipv4.ping_group_range`) & `memlock=unlimited`.
 #   3. Installs Rust toolchain + Agave/Solana CLI (`solana`, `spl-token`, `cargo-build-sbf`) if missing.
-#   4. Builds the sBPF Pinocchio router (`arb_pinocchio_router.so`) and dumps the 11 Mainnet
-#      DEX / Kamino / SPL ELF fixtures for exact LiteSVM (`InRamSvmSimulator`) CU calibration.
-#   5. Builds `frankfurt_b2b_engine` (`--release --locked --features solana`) with AMD Zen AVX-512
-#      ifma-safe `RUSTFLAGS` and applies `CAP_SYS_NICE,CAP_IPC_LOCK,CAP_NET_ADMIN` capabilities.
+#   4. Builds the sBPF Pinocchio router (`arb_pinocchio_router.so`) and dumps the 10 Mainnet
+#      DEX / Kamino / SPL ELF fixtures (5-DEX profile; meteora_dlmm disabled) for exact LiteSVM CU calibration.
+#   5. Builds `frankfurt_b2b_engine` and `b2b_shadow_auditor` (`--release --locked --features solana`)
+#      with AMD Zen AVX-512 ifma-safe `RUSTFLAGS` and applies `CAP_SYS_NICE,CAP_IPC_LOCK,CAP_NET_ADMIN`.
 #   6. Creates `/etc/solana-arb/` (Stage-1 `dry_run = true` safe default) and installs a
 #      disabled `solana-arb-frankfurt.service` systemd unit ready for `--check-only`.
 # ==============================================================================
@@ -49,7 +49,7 @@ echo "[1/6] Installing OS packages & configuring kernel sysctl / memlock..."
 sudo apt-get update
 sudo apt-get install -y \
     build-essential clang libclang-dev cmake pkg-config libssl-dev \
-    protobuf-compiler libcap2-bin curl jq ca-certificates git
+    perl python3 chrony protobuf-compiler libcap2-bin curl jq ca-certificates git
 
 sudo tee /etc/sysctl.d/99-solana-arb.conf >/dev/null <<EOF
 net.ipv4.ping_group_range = 0 2147483647
@@ -170,7 +170,6 @@ MAINNET_PROGRAMS=(
     "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C" # Raydium CPMM
     "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK" # Raydium CLMM
     "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc"  # Orca Whirlpool
-    "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"  # Meteora DLMM
     "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"  # PumpSwap
     "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"  # PumpFees
     "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD" # Kamino Lend
@@ -187,9 +186,9 @@ for pid in "${MAINNET_PROGRAMS[@]}"; do
 done
 
 echo ""
-echo "[4/6] Building frankfurt_b2b_engine (--release --locked --features solana)..."
+echo "[4/6] Building frankfurt_b2b_engine & b2b_shadow_auditor (--release --locked --features solana)..."
 export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native -C target-feature=-avx512ifma}"
-cargo build --release --locked --bin frankfurt_b2b_engine --features solana
+cargo build --release --locked --bin frankfurt_b2b_engine --bin b2b_shadow_auditor --features solana
 sudo setcap 'cap_sys_nice,cap_ipc_lock,cap_net_admin=ep' "${REPO_ROOT}/target/release/frankfurt_b2b_engine"
 getcap "${REPO_ROOT}/target/release/frankfurt_b2b_engine" || true
 

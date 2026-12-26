@@ -6042,4 +6042,78 @@ mod tests {
             "required p90_floor > active_prio_cap (20_000 L) must reject instead of underbidding"
         );
     }
+
+    #[test]
+    fn p1_3_dense_dual_hub_mint_preserves_usdc_2hop_and_3hop_within_256_cap() {
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+        let meme = Pubkey::new_unique();
+        let tok = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let mk_pool = |a: Pubkey, b: Pubkey| {
+            let pk = Pubkey::new_unique();
+            CuratedPoolMeta {
+                pool_pk: pk,
+                pool_b58: pk.to_string(),
+                dex: ExecutableDex::RaydiumCpmm,
+                program_id: Pubkey::new_unique(),
+                token_a_mint: a,
+                token_b_mint: b,
+                token_a_program: tok,
+                token_b_program: tok,
+                decimals_a: 9,
+                decimals_b: 6,
+                vault_a: Some(Pubkey::new_unique()),
+                vault_b: Some(Pubkey::new_unique()),
+                amm_config: None,
+                prewarmed_arrays: Vec::new(),
+                base_fee_ppm: 2_500,
+                empirical_leg_cu_p99: 45_000,
+                mev_score_scaled: 1_000_000,
+            }
+        };
+
+        // Dense dual-hub mint: 16 WSOL pools (240 pairs) + 7 USDC pools (42 pairs) + 2 WSOL/USDC bridges.
+        let mut pools = Vec::new();
+        for _ in 0..16 {
+            pools.push(mk_pool(wsol, meme));
+        }
+        for _ in 0..7 {
+            pools.push(mk_pool(usdc, meme));
+        }
+        for _ in 0..2 {
+            pools.push(mk_pool(wsol, usdc));
+        }
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            500_000_000,
+            pools,
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let routes = uni.routes_by_mint.get(&meme).expect("dense dual-hub routes");
+        assert_eq!(routes.len(), MAX_ROUTES_PER_MINT);
+
+        let wsol_2hop = routes
+            .iter()
+            .filter(|r| r.borrow_mint == wsol && r.legs.len() == 2)
+            .count();
+        let usdc_2hop = routes
+            .iter()
+            .filter(|r| r.borrow_mint == usdc && r.legs.len() == 2)
+            .count();
+        let wsol_3hop = routes
+            .iter()
+            .filter(|r| r.borrow_mint == wsol && r.legs.len() == 3)
+            .count();
+        let usdc_3hop = routes
+            .iter()
+            .filter(|r| r.borrow_mint == usdc && r.legs.len() == 3)
+            .count();
+
+        assert!(wsol_2hop >= 152, "expected >= 152 WSOL 2-hop, got {wsol_2hop}");
+        assert!(usdc_2hop >= 32, "expected >= 32 USDC 2-hop preserved, got {usdc_2hop}");
+        assert!(wsol_3hop >= 48, "expected >= 48 WSOL 3-hop (fwd+rev), got {wsol_3hop}");
+        assert!(usdc_3hop >= 24, "expected >= 24 USDC 3-hop preserved, got {usdc_3hop}");
+    }
 }

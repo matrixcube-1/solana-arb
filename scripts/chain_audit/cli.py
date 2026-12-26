@@ -137,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", default=".", help="Path to solana-arb repository root")
     parser.add_argument("--mode", choices=("auto", "core", "enhanced"), default="auto")
     parser.add_argument("--z3", action="store_true", help="Run formal SMT / bounded proofs (Z3-P1..Z3-P10)")
-    parser.add_argument("--dynamite", action="store_true", help="Run 34 In-RAM sabotage mutants")
+    parser.add_argument("--dynamite", action="store_true", help="Run 42 In-RAM sabotage mutants")
     parser.add_argument("--strict", action="store_true", help="Exit non-zero on P2 warnings too")
     parser.add_argument("--json-out", default="", help="Optional JSON output path")
     parser.add_argument("--md-out", default="", help="Optional Markdown output path")

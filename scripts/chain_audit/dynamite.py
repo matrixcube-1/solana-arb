@@ -1,4 +1,4 @@
-"""In-RAM "Dynamite" sabotage verification engine (34 mutants, zero disk writes)."""
+"""In-RAM "Dynamite" sabotage verification engine (42 mutants, zero disk writes)."""
 
 from __future__ import annotations
 
@@ -425,6 +425,90 @@ def build_mutants() -> list[MutantSpec]:
                 "fn compile_v0_message_with_cache(",
                 'const _DYN_JUP6: &str = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4";\nfn compile_v0_message_with_cache(',
             ),
+        ),
+        MutantSpec(
+            "DYN-35",
+            "E6",
+            "crates/arb-b2b-engine/src/blackbox_v0.rs",
+            ("V-E6.5",),
+            "Strip `orig_usdc_base` cross-asset fee bleed guard in `clamp_solver_config_to_live_kamino_state`",
+            lambda s: s.replace("orig_usdc_base", "_dyn_bleed_fee"),
+        ),
+        MutantSpec(
+            "DYN-36",
+            "E7",
+            "src/bin/frankfurt_b2b_engine.rs",
+            ("V-E7.5",),
+            "Drop `edge.trim_end_matches('/') != primary_norm` check in `resolve_failover_rpc_url_with_edge_key`",
+            lambda s: _sub_once(
+                s,
+                "if edge.trim_end_matches('/') != primary_norm {",
+                "if true {",
+            ),
+        ),
+        MutantSpec(
+            "DYN-37",
+            "E7",
+            "src/bin/frankfurt_b2b_engine.rs",
+            ("V-E7.6",),
+            "Strip `validate_live_outbound_rails` call at live boot (0-rail silent start)",
+            lambda s: re.sub(r"(?<!fn )\bvalidate_live_outbound_rails\(", "_dyn_skip_rails(", s),
+        ),
+        MutantSpec(
+            "DYN-38",
+            "E7",
+            "crates/arb-network/src/leader_schedule.rs",
+            ("V-E7.6",),
+            "Break `EPOLLET` `ErrorKind::WouldBlock` drain loop inside `probe_icmp_rtt_us`",
+            lambda s: _sub_once(
+                s,
+                "std::io::ErrorKind::WouldBlock",
+                "std::io::ErrorKind::Other",
+            ),
+        ),
+        MutantSpec(
+            "DYN-39",
+            "E7",
+            "crates/arb-rt/src/lib.rs",
+            ("V-E7.6",),
+            "Remove `touch_pages(rem_pages)` tail/small-stack prefault inside `prefault_stack`",
+            lambda s: s.replace("touch_pages(rem_pages)", "let _ = rem_pages"),
+        ),
+        MutantSpec(
+            "DYN-40",
+            "E10",
+            "src/bin/frankfurt_b2b_engine.rs",
+            ("V-E10.4",),
+            "Remove `usdc_mint` from `#E2` dust ATA reaper `protected_hub_mints`",
+            lambda s: _sub_once(
+                s,
+                "let protected_hub_mints = [wsol_mint, usdc_mint];",
+                "let protected_hub_mints = [wsol_mint];",
+            ),
+        ),
+        MutantSpec(
+            "DYN-41",
+            "E10",
+            "src/bin/frankfurt_b2b_engine.rs",
+            ("V-E10.5", "Z3-P10"),
+            "Strip `compute_e8_wsol_reserve_lamports` and `own_wsol_hyg.fetch_min` in `#E8` rebalancer",
+            lambda s: _sub_once(
+                _sub_once(
+                    s,
+                    "let e8_wsol_reserve = compute_e8_wsol_reserve_lamports(",
+                    "let e8_wsol_reserve = 5_000_000; let _dyn_e8 = (",
+                ),
+                "own_wsol_hyg.fetch_min(",
+                "let _ = (",
+            ),
+        ),
+        MutantSpec(
+            "DYN-42",
+            "E10",
+            "src/bin/frankfurt_b2b_engine.rs",
+            ("V-E10.5", "Z3-P10"),
+            "Bypass `plan_affordable_alt_batch` solvency truncation in ALT worker",
+            lambda s: re.sub(r"(?<!fn )\bplan_affordable_alt_batch\(", "_dyn_skip_alt_plan(", s),
         ),
     ]
 

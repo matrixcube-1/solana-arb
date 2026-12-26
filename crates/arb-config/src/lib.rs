@@ -298,6 +298,21 @@ impl AppConfig {
                 );
             }
         }
+        if self.execution.geyser_send_enabled
+            && self.execution.whale_trap_gross_lamports > 0
+            && self.execution.whale_trap_max_prio_lamports == 0
+        {
+            let has_non_swqos_whale_rail = self.execution.jito_bundle_enabled
+                || self.blockrazor.enabled
+                || (self.erpc_swqos.enabled && self.erpc_swqos.tip_enabled);
+            if !has_non_swqos_whale_rail {
+                anyhow::bail!(
+                    "execution.geyser_send_enabled=true with whale_trap_gross_lamports={} and whale_trap_max_prio_lamports=0 drops all Geyser opportunities >= {} lamports when no Jito/BlockRazor/SWQoS-tip rail is enabled (set whale_trap_gross_lamports=0 or whale_trap_max_prio_lamports > 0)",
+                    self.execution.whale_trap_gross_lamports,
+                    self.execution.whale_trap_gross_lamports,
+                );
+            }
+        }
 
         Ok(())
     }
@@ -3684,9 +3699,46 @@ stale_pool_ttl_ms=0"#,
         bad_budget.brain.budget_sol = -10.0;
         assert!(bad_budget.validate().is_err(), "negative brain.budget_sol must fail validate()");
 
-        let mut dup_kamino = base;
+        let mut dup_kamino = base.clone();
         dup_kamino.kamino.usdc_reserve = dup_kamino.kamino.wsol_reserve.clone();
         assert!(dup_kamino.validate().is_err(), "duplicate WSOL/USDC kamino reserves must fail validate()");
+    }
+
+    #[test]
+    fn p1_2_validate_live_ready_rejects_pure_erpc_geyser_whale_trap_zero_prio_deadspot() {
+        let mut cfg: AppConfig = toml::from_str(include_str!(
+            "../../../config.kolibrio.frankfurt.live_025sol.example.toml"
+        ))
+        .expect("live_025sol example profile parses");
+        // Satisfy live URL placeholder check with a synthetic non-placeholder URL.
+        cfg.erpc.rpc_endpoint = "http://127.0.0.1:8899".into();
+
+        // Shipped profile has geyser_send_enabled=false -> whale_trap only applies to Geyser -> OK.
+        assert!(!cfg.execution.geyser_send_enabled);
+        assert!(cfg.validate_live_ready().is_ok());
+
+        // Flipping geyser_send_enabled=true on Pure-ERPC (no Jito/BR/tip) with whale_trap_max_prio=0
+        // would silently drop 100% of Geyser opportunities >= 5M L -> must fail closed!
+        cfg.execution.geyser_send_enabled = true;
+        cfg.execution.whale_trap_gross_lamports = 5_000_000;
+        cfg.execution.whale_trap_max_prio_lamports = 0;
+        let err = cfg
+            .validate_live_ready()
+            .expect_err("Pure-ERPC Geyser whale_trap=5M with max_prio=0 must be rejected");
+        assert!(
+            err.to_string().contains("whale_trap_gross_lamports"),
+            "unexpected error: {err}"
+        );
+
+        // Allowing a positive whale_trap_max_prio_lamports resolves the deadspot.
+        let mut with_prio = cfg.clone();
+        with_prio.execution.whale_trap_max_prio_lamports = 145_000;
+        assert!(with_prio.validate_live_ready().is_ok());
+
+        // Disabling whale_trap_gross_lamports (= 0) also resolves the deadspot.
+        let mut no_trap = cfg;
+        no_trap.execution.whale_trap_gross_lamports = 0;
+        assert!(no_trap.validate_live_ready().is_ok());
     }
 }
 

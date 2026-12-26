@@ -244,6 +244,10 @@ impl PoolUniverse {
 
         const MAX_THREE_HOP_FWD_WSOL: usize = 40;
         const MAX_THREE_HOP_REV_WSOL: usize = 40;
+        const RESERVE_USDC_TWO_HOP: usize = 32;
+        const RESERVE_THREE_HOP_FWD_WSOL: usize = 24;
+        const RESERVE_THREE_HOP_REV_WSOL: usize = 24;
+        const RESERVE_THREE_HOP_FWD_USDC: usize = 24;
         let mut routes_by_mint: FxHashMap<Pubkey, Arc<[PrecomputedRoute]>> = FxHashMap::default();
         for (&mint, pool_ids) in &pools_by_mint {
             if mint == wsol_mint || mint == usdc_mint || pool_ids.len() < 2 {
@@ -251,60 +255,67 @@ impl PoolUniverse {
             }
             let mut routes: Vec<PrecomputedRoute> = Vec::new();
 
-            let append_two_hop_for_hub = |hub: Pubkey, routes: &mut Vec<PrecomputedRoute>| {
-                for &p_buy in pool_ids.iter() {
-                    let meta_buy = &pools[usize::from(p_buy)];
-                    let buy_a_to_b = if meta_buy.token_a_mint == hub && meta_buy.token_b_mint == mint {
-                        true
-                    } else if meta_buy.token_b_mint == hub && meta_buy.token_a_mint == mint {
-                        false
-                    } else {
-                        continue;
-                    };
-                    for &p_sell in pool_ids.iter() {
-                        if p_sell == p_buy {
-                            continue;
-                        }
-                        if routes.len() >= MAX_ROUTES_PER_MINT {
-                            return;
-                        }
-                        let meta_sell = &pools[usize::from(p_sell)];
-                        let sell_a_to_b =
-                            if meta_sell.token_a_mint == mint && meta_sell.token_b_mint == hub {
+            let append_two_hop_for_hub =
+                |hub: Pubkey, max_added: usize, routes: &mut Vec<PrecomputedRoute>| {
+                    let mut added = 0usize;
+                    for &p_buy in pool_ids.iter() {
+                        let meta_buy = &pools[usize::from(p_buy)];
+                        let buy_a_to_b =
+                            if meta_buy.token_a_mint == hub && meta_buy.token_b_mint == mint {
                                 true
-                            } else if meta_sell.token_b_mint == mint && meta_sell.token_a_mint == hub {
+                            } else if meta_buy.token_b_mint == hub && meta_buy.token_a_mint == mint
+                            {
                                 false
                             } else {
                                 continue;
                             };
-                        let complexity = if meta_buy.dex.is_constant_product()
-                            && meta_sell.dex.is_constant_product()
-                        {
-                            RouteComplexityClass::TwoHopCpmmOnly
-                        } else {
-                            RouteComplexityClass::TwoHopConcentrated
-                        };
-                        let mut legs = SmallVec::new();
-                        legs.push(PrecomputedLeg {
-                            pool_id: p_buy,
-                            a_to_b: buy_a_to_b,
-                            input_mint: hub,
-                            output_mint: mint,
-                        });
-                        legs.push(PrecomputedLeg {
-                            pool_id: p_sell,
-                            a_to_b: sell_a_to_b,
-                            input_mint: mint,
-                            output_mint: hub,
-                        });
-                        routes.push(PrecomputedRoute {
-                            borrow_mint: hub,
-                            complexity,
-                            legs,
-                        });
+                        for &p_sell in pool_ids.iter() {
+                            if p_sell == p_buy {
+                                continue;
+                            }
+                            if added >= max_added || routes.len() >= MAX_ROUTES_PER_MINT {
+                                return;
+                            }
+                            let meta_sell = &pools[usize::from(p_sell)];
+                            let sell_a_to_b =
+                                if meta_sell.token_a_mint == mint && meta_sell.token_b_mint == hub {
+                                    true
+                                } else if meta_sell.token_b_mint == mint
+                                    && meta_sell.token_a_mint == hub
+                                {
+                                    false
+                                } else {
+                                    continue;
+                                };
+                            let complexity = if meta_buy.dex.is_constant_product()
+                                && meta_sell.dex.is_constant_product()
+                            {
+                                RouteComplexityClass::TwoHopCpmmOnly
+                            } else {
+                                RouteComplexityClass::TwoHopConcentrated
+                            };
+                            let mut legs = SmallVec::new();
+                            legs.push(PrecomputedLeg {
+                                pool_id: p_buy,
+                                a_to_b: buy_a_to_b,
+                                input_mint: hub,
+                                output_mint: mint,
+                            });
+                            legs.push(PrecomputedLeg {
+                                pool_id: p_sell,
+                                a_to_b: sell_a_to_b,
+                                input_mint: mint,
+                                output_mint: hub,
+                            });
+                            routes.push(PrecomputedRoute {
+                                borrow_mint: hub,
+                                complexity,
+                                legs,
+                            });
+                            added += 1;
+                        }
                     }
-                }
-            };
+                };
 
             let append_three_hop_fwd =
                 |hub_start: Pubkey,
@@ -446,13 +457,56 @@ impl PoolUniverse {
                 }
             };
 
-            // Strictly order WSOL routes first so unused USDC-borrow combinations or dense
-            // 3-hop forward pairs can NEVER clip WSOL 2-hop, forward 3-hop, or reverse 3-hop.
-            append_two_hop_for_hub(wsol_mint, &mut routes);
-            append_three_hop_fwd(wsol_mint, usdc_mint, MAX_THREE_HOP_FWD_WSOL, &mut routes);
-            append_three_hop_rev_wsol(MAX_THREE_HOP_REV_WSOL, &mut routes);
-            append_two_hop_for_hub(usdc_mint, &mut routes);
-            append_three_hop_fwd(usdc_mint, wsol_mint, MAX_ROUTES_PER_MINT, &mut routes);
+            // Demand-proportional slot reservation within `MAX_ROUTES_PER_MINT = 256` (pure `usize`,
+            // zero floats): WSOL-only mints keep all 256 slots (`reserve == 0`), while dense dual-hub
+            // tokens (`>= 14` WSOL pools + USDC pools) preserve dedicated slices for USDC 2-hop
+            // (`<= 32`) and 3-hop WSOL/USDC bridge cycles (`<= 24` each) instead of clipping them out.
+            let mut wsol_pool_cnt = 0usize;
+            let mut usdc_pool_cnt = 0usize;
+            for &pid in pool_ids.iter() {
+                let m = &pools[usize::from(pid)];
+                if (m.token_a_mint == wsol_mint && m.token_b_mint == mint)
+                    || (m.token_b_mint == wsol_mint && m.token_a_mint == mint)
+                {
+                    wsol_pool_cnt += 1;
+                } else if (m.token_a_mint == usdc_mint && m.token_b_mint == mint)
+                    || (m.token_b_mint == usdc_mint && m.token_a_mint == mint)
+                {
+                    usdc_pool_cnt += 1;
+                }
+            }
+            let potential_usdc_2hop =
+                usdc_pool_cnt.saturating_mul(usdc_pool_cnt.saturating_sub(1));
+            let potential_3hop_each = wsol_pool_cnt
+                .saturating_mul(usdc_pool_cnt)
+                .saturating_mul(bridge_hub_pools.len());
+            let reserve_usdc_2hop = potential_usdc_2hop.min(RESERVE_USDC_TWO_HOP);
+            let reserve_3hop_fwd_wsol = potential_3hop_each.min(RESERVE_THREE_HOP_FWD_WSOL);
+            let reserve_3hop_rev_wsol = potential_3hop_each.min(RESERVE_THREE_HOP_REV_WSOL);
+            let reserve_3hop_fwd_usdc = potential_3hop_each.min(RESERVE_THREE_HOP_FWD_USDC);
+
+            let wsol_2hop_cap = MAX_ROUTES_PER_MINT.saturating_sub(
+                reserve_3hop_fwd_wsol + reserve_3hop_rev_wsol + reserve_usdc_2hop + reserve_3hop_fwd_usdc,
+            );
+            append_two_hop_for_hub(wsol_mint, wsol_2hop_cap, &mut routes);
+
+            let fwd_wsol_cap = MAX_THREE_HOP_FWD_WSOL.min(MAX_ROUTES_PER_MINT.saturating_sub(
+                routes.len() + reserve_3hop_rev_wsol + reserve_usdc_2hop + reserve_3hop_fwd_usdc,
+            ));
+            append_three_hop_fwd(wsol_mint, usdc_mint, fwd_wsol_cap, &mut routes);
+
+            let rev_wsol_cap = MAX_THREE_HOP_REV_WSOL.min(
+                MAX_ROUTES_PER_MINT
+                    .saturating_sub(routes.len() + reserve_usdc_2hop + reserve_3hop_fwd_usdc),
+            );
+            append_three_hop_rev_wsol(rev_wsol_cap, &mut routes);
+
+            let usdc_2hop_cap =
+                MAX_ROUTES_PER_MINT.saturating_sub(routes.len() + reserve_3hop_fwd_usdc);
+            append_two_hop_for_hub(usdc_mint, usdc_2hop_cap, &mut routes);
+
+            let fwd_usdc_cap = MAX_ROUTES_PER_MINT.saturating_sub(routes.len());
+            append_three_hop_fwd(usdc_mint, wsol_mint, fwd_usdc_cap, &mut routes);
 
             if !routes.is_empty() {
                 routes_by_mint.insert(mint, routes.into());

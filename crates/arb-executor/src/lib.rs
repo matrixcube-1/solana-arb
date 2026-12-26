@@ -63,10 +63,11 @@ pub use alt_manager::{
     AltManager, AltRecord, AltError, should_use_alt, estimate_tx_size_no_alt,
     estimate_tx_size_with_alt, exceeds_account_lock_limit, short_u16_len,
     exact_v0_wire_size_formula, V0_BASE_OVERHEAD_BYTES, V0_ALT_TABLE_OVERHEAD_BYTES,
-    ADDRESS_LOOKUP_TABLE_PROGRAM_ID, ALT_MAX_ADDRESSES,
-    EXTEND_BATCH_LIMIT, MAX_TX_SIZE, MAX_TX_ACCOUNT_LOCKS,
+    ADDRESS_LOOKUP_TABLE_PROGRAM_ID, ALT_MAX_ADDRESSES, ALT_TX_FEE_LAMPORTS,
+    EXTEND_BATCH_LIMIT, EXTEND_WIRE_SAFE_BATCH, MAX_TX_SIZE, MAX_TX_ACCOUNT_LOCKS,
     parse_onchain_alt_account, parse_onchain_alt_account_readonly,
-    estimate_alt_provisioning_cost_sol,
+    estimate_alt_provisioning_cost_lamports, estimate_alt_provisioning_cost_sol,
+    max_affordable_alt_keys,
     WarmAltTable, WarmAltSnapshot, LockFreeWarmAltCache,
 };
 pub use confirmation::{

@@ -6,14 +6,14 @@
 # TOTAL TEST WALLET BUDGET ALLOCATION (0.250000 SOL = 250,000,000 lamports):
 #   1. Pinocchio Router deploy (`solana program deploy --max-len 15984`)  : ~0.0829 SOL         (SIMD-0437 @ 5,080 L/B on 15,984 B ELF, 100% recoverable via `solana program close`)
 #   2. Own-WSOL persistent ATA (`spl-token wrap 0.045` + 0.00149 SOL rent):  ~0.0465 SOL         (100% recoverable via `spl-token unwrap`; 0.030 wrap leaves ~0.135+ SOL cushion)
-#   3. At most 1 compact managed ALT + native SOL reserve cushion           :  ~0.1206 SOL         (>= 0.030 SOL min_hub_balance_sol, circuit-breaker max_daily_loss_sol = 0.015; note min_alt_extend_balance_sol = 0.105)
+#   3. 1 full 256-key managed ALT (~0.0427 SOL) + native SOL cushion      :  ~0.1190 SOL         (after 1.49M USDC ATA rent; min_alt_extend_balance_sol = 0.075 leaves ~0.0763 SOL liquid >= 0.030 min_hub_balance_sol, max_daily_loss_sol = 0.015)
 #      - Trades <= 0.045 SOL run Own-WSOL Pinocchio (< 150k CU, 0 Kamino lock)
 #      - Larger trades automatically flash-borrow Kamino WSOL / USDC (0.1 bp)
 #
 # Launch Protocol:
 #   Stage-1 Dry-Run (shipped default: dry_run=true, live_enabled=false, simulate_in_dry_run=true):
-#     ./target/release/frankfurt_b2b_engine --check-only /etc/solana-arb/kolibrio.toml
-#     ./target/release/frankfurt_b2b_engine --check-swqos /etc/solana-arb/kolibrio.toml
+#     ./target/release/frankfurt_b2b_engine --check-only /etc/solana-arb/config.toml
+#     ./target/release/frankfurt_b2b_engine --check-swqos /etc/solana-arb/config.toml
 #     sudo systemctl enable --now solana-arb-frankfurt.service
 #   Stage-2A Live Canary (15 min -> flip dry_run=false, live_enabled=true, pinocchio_router_enabled=true, program_id):
 #     sudo systemctl restart solana-arb-frankfurt.service
@@ -101,6 +101,7 @@ geyser_swqos_max_prio_lamports = 145000
 geyser_jito_only_gross_lamports = 0
 shred_swqos_max_prio_lamports = 200000
 shred_swqos_tier2_max_prio_lamports = 120000
+# Applies only to Geyser +1 (geyser_send_enabled=false here); Shred +0 is uncapped by whale_trap.
 whale_trap_gross_lamports = 5000000
 whale_trap_max_prio_lamports = 0
 max_inflight_tx_per_slot = 1
@@ -111,8 +112,8 @@ enforce_next_leader_on_last_slot = true
 max_outbound_cu_limit = 280000
 kill_switch_path = "/opt/solana-arb/stop.txt"
 decimals_store_path = "/var/lib/solana-arb/decimals_store.tsv"
-# Hard stop at 0.105 SOL so 0.25 SOL test budget creates at most ~1 compact ALT and preserves >= 0.075 SOL fee cushion.
-min_alt_extend_balance_sol = 0.105
+# Reserve floor 0.075 SOL: fits 1 full 256-key ALT (~0.0427 SOL) inside the ~0.1190 SOL post-deploy/wrap balance while leaving ~0.0763 SOL liquid and blocking a 2nd table.
+min_alt_extend_balance_sol = 0.075
 pinocchio_router_enabled = false
 pinocchio_router_program_id = ""
 pinocchio_router_elf_path = "/var/lib/solana-arb/programs/arb_pinocchio_router.so"

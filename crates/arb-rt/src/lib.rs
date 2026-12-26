@@ -434,6 +434,18 @@ pub fn worker_rt_policy(
     }
 }
 
+#[inline]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn prefault_plan(bytes: usize) -> (usize, usize, usize) {
+    const PAGE_BYTES: usize = 4096;
+    const CHUNK_BYTES: usize = 65_536;
+    let clamped = bytes.min(MAX_PREFAULT_STACK_BYTES);
+    let chunks = clamped / CHUNK_BYTES;
+    let rem_pages = (clamped % CHUNK_BYTES) / PAGE_BYTES;
+    let total_bytes = (clamped / PAGE_BYTES) * PAGE_BYTES;
+    (chunks, rem_pages, total_bytes)
+}
+
 /// Pre-fault up to `bytes` (clamped to [`MAX_PREFAULT_STACK_BYTES`]) of the
 /// calling thread's stack so minor page faults occur at thread startup rather
 /// than on the hot trading path.
@@ -444,11 +456,25 @@ pub fn worker_rt_policy(
 pub fn prefault_stack(bytes: usize) {
     const PAGE_BYTES: usize = 4096;
     const CHUNK_BYTES: usize = 65_536;
-    let clamped = bytes.min(MAX_PREFAULT_STACK_BYTES);
-    let chunks = clamped / CHUNK_BYTES;
-    let rem_pages = (clamped % CHUNK_BYTES) / PAGE_BYTES;
+    let (chunks, rem_pages, total_bytes) = prefault_plan(bytes);
     if chunks == 0 && rem_pages == 0 {
         return;
+    }
+
+    #[inline(never)]
+    fn touch_pages(remaining_pages: usize) {
+        if remaining_pages == 0 {
+            return;
+        }
+        let mut page = [0u8; PAGE_BYTES];
+        // SAFETY: volatile write to our own stack frame forces page commit.
+        unsafe {
+            std::ptr::write_volatile(page.as_mut_ptr(), 0u8);
+        }
+        std::hint::black_box(&page);
+        if remaining_pages > 1 {
+            touch_pages(remaining_pages - 1);
+        }
     }
 
     #[inline(never)]
@@ -466,23 +492,19 @@ pub fn prefault_stack(bytes: usize) {
         if remaining_chunks > 1 {
             touch_chunks(remaining_chunks - 1, rem_pages);
         } else if rem_pages > 0 {
-            let mut tail = [0u8; PAGE_BYTES];
-            for _ in 0..1 {
-                unsafe {
-                    std::ptr::write_volatile(tail.as_mut_ptr(), 0u8);
-                }
-            }
-            std::hint::black_box(&tail);
+            touch_pages(rem_pages);
         }
     }
 
     if chunks > 0 {
         touch_chunks(chunks, rem_pages);
+    } else {
+        touch_pages(rem_pages);
     }
-    let pages = clamped / PAGE_BYTES;
+    let pages = total_bytes / PAGE_BYTES;
     info!(
         "[RT] ✓ prefault_stack — {} bytes ({} pages) touched",
-        pages * PAGE_BYTES,
+        total_bytes,
         pages
     );
 }
@@ -752,6 +774,26 @@ CapBnd:\t000001ffffffffff
             ),
             ("6.8.0-45-rt".to_string(), true)
         );
+    }
+
+    #[test]
+    fn p1_4_prefault_plan_and_small_stack_prefault_boundaries() {
+        assert_eq!(prefault_plan(0), (0, 0, 0));
+        assert_eq!(prefault_plan(4_095), (0, 0, 0));
+        assert_eq!(prefault_plan(4_096), (0, 1, 4_096));
+        assert_eq!(prefault_plan(32_768), (0, 8, 32_768));
+        assert_eq!(prefault_plan(81_920), (1, 4, 81_920));
+        assert_eq!(
+            prefault_plan(MAX_PREFAULT_STACK_BYTES),
+            (MAX_PREFAULT_STACK_BYTES / 65_536, 0, MAX_PREFAULT_STACK_BYTES)
+        );
+        assert_eq!(
+            prefault_plan(MAX_PREFAULT_STACK_BYTES * 2),
+            (MAX_PREFAULT_STACK_BYTES / 65_536, 0, MAX_PREFAULT_STACK_BYTES)
+        );
+        // Exercise small (< 64 KiB) and non-64KiB-aligned prefault calls directly.
+        prefault_stack(32_768);
+        prefault_stack(81_920);
     }
 }
 
