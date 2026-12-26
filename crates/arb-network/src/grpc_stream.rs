@@ -143,14 +143,27 @@ pub struct ExactFeedControl {
     pub discovery_tx: Option<mpsc::Sender<([u8; 32], [u8; 32], Vec<u8>)>>,
 }
 
-/// Hard cap on dynamically watched SPL vault accounts subscribed mid-stream (`SYN-H05`).
-pub const MAX_VAULT_WATCH_ACCOUNTS: usize = 8_192;
+/// Hard cap on dynamically watched SPL vault accounts subscribed mid-stream (`SYN-H05`),
+/// sized to cover `8,000` curated pools × `2` vaults (`16,000` vaults) without truncation.
+pub const MAX_VAULT_WATCH_ACCOUNTS: usize = 16_384;
 
-/// Expanded watch capacity for curated Long-Tail + pre-warmed array sets (`2,500` pools + arrays).
+/// Expanded watch capacity for curated Long-Tail + pre-warmed array sets (up to `8,000` pools + arrays).
 pub const MAX_CURATOR_WATCH_ACCOUNTS: usize = 262_144;
 
 /// Hard cap on cached Orca Whirlpool `pool -> tick_spacing` entries (`SYN-H05`).
 pub const MAX_ORCA_TICK_SPACING_CACHE: usize = 16_384;
+
+/// Returns `true` iff `data_len` matches a compact DEX pool, `AmmConfig`, `GlobalConfig`,
+/// or bitmap-extension account size eligible for Geyser pool discovery (accepting all
+/// PumpSwap `Pool` byte variants `211..=320` + 5-DEX pool/config sizes, while rejecting
+/// `TickArray` / `BinArray` / `Position` / SPL token spam).
+pub fn is_compact_pool_or_cfg_len(data_len: usize) -> bool {
+    (211..=320).contains(&data_len)
+        || matches!(
+            data_len,
+            117 | 637 | 643 | 653 | 752 | 899 | 904 | 1544 | 1576 | 1832
+        )
+}
 
 /// Insert newly discovered vault pubkeys into `watch` up to `max_cap`.
 /// Returns `(changed, hit_cap, inserted)` — `inserted` lists only the
@@ -668,12 +681,8 @@ async fn connect_and_stream(
                         // `SnapshotService` still receives tick arrays
                         // and `AmmConfig` fee updates.
                         let route = route_watched_account(is_watched, is_exact_owned);
-                        let is_compact_pool_or_cfg = is_exact_owned
-                            && matches!(
-                                account_info.data.len(),
-                                117 | 211 | 236 | 243 | 300 | 311 | 637 | 643 | 653 | 752 | 904
-                                    | 1544 | 1576 | 1832
-                            );
+                        let is_compact_pool_or_cfg =
+                            is_exact_owned && is_compact_pool_or_cfg_len(account_info.data.len());
                         let forward_exact = match route {
                             WatchRoute::ExactOnly | WatchRoute::Vault => true,
                             WatchRoute::PoolParser => {
@@ -1461,6 +1470,36 @@ mod tests {
             drops.load(std::sync::atomic::Ordering::Relaxed),
             1,
             "forced reconnect across missed resubscribe must increment exact_drops to reset watermark"
+        );
+    }
+
+    #[test]
+    fn compact_pool_filter_accepts_pumpswap_account_sizes_and_rejects_arrays() {
+        // All PumpSwap Pool account byte lengths (v1 211 B through extended fee/virtual-reserve variants)
+        for ps_len in [211usize, 243, 244, 245, 261, 269, 287, 300, 301, 311, 320, 643] {
+            assert!(
+                is_compact_pool_or_cfg_len(ps_len),
+                "PumpSwap pool size {ps_len} must be accepted by compact pool filter"
+            );
+        }
+        // Valid 5-DEX pool, AmmConfig, GlobalConfig, and bitmap-extension sizes
+        for valid_len in [117usize, 236, 637, 653, 752, 899, 1544, 1832] {
+            assert!(
+                is_compact_pool_or_cfg_len(valid_len),
+                "5-DEX pool/config size {valid_len} must be accepted"
+            );
+        }
+        // Reject large TickArray / BinArray / unrelated account spam
+        for spam_len in [0usize, 82, 165, 210, 321, 7_244, 9_988, 10_136, 10_240] {
+            assert!(
+                !is_compact_pool_or_cfg_len(spam_len),
+                "non-pool / array spam size {spam_len} must be rejected"
+            );
+        }
+        // Vault watch capacity must cover 8,000 pools x 2 vaults = 16,000 vaults
+        assert!(
+            MAX_VAULT_WATCH_ACCOUNTS >= 16_384,
+            "MAX_VAULT_WATCH_ACCOUNTS ({MAX_VAULT_WATCH_ACCOUNTS}) must be >= 16_384 for 8,000-pool capacity"
         );
     }
 }

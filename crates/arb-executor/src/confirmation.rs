@@ -589,7 +589,7 @@ pub mod real {
             if started.elapsed() >= timeout {
                 return Err(format!("confirmation timeout after {}s for sig {}", timeout.as_secs(), sig));
             }
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::sleep(Duration::from_millis(arb_config::DEFAULT_SLOT_DURATION_MS)).await;
             let status_opt = match rpc.get_signature_statuses(&[sig]).await {
                 Ok(resp) => resp.value.into_iter().next().flatten().map(|st| {
                     let ok = st.satisfies_commitment(confirmed);

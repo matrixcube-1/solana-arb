@@ -2072,21 +2072,21 @@ mod tests {
         tracker.update_leader_rtts(rtts);
 
         // PoH arrival window: <180ms checks slot only; 180..345ms checks [slot, slot+1]; >=345ms checks slot+1 only.
-        assert_eq!(tracker.is_jito_arrival_slot(200, 100, 400), Some(false));
-        assert_eq!(tracker.is_jito_arrival_slot(200, 200, 400), Some(true));
-        assert_eq!(tracker.is_jito_arrival_slot(200, 350, 400), Some(true));
-        assert_eq!(tracker.is_jito_arrival_slot(201, 350, 400), Some(false));
+        assert_eq!(tracker.is_jito_arrival_slot(200, 100, arb_config::DEFAULT_SLOT_DURATION_MS), Some(false));
+        assert_eq!(tracker.is_jito_arrival_slot(200, 200, arb_config::DEFAULT_SLOT_DURATION_MS), Some(true));
+        assert_eq!(tracker.is_jito_arrival_slot(200, 350, arb_config::DEFAULT_SLOT_DURATION_MS), Some(true));
+        assert_eq!(tracker.is_jito_arrival_slot(201, 350, arb_config::DEFAULT_SLOT_DURATION_MS), Some(false));
 
         // RTT-based BlockRazor EV k gating:
-        assert_eq!(tracker.arrival_leader_br_ev_k(200, 80, 400, true), Some(2));
-        assert_eq!(tracker.arrival_leader_br_ev_k(200, 80, 400, false), Some(3));
+        assert_eq!(tracker.arrival_leader_br_ev_k(200, 80, arb_config::DEFAULT_SLOT_DURATION_MS, true), Some(2));
+        assert_eq!(tracker.arrival_leader_br_ev_k(200, 80, arb_config::DEFAULT_SLOT_DURATION_MS, false), Some(3));
         // Mid-RTT (75 ms): allowed only on early Shred (<=140ms, no handoff) with strict k=4
-        assert_eq!(tracker.arrival_leader_br_ev_k(202, 100, 400, true), Some(4));
-        assert_eq!(tracker.arrival_leader_br_ev_k(202, 160, 400, true), None);
-        assert_eq!(tracker.arrival_leader_br_ev_k(202, 100, 400, false), None);
+        assert_eq!(tracker.arrival_leader_br_ev_k(202, 100, arb_config::DEFAULT_SLOT_DURATION_MS, true), Some(4));
+        assert_eq!(tracker.arrival_leader_br_ev_k(202, 160, arb_config::DEFAULT_SLOT_DURATION_MS, true), None);
+        assert_eq!(tracker.arrival_leader_br_ev_k(202, 100, arb_config::DEFAULT_SLOT_DURATION_MS, false), None);
         // Far leader (>95 ms): blocked on current slot, but on handoff (slot 203 >= 280ms) checks slot 204 (JitoEU 15ms)
-        assert_eq!(tracker.arrival_leader_br_ev_k(203, 100, 400, true), None);
-        assert_eq!(tracker.arrival_leader_br_ev_k(203, 300, 400, true), Some(2));
+        assert_eq!(tracker.arrival_leader_br_ev_k(203, 100, arb_config::DEFAULT_SLOT_DURATION_MS, true), None);
+        assert_eq!(tracker.arrival_leader_br_ev_k(203, 300, arb_config::DEFAULT_SLOT_DURATION_MS, true), Some(2));
     }
     fn erpc_leader_slots_fixture() -> serde_json::Value {
         json!({
@@ -2159,8 +2159,8 @@ mod tests {
             jito_identities: HashSet::new(),
             updated_at_ms: 1,
         });
-        assert_eq!(tracker.arrival_leader_br_ev_k(436_946_064, 80, 400, true), Some(2));
-        assert_eq!(tracker.arrival_leader_br_ev_k(436_946_067, 80, 400, true), Some(2));
+        assert_eq!(tracker.arrival_leader_br_ev_k(436_946_064, 80, arb_config::DEFAULT_SLOT_DURATION_MS, true), Some(2));
+        assert_eq!(tracker.arrival_leader_br_ev_k(436_946_067, 80, arb_config::DEFAULT_SLOT_DURATION_MS, true), Some(2));
     }
 
     #[test]
@@ -2196,11 +2196,11 @@ mod tests {
         assert!(tracker.apply_erpc_schedule_if_stale(&recs, &jito, 10_000, 5_000));
 
         assert_eq!(tracker.snapshot().start_slot, 436_946_064);
-        assert_eq!(tracker.is_jito_arrival_slot(436_946_064, 50, 400), Some(true));
-        assert_eq!(tracker.is_jito_arrival_slot(436_946_065, 50, 400), Some(false));
+        assert_eq!(tracker.is_jito_arrival_slot(436_946_064, 50, arb_config::DEFAULT_SLOT_DURATION_MS), Some(true));
+        assert_eq!(tracker.is_jito_arrival_slot(436_946_065, 50, arb_config::DEFAULT_SLOT_DURATION_MS), Some(false));
         // Gap slot 436_946_068 (dropped because empty identity) must fail open (None / default_k).
-        assert_eq!(tracker.is_jito_arrival_slot(436_946_068, 50, 400), None);
-        assert_eq!(tracker.arrival_leader_br_ev_k(436_946_068, 50, 400, true), Some(2));
+        assert_eq!(tracker.is_jito_arrival_slot(436_946_068, 50, arb_config::DEFAULT_SLOT_DURATION_MS), None);
+        assert_eq!(tracker.arrival_leader_br_ev_k(436_946_068, 50, arb_config::DEFAULT_SLOT_DURATION_MS, true), Some(2));
     }
 
     #[test]
@@ -2267,17 +2267,17 @@ mod tests {
         assert_eq!(tracker.leader_rtt_us("IcmpOverridesRegion"), Some(12_500));
 
         // EU non-ICMP: never penalized or excluded (local profile on Shred & Geyser).
-        assert_eq!(tracker.arrival_leader_br_ev_k(500_000, 80, 400, true), Some(2));
-        assert_eq!(tracker.arrival_leader_br_ev_k(500_000, 80, 400, false), Some(3));
+        assert_eq!(tracker.arrival_leader_br_ev_k(500_000, 80, arb_config::DEFAULT_SLOT_DURATION_MS, true), Some(2));
+        assert_eq!(tracker.arrival_leader_br_ev_k(500_000, 80, arb_config::DEFAULT_SLOT_DURATION_MS, false), Some(3));
         // APAC & US-West non-ICMP: never granted local profile.
-        assert_eq!(tracker.arrival_leader_br_ev_k(500_001, 80, 400, true), None);
-        assert_eq!(tracker.arrival_leader_br_ev_k(500_002, 80, 400, true), None);
+        assert_eq!(tracker.arrival_leader_br_ev_k(500_001, 80, arb_config::DEFAULT_SLOT_DURATION_MS, true), None);
+        assert_eq!(tracker.arrival_leader_br_ev_k(500_002, 80, arb_config::DEFAULT_SLOT_DURATION_MS, true), None);
         // US-East non-ICMP: Mid tier (k=4 only on early shred <= 140ms, None on Geyser/late shred).
-        assert_eq!(tracker.arrival_leader_br_ev_k(500_003, 80, 400, true), Some(4));
-        assert_eq!(tracker.arrival_leader_br_ev_k(500_003, 180, 400, true), None);
-        assert_eq!(tracker.arrival_leader_br_ev_k(500_003, 80, 400, false), None);
+        assert_eq!(tracker.arrival_leader_br_ev_k(500_003, 80, arb_config::DEFAULT_SLOT_DURATION_MS, true), Some(4));
+        assert_eq!(tracker.arrival_leader_br_ev_k(500_003, 180, arb_config::DEFAULT_SLOT_DURATION_MS, true), None);
+        assert_eq!(tracker.arrival_leader_br_ev_k(500_003, 80, arb_config::DEFAULT_SLOT_DURATION_MS, false), None);
         // ICMP replied wins over leaderRegion even if leaderRegion says APAC.
-        assert_eq!(tracker.arrival_leader_br_ev_k(500_004, 80, 400, true), Some(2));
+        assert_eq!(tracker.arrival_leader_br_ev_k(500_004, 80, arb_config::DEFAULT_SLOT_DURATION_MS, true), Some(2));
 
         assert_eq!(
             classify_leader_region_fallback("frankfurt", Some("North America"), Some("America/Los_Angeles")),
@@ -2526,21 +2526,21 @@ mod tests {
         }]);
 
         // Local EU serves both Shred & Geyser
-        assert_eq!(tracker.arrival_leader_swqos_ev_k(300, 90, 400, true), Some(2));
-        assert_eq!(tracker.arrival_leader_swqos_ev_k(300, 90, 400, false), Some(3));
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(300, 90, arb_config::DEFAULT_SLOT_DURATION_MS, true), Some(2));
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(300, 90, arb_config::DEFAULT_SLOT_DURATION_MS, false), Some(3));
         // Mid US-East: SWQoS stays open on BOTH Shred (<=180ms -> k=4) & Geyser (<=220ms -> k=5),
         // even though BlockRazor gates Mid Geyser.
-        assert_eq!(tracker.arrival_leader_swqos_ev_k(302, 160, 400, true), Some(4));
-        assert_eq!(tracker.arrival_leader_swqos_ev_k(302, 200, 400, false), Some(5));
-        assert_eq!(tracker.arrival_leader_swqos_ev_k(302, 240, 400, false), None);
-        assert_eq!(tracker.arrival_leader_br_ev_k(302, 200, 400, false), None);
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(302, 160, arb_config::DEFAULT_SLOT_DURATION_MS, true), Some(4));
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(302, 200, arb_config::DEFAULT_SLOT_DURATION_MS, false), Some(5));
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(302, 240, arb_config::DEFAULT_SLOT_DURATION_MS, false), None);
+        assert_eq!(tracker.arrival_leader_br_ev_k(302, 200, arb_config::DEFAULT_SLOT_DURATION_MS, false), None);
         // Geo-fallback Mid (e.g. icmpReplied=false) obeys same Mid policy
-        assert_eq!(tracker.arrival_leader_swqos_ev_k(304, 200, 400, false), Some(5));
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(304, 200, arb_config::DEFAULT_SLOT_DURATION_MS, false), Some(5));
         // Far APAC: Shred allowed early (<=120ms -> k=6), Geyser skipped, handoff switches to 304 (GeoMid)
-        assert_eq!(tracker.arrival_leader_swqos_ev_k(303, 100, 400, true), Some(6));
-        assert_eq!(tracker.arrival_leader_swqos_ev_k(303, 140, 400, true), None);
-        assert_eq!(tracker.arrival_leader_swqos_ev_k(303, 100, 400, false), None);
-        assert_eq!(tracker.arrival_leader_swqos_ev_k(303, 300, 400, false), Some(5));
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(303, 100, arb_config::DEFAULT_SLOT_DURATION_MS, true), Some(6));
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(303, 140, arb_config::DEFAULT_SLOT_DURATION_MS, true), None);
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(303, 100, arb_config::DEFAULT_SLOT_DURATION_MS, false), None);
+        assert_eq!(tracker.arrival_leader_swqos_ev_k(303, 300, arb_config::DEFAULT_SLOT_DURATION_MS, false), Some(5));
     }
 
     #[test]
@@ -2717,8 +2717,8 @@ mod tests {
     fn arrival_leader_client_meta_and_block_engine_capable_slot_cover_all_clients_and_handoff() {
         let tracker = LeaderScheduleTracker::new();
         // Empty schedule -> None
-        assert_eq!(tracker.arrival_leader_client_meta(500, 100, 400), None);
-        assert_eq!(tracker.is_block_engine_capable_slot(500, 100, 400), None);
+        assert_eq!(tracker.arrival_leader_client_meta(500, 100, arb_config::DEFAULT_SLOT_DURATION_MS), None);
+        assert_eq!(tracker.is_block_engine_capable_slot(500, 100, arb_config::DEFAULT_SLOT_DURATION_MS), None);
 
         // Zero Kobe / Jito identities populated: pure getClusterNodes client meta classification!
         tracker.update(LeaderScheduleSnapshot {
@@ -2764,75 +2764,75 @@ mod tests {
 
         // Non-block-engine clients
         assert_eq!(
-            tracker.arrival_leader_client_meta(500, 100, 400),
+            tracker.arrival_leader_client_meta(500, 100, arb_config::DEFAULT_SLOT_DURATION_MS),
             Some(LeaderClientMeta {
                 kind: LeaderClientKind::Agave,
                 is_jito_or_bam_client: false,
             })
         );
-        assert_eq!(tracker.is_block_engine_capable_slot(500, 100, 400), Some(false));
+        assert_eq!(tracker.is_block_engine_capable_slot(500, 100, arb_config::DEFAULT_SLOT_DURATION_MS), Some(false));
 
         assert_eq!(
-            tracker.arrival_leader_client_meta(501, 100, 400),
+            tracker.arrival_leader_client_meta(501, 100, arb_config::DEFAULT_SLOT_DURATION_MS),
             Some(LeaderClientMeta {
                 kind: LeaderClientKind::Frankendancer,
                 is_jito_or_bam_client: false,
             })
         );
-        assert_eq!(tracker.is_block_engine_capable_slot(501, 100, 400), Some(false));
+        assert_eq!(tracker.is_block_engine_capable_slot(501, 100, arb_config::DEFAULT_SLOT_DURATION_MS), Some(false));
 
         assert_eq!(
-            tracker.arrival_leader_client_meta(502, 100, 400),
+            tracker.arrival_leader_client_meta(502, 100, arb_config::DEFAULT_SLOT_DURATION_MS),
             Some(LeaderClientMeta {
                 kind: LeaderClientKind::Firedancer,
                 is_jito_or_bam_client: false,
             })
         );
-        assert_eq!(tracker.is_block_engine_capable_slot(502, 100, 400), Some(false));
+        assert_eq!(tracker.is_block_engine_capable_slot(502, 100, arb_config::DEFAULT_SLOT_DURATION_MS), Some(false));
 
         // Block-engine capable clients: JitoLabs, AgaveBam, FireBAM
         assert_eq!(
-            tracker.arrival_leader_client_meta(503, 100, 400),
+            tracker.arrival_leader_client_meta(503, 100, arb_config::DEFAULT_SLOT_DURATION_MS),
             Some(LeaderClientMeta {
                 kind: LeaderClientKind::Agave,
                 is_jito_or_bam_client: true,
             })
         );
-        assert_eq!(tracker.is_block_engine_capable_slot(503, 100, 400), Some(true));
+        assert_eq!(tracker.is_block_engine_capable_slot(503, 100, arb_config::DEFAULT_SLOT_DURATION_MS), Some(true));
 
         assert_eq!(
-            tracker.arrival_leader_client_meta(504, 100, 400),
+            tracker.arrival_leader_client_meta(504, 100, arb_config::DEFAULT_SLOT_DURATION_MS),
             Some(LeaderClientMeta {
                 kind: LeaderClientKind::Agave,
                 is_jito_or_bam_client: true,
             })
         );
-        assert_eq!(tracker.is_block_engine_capable_slot(504, 100, 400), Some(true));
+        assert_eq!(tracker.is_block_engine_capable_slot(504, 100, arb_config::DEFAULT_SLOT_DURATION_MS), Some(true));
 
         assert_eq!(
-            tracker.arrival_leader_client_meta(505, 100, 400),
+            tracker.arrival_leader_client_meta(505, 100, arb_config::DEFAULT_SLOT_DURATION_MS),
             Some(LeaderClientMeta {
                 kind: LeaderClientKind::Firedancer,
                 is_jito_or_bam_client: true,
             })
         );
-        assert_eq!(tracker.is_block_engine_capable_slot(505, 100, 400), Some(true));
+        assert_eq!(tracker.is_block_engine_capable_slot(505, 100, arb_config::DEFAULT_SLOT_DURATION_MS), Some(true));
 
         // Handoff cutoff (`400 - 55 = 345 ms`): slot 502 (Firedancer, false) -> slot 503 (JitoLabs, true)
-        assert_eq!(tracker.is_block_engine_capable_slot(502, 344, 400), Some(false));
+        assert_eq!(tracker.is_block_engine_capable_slot(502, 344, arb_config::DEFAULT_SLOT_DURATION_MS), Some(false));
         assert_eq!(
-            tracker.arrival_leader_client_meta(502, 345, 400),
+            tracker.arrival_leader_client_meta(502, 345, arb_config::DEFAULT_SLOT_DURATION_MS),
             Some(LeaderClientMeta {
                 kind: LeaderClientKind::Agave,
                 is_jito_or_bam_client: true,
             })
         );
-        assert_eq!(tracker.is_block_engine_capable_slot(502, 345, 400), Some(true));
+        assert_eq!(tracker.is_block_engine_capable_slot(502, 345, arb_config::DEFAULT_SLOT_DURATION_MS), Some(true));
 
         // Unknown leader (missing metadata) and out-of-range slot -> None
-        assert_eq!(tracker.arrival_leader_client_meta(506, 100, 400), None);
-        assert_eq!(tracker.is_block_engine_capable_slot(506, 100, 400), None);
-        assert_eq!(tracker.arrival_leader_client_meta(499, 100, 400), None);
-        assert_eq!(tracker.is_block_engine_capable_slot(507, 100, 400), None);
+        assert_eq!(tracker.arrival_leader_client_meta(506, 100, arb_config::DEFAULT_SLOT_DURATION_MS), None);
+        assert_eq!(tracker.is_block_engine_capable_slot(506, 100, arb_config::DEFAULT_SLOT_DURATION_MS), None);
+        assert_eq!(tracker.arrival_leader_client_meta(499, 100, arb_config::DEFAULT_SLOT_DURATION_MS), None);
+        assert_eq!(tracker.is_block_engine_capable_slot(507, 100, arb_config::DEFAULT_SLOT_DURATION_MS), None);
     }
 }

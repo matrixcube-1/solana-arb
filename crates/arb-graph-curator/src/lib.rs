@@ -17,10 +17,11 @@ pub use dex_registry::{
     SUBSTREAMS_TIER2_SEGMENT_BLOCKS, THE_GRAPH_SVM_37_DEXES,
 };
 pub use sources::{
-    decode_onchain_pool_topology, exchange_streamingfast_api_key_for_jwt,
-    normalize_pinax_v1_svm_base, GeyserDiscoveredPoolHint, PinaxSvmSwapRow, PinaxTokenApiSource,
-    PoolDiscoverySource, RawDiscoveredPool, SharedGeyserDiscoveredPools, StaticDiscoverySource,
-    CANONICAL_WSOL_USDC_BRIDGE_POOLS, STREAMINGFAST_AUTH_ISSUE_URL,
+    compute_stage2_pool_tvl_usd, decode_onchain_pool_topology,
+    exchange_streamingfast_api_key_for_jwt, normalize_pinax_v1_svm_base, GeyserDiscoveredPoolHint,
+    PinaxSvmSwapRow, PinaxTokenApiSource, PoolDiscoverySource, RawDiscoveredPool,
+    SharedGeyserDiscoveredPools, StaticDiscoverySource, CANONICAL_WSOL_USDC_BRIDGE_POOLS,
+    STREAMINGFAST_AUTH_ISSUE_URL,
 };
 pub use token2022_shield::{
     inspect_mint_account_bytes, MintSafetyVerdict, SPL_TOKEN_PROGRAM_STR, TOKEN_2022_PROGRAM_STR,

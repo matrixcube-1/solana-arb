@@ -32,7 +32,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-const SLOT_MS: u64 = 400;
+const SLOT_MS: u64 = arb_config::DEFAULT_SLOT_DURATION_MS;
 const TOUCH_MS: u64 = 200;
 const EVAL_MS: u64 = 300;
 const CONFIRM_MS: u64 = 500;

@@ -366,14 +366,6 @@ impl PinaxTokenApiSource {
                 }
             }
         }
-        {
-            let guard = self.cached_jwt.read().await;
-            if let Some((ref tok, exp)) = *guard {
-                if now_unix.saturating_add(300) < exp {
-                    return Ok(tok.clone());
-                }
-            }
-        }
         let (tok, exp) = exchange_streamingfast_api_key_for_jwt(&self.client, raw).await?;
         tracing::info!(
             "[CURATOR] Exchanged StreamingFast/Pinax API key for rolling JWT (expires_at={})",
@@ -1011,11 +1003,13 @@ async fn fetch_dexscreener_trending_solana_mints(client: &reqwest::Client) -> Ve
 async fn fetch_pumpswap_dexscreener_hints(
     client: &reqwest::Client,
 ) -> Vec<(NativePoolHint, u32, u32, u32)> {
-    const QUERIES: [&str; 4] = [
+    const QUERIES: [&str; 6] = [
         "https://api.dexscreener.com/latest/dex/search?q=pumpswap",
         "https://api.dexscreener.com/latest/dex/search?q=SOL%20pumpswap",
         "https://api.dexscreener.com/latest/dex/search?q=USDC%20pumpswap",
         "https://api.dexscreener.com/latest/dex/search?q=pump%20pumpswap",
+        "https://api.dexscreener.com/latest/dex/search?q=pumpswap%20solana",
+        "https://api.dexscreener.com/latest/dex/search?q=pump%20sol",
     ];
     let mut join_set = tokio::task::JoinSet::new();
     for url in QUERIES {
@@ -1204,6 +1198,11 @@ async fn expand_dexscreener_token_pairs(
                 let buys_m5 = tx_m5.and_then(|h| h.get("buys")).map(json_as_u32).unwrap_or(0);
                 let sells_m5 = tx_m5.and_then(|h| h.get("sells")).map(json_as_u32).unwrap_or(0);
                 let px_usd = p.get("priceUsd").map(json_as_f64).unwrap_or(0.0);
+                let liq_usd = p
+                    .get("liquidity")
+                    .and_then(|l| l.get("usd"))
+                    .map(json_as_f64)
+                    .unwrap_or(0.0);
                 let pct_h1 = p
                     .get("priceChange")
                     .and_then(|c| c.get("h1"))
@@ -1214,6 +1213,12 @@ async fn expand_dexscreener_token_pairs(
 
                 let st = stats_by_pool.entry(pool_pk).or_default();
                 st.has_dexscreener_txns = true;
+                if liq_usd.is_finite() && liq_usd > 0.0 {
+                    st.native_tvl_usd = st.native_tvl_usd.max(liq_usd);
+                    if liq_usd >= 400.0 {
+                        st.from_native_feed = true;
+                    }
+                }
                 if st.dex.is_none() {
                     st.dex = dex_fallback;
                 }
@@ -1884,7 +1889,6 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
         struct MintActivitySummary {
             pool_count: usize,
             max_vol_24h: f64,
-            has_two_way: bool,
         }
         let mut mint_summaries: FxHashMap<&str, MintActivitySummary> = FxHashMap::default();
         for st in stats_by_pool.values() {
@@ -1899,9 +1903,6 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
             let eff_vol = st.vol_24h_usd.max(f64::from(st.geyser_updates) * 50.0);
             if eff_vol.is_finite() && eff_vol > entry.max_vol_24h {
                 entry.max_vol_24h = eff_vol;
-            }
-            if st.buys > 0 && st.sells > 0 {
-                entry.has_two_way = true;
             }
         }
         let mut per_mint_pools: FxHashMap<String, Vec<(f64, Pubkey)>> = FxHashMap::default();
@@ -1946,7 +1947,7 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
         ranked_groups.sort_by(|a, b| b.0.total_cmp(&a.0));
         bridge_or_unkeyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
 
-        let max_candidates = self.max_candidates.max(16_000);
+        let max_candidates = self.max_candidates.saturating_mul(3).max(24_576).min(32_768);
         let mut pool_pks: Vec<Pubkey> = Vec::with_capacity(max_candidates);
         for (_, _, pk) in bridge_or_unkeyed {
             if pool_pks.len() >= max_candidates {
@@ -2003,6 +2004,70 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
         let aux_accts = self.rpc_get_multiple_accounts(rpc_url, &aux_keys).await?;
 
         let spl_prog: Pubkey = crate::token2022_shield::SPL_TOKEN_PROGRAM_STR.parse()?;
+        // Build a mint-level verified USD price map from Stage-1 swap/API prices and
+        // verified constant-product vault ratios (`quote_usd >= 200.0 && base_amount_ui > 0.0`)
+        // so asymmetric CLMM/Whirlpool pools with verified base reserves are valued accurately.
+        let mut verified_price_by_mint: FxHashMap<Pubkey, f64> = FxHashMap::default();
+        for (
+            pool_pk,
+            (dex, (ma, mb, va, vb, _amm_cfg, _active_tb, _spacing, _base_fee_fallback), _ext_pk),
+        ) in &decoded_topos
+        {
+            let va_amt = aux_accts
+                .get(va)
+                .and_then(|(_, b)| b.get(64..72))
+                .and_then(|s| s.try_into().ok())
+                .map(u64::from_le_bytes)
+                .unwrap_or(0);
+            let vb_amt = aux_accts
+                .get(vb)
+                .and_then(|(_, b)| b.get(64..72))
+                .and_then(|s| s.try_into().ok())
+                .map(u64::from_le_bytes)
+                .unwrap_or(0);
+            let dec_of = |m: Pubkey| -> Option<u8> {
+                if m == wsol_pk {
+                    return Some(9);
+                }
+                if m == usdc_pk {
+                    return Some(6);
+                }
+                let (_, raw) = aux_accts.get(&m)?;
+                (raw.len() >= 82).then(|| raw[44])
+            };
+            let (non_hub_mint, quote_usd, base_raw, base_dec_opt) = if *ma == wsol_pk {
+                (*mb, (va_amt as f64 / 1e9) * sol_usd, vb_amt, dec_of(*mb))
+            } else if *ma == usdc_pk {
+                (*mb, va_amt as f64 / 1e6, vb_amt, dec_of(*mb))
+            } else if *mb == wsol_pk {
+                (*ma, (vb_amt as f64 / 1e9) * sol_usd, va_amt, dec_of(*ma))
+            } else if *mb == usdc_pk {
+                (*ma, vb_amt as f64 / 1e6, va_amt, dec_of(*ma))
+            } else {
+                continue;
+            };
+            if non_hub_mint == wsol_pk || non_hub_mint == usdc_pk {
+                continue;
+            }
+            if let Some(st) = stats_by_pool.get(pool_pk) {
+                if st.last_px.is_finite() && st.last_px > 0.0 {
+                    verified_price_by_mint.entry(non_hub_mint).or_insert(st.last_px);
+                    continue;
+                }
+            }
+            if dex.is_constant_product() && quote_usd >= 200.0 && base_raw > 0 {
+                if let Some(dec) = base_dec_opt {
+                    let base_ui = base_raw as f64 / 10f64.powi(i32::from(dec));
+                    if base_ui.is_finite() && base_ui > 0.0 {
+                        let px = quote_usd / base_ui;
+                        if px.is_finite() && px > 0.0 {
+                            verified_price_by_mint.entry(non_hub_mint).or_insert(px);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut out = Vec::with_capacity(decoded_topos.len());
 
         for (pool_pk, (dex, (ma, mb, va, vb, amm_cfg, active_tb, spacing, base_fee_fallback), ext_pk)) in
@@ -2063,23 +2128,45 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
                 continue;
             };
 
-            let quote_usd = if ma == wsol_pk {
-                (va_amt as f64 / 1e9) * sol_usd
+            let (quote_usd, base_amount_ui, non_hub_pk) = if ma == wsol_pk {
+                (
+                    (va_amt as f64 / 1e9) * sol_usd,
+                    vb_amt as f64 / 10f64.powi(i32::from(dec_b)),
+                    mb,
+                )
             } else if ma == usdc_pk {
-                va_amt as f64 / 1e6
+                (
+                    va_amt as f64 / 1e6,
+                    vb_amt as f64 / 10f64.powi(i32::from(dec_b)),
+                    mb,
+                )
             } else if mb == wsol_pk {
-                (vb_amt as f64 / 1e9) * sol_usd
+                (
+                    (vb_amt as f64 / 1e9) * sol_usd,
+                    va_amt as f64 / 10f64.powi(i32::from(dec_a)),
+                    ma,
+                )
             } else if mb == usdc_pk {
-                vb_amt as f64 / 1e6
+                (
+                    vb_amt as f64 / 1e6,
+                    va_amt as f64 / 10f64.powi(i32::from(dec_a)),
+                    ma,
+                )
             } else {
                 continue;
             };
 
-            let tvl_usd = if quote_usd >= 200.0 {
-                (quote_usd * 2.0).max(st.native_tvl_usd)
+            let verified_px = if st.last_px.is_finite() && st.last_px > 0.0 {
+                Some(st.last_px)
             } else {
-                quote_usd * 2.0
+                verified_price_by_mint.get(&non_hub_pk).copied()
             };
+            let tvl_usd = compute_stage2_pool_tvl_usd(
+                quote_usd,
+                base_amount_ui,
+                verified_px,
+                st.native_tvl_usd,
+            );
             let active_band = if dex.is_constant_product() {
                 tvl_usd
             } else {
@@ -2240,6 +2327,40 @@ mod v37_expand_tests {
             "CLMM bitmap extraction must surface start tick 180_000, got {clmm_non_contig:?}"
         );
     }
+}
+
+/// Compute Stage-2 pool TVL in USD:
+/// - Rejects dust quote reserves (`quote_usd < 200.0`) conservatively (`quote_usd * 2.0 < 400.0`).
+/// - When `quote_usd >= 200.0` and a finite positive `verified_base_price_usd` is known, computes
+///   `base_amount_ui * verified_px + quote_usd` (avoiding false drops of valid asymmetric CLMM pools),
+///   bounded below by any finite `native_tvl_usd`.
+/// - Falls back to `(quote_usd * 2.0).max(native_tvl_usd)` when base price is unverified/non-finite.
+pub fn compute_stage2_pool_tvl_usd(
+    quote_usd: f64,
+    base_amount_ui: f64,
+    verified_base_price_usd: Option<f64>,
+    native_tvl_usd: f64,
+) -> f64 {
+    if !quote_usd.is_finite() || quote_usd < 0.0 {
+        return 0.0;
+    }
+    if quote_usd < 200.0 {
+        return quote_usd * 2.0;
+    }
+    let clean_native = if native_tvl_usd.is_finite() && native_tvl_usd > 0.0 {
+        native_tvl_usd
+    } else {
+        0.0
+    };
+    if let Some(px) = verified_base_price_usd {
+        if px.is_finite() && px > 0.0 && base_amount_ui.is_finite() && base_amount_ui >= 0.0 {
+            let base_usd = base_amount_ui * px;
+            if base_usd.is_finite() {
+                return (base_usd + quote_usd).max(clean_native);
+            }
+        }
+    }
+    (quote_usd * 2.0).max(clean_native)
 }
 
 pub fn extract_amm_config_fee_ppm(dex: ExecutableDex, cfg_bytes: &[u8]) -> Option<u32> {
@@ -2553,6 +2674,69 @@ mod geyser_discovery_tests {
                 decoded_dlmm.7
             ),
             (ma, mb, va, vb, Some(-12), Some(10), 200)
+        );
+    }
+
+    #[test]
+    fn asymmetric_clmm_pool_tvl_uses_base_plus_quote_when_price_known() {
+        // Asymmetric CLMM pool: $400 quote reserve + $1,200 verified base reserve = $1,600 >= $1,000
+        let asym_tvl = compute_stage2_pool_tvl_usd(400.0, 1_000.0, Some(1.20), 0.0);
+        assert!(
+            asym_tvl >= 1_000.0 && (asym_tvl - 1_600.0).abs() < 1e-6,
+            "expected asymmetric CLMM TVL = 1600.0 (>= 1000.0), got {asym_tvl}"
+        );
+
+        // Dust quote reserve (< $200) must still be rejected even with high base value
+        let dust_tvl = compute_stage2_pool_tvl_usd(100.0, 1_000.0, Some(1.20), 5_000.0);
+        assert!(
+            dust_tvl < 400.0,
+            "dust pool with quote_usd < 200 must stay < 400, got {dust_tvl}"
+        );
+
+        // Unverified price (None) must NOT inflate TVL beyond conservative quote*2 when native_tvl=0
+        let unverified_tvl = compute_stage2_pool_tvl_usd(400.0, 1_000.0, None, 0.0);
+        assert!(
+            unverified_tvl < 1_000.0,
+            "unverified price pool must not exceed quote*2=800, got {unverified_tvl}"
+        );
+
+        // Non-finite price/quote must fail closed
+        assert_eq!(compute_stage2_pool_tvl_usd(f64::NAN, 1_000.0, Some(1.20), 0.0), 0.0);
+        let nan_px_tvl = compute_stage2_pool_tvl_usd(400.0, 1_000.0, Some(f64::NAN), 0.0);
+        assert!(nan_px_tvl < 1_000.0, "NaN price must not inflate TVL, got {nan_px_tvl}");
+    }
+
+    #[test]
+    fn pumpswap_dexscreener_native_tvl_solvency_preserves_honeypot_block() {
+        let enabled = vec![ExecutableDex::PumpSwap, ExecutableDex::RaydiumClmm];
+        // Solvent PumpSwap pool with DexScreener liquidity >= $400 and quiet 1h trades (0 buys, 0 sells)
+        let quiet_ps = RollingPoolStats {
+            dex: Some(ExecutableDex::PumpSwap),
+            has_dexscreener_txns: true,
+            from_native_feed: true,
+            native_tvl_usd: 15_000.0,
+            buys: 0,
+            sells: 0,
+            ..Default::default()
+        };
+        assert!(
+            is_rolling_pool_solvency_eligible(&quiet_ps, &enabled),
+            "solvent PumpSwap pool from DexScreener native feed must survive Stage-2 prefilter"
+        );
+
+        // Confirmed one-way honeypot (buys >= 5, sells == 0) MUST remain blocked even with high native TVL
+        let one_way_ps = RollingPoolStats {
+            dex: Some(ExecutableDex::PumpSwap),
+            has_dexscreener_txns: true,
+            from_native_feed: true,
+            native_tvl_usd: 80_000.0,
+            buys: 12,
+            sells: 0,
+            ..Default::default()
+        };
+        assert!(
+            !is_rolling_pool_solvency_eligible(&one_way_ps, &enabled),
+            "confirmed_one_way PumpSwap honeypot must remain strictly blocked"
         );
     }
 }

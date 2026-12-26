@@ -92,7 +92,7 @@ default_pool_fee_rate = 0.003
 kamino_flash_fee_bps = 0.1
 tip_profit_share_pct = 85.0
 max_tip_lamports = 500000000
-priority_fee_profit_share_pct = 5.0
+# priority_fee_profit_share_pct = 5.0  # deprecated/unwired: RTT-tier EV k governs SWQoS
 max_priority_fee_lamports = 50000
 min_profit_margin_lamports = 25000
 

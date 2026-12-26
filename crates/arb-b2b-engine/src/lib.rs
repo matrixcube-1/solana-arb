@@ -5922,8 +5922,8 @@ mod tests {
         let base_budget = base.swqos_prio_budget_lamports;
         let eff_cu = base.tx_swqos.as_ref().unwrap().opportunity.calibrated_cu_limit;
 
-        // With `local_pool_p90_micro_per_cu` set (AND conflicting higher `local_pool_p90_prio_lamports`):
-        // must prefer `local_pool_p90_micro_per_cu` converted via `priority_fee_lamports_int(eff_cu, p90_micro)`.
+        // With `local_pool_p90_micro_per_cu` set within `active_prio_cap` & EV ceiling:
+        // uses `priority_fee_lamports_int(eff_cu, p90_micro)`.
         let target_micro = 100_000u64;
         let expected_floor = priority_fee_lamports_int(eff_cu, target_micro).min(20_000);
         assert!(
@@ -5954,7 +5954,6 @@ mod tests {
                 enabled: true,
                 policy_override: Some(Some((90, 20_000))),
                 max_priority_fee_lamports: Some(20_000),
-                local_pool_p90_prio_lamports: Some(19_999),
                 local_pool_p90_micro_per_cu: Some(target_micro),
                 ..Default::default()
             }),
@@ -5964,8 +5963,47 @@ mod tests {
         .expect("micro_per_cu build must succeed");
         assert_eq!(with_micro.swqos_prio_budget_lamports, expected_floor);
 
-        // Huge `local_pool_p90_micro_per_cu` must clamp strictly to `effective_mode_cap` (20_000).
-        let clamped = solve_and_build_v0_multi_rail_stage2a(
+        // Exact cap-boundary `p90_floor == 20_000 L` succeeds at 20_000 L, whereas
+        // huge `local_pool_p90_micro_per_cu` (> 20_000 L cap / > EV ceiling) rejects cleanly.
+        let cap_micro = ((20_000u128 * 1_000_000u128) / u128::from(eff_cu.max(1))) as u64;
+        let at_cap = solve_and_build_v0_multi_rail_stage2a(
+            &EvalTrigger::MintUpdated { mint: meme, policy },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &arb_executor::WarmAltSnapshot::default(),
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            Some(None),
+            Some(SwqosBuildConfig {
+                enabled: true,
+                policy_override: Some(Some((90, 20_000))),
+                max_priority_fee_lamports: Some(20_000),
+                local_pool_p90_micro_per_cu: Some(cap_micro),
+                ..Default::default()
+            }),
+            None,
+            Stage2aExecutionPolicy::default(),
+        )
+        .expect("at-cap micro_per_cu build must succeed");
+        assert!(
+            (19_500..=20_000).contains(&at_cap.swqos_prio_budget_lamports),
+            "at-cap budget must stay within <= 20_000 L, got {}",
+            at_cap.swqos_prio_budget_lamports
+        );
+
+        let over_cap = solve_and_build_v0_multi_rail_stage2a(
             &EvalTrigger::MintUpdated { mint: meme, policy },
             &uni,
             &store,
@@ -5994,8 +6032,10 @@ mod tests {
             }),
             None,
             Stage2aExecutionPolicy::default(),
-        )
-        .expect("clamped build must succeed");
-        assert_eq!(clamped.swqos_prio_budget_lamports, 20_000);
+        );
+        assert!(
+            over_cap.as_ref().and_then(|r| r.tx_swqos.as_ref()).is_none(),
+            "required p90_floor > active_prio_cap (20_000 L) must reject instead of underbidding"
+        );
     }
 }

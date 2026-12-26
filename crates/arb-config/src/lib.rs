@@ -131,6 +131,23 @@ impl AppConfig {
     /// Validate structural config invariants independent of dry-run vs live mode.
     pub fn validate(&self) -> Result<()> {
         self.erpc_swqos.validate()?;
+        self.rt.validate()?;
+        if !(100..=2_000).contains(&self.execution.slot_duration_ms) {
+            anyhow::bail!(
+                "execution.slot_duration_ms must be within 100..=2000 (got {})",
+                self.execution.slot_duration_ms
+            );
+        }
+        if self.execution.shred_swqos_max_prio_lamports > 0
+            && self.execution.shred_swqos_tier2_max_prio_lamports
+                > self.execution.shred_swqos_max_prio_lamports
+        {
+            anyhow::bail!(
+                "execution.shred_swqos_tier2_max_prio_lamports ({}) must be <= execution.shred_swqos_max_prio_lamports ({})",
+                self.execution.shred_swqos_tier2_max_prio_lamports,
+                self.execution.shred_swqos_max_prio_lamports
+            );
+        }
         if self.erpc.enabled && self.erpc.udp_shreds_enabled {
             let bind = self.erpc.udp_shreds_bind.trim();
             if bind.parse::<std::net::SocketAddr>().is_err() {
@@ -885,10 +902,34 @@ pub struct ExecutionConfig {
     /// Fail-closed default `false` (100% pure ERPC mode).
     #[serde(default)]
     pub jito_bundle_only: bool,
+    /// Nominal Solana slot duration in milliseconds (`400` ms default, validated `100..=2_000`).
+    #[serde(default = "default_slot_duration_ms")]
+    pub slot_duration_ms: u64,
+    /// Minimum gross profit (lamports) required for ShredStream Tier-2 (`12 < RTT <= max_leader_rtt_ms`) bids.
+    #[serde(default = "default_shred_tier2_min_gross_lamports")]
+    pub shred_tier2_min_gross_lamports: u64,
+    /// Option-B priority-fee target (lamports) on Jito co-send transactions.
+    #[serde(default = "default_jito_option_b_prio_lamports")]
+    pub jito_option_b_prio_lamports: u64,
+}
+
+/// Canonical Solana slot duration in milliseconds (`400` ms).
+pub const DEFAULT_SLOT_DURATION_MS: u64 = 400;
+
+fn default_slot_duration_ms() -> u64 {
+    DEFAULT_SLOT_DURATION_MS
+}
+
+fn default_shred_tier2_min_gross_lamports() -> u64 {
+    200_000
+}
+
+fn default_jito_option_b_prio_lamports() -> u64 {
+    7_500
 }
 
 fn default_shred_swqos_tier2_max_prio_lamports() -> u64 {
-    120_000
+    60_000
 }
 
 fn default_jito_min_gross_lamports() -> u64 {
@@ -908,7 +949,7 @@ fn default_geyser_jito_only_gross_lamports() -> u64 {
 }
 
 fn default_shred_swqos_max_prio_lamports() -> u64 {
-    200_000
+    95_000
 }
 
 fn default_whale_trap_max_prio_lamports() -> u64 {
@@ -1629,6 +1670,55 @@ impl Default for RtConfig {
             mlockall: false,
             prefault_stack_bytes: default_prefault_stack(),
         }
+    }
+}
+
+impl RtConfig {
+    /// Validate RT CPU core assignments against a given `online_cpus` count when `self.enabled`.
+    pub fn validate_with_online_cpus(&self, online_cpus: usize) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let mut roles: [(&str, usize); 4] = [
+            ("rt.brain_cpu", self.brain_cpu),
+            ("rt.network_cpu", self.network_cpu),
+            ("rt.execution_cpu", self.execution_cpu),
+            ("rt.decode_cpu", usize::MAX),
+        ];
+        let count = if let Some(decode_cpu) = self.decode_cpu {
+            roles[3].1 = decode_cpu;
+            4
+        } else {
+            3
+        };
+        for &(role, cpu) in &roles[..count] {
+            if cpu >= 1024 || cpu >= online_cpus {
+                anyhow::bail!(
+                    "{role}={cpu} is out of bounds (online_cpus={online_cpus}, max_cpu_setsize=1024)"
+                );
+            }
+        }
+        for i in 0..count {
+            for j in (i + 1)..count {
+                if roles[i].1 == roles[j].1 {
+                    anyhow::bail!(
+                        "colliding RT CPU core {}: {} and {} must use distinct cores",
+                        roles[i].1,
+                        roles[i].0,
+                        roles[j].0
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate RT CPU core assignments against the host's online parallelism.
+    pub fn validate(&self) -> Result<()> {
+        let online_cpus = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        self.validate_with_online_cpus(online_cpus)
     }
 }
 
@@ -2679,6 +2769,9 @@ mod tests {
             geyser_send_enabled: true,
             jito_min_gross_lamports: default_jito_min_gross_lamports(),
             jito_bundle_only: false,
+            slot_duration_ms: default_slot_duration_ms(),
+            shred_tier2_min_gross_lamports: default_shred_tier2_min_gross_lamports(),
+            jito_option_b_prio_lamports: default_jito_option_b_prio_lamports(),
         }
     }
 
@@ -3353,8 +3446,8 @@ stale_pool_ttl_ms=0"#,
         .expect("minimal ExecutionConfig parses");
         assert!(!exec_def.inline_close_wsol_ata);
         assert!(!exec_def.geyser_send_enabled);
-        assert_eq!(exec_def.shred_swqos_max_prio_lamports, 200_000);
-        assert_eq!(exec_def.shred_swqos_tier2_max_prio_lamports, 120_000);
+        assert_eq!(exec_def.shred_swqos_max_prio_lamports, 95_000);
+        assert_eq!(exec_def.shred_swqos_tier2_max_prio_lamports, 60_000);
         assert!(exec_def.shred_swqos_max_prio_lamports > exec_def.shred_swqos_tier2_max_prio_lamports);
 
         let rt_def: RtConfig = toml::from_str("").expect("empty RtConfig parses");
@@ -3371,6 +3464,147 @@ stale_pool_ttl_ms=0"#,
             toml::from_str("enabled = true\ndecode_cpu = 4\n").expect("decode_cpu parses");
         assert!(rt_dec.enabled);
         assert_eq!(rt_dec.decode_cpu, Some(4));
+    }
+
+    #[test]
+    fn rt_config_rejects_duplicate_and_out_of_range_cpus() {
+        let valid = RtConfig {
+            enabled: true,
+            brain_cpu: 1,
+            network_cpu: 2,
+            decode_cpu: Some(4),
+            execution_cpu: 3,
+            ..RtConfig::default()
+        };
+        assert!(valid.validate_with_online_cpus(8).is_ok());
+
+        let colliding = RtConfig {
+            enabled: true,
+            brain_cpu: 2,
+            network_cpu: 3,
+            decode_cpu: Some(2),
+            execution_cpu: 4,
+            ..RtConfig::default()
+        };
+        assert!(colliding.validate_with_online_cpus(8).is_err());
+
+        let colliding_pair = RtConfig {
+            enabled: true,
+            brain_cpu: 1,
+            network_cpu: 3,
+            decode_cpu: None,
+            execution_cpu: 3,
+            ..RtConfig::default()
+        };
+        assert!(colliding_pair.validate_with_online_cpus(8).is_err());
+
+        let disabled_colliding = RtConfig {
+            enabled: false,
+            ..colliding.clone()
+        };
+        assert!(disabled_colliding.validate_with_online_cpus(2).is_ok());
+
+        let mut cfg: AppConfig = toml::from_str(include_str!(
+            "../../../config.kolibrio.frankfurt.live_025sol.example.toml"
+        ))
+        .expect("live_025sol example profile parses");
+
+        cfg.rt.enabled = true;
+        cfg.rt.brain_cpu = 2;
+        cfg.rt.network_cpu = 3;
+        cfg.rt.execution_cpu = 4;
+        cfg.rt.decode_cpu = Some(2);
+        assert!(
+            cfg.validate().is_err(),
+            "RtConfig with colliding brain_cpu=2 and decode_cpu=2 MUST fail validate()"
+        );
+    }
+
+    #[test]
+    fn rt_config_rejects_out_of_range_cpu_id() {
+        let out_of_online = RtConfig {
+            enabled: true,
+            brain_cpu: 1,
+            network_cpu: 2,
+            decode_cpu: None,
+            execution_cpu: 99,
+            ..RtConfig::default()
+        };
+        assert!(out_of_online.validate_with_online_cpus(8).is_err());
+
+        let out_of_cpuset = RtConfig {
+            enabled: true,
+            brain_cpu: 1,
+            network_cpu: 2,
+            decode_cpu: Some(1024),
+            execution_cpu: 3,
+            ..RtConfig::default()
+        };
+        assert!(out_of_cpuset.validate_with_online_cpus(2048).is_err());
+
+        let mut cfg: AppConfig = toml::from_str(include_str!(
+            "../../../config.kolibrio.frankfurt.live_025sol.example.toml"
+        ))
+        .expect("live_025sol example profile parses");
+
+        cfg.rt.enabled = true;
+        cfg.rt.brain_cpu = 1;
+        cfg.rt.network_cpu = 2;
+        cfg.rt.execution_cpu = 99;
+        cfg.rt.decode_cpu = None;
+        assert!(
+            cfg.validate().is_err(),
+            "RtConfig with out-of-range execution_cpu=99 MUST fail validate()"
+        );
+    }
+
+    #[test]
+    fn execution_config_prudent_shred_defaults_and_tier2_cap_invariant() {
+        let exec_def: ExecutionConfig = toml::from_str(
+            "max_slippage_bps=50\ntimeout_ms=250\ncompute_unit_limit=400000\ndry_run=true",
+        )
+        .expect("minimal ExecutionConfig parses");
+        assert_eq!(exec_def.shred_swqos_max_prio_lamports, 95_000);
+        assert_eq!(exec_def.shred_swqos_tier2_max_prio_lamports, 60_000);
+        assert_eq!(exec_def.slot_duration_ms, DEFAULT_SLOT_DURATION_MS);
+        assert_eq!(DEFAULT_SLOT_DURATION_MS, 400);
+        assert_eq!(exec_def.shred_tier2_min_gross_lamports, 200_000);
+        assert_eq!(exec_def.jito_option_b_prio_lamports, 7_500);
+
+        let mut cfg: AppConfig = toml::from_str(include_str!(
+            "../../../config.kolibrio.frankfurt.live_025sol.example.toml"
+        ))
+        .expect("live_025sol example profile parses");
+        cfg.execution.shred_swqos_max_prio_lamports = 60_000;
+        cfg.execution.shred_swqos_tier2_max_prio_lamports = 90_000;
+        assert!(
+            cfg.validate().is_err(),
+            "tier2 > tier1 MUST be rejected by AppConfig::validate()"
+        );
+
+        // slot_duration_ms bounds (100..=2_000)
+        cfg.execution.shred_swqos_tier2_max_prio_lamports = 60_000;
+        cfg.execution.slot_duration_ms = 99;
+        assert!(cfg.validate().is_err());
+        cfg.execution.slot_duration_ms = 2_001;
+        assert!(cfg.validate().is_err());
+        cfg.execution.slot_duration_ms = 100;
+        assert!(cfg.validate().is_ok());
+        cfg.execution.slot_duration_ms = 2_000;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn live_025sol_profile_has_zero_unwired_warnings() {
+        let cfg: AppConfig = toml::from_str(include_str!(
+            "../../../config.kolibrio.frankfurt.live_025sol.example.toml"
+        ))
+        .expect("live_025sol example profile parses");
+        assert!(
+            cfg.unwired_field_warnings().is_empty(),
+            "live_025sol.example.toml emitted unwired warnings: {:?}",
+            cfg.unwired_field_warnings()
+        );
     }
 }
 

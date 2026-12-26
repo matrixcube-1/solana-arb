@@ -21,6 +21,10 @@
 //!    + `--check-only [CONFIG_PATH]` zero-network pre-flight CLI verifier.
 
 use anyhow::{bail, Context, Result};
+use arb_b2b_engine::blackbox_v0::{
+    collect_prioritized_alt_keys, derive_pumpswap_fee_accounts, estimate_realistic_v0_tx_bytes,
+    CachedStaticAltSnapshot, CandidateFrequencyTracker, PoolWinRateTracker,
+};
 use arb_b2b_engine::{
     build_synthetic_preblock_victim_v0_from_batch, compute_predicted_post_swap_vaults_from_batch,
     decode_client_swaps_option_b_with_arc_alts_and_store, encode_unsigned_sim_v0_base64,
@@ -36,7 +40,10 @@ use arb_b2b_engine::{
     BLOCKRAZOR_GEYSER_MAX_PRIORITY_FEE_LAMPORTS, BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS,
     DEFAULT_CALIBRATED_REBATE_BPS, KAMINO_DEFAULT_FEE_PPM, SYSVAR_CLOCK_B58,
 };
-use arb_config::{AppConfig, B2bOfaConfig, B2bWsPartnerConfig, SOL_MINT, USDC_MINT};
+use arb_config::{
+    AppConfig, B2bOfaConfig, B2bWsPartnerConfig, DEFAULT_SLOT_DURATION_MS, SOL_MINT, USDC_MINT,
+};
+use arb_executor::alt_manager::ALT_DEACTIVATION_COOLDOWN_SLOTS;
 use arb_executor::{
     estimate_alt_provisioning_cost_sol, kamino_flash, load_keypair_path,
     parse_onchain_alt_account_readonly, AltManager, LockFreeWarmAltCache, WarmAltSnapshot,
@@ -169,6 +176,8 @@ fn print_usage() {
 
 const DEFAULT_ALT_PERSIST_PATH: &str = "/var/lib/solana-arb/alt_tables.txt";
 const DEFAULT_ALT_PENDING_PATH: &str = "/var/lib/solana-arb/alt_tables.pending";
+const DEFAULT_ALT_DEACTIVATING_PATH: &str = "/var/lib/solana-arb/alt_tables.deactivating";
+static GLOBAL_SLOT_DURATION_MS: AtomicU64 = AtomicU64::new(DEFAULT_SLOT_DURATION_MS);
 const PUBLIC_SOLANA_FALLBACK_RPC: &str = "https://api.mainnet-beta.solana.com";
 const MAX_MANAGED_ALTS: usize = 8;
 const ATA_RENT_LAMPORTS: u64 = 1_488_440;
@@ -188,6 +197,8 @@ struct DispatchedPending {
     use_own_wsol: bool,
     is_blockrazor: bool,
     is_swqos: bool,
+    is_shred_source: bool,
+    leg_pool_ids: smallvec::SmallVec<[u16; 4]>,
     expected_net_raw: u64,
     rebate_lamports: u64,
     fee_lamports: u64,
@@ -2731,276 +2742,9 @@ fn resolve_failover_rpc_url(config: &AppConfig, primary_rpc_url: &str) -> String
     PUBLIC_SOLANA_FALLBACK_RPC.to_string()
 }
 
-/// Collect prioritized compressible shared/pool/auxiliary/TickArray keys for both P1 realistic
-/// `256`-key ALT parity measurement and P2 proactive ALT pre-warming on universe publish.
-/// Excludes uncompressible top-level-only programs (`ComputeBudget`, `ATokenGPv`, `KLend`, `router_pid`)
-/// and `payer_pk`.
-fn collect_prioritized_alt_keys(
-    snap: &PoolUniverse,
-    kamino: &arb_executor::kamino_flash::KaminoReservePair,
-    wsol_mint: &Pubkey,
-    usdc_mint: &Pubkey,
-    payer_pk: &Pubkey,
-    store_opt: Option<&AccountStore>,
-    max_keys: usize,
-) -> Vec<Pubkey> {
-    let mut keys: Vec<Pubkey> = Vec::with_capacity(max_keys.min(ALT_MAX_ADDRESSES));
-    let mut seen: HashSet<Pubkey> = HashSet::with_capacity(max_keys.min(ALT_MAX_ADDRESSES) + 16);
-    let mut push = |pk: Pubkey| {
-        if keys.len() < max_keys && pk != Pubkey::default() && pk != *payer_pk && seen.insert(pk) {
-            keys.push(pk);
-        }
-    };
-
-    let spl_tok = Pubkey::from_str(SPL_TOKEN_PROGRAM_STR).expect("spl token");
-    let ata_prog = Pubkey::from_str(ATA_PROGRAM_STR).expect("ata prog");
-    let whirlpool_pid = Pubkey::from_str(arb_quote_exact::pda::WHIRLPOOL).expect("whirlpool pid");
-    let dlmm_pid = Pubkey::from_str(arb_quote_exact::pda::METEORA_DLMM).expect("dlmm pid");
-    let clmm_pid = Pubkey::from_str(arb_quote_exact::pda::RAYDIUM_CLMM).expect("clmm pid");
-    let ps_pid = Pubkey::from_str(PUMPSWAP_PROGRAM_STR).expect("pumpswap pid");
-
-    // 1. Canonical persistent hub ATAs
-    let wsol_ata =
-        Pubkey::find_program_address(&[payer_pk.as_ref(), spl_tok.as_ref(), wsol_mint.as_ref()], &ata_prog).0;
-    let usdc_ata =
-        Pubkey::find_program_address(&[payer_pk.as_ref(), spl_tok.as_ref(), usdc_mint.as_ref()], &ata_prog).0;
-    push(wsol_ata);
-    push(usdc_ata);
-
-    // 2. Shared compressible protocol/sysvar/program accounts (omitting top-level-only
-    //    ComputeBudget, ATokenGPv, KLend, and router_pid).
-    for s in [
-        SPL_TOKEN_PROGRAM_STR,
-        TOKEN_2022_PROGRAM_STR,
-        "11111111111111111111111111111111",
-        "Sysvar1nstructions1111111111111111111111111",
-        "SysvarC1ock11111111111111111111111111111111",
-        "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
-        "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
-        "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C",
-        "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",
-        "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
-        "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
-        "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1",
-        "GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL",
-        "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
-        "ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCVXvJKqw",
-        PUMPSWAP_GLOBAL_CONFIG_STR,
-        PUMPSWAP_FEE_CONFIG_STR,
-    ] {
-        if let Ok(pk) = Pubkey::from_str(s) {
-            push(pk);
-        }
-    }
-    push(Pubkey::find_program_address(&[b"global_volume_accumulator"], &ps_pid).0);
-    push(Pubkey::find_program_address(&[b"user_volume_accumulator", payer_pk.as_ref()], &ps_pid).0);
-    if let Some(st) = store_opt {
-        for pk in derive_pumpswap_fee_accounts(Some(snap), st, payer_pk, wsol_mint, usdc_mint) {
-            push(pk);
-        }
-    }
-
-    push(*wsol_mint);
-    push(*usdc_mint);
-
-    for res in [&kamino.wsol, &kamino.usdc] {
-        for s in [
-            res.lending_market.as_str(),
-            res.lending_market_authority.as_str(),
-            res.reserve.as_str(),
-            res.reserve_liquidity_mint.as_str(),
-            res.reserve_source_liquidity.as_str(),
-            res.reserve_liquidity_fee_receiver.as_str(),
-        ] {
-            if let Ok(pk) = Pubkey::from_str(s) {
-                push(pk);
-            }
-        }
-    }
-
-    let mut push_pool_bundle = |meta: &CuratedPoolMeta| {
-        push(meta.pool_pk);
-        if let Some(v) = meta.vault_a { push(v); }
-        if let Some(v) = meta.vault_b { push(v); }
-        if meta.token_a_mint != *wsol_mint && meta.token_a_mint != *usdc_mint {
-            push(meta.token_a_mint);
-        }
-        if meta.token_b_mint != *wsol_mint && meta.token_b_mint != *usdc_mint {
-            push(meta.token_b_mint);
-        }
-        if let Some(cfg) = meta.amm_config {
-            push(cfg);
-        }
-        match meta.dex {
-            ExecutableDex::OrcaWhirlpool => {
-                push(Pubkey::find_program_address(&[b"oracle", meta.pool_pk.as_ref()], &whirlpool_pid).0);
-            }
-            ExecutableDex::RaydiumClmm => {
-                push(
-                    Pubkey::find_program_address(
-                        &[b"pool_tick_array_bitmap_extension", meta.pool_pk.as_ref()],
-                        &clmm_pid,
-                    )
-                    .0,
-                );
-            }
-            ExecutableDex::MeteoraDlmm => {
-                push(Pubkey::find_program_address(&[b"bitmap", meta.pool_pk.as_ref()], &dlmm_pid).0);
-            }
-            _ => {}
-        }
-        if let Some(st) = store_opt {
-            if let Some(raw) = st.get_at_slot(&meta.pool_pk.to_bytes(), u64::MAX, u64::MAX) {
-                let obs_off = match meta.dex {
-                    ExecutableDex::RaydiumClmm
-                        if raw.len() >= arb_executor::dex_cpi::raydium_clmm::off::OBSERVATION_KEY + 32 =>
-                    {
-                        Some(arb_executor::dex_cpi::raydium_clmm::off::OBSERVATION_KEY)
-                    }
-                    ExecutableDex::RaydiumCpmm
-                        if raw.len() >= arb_executor::dex_cpi::raydium_cpmm::off::OBSERVATION_STATE + 32 =>
-                    {
-                        Some(arb_executor::dex_cpi::raydium_cpmm::off::OBSERVATION_STATE)
-                    }
-                    ExecutableDex::MeteoraDlmm
-                        if raw.len() >= arb_executor::dex_cpi::meteora_dlmm::off::ORACLE + 32 =>
-                    {
-                        Some(arb_executor::dex_cpi::meteora_dlmm::off::ORACLE)
-                    }
-                    _ => None,
-                };
-                if let Some(off) = obs_off {
-                    let mut arr = [0u8; 32];
-                    arr.copy_from_slice(&raw[off..off + 32]);
-                    push(Pubkey::new_from_array(arr));
-                }
-            }
-        }
-        // Active radius-1 TickArrays / BinArrays (up to 3 prewarmed arrays centered around active)
-        for pk in meta.prewarmed_arrays.iter().take(3) {
-            push(*pk);
-        }
-    };
-
-    // Prioritize WSOL/USDC bridge pools first, then remaining hot curated pools.
-    for meta in &snap.pools {
-        let is_bridge = (meta.token_a_mint == *wsol_mint && meta.token_b_mint == *usdc_mint)
-            || (meta.token_a_mint == *usdc_mint && meta.token_b_mint == *wsol_mint);
-        if is_bridge {
-            push_pool_bundle(meta);
-        }
-    }
-    for meta in &snap.pools {
-        let is_bridge = (meta.token_a_mint == *wsol_mint && meta.token_b_mint == *usdc_mint)
-            || (meta.token_a_mint == *usdc_mint && meta.token_b_mint == *wsol_mint);
-        if !is_bridge {
-            push_pool_bundle(meta);
-        }
-    }
-    keys
-}
-
-/// Build a realistic static ALT (up to `ALT_MAX_ADDRESSES = 256` unique keys, excluding `payer_pk`)
-/// modeling the compact ALT deployed in Phase P2 for exact wire-size parity measurement in P1.
-fn build_realistic_p2_static_alt(
-    snap: &PoolUniverse,
-    kamino: &arb_executor::kamino_flash::KaminoReservePair,
-    wsol_mint: &Pubkey,
-    usdc_mint: &Pubkey,
-    payer_pk: &Pubkey,
-    _router_pid: Option<Pubkey>,
-) -> AddressLookupTableAccount {
-    let keys = collect_prioritized_alt_keys(
-        snap,
-        kamino,
-        wsol_mint,
-        usdc_mint,
-        payer_pk,
-        None,
-        ALT_MAX_ADDRESSES,
-    );
-    let mut alt_key_bytes = [0x96u8; 32];
-    alt_key_bytes[31] = 0x01;
-    AddressLookupTableAccount {
-        key: Pubkey::new_from_array(alt_key_bytes),
-        addresses: keys,
-    }
-}
-
-/// Measure exact serialized V0 transaction size if compressed **only** against `realistic_alt`
-/// (never virtual `0x5A` shadow ALTs). Returns `None` on malformed input or uncompilable message.
-fn estimate_realistic_v0_tx_bytes(
-    raw_tx_bytes: &[u8],
-    active_alts: &[AddressLookupTableAccount],
-    realistic_alt: &AddressLookupTableAccount,
-) -> Option<usize> {
-    use solana_sdk::{
-        instruction::{AccountMeta, Instruction},
-        message::{v0::Message as V0Msg, VersionedMessage},
-        transaction::VersionedTransaction,
-    };
-    if raw_tx_bytes.first() == Some(&0x81) {
-        return Some(raw_tx_bytes.len()); // SIMD-0385 Transaction v1 never uses ALTs.
-    }
-    let vtx: VersionedTransaction = bincode::deserialize(raw_tx_bytes).ok()?;
-    let VersionedMessage::V0(msg) = vtx.message else {
-        return Some(raw_tx_bytes.len());
-    };
-    let n_static = msg.account_keys.len();
-    let n_req_sigs = usize::from(msg.header.num_required_signatures);
-    let n_ro_signed = usize::from(msg.header.num_readonly_signed_accounts);
-    let n_ro_unsigned = usize::from(msg.header.num_readonly_unsigned_accounts);
-    let w_signed_end = n_req_sigs.saturating_sub(n_ro_signed);
-    let w_unsigned_end = n_static.saturating_sub(n_ro_unsigned);
-
-    let mut all_keys: Vec<(Pubkey, bool, bool)> = Vec::with_capacity(n_static + 32);
-    for (idx, pk) in msg.account_keys.iter().enumerate() {
-        let is_signer = idx < n_req_sigs;
-        let is_writable = idx < w_signed_end || (idx >= n_req_sigs && idx < w_unsigned_end);
-        all_keys.push((*pk, is_signer, is_writable));
-    }
-    let mut loaded_readonly: Vec<Pubkey> = Vec::new();
-    for lookup in &msg.address_table_lookups {
-        let alt = active_alts.iter().find(|a| a.key == lookup.account_key)?;
-        for &wi in &lookup.writable_indexes {
-            let pk = *alt.addresses.get(usize::from(wi))?;
-            all_keys.push((pk, false, true));
-        }
-        for &ri in &lookup.readonly_indexes {
-            let pk = *alt.addresses.get(usize::from(ri))?;
-            loaded_readonly.push(pk);
-        }
-    }
-    for pk in loaded_readonly {
-        all_keys.push((pk, false, false));
-    }
-    let payer_pk = all_keys.first()?.0;
-    let mut ixs: Vec<Instruction> = Vec::with_capacity(msg.instructions.len());
-    for cix in &msg.instructions {
-        let pid = all_keys.get(usize::from(cix.program_id_index))?.0;
-        let mut accounts = Vec::with_capacity(cix.accounts.len());
-        for &ai in &cix.accounts {
-            let &(pk, is_signer, is_writable) = all_keys.get(usize::from(ai))?;
-            accounts.push(if is_writable {
-                AccountMeta::new(pk, is_signer)
-            } else {
-                AccountMeta::new_readonly(pk, is_signer)
-            });
-        }
-        ixs.push(Instruction {
-            program_id: pid,
-            accounts,
-            data: cix.data.clone(),
-        });
-    }
-    let recompiled = V0Msg::try_compile(&payer_pk, &ixs, &[realistic_alt.clone()], msg.recent_blockhash).ok()?;
-    let n_sigs = usize::from(recompiled.header.num_required_signatures).max(1);
-    let revtx = VersionedTransaction {
-        signatures: vec![solana_sdk::signature::Signature::default(); n_sigs],
-        message: VersionedMessage::V0(recompiled),
-    };
-    bincode::serialized_size(&revtx).ok().map(|n| n as usize)
-}
+// `derive_pumpswap_fee_accounts`, `collect_prioritized_alt_keys`, `build_realistic_p2_static_alt`,
+// and `estimate_realistic_v0_tx_bytes` are hosted in `arb_b2b_engine::blackbox_v0` for direct
+// Windows MinGW-GNU unit testability (`T4`).
 
 async fn fetch_confirmed_tx_json(
     http_client: &reqwest::Client,
@@ -3958,87 +3702,6 @@ fn extend_universe_svm_extra_keys(
     }
 }
 
-fn derive_pumpswap_fee_accounts(
-    uni_opt: Option<&PoolUniverse>,
-    store: &AccountStore,
-    payer_pk: &Pubkey,
-    wsol_mint: &Pubkey,
-    usdc_mint: &Pubkey,
-) -> Vec<Pubkey> {
-    let spl_token_pid: Pubkey = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".parse().unwrap();
-    let ata_pid: Pubkey = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL".parse().unwrap();
-    let ps_pid: Pubkey = PUMPSWAP_PROGRAM_STR.parse().expect("pumpswap pid");
-
-    let mut out = Vec::new();
-    let mut seen = FxHashSet::default();
-    let mut push_unique = |pk: Pubkey| {
-        if pk != Pubkey::default() && seen.insert(pk) {
-            out.push(pk);
-        }
-    };
-
-    if let Ok(gcfg) = Pubkey::from_str(PUMPSWAP_GLOBAL_CONFIG_STR) {
-        push_unique(gcfg);
-    }
-    if let Ok(fcfg) = Pubkey::from_str(PUMPSWAP_FEE_CONFIG_STR) {
-        push_unique(fcfg);
-    }
-    push_unique(Pubkey::find_program_address(&[b"global_volume_accumulator"], &ps_pid).0);
-    push_unique(
-        Pubkey::find_program_address(&[b"user_volume_accumulator", payer_pk.as_ref()], &ps_pid).0,
-    );
-
-    let mut quote_pairs: Vec<(Pubkey, Pubkey)> = vec![
-        (spl_token_pid, *wsol_mint),
-        (spl_token_pid, *usdc_mint),
-    ];
-    if let Some(uni) = uni_opt {
-        for meta in &uni.pools {
-            if meta.dex == ExecutableDex::PumpSwap {
-                let qp = (meta.token_b_program, meta.token_b_mint);
-                if !quote_pairs.contains(&qp) {
-                    quote_pairs.push(qp);
-                }
-            }
-        }
-    }
-
-    let mut push_wallet_and_atas = |wallet: Pubkey| {
-        push_unique(wallet);
-        for &(q_prog, q_mint) in &quote_pairs {
-            let (ata, _) = Pubkey::find_program_address(
-                &[wallet.as_ref(), q_prog.as_ref(), q_mint.as_ref()],
-                &ata_pid,
-            );
-            push_unique(ata);
-        }
-    };
-
-    for def_str in [
-        arb_quote_exact::pumpswap::PUMPSWAP_DEFAULT_PROTOCOL_FEE_RECIPIENT_STR,
-        arb_quote_exact::pumpswap::PUMPSWAP_DEFAULT_BUYBACK_FEE_RECIPIENT_STR,
-    ] {
-        if let Ok(pk) = Pubkey::from_str(def_str) {
-            push_wallet_and_atas(pk);
-        }
-    }
-    if let Ok(gcfg_pk) = Pubkey::from_str(PUMPSWAP_GLOBAL_CONFIG_STR) {
-        if let Some(raw) = store.get_at_slot(&gcfg_pk.to_bytes(), u64::MAX, u64::MAX) {
-            if let Ok(proto_recs) = arb_quote_exact::pumpswap::parse_protocol_fee_recipients(raw) {
-                for b in proto_recs {
-                    push_wallet_and_atas(Pubkey::new_from_array(b));
-                }
-            }
-            if let Ok(buyback_recs) = arb_quote_exact::pumpswap::parse_buyback_fee_recipients(raw) {
-                for b in buyback_recs {
-                    push_wallet_and_atas(Pubkey::new_from_array(b));
-                }
-            }
-        }
-    }
-    out
-}
-
 fn v0_tx_needs_alt_extension_refresh(raw_tx: &[u8], target_alt: &Pubkey, cur_len: usize) -> bool {
     let mut c = 0usize;
     let Some(num_sigs) = arb_network::read_compact_u16(raw_tx, &mut c) else {
@@ -4233,6 +3896,11 @@ fn apply_alt_table_rent_delta(
     let rent_delta = post_table_lamports.saturating_sub(pre_table_lamports);
     if rent_delta > 0 {
         alt_rent_lamports.fetch_add(rent_delta, Ordering::Relaxed);
+    } else if pre_table_lamports > post_table_lamports {
+        let reclaimed = pre_table_lamports - post_table_lamports;
+        let _ = alt_rent_lamports.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(reclaimed))
+        });
     }
     if tx_fee_lamports > 0 {
         session_pnl.fetch_sub(tx_fee_lamports as i64, Ordering::Relaxed);
@@ -4591,7 +4259,13 @@ async fn submit_jito_and_kolibrio_and_record(
     let mut non_jito_arrival = false;
     let allow_jito_leader = if jito_direct_enabled && tip_lamports >= 1_000 {
         if leader_tracker_opt
-            .and_then(|t| t.is_jito_arrival_slot(detect_slot, slot_elapsed_ms, 400))
+            .and_then(|t| {
+                t.is_jito_arrival_slot(
+                    detect_slot,
+                    slot_elapsed_ms,
+                    GLOBAL_SLOT_DURATION_MS.load(Ordering::Relaxed),
+                )
+            })
             == Some(false)
         {
             jito_leader_skips_cl.fetch_add(1, Ordering::Relaxed);
@@ -4691,6 +4365,7 @@ async fn submit_jito_and_kolibrio_and_record(
             Some(rec_cl),
             Some(infl_cl),
             used_chan,
+            source == "SHRED",
             signed,
             solve_us,
             wsol_mint,
@@ -4795,6 +4470,7 @@ async fn submit_blockrazor_and_record(
                 Some(rec_cl),
                 Some(infl_cl),
                 "blockrazor_swqos",
+                source == "SHRED",
                 signed,
                 solve_us,
                 wsol_mint,
@@ -4899,6 +4575,7 @@ async fn submit_erpc_swqos_and_record(
                     Some(&rec_cl),
                     Some(&infl_cl),
                     "erpc_swqos",
+                    source == "SHRED",
                     &signed,
                     solve_us,
                     wsol_mint,
@@ -5593,6 +5270,10 @@ async fn run_frankfurt_b2b_engine(
     // 2. Lock-free Shared State (`SharedPoolUniverse`, `AccountStore`, `ShredDirtySet`, `LockFreeWarmAltCache`)
     let enabled_dexes = parse_enabled_dexes(&config.scanner.dexes);
     let pumpswap_enabled = enabled_dexes.contains(&ExecutableDex::PumpSwap);
+    let slot_duration_ms = config.execution.slot_duration_ms;
+    GLOBAL_SLOT_DURATION_MS.store(slot_duration_ms, Ordering::Relaxed);
+    let cand_freq = Arc::new(CandidateFrequencyTracker::new(4_096));
+    let pool_win_rate = Arc::new(PoolWinRateTracker::default());
     let shared_universe: SharedPoolUniverse = new_shared_pool_universe();
     let max_slot_lag = effective_exact_max_slot_lag(config.execution.exact_max_slot_lag);
     let payer_pk_b58 = payer_pk.to_string();
@@ -5932,6 +5613,17 @@ async fn run_frankfurt_b2b_engine(
             alt_mgr.total_table_count()
         );
     }
+    let persisted_deactivating = AltManager::load_deactivating_alts(
+        Path::new(DEFAULT_ALT_DEACTIVATING_PATH),
+        &payer_pk.to_string(),
+    );
+    if !persisted_deactivating.is_empty() {
+        info!(
+            count = persisted_deactivating.len(),
+            "[ALT] Restored deactivating ALT table(s) awaiting 513-slot cooldown"
+        );
+        alt_mgr.restore_deactivating_records(persisted_deactivating);
+    }
     let alt_mgr = Arc::new(TokioMutex::new(alt_mgr));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5969,7 +5661,7 @@ async fn run_frankfurt_b2b_engine(
         let fb_url = fallback_rpc_url.clone();
         let mut s_rx = shutdown_rx.clone();
         bg_tasks.push(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(400));
+            let mut ticker = tokio::time::interval(Duration::from_millis(slot_duration_ms));
             loop {
                 tokio::select! {
                     _ = s_rx.changed() => {
@@ -6045,13 +5737,7 @@ async fn run_frankfurt_b2b_engine(
     }
 
     let array_radius = config.execution.exact_array_radius.clamp(2, 6);
-    let simgate_retry_ms: u64 = 0;
-    if config.execution.simgate_min_slot_retry_ms != 0 {
-        warn!(
-            configured_ms = config.execution.simgate_min_slot_retry_ms,
-            "[SIM-GATE] Enforcing 0-retry local RPC pre-sim (overriding simgate_min_slot_retry_ms to 0)"
-        );
-    }
+    let simgate_retry_ms = config.execution.simgate_min_slot_retry_ms;
     let preblock_skip_window_ms = config.execution.preblock_skip_window_ms;
     let fee_oracle = Arc::new(PlRwLock::new(PoolFeeOracle::new(32)));
     let shredstream_live_send = config.execution.shredstream_preblock_live_send;
@@ -7197,6 +6883,7 @@ async fn run_frankfurt_b2b_engine(
         let store_cur = Arc::clone(&exact_store);
         let tel_cur = telemetry.clone();
         let alt_miss_cur = alt_miss_tx.clone();
+        let freq_cur = Arc::clone(&cand_freq);
         let kamino_cur = kamino_reserves.clone();
         let alt_cur = Arc::clone(&warm_alt_cache);
         let rep_watch_tx = replace_watch_tx.clone();
@@ -7263,6 +6950,7 @@ async fn run_frankfurt_b2b_engine(
                 vec![Arc::clone(&pinax_arc) as Arc<dyn PoolDiscoverySource>];
 
             let mut ticker = tokio::time::interval(Duration::from_secs(refresh_secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut fast_boot_followup_at: Option<tokio::time::Instant> = None;
             loop {
                 tokio::select! {
@@ -7455,6 +7143,7 @@ async fn run_frankfurt_b2b_engine(
                                             &usdc_mint,
                                             &payer_pk,
                                             Some(&st_ro),
+                                            Some(&freq_cur),
                                             ALT_MAX_ADDRESSES,
                                         )
                                     };
@@ -7568,6 +7257,8 @@ async fn run_frankfurt_b2b_engine(
                                         "[CURATOR] freeze_after_warmup=true — freezing PoolUniverse & Geyser subscription after Epoch 2 warm-up"
                                     );
                                     break;
+                                } else {
+                                    ticker.reset();
                                 }
                             }
                             Err(e) => {
@@ -7896,8 +7587,12 @@ async fn run_frankfurt_b2b_engine(
         let shred_swqos_max_prio_lamports = config.execution.shred_swqos_max_prio_lamports;
         let shred_swqos_tier2_max_prio_lamports =
             config.execution.shred_swqos_tier2_max_prio_lamports;
+        let shred_tier2_min_gross_lamports = config.execution.shred_tier2_min_gross_lamports;
         let jito_min_gross_lamports = config.execution.jito_min_gross_lamports;
+        let jito_option_b_prio_lamports = config.execution.jito_option_b_prio_lamports;
         let jito_bundle_only = config.execution.jito_bundle_only;
+        let cand_freq_ing = Arc::clone(&cand_freq);
+        let win_rate_ing = Arc::clone(&pool_win_rate);
         let jito_tip_share_bps: u64 =
             ((config.fees.tip_profit_share_pct * 100.0).round() as u64).clamp(4_500, 6_500);
         let br_zero_revert_fast = config.blockrazor.revert_protection
@@ -7953,6 +7648,7 @@ async fn run_frankfurt_b2b_engine(
                     let mut last_eval_slot_by_mint: HashMap<Pubkey, (u64, u64)> = HashMap::new();
                     let mut pair_slot_dedup: FxHashMap<[u16; 4], u64> = FxHashMap::default();
                     let mut persistent_pool_cache = PersistentPoolStateCache::new();
+                    let mut static_alt_cache = CachedStaticAltSnapshot::new();
                     let mut pending_geyser_meta: Option<(u64, u64)> = None;
                     let mut pending_geyser_mints: Vec<Pubkey> = Vec::with_capacity(32);
                     let mut seen_shred_sigs: std::collections::VecDeque<[u8; 64]> =
@@ -8350,23 +8046,25 @@ async fn run_frankfurt_b2b_engine(
                                             };
                                             if !has_intra_slot_shred_lock(shred_slot, &writable_watched) {
                                             let reference_tick_poh_ms = reference_tick
-                                                .map(|t| (u64::from(t).saturating_mul(400)) / 64)
+                                                .map(|t| (u64::from(t).saturating_mul(slot_duration_ms)) / 64)
                                                 .unwrap_or(0);
                                             let shred_elapsed_ms = global_slot_elapsed_ms(shred_slot)
                                                 .max(reference_tick_poh_ms);
-                                            let shred_tail_guard_ms = if preblock_skip_window_ms >= 400 {
+                                            let shred_tail_guard_ms = if preblock_skip_window_ms >= slot_duration_ms {
                                                 80
                                             } else {
                                                 preblock_skip_window_ms
                                             };
                                             if !dry_run
                                                 && shred_tail_guard_ms > 0
-                                                && shred_elapsed_ms > 400u64.saturating_sub(shred_tail_guard_ms)
+                                                && shred_elapsed_ms > slot_duration_ms.saturating_sub(shred_tail_guard_ms)
                                             {
                                                 shred_gate_ing.fetch_add(1, Ordering::Relaxed);
                                             } else {
                                             let mut shred_touched_pools = [0u16; 16];
                                             let mut shred_touched_len = 0usize;
+                                            let mut shred_touched_pks: smallvec::SmallVec<[Pubkey; 16]> =
+                                                smallvec::SmallVec::new();
                                             for leg in &decoded_batch.legs {
                                                 if shred_touched_len < shred_touched_pools.len()
                                                     && !shred_touched_pools[..shred_touched_len]
@@ -8375,6 +8073,10 @@ async fn run_frankfurt_b2b_engine(
                                                     shred_touched_pools[shred_touched_len] =
                                                         leg.pool_id;
                                                     shred_touched_len += 1;
+                                                    if let Some(m) = snap.pools.get(usize::from(leg.pool_id)) {
+                                                        shred_touched_pks.push(m.pool_pk);
+                                                        cand_freq_ing.record_pool_hit(m.pool_pk);
+                                                    }
                                                 }
                                             }
                                             let f3_winsor_micro = fee_oracle_ing
@@ -8393,7 +8095,7 @@ async fn run_frankfurt_b2b_engine(
                                                     t.arrival_leader_client_meta(
                                                         shred_slot,
                                                         shred_elapsed_ms,
-                                                        400,
+                                                        slot_duration_ms,
                                                     )
                                                 });
                                             let shred_block_engine_ok = leader_tracker_ing
@@ -8402,13 +8104,13 @@ async fn run_frankfurt_b2b_engine(
                                                     t.is_block_engine_capable_slot(
                                                         shred_slot,
                                                         shred_elapsed_ms,
-                                                        400,
+                                                        slot_duration_ms,
                                                     )
                                                 })
                                                 == Some(true);
                                             let shred_jito_confirmed = leader_tracker_ing
                                                 .as_deref()
-                                                .and_then(|t| t.is_jito_arrival_slot(shred_slot, shred_elapsed_ms, 400))
+                                                .and_then(|t| t.is_jito_arrival_slot(shred_slot, shred_elapsed_ms, slot_duration_ms))
                                                 == Some(true);
                                             let shred_jito_ready = jito_direct_enabled
                                                 && now_mono_ms().saturating_sub(last_disp_ing.load(Ordering::Relaxed))
@@ -8420,7 +8122,7 @@ async fn run_frankfurt_b2b_engine(
                                                 leader_tracker_ing
                                                     .as_deref()
                                                     .map_or(Some(2u64), |t| {
-                                                        t.arrival_leader_br_ev_k(shred_slot, shred_elapsed_ms, 400, true)
+                                                        t.arrival_leader_br_ev_k(shred_slot, shred_elapsed_ms, slot_duration_ms, true)
                                                     })
                                                     .map(|k_geo| {
                                                         if shred_jito_confirmed && shred_jito_ready {
@@ -8462,9 +8164,10 @@ async fn run_frankfurt_b2b_engine(
                                                 leader_geo_skips_ing.fetch_add(1, Ordering::Relaxed);
                                             }
                                             if let Some(ref mut sc) = swqos_cfg_shred {
+                                                let (emp_win_bps, emp_samples) =
+                                                    win_rate_ing.query_for_pools(&shred_touched_pks, true);
                                                 sc.policy_override = Some(shred_swqos_policy);
                                                 sc.max_priority_fee_lamports = Some(eff_shred_swqos_cap);
-                                                sc.local_pool_p90_prio_lamports = None;
                                                 sc.local_pool_p90_micro_per_cu =
                                                     (f3_winsor_micro > 0).then_some(f3_winsor_micro);
                                                 sc.leader_block_engine_ok = shred_block_engine_ok;
@@ -8472,6 +8175,8 @@ async fn run_frankfurt_b2b_engine(
                                                     .map(|m| m.kind)
                                                     .unwrap_or(LeaderClientKind::Unknown);
                                                 sc.tx_v1_egress_enabled = tx_v1_egress_enabled;
+                                                sc.empirical_win_rate_bps = emp_win_bps;
+                                                sc.empirical_sample_count = emp_samples;
                                             }
                                             let shred_inram_ready = !dry_run
                                                 && shredstream_live_send
@@ -8487,9 +8192,9 @@ async fn run_frankfurt_b2b_engine(
                                                 defer_swqos_sign: shred_inram_ready,
                                                 shred_option_b_bidding: true,
                                                 shred_tier2_max_prio_lamports: shred_swqos_tier2_max_prio_lamports,
-                                                shred_tier2_min_gross_lamports: 200_000,
+                                                shred_tier2_min_gross_lamports,
                                                 jito_min_gross_lamports,
-                                                jito_option_b_prio_lamports: 7_500,
+                                                jito_option_b_prio_lamports,
                                                 jito_tip_share_bps,
                                             };
                                             let skip_on_geo = should_skip_shred_solver_on_geo(
@@ -9030,7 +8735,7 @@ async fn run_frankfurt_b2b_engine(
                                                                                 t.is_jito_arrival_slot(
                                                                                     shred_slot,
                                                                                     shred_elapsed_ms,
-                                                                                    400,
+                                                                                    slot_duration_ms,
                                                                                 )
                                                                             })
                                                                             == Some(false));
@@ -9128,14 +8833,18 @@ async fn run_frankfurt_b2b_engine(
                                                         let client_sig_b58 = shred_sig_opt
                                                             .map(|s| bs58::encode(s).into_string())
                                                             .unwrap_or_default();
-                                                        let realistic_p2_alt = build_realistic_p2_static_alt(
-                                                            &snap,
-                                                            &kamino_ing,
-                                                            &wsol_mint,
-                                                            &usdc_mint,
-                                                            &payer_pk,
-                                                            router_program_id_opt,
-                                                        );
+                                                        let realistic_p2_alt = {
+                                                            let st_ro = store_ing.read();
+                                                            static_alt_cache.get_or_build(
+                                                                &snap,
+                                                                &kamino_ing,
+                                                                &wsol_mint,
+                                                                &usdc_mint,
+                                                                &payer_pk,
+                                                                Some(&st_ro),
+                                                                &cand_freq_ing,
+                                                            )
+                                                        };
                                                         let active_alts_snap = alts_ing
                                                             .load()
                                                             .active_lookup_accounts_at_slot(shred_slot);
@@ -9199,6 +8908,7 @@ async fn run_frankfurt_b2b_engine(
                                                             None,
                                                             None,
                                                             "shred_shadow",
+                                                            true,
                                                             &dry_primary,
                                                             solve_us,
                                                             wsol_mint,
@@ -9447,9 +9157,10 @@ async fn run_frankfurt_b2b_engine(
                                     None
                                 };
                                 let geyser_elapsed_ms = global_slot_elapsed_ms(batch_slot);
+                                cand_freq_ing.record_mint_pool_hits(&snap, &mint);
                                 let geyser_jito_confirmed = leader_tracker_ing
                                     .as_deref()
-                                    .and_then(|t| t.is_jito_arrival_slot(batch_slot, geyser_elapsed_ms, 400))
+                                    .and_then(|t| t.is_jito_arrival_slot(batch_slot, geyser_elapsed_ms, slot_duration_ms))
                                     == Some(true);
                                 let geyser_jito_ready = jito_direct_enabled
                                     && now_mono_ms().saturating_sub(last_disp_ing.load(Ordering::Relaxed))
@@ -9461,7 +9172,7 @@ async fn run_frankfurt_b2b_engine(
                                     leader_tracker_ing
                                         .as_deref()
                                         .map_or(Some(3u64), |t| {
-                                            t.arrival_leader_br_ev_k(batch_slot, geyser_elapsed_ms, 400, false)
+                                            t.arrival_leader_br_ev_k(batch_slot, geyser_elapsed_ms, slot_duration_ms, false)
                                         })
                                         .map(|k_geo| {
                                             let eff_k = if geyser_jito_confirmed && geyser_jito_ready {
@@ -9515,6 +9226,14 @@ async fn run_frankfurt_b2b_engine(
                                                 .map(|v| v.as_slice())
                                                 .unwrap_or(&[])
                                         };
+                                    let geyser_touched_pks: smallvec::SmallVec<[Pubkey; 16]> =
+                                        geyser_touched_pools
+                                            .iter()
+                                            .take(16)
+                                            .filter_map(|&pid| snap.pools.get(usize::from(pid)).map(|m| m.pool_pk))
+                                            .collect();
+                                    let (emp_win_bps, emp_samples) =
+                                        win_rate_ing.query_for_pools(&geyser_touched_pks, false);
                                     let f_p90_micro_g = fee_oracle_ing
                                         .try_read()
                                         .map(|o| {
@@ -9531,7 +9250,7 @@ async fn run_frankfurt_b2b_engine(
                                             t.arrival_leader_client_meta(
                                                 batch_slot,
                                                 geyser_elapsed_ms,
-                                                400,
+                                                slot_duration_ms,
                                             )
                                         });
                                     let geyser_block_engine_ok = leader_tracker_ing
@@ -9540,11 +9259,10 @@ async fn run_frankfurt_b2b_engine(
                                             t.is_block_engine_capable_slot(
                                                 batch_slot,
                                                 geyser_elapsed_ms,
-                                                400,
+                                                slot_duration_ms,
                                             )
                                         })
                                         == Some(true);
-                                    sc.local_pool_p90_prio_lamports = None;
                                     sc.local_pool_p90_micro_per_cu =
                                         (f_p90_micro_g > 0).then_some(f_p90_micro_g);
                                     sc.leader_block_engine_ok = geyser_block_engine_ok;
@@ -9552,6 +9270,8 @@ async fn run_frankfurt_b2b_engine(
                                         .map(|m| m.kind)
                                         .unwrap_or(LeaderClientKind::Unknown);
                                     sc.tx_v1_egress_enabled = tx_v1_egress_enabled;
+                                    sc.empirical_win_rate_bps = emp_win_bps;
+                                    sc.empirical_sample_count = emp_samples;
                                 }
                                 let stage2a_policy = Stage2aExecutionPolicy {
                                     min_gross_profit_lamports,
@@ -9615,6 +9335,7 @@ async fn run_frankfurt_b2b_engine(
                                         } else {
                                             continue;
                                         };
+                                    cand_freq_ing.record_route_hit(&snap, &primary_ref.opportunity);
                                     let solve_us =
                                         u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                                     let route = format_route_label(&snap, primary_ref);
@@ -9683,6 +9404,7 @@ async fn run_frankfurt_b2b_engine(
                                             ofa_client_opt
                                                 .map(|c| c.channel_name())
                                                 .unwrap_or("dry_run"),
+                                            false,
                                             &signed,
                                             solve_us,
                                             wsol_mint,
@@ -10266,7 +9988,7 @@ async fn run_frankfurt_b2b_engine(
                                                             t.is_jito_arrival_slot(
                                                                 batch_slot,
                                                                 geyser_elapsed_ms,
-                                                                400,
+                                                                slot_duration_ms,
                                                             )
                                                         })
                                                         == Some(false));
@@ -11612,6 +11334,9 @@ async fn run_frankfurt_b2b_engine(
     {
         let tel_alt = telemetry.clone();
         let store_alt = Arc::clone(&exact_store);
+        let uni_alt = Arc::clone(&shared_universe);
+        let freq_alt = Arc::clone(&cand_freq);
+        let kamino_alt = kamino_reserves.clone();
         let alt_mgr_cl = Arc::clone(&alt_mgr);
         let warm_alt_cl = Arc::clone(&warm_alt_cache);
         let rpc_alt = Arc::clone(&rpc_client);
@@ -11649,15 +11374,18 @@ async fn run_frankfurt_b2b_engine(
                         let Some(missing) = maybe_missing else { break; };
                         alt_miss_cnt.fetch_add(1, Ordering::Relaxed);
                         let cur_slot = store_alt.read().max_slot();
+                        let uni_snap_alt = uni_alt.load();
+                        let ranked_missing =
+                            freq_alt.rank_missing_keys_by_frequency(&uni_snap_alt, missing);
                         tel_alt.try_record(TelemetryEvent::AltExtensionQueued {
                             slot: cur_slot,
-                            missing_keys_count: missing.len() as u32,
+                            missing_keys_count: ranked_missing.len() as u32,
                         });
 
                         // Stage-1 Dry-Run Guard: NEVER submit on-chain CreateLookupTable / ExtendLookupTable TXs!
                         if dry_run {
                             let mut changed_tables: Vec<usize> = Vec::new();
-                            for pk in missing {
+                            for pk in ranked_missing {
                                 if pk == payer_alt.pubkey()
                                     || shadow_alt_tables.iter().any(|t| t.contains(&pk))
                                 {
@@ -11720,13 +11448,67 @@ async fn run_frankfurt_b2b_engine(
                             continue;
                         }
 
+                        // Step 1: Close any previously deactivated ALTs past Solana's >= 513-slot cooldown.
+                        let ready_to_close = {
+                            let guard = alt_mgr_cl.lock().await;
+                            guard.ready_to_close_tables(cur_slot)
+                        };
+                        for d_rec in ready_to_close {
+                            let pre_table_lamports = if let Ok(pk) = d_rec.table_pubkey.parse::<Pubkey>() {
+                                rpc_alt.get_account(&pk).await.map(|a| a.lamports).unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            match arb_executor::alt_manager::real::close_alt_on_chain(
+                                &rpc_alt,
+                                &payer_alt,
+                                &payer_alt.pubkey(),
+                                &d_rec.table_pubkey,
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    let remaining_deact = {
+                                        let mut guard = alt_mgr_cl.lock().await;
+                                        guard.complete_close(&d_rec.table_pubkey);
+                                        guard.deactivating_records().to_vec()
+                                    };
+                                    if let Err(e) = AltManager::save_deactivating_alts(
+                                        Path::new(DEFAULT_ALT_DEACTIVATING_PATH),
+                                        &remaining_deact,
+                                    ) {
+                                        warn!("[ALT] Failed persisting {}: {}", DEFAULT_ALT_DEACTIVATING_PATH, e);
+                                    }
+                                    apply_alt_table_rent_delta(
+                                        pre_table_lamports,
+                                        0,
+                                        arb_b2b_engine::exact_int_solver::BASE_SIGNATURE_FEE_LAMPORTS,
+                                        &alt_rent_cl,
+                                        &session_pnl_alt,
+                                    );
+                                    if let Ok(fresh_bal) = rpc_alt.get_balance(&payer_alt.pubkey()).await {
+                                        let slot_w = store_alt.read().watermark_slot().max(cur_slot);
+                                        update_native_wal_monotonic(&wal_alt, &wal_slot_alt, slot_w, fresh_bal);
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "[ALT] close_alt_on_chain deferred for {} (cooldown slot {}): {}",
+                                        d_rec.table_pubkey,
+                                        d_rec.deactivated_at_slot.saturating_add(ALT_DEACTIVATION_COOLDOWN_SLOTS),
+                                        arb_config::redact_url(&e.to_string())
+                                    );
+                                }
+                            }
+                        }
+
                         let auth_str = payer_alt.pubkey().to_string();
-                        let (active_rec_opt, new_keys, needs_new_table, owned_count) = {
+                        let (mut active_rec_opt, new_keys, mut needs_new_table, mut owned_count) = {
                             let guard = alt_mgr_cl.lock().await;
                             let cached = guard.all_cached_addresses();
                             let mut deduped = Vec::new();
                             let mut seen = HashSet::new();
-                            for pk in missing {
+                            for pk in ranked_missing {
                                 if pk == payer_alt.pubkey() {
                                     continue;
                                 }
@@ -11748,22 +11530,15 @@ async fn run_frankfurt_b2b_engine(
                         if new_keys.is_empty() {
                             continue;
                         }
-                        if needs_new_table && owned_count >= MAX_MANAGED_ALTS {
-                            warn!(
-                                "[ALT] Reached MAX_MANAGED_ALTS ({}) owned tables — skipping new ALT creation",
-                                MAX_MANAGED_ALTS
-                            );
-                            continue;
-                        }
 
-                        let target_keys: Vec<Pubkey> = if needs_new_table {
-                            new_keys.into_iter().take(ALT_MAX_ADDRESSES).collect()
+                        let mut target_keys: Vec<Pubkey> = if needs_new_table {
+                            new_keys.iter().copied().take(ALT_MAX_ADDRESSES).collect()
                         } else if let Some(ref rec) = active_rec_opt {
                             let room = ALT_MAX_ADDRESSES.saturating_sub(rec.len);
                             if room == 0 {
                                 continue;
                             }
-                            new_keys.into_iter().take(room).collect()
+                            new_keys.iter().copied().take(room).collect()
                         } else {
                             continue;
                         };
@@ -11775,17 +11550,8 @@ async fn run_frankfurt_b2b_engine(
                             estimate_alt_provisioning_cost_sol(needs_new_table, target_keys.len());
                         let required_lamports =
                             ((effective_reserve_sol + est_cost_sol) * 1_000_000_000.0) as u64;
-                        match rpc_alt.get_balance(&payer_alt.pubkey()).await {
-                            Ok(bal) if bal >= required_lamports => {}
-                            Ok(bal) => {
-                                warn!(
-                                    "[ALT] Skipping on-chain ALT extension ({} keys): balance {} lamports < required {} lamports",
-                                    target_keys.len(),
-                                    bal,
-                                    required_lamports
-                                );
-                                continue;
-                            }
+                        let cur_bal_lamports = match rpc_alt.get_balance(&payer_alt.pubkey()).await {
+                            Ok(bal) => bal,
                             Err(e) => {
                                 warn!(
                                     "[ALT] Balance check failed before ALT extension: {}",
@@ -11795,6 +11561,182 @@ async fn run_frankfurt_b2b_engine(
                                 backoff_secs = (backoff_secs * 2).min(60);
                                 continue;
                             }
+                        };
+
+                        // Step 2: Rotate coldest table only when saturated (`owned_count >= MAX_MANAGED_ALTS`)
+                        // AND funded to immediately create the replacement (`cur_bal >= required`).
+                        // Never deactivate an existing ALT when underfunded (deactivation does not reclaim
+                        // rent for >= 513 slots and would destroy active ALTs without replacement).
+                        if needs_new_table
+                            && AltManager::should_rotate_alt_before_create(
+                                owned_count,
+                                MAX_MANAGED_ALTS,
+                                cur_bal_lamports,
+                                required_lamports,
+                            )
+                        {
+                            let hot_key_strs: HashSet<String> = {
+                                let st_ro = store_alt.read();
+                                collect_prioritized_alt_keys(
+                                    &uni_snap_alt,
+                                    &kamino_alt,
+                                    &wsol_mint,
+                                    &usdc_mint,
+                                    &payer_alt.pubkey(),
+                                    Some(&st_ro),
+                                    Some(&freq_alt),
+                                    ALT_MAX_ADDRESSES,
+                                )
+                                .into_iter()
+                                .map(|pk| pk.to_string())
+                                .collect()
+                            };
+                            let rotation_prep = {
+                                let mut guard = alt_mgr_cl.lock().await;
+                                if let Some(cold_rec) =
+                                    guard.pick_rotation_candidate(&auth_str, &hot_key_strs)
+                                {
+                                    let cold_pk = cold_rec.table_pubkey.clone();
+                                    if let Some(evicted) =
+                                        guard.begin_rotation(&auth_str, &cold_pk, cur_slot)
+                                    {
+                                        // Strictly evict from WarmAltSnapshot BEFORE DeactivateLookupTable!
+                                        let next_snap =
+                                            warm_alt_cl.load().without_table(&cold_pk);
+                                        warm_alt_cl.publish(next_snap);
+                                        let owned_pks: Vec<String> = guard
+                                            .all_records()
+                                            .iter()
+                                            .filter(|r| r.authority == auth_str)
+                                            .map(|r| r.table_pubkey.clone())
+                                            .collect();
+                                        let deact_list = guard.deactivating_records().to_vec();
+                                        Some((evicted, owned_pks, deact_list))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            };
+
+                            if let Some((evicted_rec, owned_pks, deact_list)) = rotation_prep {
+                                let cold_pk = evicted_rec.table_pubkey.clone();
+                                if let Err(e) = AltManager::save_table_pubkeys(
+                                    Path::new(DEFAULT_ALT_PERSIST_PATH),
+                                    &owned_pks,
+                                ) {
+                                    warn!("[ALT] Failed persisting {}: {}", DEFAULT_ALT_PERSIST_PATH, e);
+                                }
+                                if let Err(e) = AltManager::save_deactivating_alts(
+                                    Path::new(DEFAULT_ALT_DEACTIVATING_PATH),
+                                    &deact_list,
+                                ) {
+                                    warn!("[ALT] Failed persisting {}: {}", DEFAULT_ALT_DEACTIVATING_PATH, e);
+                                }
+                                match arb_executor::alt_manager::real::deactivate_alt_on_chain(
+                                    &rpc_alt,
+                                    &payer_alt,
+                                    &cold_pk,
+                                )
+                                .await
+                                {
+                                    Ok(deact_slot) => {
+                                        let eff_deact_slot = deact_slot.max(cur_slot);
+                                        let (updated_deact, new_owned_cnt, new_active) = {
+                                            let mut guard = alt_mgr_cl.lock().await;
+                                            // Refresh exact on-chain deactivation slot if higher.
+                                            let _ = guard.update_deactivated_slot(
+                                                &cold_pk,
+                                                eff_deact_slot,
+                                            );
+                                            let cnt = guard
+                                                .all_records()
+                                                .iter()
+                                                .filter(|r| r.authority == auth_str)
+                                                .count();
+                                            let act = guard.get(&auth_str).cloned();
+                                            (guard.deactivating_records().to_vec(), cnt, act)
+                                        };
+                                        let _ = AltManager::save_deactivating_alts(
+                                            Path::new(DEFAULT_ALT_DEACTIVATING_PATH),
+                                            &updated_deact,
+                                        );
+                                        apply_alt_table_rent_delta(
+                                            0,
+                                            0,
+                                            arb_b2b_engine::exact_int_solver::BASE_SIGNATURE_FEE_LAMPORTS,
+                                            &alt_rent_cl,
+                                            &session_pnl_alt,
+                                        );
+                                        owned_count = new_owned_cnt;
+                                        active_rec_opt = new_active;
+                                        needs_new_table = active_rec_opt.is_none()
+                                            || active_rec_opt
+                                                .as_ref()
+                                                .is_some_and(|r| r.len >= ALT_MAX_ADDRESSES);
+                                        info!(
+                                            table = %cold_pk,
+                                            deact_slot = eff_deact_slot,
+                                            close_after_slot = eff_deact_slot.saturating_add(ALT_DEACTIVATION_COOLDOWN_SLOTS),
+                                            "[ALT ROTATE] Evicted cold ALT from WarmAltSnapshot and submitted DeactivateLookupTable"
+                                        );
+                                    }
+                                    Err(e) => {
+                                        warn!(
+                                            "[ALT ROTATE] DeactivateLookupTable failed for {} (rolling back): {}",
+                                            cold_pk,
+                                            arb_config::redact_url(&e.to_string())
+                                        );
+                                        let (rb_owned, rb_deact) = {
+                                            let mut guard = alt_mgr_cl.lock().await;
+                                            guard.rollback_rotation(evicted_rec);
+                                            warm_alt_cl.publish(WarmAltSnapshot::from_alt_manager(&guard));
+                                            let owned_pks: Vec<String> = guard
+                                                .all_records()
+                                                .iter()
+                                                .filter(|r| r.authority == auth_str)
+                                                .map(|r| r.table_pubkey.clone())
+                                                .collect();
+                                            (owned_pks, guard.deactivating_records().to_vec())
+                                        };
+                                        let _ = AltManager::save_table_pubkeys(
+                                            Path::new(DEFAULT_ALT_PERSIST_PATH),
+                                            &rb_owned,
+                                        );
+                                        let _ = AltManager::save_deactivating_alts(
+                                            Path::new(DEFAULT_ALT_DEACTIVATING_PATH),
+                                            &rb_deact,
+                                        );
+                                    }
+                                }
+                            }
+                            if needs_new_table && owned_count >= MAX_MANAGED_ALTS {
+                                warn!(
+                                    "[ALT] Reached MAX_MANAGED_ALTS ({}) owned tables — skipping new ALT creation",
+                                    MAX_MANAGED_ALTS
+                                );
+                                continue;
+                            }
+                            if !needs_new_table {
+                                if let Some(ref rec) = active_rec_opt {
+                                    let room = ALT_MAX_ADDRESSES.saturating_sub(rec.len);
+                                    target_keys = new_keys.into_iter().take(room).collect();
+                                }
+                            }
+                        }
+
+                        if target_keys.is_empty() {
+                            continue;
+                        }
+                        if cur_bal_lamports < required_lamports {
+                            warn!(
+                                "[ALT] Skipping on-chain ALT extension ({} keys): balance {} lamports < required {} lamports",
+                                target_keys.len(),
+                                cur_bal_lamports,
+                                required_lamports
+                            );
+                            continue;
                         }
 
                         let base_record = if needs_new_table {
@@ -12144,6 +12086,7 @@ async fn run_frankfurt_b2b_engine(
                         None,
                         None,
                         chan_label,
+                        false,
                         &signed,
                         solve_us,
                         wsol_mint,
@@ -12200,6 +12143,7 @@ async fn run_frankfurt_b2b_engine(
                     Some(&rec_ws_sent),
                     Some(&infl_ws_sent),
                     chan_label,
+                    false,
                     signed,
                     0,
                     wsol_mint,
@@ -12219,6 +12163,8 @@ async fn run_frankfurt_b2b_engine(
         let failover_guard_rec = Arc::clone(&reconcile_failover_guard);
         let tel_rec = telemetry.clone();
         let store_rec = Arc::clone(&exact_store);
+        let uni_rec = Arc::clone(&shared_universe);
+        let win_rate_rec = Arc::clone(&pool_win_rate);
         let risk_rec = Arc::clone(&risk_mgr);
         let risk_path_rec = risk_state_path.clone();
         let infl_rec = Arc::clone(&inflight_txs);
@@ -12544,6 +12490,18 @@ async fn run_frankfurt_b2b_engine(
                                         },
                                         realized_rebate_lamports: item.rebate_lamports,
                                     });
+                                    {
+                                        let uni_snap_r = uni_rec.load();
+                                        for &pid in &item.leg_pool_ids {
+                                            if let Some(m) = uni_snap_r.pools.get(usize::from(pid)) {
+                                                win_rate_rec.record_landed(
+                                                    m.pool_pk,
+                                                    item.is_shred_source,
+                                                    true,
+                                                );
+                                            }
+                                        }
+                                    }
                             }
                             for (sig, st, mut item) in settled_err {
                                 let has_active_sibling = inflight
@@ -12652,6 +12610,18 @@ async fn run_frankfurt_b2b_engine(
                                     realized_net_usdc_micro: 0,
                                     realized_rebate_lamports: 0,
                                 });
+                                if penalize_risk {
+                                    let uni_snap_r = uni_rec.load();
+                                    for &pid in &item.leg_pool_ids {
+                                        if let Some(m) = uni_snap_r.pools.get(usize::from(pid)) {
+                                            win_rate_rec.record_landed(
+                                                m.pool_pk,
+                                                item.is_shred_source,
+                                                false,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             }
                         }
@@ -12684,6 +12654,17 @@ async fn run_frankfurt_b2b_engine(
                                     realized_net_usdc_micro: 0,
                                     realized_rebate_lamports: 0,
                                 });
+                                {
+                                    let uni_snap_r = uni_rec.load();
+                                    for &pid in &it.leg_pool_ids {
+                                        if let Some(m) = uni_snap_r.pools.get(usize::from(pid)) {
+                                            win_rate_rec.record_expired(
+                                                m.pool_pk,
+                                                it.is_shred_source,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                         if inflight.is_empty() {
@@ -12935,6 +12916,7 @@ fn record_dispatch_and_maybe_queue_reconcile(
     reconcile_tx: Option<&mpsc::Sender<DispatchedPending>>,
     inflight_txs: Option<&AtomicUsize>,
     channel: &str,
+    is_shred_source: bool,
     signed: &SignedV0Payload,
     solve_us: u64,
     wsol_mint: Pubkey,
@@ -12972,6 +12954,8 @@ fn record_dispatch_and_maybe_queue_reconcile(
                 use_own_wsol: signed.opportunity.use_own_wsol && is_wsol,
                 is_blockrazor: channel == "blockrazor_swqos",
                 is_swqos: channel == "erpc_swqos",
+                is_shred_source,
+                leg_pool_ids: signed.opportunity.legs.iter().map(|l| l.pool_id).collect(),
                 expected_net_raw: signed.opportunity.net_profit_raw,
                 rebate_lamports: signed.opportunity.partner_rebate_lamports,
                 fee_lamports: signed.opportunity.base_tx_fee_lamports,

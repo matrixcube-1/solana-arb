@@ -126,17 +126,41 @@ impl GraphCurator {
         }
     }
 
+    /// Safe 5-DEX RT production envelope: `2,500–4,500` active pools (`~18k–35k` routes),
+    /// scaling up to hard-capped `8,000` pools (`max_curated_pools`) with bounded array
+    /// prewarming radius (`<= 2` above `3,500` pools) so Geyser & RPC hydration stay bounded.
+    pub fn effective_prewarm_radius_for_pool_count(
+        configured_radius: i32,
+        planned_pools: usize,
+    ) -> i32 {
+        if planned_pools > 3_500 {
+            configured_radius.clamp(1, 2)
+        } else if planned_pools > 2_500 {
+            configured_radius.clamp(1, 3)
+        } else {
+            configured_radius.max(1)
+        }
+    }
+
     /// Derive pre-warmed `TickArray` / `BinArray` PDAs around `active_tick_or_bin`:
     /// - `MeteoraDlmm` does NOT require `tick_or_bin_spacing` and pre-warms `±r.max(6)` `BinArray`s
     ///   (matching `AccountStore::build_at_slot_ro`'s `radius.max(6)`!).
     /// - `RaydiumClmm` & `OrcaWhirlpool` clamp array starts to protocol bounds `[-443_636..=443_636]`
     ///   so wide-spacing Splash Pools never pollute ALTs with out-of-bounds phantom PDAs.
     pub fn derive_prewarmed_arrays(&self, p: &RawDiscoveredPool) -> Vec<Pubkey> {
+        self.derive_prewarmed_arrays_with_radius(p, self.cfg.prewarm_array_radius.max(1))
+    }
+
+    pub fn derive_prewarmed_arrays_with_radius(
+        &self,
+        p: &RawDiscoveredPool,
+        radius: i32,
+    ) -> Vec<Pubkey> {
         let Some(active) = p.active_tick_or_bin else {
             return Vec::new();
         };
         let pool_bytes = p.pool_pk.to_bytes();
-        let r = self.cfg.prewarm_array_radius.max(1);
+        let r = radius.max(1);
         let mut out = Vec::new();
         match p.dex {
             ExecutableDex::RaydiumClmm => {
@@ -558,14 +582,25 @@ impl GraphCurator {
         ranked_groups.sort_by(|a, b| b.score_scaled.cmp(&a.score_scaled));
 
         let cap = self.cfg.max_curated_pools.max(2);
-        let mut final_pools: Vec<CuratedPoolMeta> = Vec::with_capacity(cap);
-        for (_depth, bp) in hub_bridge_candidates
+        let bridge_selected: Vec<CuratedPoolMeta> = hub_bridge_candidates
             .into_iter()
-            .take(self.cfg.max_hub_bridge_pools) {
-            if final_pools.len() < cap {
-                rep.prewarmed_alt_arrays += bp.prewarmed_arrays.len();
-                final_pools.push(bp);
+            .take(self.cfg.max_hub_bridge_pools)
+            .map(|(_, bp)| bp)
+            .take(cap)
+            .collect();
+        let mut planned_pools = bridge_selected.len();
+        for grp in &ranked_groups {
+            if planned_pools + grp.pools.len() <= cap {
+                planned_pools += grp.pools.len();
             }
+        }
+        let eff_radius =
+            Self::effective_prewarm_radius_for_pool_count(self.cfg.prewarm_array_radius, planned_pools);
+
+        let mut final_pools: Vec<CuratedPoolMeta> = Vec::with_capacity(cap);
+        for bp in bridge_selected {
+            rep.prewarmed_alt_arrays += bp.prewarmed_arrays.len();
+            final_pools.push(bp);
         }
 
         for grp in ranked_groups {
@@ -574,7 +609,7 @@ impl GraphCurator {
             }
             rep.curated_mints += 1;
             for p in &grp.pools {
-                let arrays = self.derive_prewarmed_arrays(p);
+                let arrays = self.derive_prewarmed_arrays_with_radius(p, eff_radius);
                 rep.prewarmed_alt_arrays += arrays.len();
                 final_pools.push(self.to_curated_meta(p, arrays, grp.score_scaled));
             }

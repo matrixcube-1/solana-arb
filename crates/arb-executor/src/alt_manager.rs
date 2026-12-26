@@ -91,6 +91,13 @@ pub const ALT_USEFUL_THRESHOLD: usize = 32;
 /// Max accounts per ALT (Solana program constant).
 pub const ALT_MAX_ADDRESSES: usize = 256;
 
+/// Solana `SlotHashes` deactivation cooldown: an ALT deactivated at slot `S`
+/// cannot be closed (`CloseLookupTable`) until `current_slot >= S + 513`.
+pub const ALT_DEACTIVATION_COOLDOWN_SLOTS: u64 = 513;
+
+/// Max bounded entries retained in `AltManager::deactivating_tables`.
+pub const MAX_DEACTIVATING_ALTS: usize = 32;
+
 /// Max addresses you can add per `ExtendLookupTable` instruction.
 pub const EXTEND_BATCH_LIMIT: usize = 30;
 /// Safe per-TX extend batch size so `[set_compute_unit_price, extend_lookup_table]` fits under the
@@ -460,6 +467,13 @@ impl AltRecord {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeactivatingAltRecord {
+    pub table_pubkey: String,
+    pub authority: String,
+    pub deactivated_at_slot: u64,
+}
+
 /// Thread-safe manager that caches ALT metadata and dedupes creation.
 ///
 /// The cache is keyed by **authority** (typically the bot's payer),
@@ -475,6 +489,8 @@ pub struct AltManager {
     /// deduplicated by `table_pubkey` so V0 message compilation can compress across ALL tables
     /// simultaneously without evicting already-paid 256-entry ALTs.
     all_tables: Vec<AltRecord>,
+    /// Deactivating ALTs awaiting the Solana `>= 513`-slot cooldown before `CloseLookupTable`.
+    deactivating_tables: Vec<DeactivatingAltRecord>,
 }
 
 impl AltManager {
@@ -527,6 +543,179 @@ impl AltManager {
     /// All cached ALTs available for multi-ALT V0 compilation.
     pub fn all_records(&self) -> &[AltRecord] {
         &self.all_tables
+    }
+
+    /// Evict `table_pubkey` from active/snapshot tables BEFORE submitting `DeactivateLookupTable`
+    /// and track `deactivated_at_slot` for the Solana `>= 513`-slot `CloseLookupTable` cooldown.
+    pub fn begin_rotation(
+        &mut self,
+        authority: &str,
+        table_pubkey: &str,
+        deactivated_at_slot: u64,
+    ) -> Option<AltRecord> {
+        let pos = self
+            .all_tables
+            .iter()
+            .position(|r| r.table_pubkey == table_pubkey && r.authority == authority)?;
+        let removed = self.all_tables.remove(pos);
+
+        if self
+            .tables
+            .get(authority)
+            .is_some_and(|cur| cur.table_pubkey == table_pubkey)
+        {
+            self.tables.remove(authority);
+            if let Some(replacement) = self
+                .all_tables
+                .iter()
+                .filter(|r| r.authority == authority)
+                .min_by_key(|r| (r.len >= ALT_MAX_ADDRESSES, r.len))
+                .cloned()
+            {
+                self.tables.insert(authority.to_string(), replacement);
+            }
+        }
+
+        if let Some(existing) = self
+            .deactivating_tables
+            .iter_mut()
+            .find(|d| d.table_pubkey == table_pubkey)
+        {
+            existing.deactivated_at_slot = existing.deactivated_at_slot.max(deactivated_at_slot);
+        } else {
+            if self.deactivating_tables.len() >= MAX_DEACTIVATING_ALTS {
+                self.deactivating_tables.remove(0);
+            }
+            self.deactivating_tables.push(DeactivatingAltRecord {
+                table_pubkey: removed.table_pubkey.clone(),
+                authority: removed.authority.clone(),
+                deactivated_at_slot,
+            });
+        }
+        Some(removed)
+    }
+
+    /// Refresh `deactivated_at_slot` monotonically for a table already in `deactivating_tables`
+    /// once `DeactivateLookupTable` lands on-chain at a higher slot than the pre-send snapshot.
+    pub fn update_deactivated_slot(&mut self, table_pubkey: &str, deactivated_at_slot: u64) -> bool {
+        if let Some(existing) = self
+            .deactivating_tables
+            .iter_mut()
+            .find(|d| d.table_pubkey == table_pubkey)
+        {
+            existing.deactivated_at_slot = existing.deactivated_at_slot.max(deactivated_at_slot);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Determine whether an existing owned ALT should be rotated (`begin_rotation` +
+    /// `DeactivateLookupTable`) before creating a new ALT.
+    ///
+    /// Never rotates when `owned_count == 0` or `cur_bal_lamports < required_lamports`:
+    /// deactivation does not reclaim rent for `>= 513` slots, so rotating while underfunded
+    /// would destroy an active ALT and then skip creating its replacement.
+    pub fn should_rotate_alt_before_create(
+        owned_count: usize,
+        max_managed_alts: usize,
+        cur_bal_lamports: u64,
+        required_lamports: u64,
+    ) -> bool {
+        if owned_count == 0 || max_managed_alts == 0 || cur_bal_lamports < required_lamports {
+            return false;
+        }
+        owned_count >= max_managed_alts
+    }
+
+    /// Roll back a local rotation transition if `DeactivateLookupTable` failed before landing on-chain.
+    pub fn rollback_rotation(&mut self, record: AltRecord) {
+        self.deactivating_tables
+            .retain(|d| d.table_pubkey != record.table_pubkey);
+        self.insert(record);
+    }
+
+    /// Pick the coldest authority-owned table for rotation (least overlap with `hot_keys`,
+    /// preferring full tables and oldest `created_at_slot`).
+    pub fn pick_rotation_candidate(
+        &self,
+        authority: &str,
+        hot_keys: &std::collections::HashSet<String>,
+    ) -> Option<AltRecord> {
+        self.all_tables
+            .iter()
+            .filter(|r| r.authority == authority)
+            .min_by_key(|r| {
+                let hot_overlap = r.addresses.iter().filter(|a| hot_keys.contains(*a)).count();
+                let has_room = r.len < ALT_MAX_ADDRESSES;
+                (has_room, hot_overlap, r.created_at_slot)
+            })
+            .cloned()
+    }
+
+    /// Return all deactivating ALTs whose `>= 513`-slot Solana cooldown has elapsed at `current_slot`.
+    pub fn ready_to_close_tables(&self, current_slot: u64) -> Vec<DeactivatingAltRecord> {
+        self.deactivating_tables
+            .iter()
+            .filter(|d| {
+                current_slot >= d.deactivated_at_slot.saturating_add(ALT_DEACTIVATION_COOLDOWN_SLOTS)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn deactivating_records(&self) -> &[DeactivatingAltRecord] {
+        &self.deactivating_tables
+    }
+
+    pub fn complete_close(&mut self, table_pubkey: &str) -> Option<DeactivatingAltRecord> {
+        let pos = self
+            .deactivating_tables
+            .iter()
+            .position(|d| d.table_pubkey == table_pubkey)?;
+        Some(self.deactivating_tables.remove(pos))
+    }
+
+    pub fn save_deactivating_alts(
+        path: &std::path::Path,
+        entries: &[DeactivatingAltRecord],
+    ) -> std::io::Result<()> {
+        let pairs: Vec<(String, u64)> = entries
+            .iter()
+            .map(|d| (d.table_pubkey.clone(), d.deactivated_at_slot))
+            .collect();
+        Self::write_pending_alts(path, &pairs)
+    }
+
+    pub fn load_deactivating_alts(
+        path: &std::path::Path,
+        authority: &str,
+    ) -> Vec<DeactivatingAltRecord> {
+        Self::load_pending_alts(path)
+            .into_iter()
+            .take(MAX_DEACTIVATING_ALTS)
+            .map(|(table_pubkey, deactivated_at_slot)| DeactivatingAltRecord {
+                table_pubkey,
+                authority: authority.to_string(),
+                deactivated_at_slot,
+            })
+            .collect()
+    }
+
+    pub fn restore_deactivating_records(&mut self, recs: Vec<DeactivatingAltRecord>) {
+        for rec in recs {
+            if self
+                .deactivating_tables
+                .iter()
+                .any(|d| d.table_pubkey == rec.table_pubkey)
+            {
+                continue;
+            }
+            if self.deactivating_tables.len() >= MAX_DEACTIVATING_ALTS {
+                break;
+            }
+            self.deactivating_tables.push(rec);
+        }
     }
 
     /// Total number of cached ALTs across `all_tables`.
@@ -847,8 +1036,8 @@ pub mod real {
     /// Time we wait between `CreateLookupTable` and the first
     /// `ExtendLookupTable` that references the new ALT. Solana guarantees
     /// that a freshly created ALT becomes visible to validators in the
-    /// slot **after** its creation (~400 ms), so we wait a shade more to
-    /// account for the slot we're already in.
+    /// slot **after** its creation (`~1 slot = DEFAULT_SLOT_DURATION_MS`), so we
+    /// wait a shade more to account for the slot we're already in.
     pub const ALT_POST_CREATE_SETTLE_MS: u64 = 450;
 
     /// [SYN-F06] Minimum settle time after `ExtendLookupTable` confirms on-chain.
@@ -1207,6 +1396,79 @@ pub mod real {
             )));
         }
         parse_onchain_alt_account_readonly(table_pubkey, &acct.data)
+    }
+
+    /// Submit `DeactivateLookupTable` on-chain and return the current slot at confirmation.
+    pub async fn deactivate_alt_on_chain(
+        rpc: &NonblockingRpcClient,
+        authority: &Keypair,
+        table_pubkey: &str,
+    ) -> Result<u64, AltError> {
+        let table_pk = Pubkey::from_str(table_pubkey)
+            .map_err(|_| AltError::InvalidPubkey(table_pubkey.to_string()))?;
+        let ix = deactivate_lookup_table_ix(&table_pk, &authority.pubkey());
+        let prio_ix = ComputeBudgetInstruction::set_compute_unit_price(25_000);
+        let confirmed = solana_sdk::commitment_config::CommitmentConfig::confirmed();
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
+        let (blockhash, last_valid_bh) = rpc
+            .get_latest_blockhash_with_commitment(confirmed)
+            .await
+            .map_err(|e| AltError::Rpc(format!("get_latest_blockhash (deactivate): {}", e)))?;
+        let tx = Transaction::new_signed_with_payer(
+            &[prio_ix, ix],
+            Some(&authority.pubkey()),
+            &[authority],
+            blockhash,
+        );
+        let sig = crate::confirmation::real::send_and_confirm_via_statuses(
+            rpc,
+            &tx,
+            last_valid_bh,
+            std::time::Duration::from_secs(45),
+        )
+        .await
+        .map_err(|e| AltError::Rpc(format!("send_and_confirm_via_statuses (deactivate): {}", e)))?;
+        let slot = rpc.get_slot().await.unwrap_or(0);
+        info!(
+            "[ALT] Deactivated ALT {} at slot={} sig={} (cooldown {} slots before close)",
+            table_pk, slot, sig, ALT_DEACTIVATION_COOLDOWN_SLOTS
+        );
+        Ok(slot)
+    }
+
+    /// Submit `CloseLookupTable` on-chain after the `>= 513`-slot cooldown to reclaim rent.
+    pub async fn close_alt_on_chain(
+        rpc: &NonblockingRpcClient,
+        authority: &Keypair,
+        recipient: &Pubkey,
+        table_pubkey: &str,
+    ) -> Result<(), AltError> {
+        let table_pk = Pubkey::from_str(table_pubkey)
+            .map_err(|_| AltError::InvalidPubkey(table_pubkey.to_string()))?;
+        let ix = close_lookup_table_ix(&table_pk, &authority.pubkey(), recipient);
+        let prio_ix = ComputeBudgetInstruction::set_compute_unit_price(25_000);
+        let confirmed = solana_sdk::commitment_config::CommitmentConfig::confirmed();
+        arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
+        let (blockhash, last_valid_bh) = rpc
+            .get_latest_blockhash_with_commitment(confirmed)
+            .await
+            .map_err(|e| AltError::Rpc(format!("get_latest_blockhash (close): {}", e)))?;
+        let tx = Transaction::new_signed_with_payer(
+            &[prio_ix, ix],
+            Some(&authority.pubkey()),
+            &[authority],
+            blockhash,
+        );
+        let sig = crate::confirmation::real::send_and_confirm_via_statuses(
+            rpc,
+            &tx,
+            last_valid_bh,
+            std::time::Duration::from_secs(45),
+        )
+        .await
+        .map_err(|e| AltError::Rpc(format!("send_and_confirm_via_statuses (close): {}", e)))?;
+        info!("[ALT] Closed ALT {} and reclaimed rent sig={}", table_pk, sig);
+        Ok(())
     }
 }
 
@@ -1723,6 +1985,156 @@ mod tests {
         // At slot 106: both batches are warm (`106 >= 105 + 1`).
         assert_eq!(snap.warm_address_count_at_slot(106), 2);
     }
+
+    #[test]
+    fn alt_rotation_evicts_snapshot_and_enforces_513_slot_cooldown_before_close() {
+        let mut mgr = AltManager::new();
+        mgr.insert(AltRecord {
+            table_pubkey: "ALT_COLD_1".into(),
+            authority: "AUTH_1".into(),
+            len: 256,
+            created_at_slot: 100,
+            last_extended_slot_start_index: 0,
+            addresses: vec!["ADDR_COLD_1".into()],
+        });
+        mgr.insert(AltRecord {
+            table_pubkey: "ALT_HOT_2".into(),
+            authority: "AUTH_1".into(),
+            len: 120,
+            created_at_slot: 200,
+            last_extended_slot_start_index: 0,
+            addresses: vec!["ADDR_HOT_2".into()],
+        });
+
+        let cache = LockFreeWarmAltCache::new();
+        cache.publish(WarmAltSnapshot::from_alt_manager(&mgr));
+        assert_eq!(cache.load().tables.len(), 2);
+
+        // Step 1: Evict rotating table from WarmAltSnapshot BEFORE DeactivateLookupTable.
+        let evicted = mgr
+            .begin_rotation("AUTH_1", "ALT_COLD_1", 1_000)
+            .expect("rotation state machine must evict target table before deactivation");
+        assert_eq!(evicted.table_pubkey, "ALT_COLD_1");
+        cache.publish(WarmAltSnapshot::from_alt_manager(&mgr));
+
+        let post_evict_snap = cache.load();
+        assert!(
+            !post_evict_snap
+                .tables
+                .iter()
+                .any(|t| t.table_pubkey == "ALT_COLD_1"),
+            "deactivating table must be evicted from WarmAltSnapshot before deactivation"
+        );
+        assert!(
+            post_evict_snap
+                .tables
+                .iter()
+                .any(|t| t.table_pubkey == "ALT_HOT_2"),
+            "non-rotating table must remain warm in WarmAltSnapshot"
+        );
+
+        // Step 2: Enforce >= 513-slot cooldown before CloseLookupTable.
+        assert!(
+            mgr.ready_to_close_tables(1_000).is_empty(),
+            "must not close at deactivation slot"
+        );
+        assert!(
+            mgr.ready_to_close_tables(1_000 + ALT_DEACTIVATION_COOLDOWN_SLOTS - 1)
+                .is_empty(),
+            "must not close at +512 slots (< 513 cooldown)"
+        );
+        let ready = mgr.ready_to_close_tables(1_000 + ALT_DEACTIVATION_COOLDOWN_SLOTS);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].table_pubkey, "ALT_COLD_1");
+        assert_eq!(ready[0].deactivated_at_slot, 1_000);
+
+        // Step 3: Completing close removes table from pending close queue.
+        let closed = mgr
+            .complete_close("ALT_COLD_1")
+            .expect("complete_close must retire closed table");
+        assert_eq!(closed.table_pubkey, "ALT_COLD_1");
+        assert!(mgr.deactivating_records().is_empty());
+    }
+
+    #[test]
+    fn alt_rotation_update_deactivated_slot_enforces_onchain_slot_cooldown() {
+        let mut mgr = AltManager::new();
+        mgr.insert(AltRecord {
+            table_pubkey: "ALT_COLD_1".into(),
+            authority: "AUTH_1".into(),
+            len: 256,
+            created_at_slot: 50,
+            last_extended_slot_start_index: 0,
+            addresses: vec!["ADDR_COLD_1".into()],
+        });
+        assert!(mgr.begin_rotation("AUTH_1", "ALT_COLD_1", 100).is_some());
+        assert!(mgr.update_deactivated_slot("ALT_COLD_1", 120));
+        // Monotonic max: an earlier slot observation must not regress the cooldown anchor.
+        assert!(mgr.update_deactivated_slot("ALT_COLD_1", 90));
+        assert!(!mgr.update_deactivated_slot("ALT_NON_EXISTENT", 200));
+        assert!(
+            mgr.ready_to_close_tables(100 + ALT_DEACTIVATION_COOLDOWN_SLOTS)
+                .is_empty(),
+            "must NOT be ready to close at 100 + 513 = 613 when on-chain deactivation landed at slot 120"
+        );
+        assert!(
+            mgr.ready_to_close_tables(120 + ALT_DEACTIVATION_COOLDOWN_SLOTS - 1)
+                .is_empty(),
+            "must NOT be ready to close at 120 + 512 = 632"
+        );
+        let ready = mgr.ready_to_close_tables(120 + ALT_DEACTIVATION_COOLDOWN_SLOTS);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].table_pubkey, "ALT_COLD_1");
+        assert_eq!(ready[0].deactivated_at_slot, 120);
+    }
+
+    #[test]
+    fn should_rotate_alt_before_create_blocks_self_eviction_when_unfunded() {
+        let underfunded_bal = 107_000_000u64; // e.g. 0.107 SOL left after 1st ALT on 0.25 SOL
+        let funded_bal = 150_000_000u64;
+        let required_lamports = 110_000_000u64; // 0.105 reserve + ~0.005 create/extend
+
+        assert!(
+            !AltManager::should_rotate_alt_before_create(
+                1,
+                8,
+                underfunded_bal,
+                required_lamports
+            ),
+            "must never deactivate sole active ALT when balance < required_lamports"
+        );
+        assert!(
+            !AltManager::should_rotate_alt_before_create(
+                8,
+                8,
+                underfunded_bal,
+                required_lamports
+            ),
+            "must never deactivate even at max_managed_alts when underfunded to replace"
+        );
+        assert!(!AltManager::should_rotate_alt_before_create(
+            0,
+            8,
+            funded_bal,
+            required_lamports
+        ));
+        assert!(
+            !AltManager::should_rotate_alt_before_create(1, 8, funded_bal, required_lamports),
+            "should retain 1st warm ALT and add 2nd when funded and below max_managed_alts"
+        );
+        assert!(AltManager::should_rotate_alt_before_create(
+            8,
+            8,
+            funded_bal,
+            required_lamports
+        ));
+        assert!(AltManager::should_rotate_alt_before_create(
+            1,
+            1,
+            funded_bal,
+            required_lamports
+        ));
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1814,6 +2226,12 @@ impl WarmAltSnapshot {
                 .map(WarmAltTable::from_alt_record)
                 .collect(),
         }
+    }
+
+    pub fn without_table(&self, table_pubkey: &str) -> Self {
+        let mut next = self.clone();
+        next.tables.retain(|t| t.table_pubkey != table_pubkey);
+        next
     }
 
     pub fn warm_address_count_at_slot(&self, current_slot: u64) -> usize {

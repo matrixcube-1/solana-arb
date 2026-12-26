@@ -71,7 +71,8 @@ pub fn observe_slot_first_seen_global_at(slot: u64, observed_ms: u64, allow_back
             }
             let prev_b = &ring[(prev_slot as usize) & 127];
             if let Some(prev_t0) = read_bucket_t0(prev_b, prev_slot) {
-                let extrap = prev_t0.saturating_add(delta.saturating_mul(400));
+                let extrap =
+                    prev_t0.saturating_add(delta.saturating_mul(arb_config::DEFAULT_SLOT_DURATION_MS));
                 // Clamp back-dating to at most 380 ms before `now` so delayed blocks never over-age.
                 anchor_ms = now.min(extrap).max(now.saturating_sub(380)).max(1);
                 break;

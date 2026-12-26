@@ -21,10 +21,23 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-mollusk-svm = "0.18.1"
-solana-account = "5"
-solana-instruction = "4"
-solana-pubkey = "4"
+mollusk-svm = "=0.18.1"
+solana-account = "=5.4.0"
+solana-instruction = "=4.0.0"
+solana-pubkey = "=4.4.0"
+# Pin Agave/Solana 4.4.0 SVM transitive crates so mollusk-svm 0.18.1 resolves
+# solana-svm-transaction 6.0.0 + solana-message 5.1.0 (avoiding 4.5.2 / 8.0.0 E0277).
+solana-svm = "=4.4.0"
+solana-program-runtime = "=4.4.0"
+solana-bpf-loader-program = "=4.4.0"
+solana-system-program = "=4.4.0"
+solana-compute-budget = "=4.4.0"
+solana-transaction-context = "=4.4.0"
+solana-svm-callback = "=4.4.0"
+solana-svm-feature-set = "=4.4.0"
+solana-svm-log-collector = "=4.4.0"
+solana-svm-timings = "=4.4.0"
+solana-syscalls = "=4.4.0"
 EOF
 
 cat > "${BENCH_DIR}/src/main.rs" <<'EOF'
@@ -35,6 +48,8 @@ use solana_pubkey::Pubkey;
 
 const TOKEN_PROGRAM_ID: Pubkey =
     Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+const LOADER_V3_ID: Pubkey =
+    Pubkey::from_str_const("BPFLoaderUpgradeab1e11111111111111111111111");
 const RAYDIUM_CPMM_ID: Pubkey =
     Pubkey::from_str_const("CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C");
 const ORCA_WHIRLPOOL_ID: Pubkey =
@@ -112,8 +127,8 @@ fn main() {
 
     let elf = std::fs::read(&elf_path).expect("read router ELF");
     let mut mollusk = Mollusk::default();
-    // Mollusk 0.18.1 2-arg add_program(&Pubkey, &[u8]) API
-    mollusk.add_program(&program_id, &elf);
+    // Mollusk 0.18.1 add_program takes (&Pubkey, &str); load raw ELF bytes via LoaderV3 API.
+    mollusk.add_program_with_loader_and_elf(&program_id, &LOADER_V3_ID, &elf);
     println!(
         "Loaded {} ({} bytes, budget <= 20,480 B: {}) into Mollusk 0.18.1",
         elf_path,
@@ -127,8 +142,8 @@ fn main() {
     let orca_so = programs_dir.join(format!("{ORCA_WHIRLPOOL_ID}.so"));
     let cpmm_elf = std::fs::read(&cpmm_so).unwrap_or_else(|_| elf.clone());
     let orca_elf = std::fs::read(&orca_so).unwrap_or_else(|_| elf.clone());
-    mollusk.add_program(&RAYDIUM_CPMM_ID, &cpmm_elf);
-    mollusk.add_program(&ORCA_WHIRLPOOL_ID, &orca_elf);
+    mollusk.add_program_with_loader_and_elf(&RAYDIUM_CPMM_ID, &LOADER_V3_ID, &cpmm_elf);
+    mollusk.add_program_with_loader_and_elf(&ORCA_WHIRLPOOL_ID, &LOADER_V3_ID, &orca_elf);
 
     let payer = Pubkey::new_unique();
     let wsol_mint = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
@@ -146,7 +161,7 @@ fn main() {
     let exec_stub = |so_bytes: Vec<u8>| Account {
         lamports: 1_000_000_000,
         data: so_bytes,
-        owner: Pubkey::from_str_const("BPFLoaderUpgradeab1e11111111111111111111111"),
+        owner: LOADER_V3_ID,
         executable: true,
         rent_epoch: 0,
     };
@@ -196,6 +211,13 @@ fn main() {
 }
 EOF
 
+if command -v cargo >/dev/null 2>&1; then
+  if [[ ! -f "${BENCH_DIR}/Cargo.lock" ]] || ! (cd "${BENCH_DIR}" && cargo metadata --locked --format-version 1 >/dev/null 2>&1); then
+    rm -f "${BENCH_DIR}/Cargo.lock"
+    (cd "${BENCH_DIR}" && cargo generate-lockfile)
+  fi
+fi
+
 echo "Created isolated Mollusk 0.18.1 benchmark crate at ${BENCH_DIR}"
 echo "Run:"
-echo "  (cd ${BENCH_DIR} && cargo run --release -- ${ROUTER_SO})"
+echo "  (cd ${BENCH_DIR} && cargo check --locked && cargo run --locked --release -- ${ROUTER_SO})"
