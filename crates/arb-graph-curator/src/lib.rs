@@ -417,5 +417,31 @@ mod tests {
         assert_eq!(rep.rejected_t22_shield, 1);
         assert_eq!(rep.rejected_no_two_way, 2);
         assert_eq!(rep.rejected_toxic_or_honeypot, 4);
+
+        // Classic mode (`counterparty_pool_mode = false`) also splits zero-activity (`no_two_way`)
+        // from active one-way (`honeypot_one_way`).
+        let mut p_c_one_way = sample_valid_pool(ExecutableDex::PumpSwap, wsol, mint_ok, spl_prog);
+        p_c_one_way.buy_count_1h = 3;
+        p_c_one_way.sell_count_1h = 0;
+        let mut p_c_zero = sample_valid_pool(ExecutableDex::OrcaWhirlpool, wsol, mint_ok, spl_prog);
+        p_c_zero.buy_count_1h = 0;
+        p_c_zero.sell_count_1h = 0;
+        let mut classic = GraphCurator::new(
+            CuratorFilterConfig {
+                counterparty_pool_mode: false,
+                ..Default::default()
+            },
+            wsol,
+            usdc,
+        );
+        let rep_classic = classic.curate_raw_pools(
+            vec![p_c_one_way, p_c_zero],
+            490_000_301,
+            arb_b2b_engine::DEFAULT_CALIBRATED_REBATE_BPS,
+            &shared,
+        );
+        assert_eq!(rep_classic.rejected_honeypot_one_way, 1);
+        assert_eq!(rep_classic.rejected_no_two_way, 1);
+        assert_eq!(rep_classic.rejected_toxic_or_honeypot, 2);
     }
 }

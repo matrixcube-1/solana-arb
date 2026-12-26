@@ -284,6 +284,7 @@ pub struct PinaxTokenApiSource {
     pub max_candidates: usize,
     pub geyser_live_pools: Option<SharedGeyserDiscoveredPools>,
     fast_boot_epoch_done: std::sync::atomic::AtomicBool,
+    primary_rpc_backoff_until_unix: std::sync::atomic::AtomicU64,
     cached_jwt: RwLock<Option<(String, u64)>>,
     prefetched_accounts: std::sync::Mutex<Vec<(String, String, Vec<u8>, u64, u64)>>,
 }
@@ -309,6 +310,7 @@ impl PinaxTokenApiSource {
             max_candidates: 16_384,
             geyser_live_pools: None,
             fast_boot_epoch_done: std::sync::atomic::AtomicBool::new(false),
+            primary_rpc_backoff_until_unix: std::sync::atomic::AtomicU64::new(0),
             cached_jwt: RwLock::new(None),
             prefetched_accounts: std::sync::Mutex::new(Vec::new()),
         })
@@ -428,6 +430,12 @@ impl PinaxTokenApiSource {
             let wave_end = (wave_start + 1).min(pages);
             let mut join_set = tokio::task::JoinSet::new();
             for prog_id in PINAX_EXEC_PROGRAMS {
+                if !self.enabled_dexes.is_empty()
+                    && ExecutableDex::from_program_id_str(prog_id)
+                        .is_some_and(|d| !self.enabled_dexes.contains(&d))
+                {
+                    continue;
+                }
                 for page in wave_start..=wave_end {
                     let url = format!(
                         "{}/swaps?network=solana&program_id={}&start_time={}&limit={}&page={}",
@@ -469,6 +477,7 @@ impl PinaxTokenApiSource {
         &self,
         endpoint: &str,
         body: &Value,
+        fast_fail_on_connect: bool,
     ) -> Result<Value> {
         let mut last_err: Option<anyhow::Error> = None;
         for attempt in 0..3u32 {
@@ -491,7 +500,11 @@ impl PinaxTokenApiSource {
                     }
                 },
                 Err(e) => {
+                    let is_conn = e.is_connect() || e.is_timeout();
                     last_err = Some(e.into());
+                    if fast_fail_on_connect && is_conn {
+                        break;
+                    }
                 }
             }
         }
@@ -500,15 +513,26 @@ impl PinaxTokenApiSource {
 
     /// Off-hot-path batched `getMultipleAccounts` helper returning `Pubkey -> (owner_b58, raw_bytes)`.
     /// Caches raw `(pubkey, owner, bytes, slot)` into `prefetched_accounts` and automatically fails over
-    /// to `fallback_rpc_url` on `HTTP 402/403/429` or primary transport errors.
+    /// to `fallback_rpc_url` on `HTTP 402/403/429` or primary transport errors (with 60 s sticky
+    /// primary backoff so Stage-2 pool+aux calls never repeatedly stall on an unreachable primary).
     async fn rpc_get_multiple_accounts(
         &self,
         rpc_url: &str,
         keys: &[Pubkey],
     ) -> Result<FxHashMap<Pubkey, (String, Vec<u8>)>> {
         let mut map = FxHashMap::default();
-        let mut active_endpoint = rpc_url;
-        let mut fallback_logged = false;
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let backoff_until = self
+            .primary_rpc_backoff_until_unix
+            .load(std::sync::atomic::Ordering::Acquire);
+        let mut active_endpoint = match self.fallback_rpc_url.as_deref() {
+            Some(fb) if now_unix < backoff_until && fb != rpc_url => fb,
+            _ => rpc_url,
+        };
+        let mut fallback_logged = active_endpoint != rpc_url;
         for (idx, chunk) in keys.chunks(100).enumerate() {
             if idx > 0 {
                 let pace_ms = if active_endpoint == rpc_url { 5 } else { 250 };
@@ -525,21 +549,37 @@ impl PinaxTokenApiSource {
                 ]
             });
 
-            let resp = match self.rpc_chunk_get_multiple_accounts(active_endpoint, &body).await {
+            let has_distinct_fb = self
+                .fallback_rpc_url
+                .as_deref()
+                .is_some_and(|fb| fb != active_endpoint);
+            let resp = match self
+                .rpc_chunk_get_multiple_accounts(active_endpoint, &body, has_distinct_fb)
+                .await
+            {
                 Ok(v) => v,
                 Err(primary_err) => {
                     if let Some(ref fb) = self.fallback_rpc_url {
                         if active_endpoint != fb.as_str() {
                             if !fallback_logged {
                                 tracing::warn!(
-                                    "[CURATOR] Stage-2 primary RPC failed ({}) — falling back to secondary RPC",
+                                    "[CURATOR] Stage-2 primary RPC failed ({}) — falling back to secondary RPC (60s sticky)",
                                     arb_config::redact_url(&primary_err.to_string())
                                 );
                                 fallback_logged = true;
                             }
+                            let fail_now = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            self.primary_rpc_backoff_until_unix.store(
+                                fail_now.saturating_add(60),
+                                std::sync::atomic::Ordering::Release,
+                            );
                             active_endpoint = fb.as_str();
                             tokio::time::sleep(Duration::from_millis(250)).await;
-                            self.rpc_chunk_get_multiple_accounts(active_endpoint, &body).await?
+                            self.rpc_chunk_get_multiple_accounts(active_endpoint, &body, false)
+                                .await?
                         } else {
                             return Err(primary_err);
                         }
@@ -1134,6 +1174,7 @@ async fn expand_dexscreener_token_pairs(
     mints: &[String],
     dlmm_enabled: bool,
     stats_by_pool: &mut FxHashMap<Pubkey, RollingPoolStats>,
+    pumpswap_priority_mints: &mut FxHashSet<String>,
 ) {
     for (idx, chunk) in mints.chunks(4).enumerate() {
         if idx > 0 {
@@ -1232,6 +1273,11 @@ async fn expand_dexscreener_token_pairs(
                         st.non_hub_mint = Some(quote.to_string());
                     } else if quote_is_hub && !base_is_hub && !base.is_empty() {
                         st.non_hub_mint = Some(base.to_string());
+                    }
+                }
+                if dex_fallback == Some(ExecutableDex::PumpSwap) {
+                    if let Some(ref nh) = st.non_hub_mint {
+                        pumpswap_priority_mints.insert(nh.clone());
                     }
                 }
                 st.vol_1h_usd = st.vol_1h_usd.max(h1_vol);
@@ -1525,7 +1571,8 @@ fn rolling_pool_score(st: &RollingPoolStats) -> f64 {
     } else {
         0.0
     };
-    vol + tvl + f64::from(st.geyser_updates) * 50.0
+    let ps_match_boost = if st.matched_pumpswap_mint { 250.0 } else { 0.0 };
+    vol + tvl + f64::from(st.geyser_updates) * 50.0 + ps_match_boost
 }
 
 fn compute_native_fallback_activity(st: &RollingPoolStats, quote_usd: f64) -> (u32, u32, u32, f64, u32, u32) {
@@ -1811,6 +1858,11 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
             .chain(orca_hints.into_iter())
             .chain(met_hints.into_iter())
         {
+            if !self.enabled_dexes.is_empty()
+                && h.dex_hint.is_some_and(|d| !self.enabled_dexes.contains(&d))
+            {
+                continue;
+            }
             let a_hub = h.mint_a == WSOL_MINT_STR || h.mint_a == USDC_MINT_STR;
             let b_hub = h.mint_b == WSOL_MINT_STR || h.mint_b == USDC_MINT_STR;
             if a_hub && !b_hub {
@@ -1941,6 +1993,7 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
             &expand_mints,
             dlmm_enabled,
             &mut stats_by_pool,
+            &mut pumpswap_priority_mints,
         )
         .await;
 
@@ -2917,7 +2970,8 @@ mod geyser_discovery_tests {
         assert!(!is_rolling_pool_solvency_eligible(&stats[&orca_hp_pk], &enabled));
         assert!(!is_rolling_pool_solvency_eligible(&stats[&dlmm_pk], &enabled));
         assert!(!is_rolling_pool_solvency_eligible(&stats[&other_pk], &enabled));
-        // Native fallback activity unlocks when on-chain quote_usd >= $200.
+        // Native fallback activity unlocks when on-chain quote_usd >= $200, and score receives boost.
+        assert!(rolling_pool_score(&stats[&ray_pk]) > rolling_pool_score(&stats[&other_pk]));
         let (est_swaps, _, _, _, buys, sells) = compute_native_fallback_activity(&stats[&ray_pk], 300.0);
         assert!(est_swaps >= 6 && buys >= 3 && sells >= 3);
     }

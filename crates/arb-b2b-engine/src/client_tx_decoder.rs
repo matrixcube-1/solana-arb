@@ -1122,9 +1122,14 @@ where
 
     let mut same_dex_steps: smallvec::SmallVec<[(usize, Jup6RouteStep); 4]> =
         smallvec::SmallVec::new();
+    let mut has_zero_bps_same_dex = false;
     for (idx, step) in steps.iter().enumerate() {
-        if step.dex == Some(meta.dex) && step.bps > 0 {
-            same_dex_steps.push((idx, *step));
+        if step.dex == Some(meta.dex) {
+            if step.bps > 0 {
+                same_dex_steps.push((idx, *step));
+            } else {
+                has_zero_bps_same_dex = true;
+            }
         }
     }
     let is_final_step = |idx: usize, out_idx: u8| -> bool {
@@ -1137,36 +1142,65 @@ where
         [] => return None,
         &[(idx, s)] => (idx, s),
         &[(idx_a, sa), (idx_b, sb)] => {
-            // Safe fail-closed widening: allow 2 active steps on `meta.dex` ONLY when `acct_indices`
-            // contains a curated `WSOL/USDC` hub-bridge pool on `meta.dex` and the route unambiguously
-            // chains `(MEME -> hub_a -> hub_b)` or `(hub_b -> hub_a -> MEME)` with `meta` as the unique
-            // non-hub pool (never on parallel same-DEX splits or ambiguous multi-hop chains).
-            let has_same_dex_hub_bridge = acct_indices.iter().any(|&a_idx| {
-                key_at(usize::from(a_idx))
-                    .and_then(|pk| universe.pool_index_by_pk.get(&pk).copied())
-                    .and_then(|p| universe.pools.get(usize::from(p)))
-                    .is_some_and(|m| {
-                        m.dex == meta.dex
-                            && is_hub_mint(&m.token_a_mint, wsol_mint, usdc_mint)
-                            && is_hub_mint(&m.token_b_mint, wsol_mint, usdc_mint)
-                    })
-            });
-            if !has_same_dex_hub_bridge {
+            // Safe fail-closed widening: allow 2 active steps on `meta.dex` ONLY when:
+            // 1) there is NO 0-bps step on `meta.dex` (which could inject `meta` unused into `acct_indices`),
+            // 2) `acct_indices` contains a UNIQUE curated `WSOL/USDC` hub-bridge pool on `meta.dex`,
+            // 3) the two steps directly chain `(MEME -> hub_a -> hub_b)` or `(hub_b -> hub_a -> MEME)`
+            //    with `meta_step.output_index == bridge_step.input_index` (or reverse), and
+            // 4) any `WhirlpoolAToB` direction hint on the bridge step agrees with `bridge_meta`.
+            if has_zero_bps_same_dex {
                 return None;
             }
+            let mut bridge_pid_opt: Option<u16> = None;
+            for &a_idx in acct_indices {
+                if let Some(p) = key_at(usize::from(a_idx))
+                    .and_then(|pk| universe.pool_index_by_pk.get(&pk).copied())
+                {
+                    if let Some(m) = universe.pools.get(usize::from(p)) {
+                        if m.dex == meta.dex
+                            && is_hub_mint(&m.token_a_mint, wsol_mint, usdc_mint)
+                            && is_hub_mint(&m.token_b_mint, wsol_mint, usdc_mint)
+                        {
+                            match bridge_pid_opt {
+                                None => bridge_pid_opt = Some(p),
+                                Some(prev) if prev == p => {}
+                                Some(_) => return None, // Ambiguous: >1 curated hub-bridge pool on same DEX.
+                            }
+                        }
+                    }
+                }
+            }
+            let bridge_meta = universe.pools.get(usize::from(bridge_pid_opt?))?;
             let (Some(sm), Some(dm)) = (src_mint_opt, dst_mint_opt) else {
                 return None;
             };
-            let meta_non_hub = if is_hub_mint(&meta.token_a_mint, wsol_mint, usdc_mint)
+            let (meta_hub, meta_non_hub) = if is_hub_mint(&meta.token_a_mint, wsol_mint, usdc_mint)
                 && !is_hub_mint(&meta.token_b_mint, wsol_mint, usdc_mint)
             {
-                meta.token_b_mint
+                (meta.token_a_mint, meta.token_b_mint)
             } else if is_hub_mint(&meta.token_b_mint, wsol_mint, usdc_mint)
                 && !is_hub_mint(&meta.token_a_mint, wsol_mint, usdc_mint)
             {
-                meta.token_a_mint
+                (meta.token_b_mint, meta.token_a_mint)
             } else {
                 return None;
+            };
+            let bridge_dir_ok = |bridge_step: Jup6RouteStep, in_hub: Pubkey, out_hub: Pubkey| -> bool {
+                let expected_a_to_b = if bridge_meta.token_a_mint == in_hub
+                    && bridge_meta.token_b_mint == out_hub
+                {
+                    true
+                } else if bridge_meta.token_b_mint == in_hub
+                    && bridge_meta.token_a_mint == out_hub
+                {
+                    false
+                } else {
+                    return false;
+                };
+                match bridge_step.dir_hint {
+                    Some(Jup6DirHint::WhirlpoolAToB(h)) => h == expected_a_to_b,
+                    _ => true,
+                }
             };
             let a_starts = sa.input_index == 0;
             let b_starts = sb.input_index == 0;
@@ -1177,10 +1211,24 @@ where
                 && dm != meta.token_a_mint
                 && dm != meta.token_b_mint
             {
-                // `MEME -> hub_a (meta) -> hub_b (bridge)`: unique `input_index == 0` non-final step is `meta`.
-                if a_starts && !a_final && !b_starts && b_final {
+                // `MEME -> hub_a (meta) -> hub_b (bridge)`: must directly chain `meta.out == bridge.in`.
+                if a_starts
+                    && !a_final
+                    && !b_starts
+                    && b_final
+                    && idx_a < idx_b
+                    && sa.output_index == sb.input_index
+                    && bridge_dir_ok(sb, meta_hub, dm)
+                {
                     (idx_a, sa)
-                } else if b_starts && !b_final && !a_starts && a_final {
+                } else if b_starts
+                    && !b_final
+                    && !a_starts
+                    && a_final
+                    && idx_b < idx_a
+                    && sb.output_index == sa.input_index
+                    && bridge_dir_ok(sa, meta_hub, dm)
+                {
                     (idx_b, sb)
                 } else {
                     return None;
@@ -1190,10 +1238,24 @@ where
                 && sm != meta.token_a_mint
                 && sm != meta.token_b_mint
             {
-                // `hub_b (bridge) -> hub_a -> MEME (meta)`: unique final non-zero-input step is `meta`.
-                if a_final && !a_starts && b_starts && !b_final {
+                // `hub_b (bridge) -> hub_a -> MEME (meta)`: must directly chain `bridge.out == meta.in`.
+                if a_final
+                    && !a_starts
+                    && b_starts
+                    && !b_final
+                    && idx_b < idx_a
+                    && sb.output_index == sa.input_index
+                    && bridge_dir_ok(sb, sm, meta_hub)
+                {
                     (idx_a, sa)
-                } else if b_final && !b_starts && a_starts && !a_final {
+                } else if b_final
+                    && !b_starts
+                    && a_starts
+                    && !a_final
+                    && idx_a < idx_b
+                    && sa.output_index == sb.input_index
+                    && bridge_dir_ok(sa, sm, meta_hub)
+                {
                     (idx_b, sb)
                 } else {
                     return None;
@@ -6229,6 +6291,64 @@ mod tests {
             (950_000_000..=1_050_000_000).contains(&dec_b.amount_in_raw),
             "expected ~1.0 WSOL for 100 USDC @ $100/SOL, got {}",
             dec_b.amount_in_raw
+        );
+
+        // Negative 3: Non-chained 3-hop (`USDC -> WSOL [Orca bridge 0->1] -> BONK [Raydium 1->2] -> MEME [untracked Orca 2->3]`)
+        // with an unused 0-bps Orca step injecting `meme_pool` into accounts -> MUST fail closed (`None`)!
+        let mut data_adv_3hop = Vec::new();
+        data_adv_3hop.extend_from_slice(&JUP6_ROUTE_V2_DISC);
+        data_adv_3hop.extend_from_slice(&100_000_000u64.to_le_bytes());
+        data_adv_3hop.extend_from_slice(&50_000_000u64.to_le_bytes());
+        data_adv_3hop.extend_from_slice(&50u16.to_le_bytes());
+        data_adv_3hop.extend_from_slice(&0u16.to_le_bytes());
+        data_adv_3hop.extend_from_slice(&0u16.to_le_bytes());
+        data_adv_3hop.extend_from_slice(&4u32.to_le_bytes());
+        // Step 0: Orca bridge USDC->WSOL (0->1, 100%)
+        data_adv_3hop.extend_from_slice(&[47, 0, 0]);
+        data_adv_3hop.extend_from_slice(&10_000u16.to_le_bytes());
+        data_adv_3hop.extend_from_slice(&[0, 1]);
+        // Step 1: Raydium V4 (variant 1) WSOL->BONK (1->2, 100%)
+        data_adv_3hop.push(1);
+        data_adv_3hop.extend_from_slice(&10_000u16.to_le_bytes());
+        data_adv_3hop.extend_from_slice(&[1, 2]);
+        // Step 2: Untracked Orca BONK->MEME (2->3, 100%)
+        data_adv_3hop.extend_from_slice(&[47, 1, 0]);
+        data_adv_3hop.extend_from_slice(&10_000u16.to_le_bytes());
+        data_adv_3hop.extend_from_slice(&[2, 3]);
+        // Step 3: 0-bps Orca step touching curated `meme_pool` (1->3, 0%)
+        data_adv_3hop.extend_from_slice(&[47, 1, 0]);
+        data_adv_3hop.extend_from_slice(&0u16.to_le_bytes());
+        data_adv_3hop.extend_from_slice(&[1, 3]);
+        assert!(
+            decode_jupiter_v6_ix(
+                &idx_a,
+                &data_adv_3hop,
+                &|i| keys_b.get(i).copied(),
+                &uni_b,
+                &wsol,
+                &usdc,
+                &[],
+                Some(&store_b),
+            )
+            .is_none(),
+            "non-chained 3-hop or 0-bps same-DEX route must fail closed"
+        );
+
+        // Negative 4: Contradictory WhirlpoolAToB direction on the hub-bridge step -> MUST fail closed (`None`)!
+        let data_bad_bridge_dir = build_route_v2(50_000_000, 100_000_000, 0, 0, 0, 1, 1, 2);
+        assert!(
+            decode_jupiter_v6_ix(
+                &idx_a,
+                &data_bad_bridge_dir,
+                &|i| keys_a.get(i).copied(),
+                &uni,
+                &wsol,
+                &usdc,
+                &[],
+                None,
+            )
+            .is_none(),
+            "hub-bridge WhirlpoolAToB direction mismatch must fail closed"
         );
     }
 

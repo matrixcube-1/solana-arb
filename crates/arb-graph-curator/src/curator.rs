@@ -406,7 +406,11 @@ impl GraphCurator {
                 }
             } else if p.buy_count_1h == 0 || p.sell_count_1h == 0 {
                 rep.rejected_toxic_or_honeypot += 1;
-                rep.rejected_honeypot_one_way += 1;
+                if p.buy_count_1h == 0 && p.sell_count_1h == 0 {
+                    rep.rejected_no_two_way += 1;
+                } else {
+                    rep.rejected_honeypot_one_way += 1;
+                }
                 continue;
             }
             let uses_t22 = p.token_a_program == token2022_pk || p.token_b_program == token2022_pk;

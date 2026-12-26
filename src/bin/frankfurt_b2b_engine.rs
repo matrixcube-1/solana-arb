@@ -8557,6 +8557,14 @@ async fn run_frankfurt_b2b_engine(
                                             if swqos_cfg_shred.is_some() && shred_swqos_policy.is_none() {
                                                 leader_geo_skips_ing.fetch_add(1, Ordering::Relaxed);
                                             }
+                                            let shred_inram_router_ready = inram_svm_ing
+                                                .as_ref()
+                                                .is_some_and(|s| {
+                                                    is_inram_svm_ready_for_router(
+                                                        s,
+                                                        router_program_id_opt,
+                                                    )
+                                                });
                                             if let Some(ref mut sc) = swqos_cfg_shred {
                                                 let (emp_win_bps, emp_samples) =
                                                     win_rate_ing.query_for_pools(&shred_touched_pks, true);
@@ -8571,16 +8579,11 @@ async fn run_frankfurt_b2b_engine(
                                                 sc.tx_v1_egress_enabled = tx_v1_egress_enabled;
                                                 sc.empirical_win_rate_bps = emp_win_bps;
                                                 sc.empirical_sample_count = emp_samples;
-                                                sc.inram_svm_cu_recalibration = inram_svm_ing.is_some();
+                                                sc.inram_svm_cu_recalibration = shred_inram_router_ready;
                                             }
                                             let shred_inram_ready = !dry_run
                                                 && shredstream_live_send
-                                                && inram_svm_ing.as_ref().is_some_and(|s| {
-                                                    is_inram_svm_ready_for_router(
-                                                        s,
-                                                        router_program_id_opt,
-                                                    )
-                                                });
+                                                && shred_inram_router_ready;
                                             let shred_stage2b_policy = Stage2aExecutionPolicy {
                                                 min_gross_profit_lamports,
                                                 min_gross_profit_own_wsol_lamports,
@@ -9423,6 +9426,55 @@ async fn run_frankfurt_b2b_engine(
                                                             realistic_tx_bytes_opt,
                                                             &client_sig_b58,
                                                         );
+                                                        if let DryInramVerdict::Ok {
+                                                            outbound_cu_limit: dry_raw_cu,
+                                                            ..
+                                                        } = dry_verdict
+                                                        {
+                                                            if dual.tx_swqos.is_some() {
+                                                                let dry_eff_cu = if !dry_primary.opportunity.use_own_wsol {
+                                                                    let is_cp = matches!(
+                                                                        dry_primary.opportunity.complexity,
+                                                                        arb_b2b_engine::RouteComplexityClass::TwoHopCpmmOnly
+                                                                    );
+                                                                    if is_cp {
+                                                                        dry_raw_cu.max(145_000)
+                                                                    } else {
+                                                                        dry_raw_cu.saturating_add(5_000).max(150_000)
+                                                                    }
+                                                                } else {
+                                                                    dry_raw_cu
+                                                                };
+                                                                match reconcile_post_sim_swqos_prio_budget(
+                                                                    dual.swqos_pricing,
+                                                                    dry_eff_cu as u32,
+                                                                    (f3_winsor_micro > 0).then_some(f3_winsor_micro),
+                                                                ) {
+                                                                    Some(rec_prio) if rec_prio != dual.swqos_prio_budget_lamports => {
+                                                                        info!(
+                                                                            slot = shred_slot,
+                                                                            %route,
+                                                                            pre_sim_prio = dual.swqos_prio_budget_lamports,
+                                                                            post_sim_prio = rec_prio,
+                                                                            outbound_cu_limit = dry_eff_cu,
+                                                                            f3_winsor_micro,
+                                                                            "[SHRED DRYRUN P90-RECONCILE] Post-LiteSVM CU reconciliation adjusted SWQoS priority budget"
+                                                                        );
+                                                                    }
+                                                                    Some(_) => {}
+                                                                    None => {
+                                                                        shred_rej_p90_ing.fetch_add(1, Ordering::Relaxed);
+                                                                        info!(
+                                                                            slot = shred_slot,
+                                                                            %route,
+                                                                            outbound_cu_limit = dry_eff_cu,
+                                                                            f3_winsor_micro,
+                                                                            "[SHRED DRYRUN P90-RECONCILE] Exact post-LiteSVM p90_floor would exceed EV/cap in live mode"
+                                                                        );
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                         if matches!(
                                                             dry_verdict,
                                                             DryInramVerdict::Ok { .. } | DryInramVerdict::Skipped
@@ -9760,7 +9812,11 @@ async fn run_frankfurt_b2b_engine(
                                     sc.tx_v1_egress_enabled = tx_v1_egress_enabled;
                                     sc.empirical_win_rate_bps = emp_win_bps;
                                     sc.empirical_sample_count = emp_samples;
-                                    sc.inram_svm_cu_recalibration = inram_svm_ing.is_some();
+                                    sc.inram_svm_cu_recalibration = inram_svm_ing
+                                        .as_ref()
+                                        .is_some_and(|s| {
+                                            is_inram_svm_ready_for_router(s, router_program_id_opt)
+                                        });
                                 }
                                 let stage2a_policy = Stage2aExecutionPolicy {
                                     min_gross_profit_lamports,
@@ -10271,7 +10327,6 @@ async fn run_frankfurt_b2b_engine(
                                                                 );
                                                                 continue;
                                                             }
-                                                            inram_sim_ok_ing.fetch_add(1, Ordering::Relaxed);
                                                             if target_is_swqos {
                                                                 let Some(reconciled_prio_g) =
                                                                     reconcile_post_sim_swqos_prio_budget(
@@ -10280,6 +10335,17 @@ async fn run_frankfurt_b2b_engine(
                                                                         geyser_p90_micro_opt,
                                                                     )
                                                                 else {
+                                                                    inram_sim_rej_ing.fetch_add(1, Ordering::Relaxed);
+                                                                    simgate_abort_ing.fetch_add(1, Ordering::Relaxed);
+                                                                    geyser_presim_rej_ing.fetch_add(1, Ordering::Relaxed);
+                                                                    tel_ing.record_solve_us(solve_us);
+                                                                    warn!(
+                                                                        slot = detect_slot,
+                                                                        outbound_cu_limit,
+                                                                        p90_micro = geyser_p90_micro_opt.unwrap_or(0),
+                                                                        %route,
+                                                                        "[GEYSER INRAM-SVM P90-RECONCILE] Exact post-sim p90_floor exceeds EV/cap; dropping TX"
+                                                                    );
                                                                     continue;
                                                                 };
                                                                 if let (Some(ref mut sw_p), Some(ref mut sw_vtx)) =
@@ -10292,15 +10358,22 @@ async fn run_frankfurt_b2b_engine(
                                                                         reconciled_prio_g,
                                                                         &payer_ing,
                                                                     ) {
+                                                                        inram_sim_rej_ing.fetch_add(1, Ordering::Relaxed);
+                                                                        simgate_abort_ing.fetch_add(1, Ordering::Relaxed);
+                                                                        geyser_presim_rej_ing.fetch_add(1, Ordering::Relaxed);
+                                                                        tel_ing.record_solve_us(solve_us);
                                                                         continue;
                                                                     }
                                                                 }
+                                                                inram_sim_ok_ing.fetch_add(1, Ordering::Relaxed);
                                                                 geyser_inram_passed_units_swqos =
                                                                     Some((units_consumed, sim_us));
                                                             } else if target_is_br {
+                                                                inram_sim_ok_ing.fetch_add(1, Ordering::Relaxed);
                                                                 geyser_inram_passed_units_br =
                                                                     Some((units_consumed, sim_us));
                                                             } else {
+                                                                inram_sim_ok_ing.fetch_add(1, Ordering::Relaxed);
                                                                 geyser_inram_passed_units_jito =
                                                                     Some((units_consumed, sim_us));
                                                             }
