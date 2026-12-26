@@ -14930,8 +14930,8 @@ mod tests {
             cfg.b2b.ofa.rev_recv_address,
             "5EH6qM4b3mqW2WnagpakTj4YJgyVUCKiJFqr6GoDY6Fe"
         );
-        assert_eq!(cfg.scanner.dexes.len(), 5);
-        assert!(!cfg.scanner.dexes.iter().any(|d| d == "meteora_dlmm"));
+        assert_eq!(cfg.scanner.dexes.len(), 6);
+        assert!(cfg.scanner.dexes.iter().any(|d| d == "meteora_dlmm"));
         run_check_only(cfg_path.to_str().expect("utf8 path"))
             .expect("0.25 SOL profile must pass --check-only");
         assert_eq!(cfg.rt.brain_cpu, 1);

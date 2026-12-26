@@ -1,5 +1,6 @@
-//! In-RAM Solana SVM transaction pre-simulator backed by `litesvm` (`0.5.0`)
-//! and fed directly from `arb_quote_exact::AccountStore` (`(owner, lamports, data)`).
+//! In-RAM Solana SVM transaction pre-simulator backed by `litesvm` (`0.18.5`, Agave `4.3.2`,
+//! native sBPF v3 & SIMD-0385 Transaction v1 support) and fed directly from
+//! `arb_quote_exact::AccountStore` (`(owner, lamports, data)`).
 //!
 //! Eliminates HTTP `-32016 StaleRpcMinContextSlot` blocks on Geyser `tx_br` gating by
 //! simulating assembled `VersionedTransaction`s in-process in sub-millisecond time.
@@ -15,17 +16,70 @@ use litesvm::LiteSVM;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::json;
-use solana_compute_budget::compute_budget::ComputeBudget;
+use solana_account::Account as SvmAccount;
+use solana_address::Address as SvmAddress;
+use solana_clock::Clock as SvmClock;
+use solana_compute_budget::compute_budget::ComputeBudget as SvmComputeBudget;
 use solana_sdk::{
     account::Account,
     address_lookup_table::AddressLookupTableAccount,
-    bpf_loader_upgradeable::{self, UpgradeableLoaderState},
+    bpf_loader_upgradeable,
     clock::Clock,
     message::VersionedMessage,
     pubkey::Pubkey,
     system_program,
     transaction::VersionedTransaction,
 };
+use solana_transaction::versioned::VersionedTransaction as SvmVersionedTransaction;
+
+#[inline]
+fn to_svm_addr(pk: Pubkey) -> SvmAddress {
+    SvmAddress::new_from_array(pk.to_bytes())
+}
+
+#[inline]
+fn from_svm_addr(addr: SvmAddress) -> Pubkey {
+    Pubkey::new_from_array(addr.to_bytes())
+}
+
+#[inline]
+fn to_svm_account(acc: &Account) -> SvmAccount {
+    SvmAccount {
+        lamports: acc.lamports,
+        data: acc.data.clone(),
+        owner: to_svm_addr(acc.owner),
+        executable: acc.executable,
+        rent_epoch: acc.rent_epoch,
+    }
+}
+
+#[inline]
+fn from_svm_account(acc: SvmAccount) -> Account {
+    Account {
+        lamports: acc.lamports,
+        data: acc.data,
+        owner: from_svm_addr(acc.owner),
+        executable: acc.executable,
+        rent_epoch: acc.rent_epoch,
+    }
+}
+
+#[inline]
+fn to_svm_clock(clk: &Clock) -> SvmClock {
+    SvmClock {
+        slot: clk.slot,
+        epoch_start_timestamp: clk.epoch_start_timestamp,
+        epoch: clk.epoch,
+        leader_schedule_epoch: clk.leader_schedule_epoch,
+        unix_timestamp: clk.unix_timestamp,
+    }
+}
+
+#[inline]
+fn to_svm_tx(tx: &VersionedTransaction) -> std::result::Result<SvmVersionedTransaction, String> {
+    let bytes = bincode::serialize(tx).map_err(|e| format!("serialize tx: {e}"))?;
+    bincode::deserialize(&bytes).map_err(|e| format!("deserialize svm tx: {e}"))
+}
 
 /// Synthetic fee-payer pubkey used exclusively for isolated pre-block CoW replay in RAM.
 pub const SYNTH_PREBLOCK_VICTIM_PK: Pubkey = Pubkey::new_from_array([0xA7; 32]);
@@ -383,15 +437,15 @@ impl InRamSvmSimulator {
             .with_blockhash_check(false)
             .with_transaction_history(0)
             .with_log_bytes_limit(Some(0))
-            .with_compute_budget(ComputeBudget {
+            .with_compute_budget(SvmComputeBudget {
                 compute_unit_limit: SIM_MEASURE_CU_CAP,
-                ..ComputeBudget::default()
+                ..SvmComputeBudget::new_with_defaults(false)
             });
         let init_clock = Clock {
             slot: 1,
             ..Clock::default()
         };
-        svm.set_sysvar(&init_clock);
+        svm.set_sysvar(&to_svm_clock(&init_clock));
         let mut stateless = FxHashSet::default();
         let jdf = solana_sdk::pubkey!("jitodontfront111111111111111111111111111111");
         let v4_auth = solana_sdk::pubkey!("5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1");
@@ -457,66 +511,19 @@ impl InRamSvmSimulator {
         guard.extend(absent.iter().copied());
     }
 
-    /// Deploy an sBPF program ELF into the in-RAM SVM cache under `BPFLoaderUpgradeable`
-    /// (`36 B` `Program` account + separate `ProgramData`) so CPI account-data fees match Mainnet.
+    /// Deploy an sBPF program ELF (`v0`..`v3`, including Agave 4.x SBPFv3 programs such as
+    /// `Meteora DLMM`, `Pinocchio v3`, and Mainnet `p-token`) into the in-RAM SVM cache under
+    /// `BPFLoaderUpgradeable` (`36 B` `Program` + `ProgramData`) so CPI account-data fees match Mainnet.
     pub fn load_program_elf(&self, program_id: Pubkey, elf: &[u8]) -> bool {
         if elf.len() < 64 || !elf.starts_with(b"\x7fELF") {
             tracing::warn!(program = %program_id, len = elf.len(), "Rejected non-ELF bytes before LiteSVM load");
             return false;
         }
-        // Detect Agave 3+/4+ final SBPFv3 ELFs (e_machine=0xf7, e_flags>=3, e_phnum<5),
-        // which LiteSVM 0.6.1 (`solana-sbpf 0.10.0`) cannot parse without draft SBPFv3 headers.
-        let e_machine = u16::from_le_bytes([elf[18], elf[19]]);
-        let e_flags = u32::from_le_bytes([elf[48], elf[49], elf[50], elf[51]]);
-        let e_phnum = u16::from_le_bytes([elf[56], elf[57]]);
-        if e_flags >= 3 && (e_machine == 0xf7 || e_phnum < 5) {
-            tracing::info!(
-                program = %program_id,
-                e_machine = format_args!("0x{e_machine:x}"),
-                e_flags,
-                e_phnum,
-                "[INRAM-SVM] Program uses Agave SBPFv3 ELF unsupported by LiteSVM 0.6.1 (solana-sbpf 0.10.0); keeping fail-closed IncompleteState fallback"
-            );
-            return false;
-        }
         let (programdata_address, _) =
             Pubkey::find_program_address(&[program_id.as_ref()], &bpf_loader_upgradeable::id());
-        let Ok(mut pd_bytes) = bincode::serialize(&UpgradeableLoaderState::ProgramData {
-            slot: 0,
-            upgrade_authority_address: None,
-        }) else {
-            return false;
-        };
-        pd_bytes.resize(UpgradeableLoaderState::size_of_programdata_metadata(), 0);
-        pd_bytes.extend_from_slice(elf);
-        let Ok(prog_bytes) = bincode::serialize(&UpgradeableLoaderState::Program {
-            programdata_address,
-        }) else {
-            return false;
-        };
 
         let mut svm = self.svm.lock();
-        let rent_pd = svm.minimum_balance_for_rent_exemption(pd_bytes.len());
-        let pd_acct = Account {
-            lamports: rent_pd,
-            data: pd_bytes,
-            owner: bpf_loader_upgradeable::id(),
-            executable: false,
-            rent_epoch: 0,
-        };
-        if let Err(e) = svm.set_account(programdata_address, pd_acct) {
-            tracing::warn!(program = %program_id, error = ?e, "Failed setting ProgramData account in LiteSVM");
-            return false;
-        }
-        let rent_prog = svm.minimum_balance_for_rent_exemption(prog_bytes.len());
-        let prog_acct = Account {
-            lamports: rent_prog,
-            data: prog_bytes,
-            owner: bpf_loader_upgradeable::id(),
-            executable: true,
-            rent_epoch: 0,
-        };
-        match svm.set_account(program_id, prog_acct) {
+        match svm.add_program(to_svm_addr(program_id), elf) {
             Ok(()) => {
                 drop(svm);
                 {
@@ -533,12 +540,12 @@ impl InRamSvmSimulator {
                 true
             }
             Err(e) => {
-                let _ = svm.set_account(programdata_address, Account::default());
+                let _ = svm.set_account(to_svm_addr(programdata_address), SvmAccount::default());
                 if is_upgradeable_spl_override(&program_id) {
                     tracing::info!(
                         program = %program_id,
                         error = ?e,
-                        "[INRAM-SVM] Mainnet SPL ELF uses sBPFv3/unsupported loader; retaining bundled SPL ELF with structural Stage-2 CU calibration"
+                        "[INRAM-SVM] Mainnet SPL ELF load failed; retaining bundled SPL ELF with structural Stage-2 CU calibration"
                     );
                 } else {
                     tracing::warn!(program = %program_id, error = ?e, "Failed loading upgradeable sBPF ELF into LiteSVM");
@@ -733,13 +740,14 @@ impl InRamSvmSimulator {
         }
         const WARMUP_PAYER: Pubkey = Pubkey::new_from_array([0x77; 32]);
         let mut svm = self.svm.lock();
-        let prev_payer = svm.get_account(&WARMUP_PAYER);
+        let warmup_svm_pk = to_svm_addr(WARMUP_PAYER);
+        let prev_payer = svm.get_account(&warmup_svm_pk);
         let _ = svm.set_account(
-            WARMUP_PAYER,
-            Account {
+            warmup_svm_pk,
+            SvmAccount {
                 lamports: 10_000_000,
                 data: Vec::new(),
-                owner: system_program::ID,
+                owner: to_svm_addr(system_program::ID),
                 executable: false,
                 rent_epoch: 0,
             },
@@ -749,8 +757,8 @@ impl InRamSvmSimulator {
             unix_timestamp: 1,
             ..Clock::default()
         };
-        svm.set_sysvar(&warm_clk);
-        let bh = svm.latest_blockhash();
+        svm.set_sysvar(&to_svm_clock(&warm_clk));
+        let bh = solana_sdk::hash::Hash::new_from_array(svm.latest_blockhash().to_bytes());
         let mut warmed = 0usize;
         for pid in progs {
             let ix = solana_sdk::instruction::Instruction {
@@ -765,13 +773,15 @@ impl InRamSvmSimulator {
                     signatures: vec![solana_sdk::signature::Signature::default()],
                     message: VersionedMessage::V0(msg),
                 };
-                // Expected to return a program error on empty data — the goal is warming the
-                // runtime program-cache lookup, sysvar cache, and ELF code pages in RAM.
-                let _ = svm.simulate_transaction(tx);
-                warmed += 1;
+                if let Ok(svm_tx) = to_svm_tx(&tx) {
+                    // Expected to return a program error on empty data — the goal is warming the
+                    // runtime program-cache lookup, sysvar cache, and ELF code pages in RAM.
+                    let _ = svm.simulate_transaction(svm_tx);
+                    warmed += 1;
+                }
             }
         }
-        let _ = svm.set_account(WARMUP_PAYER, prev_payer.unwrap_or_default());
+        let _ = svm.set_account(warmup_svm_pk, prev_payer.unwrap_or_default());
         (warmed, t0.elapsed().as_micros() as u64)
     }
 
@@ -1317,14 +1327,14 @@ impl InRamSvmSimulator {
             let stamp = (clk.slot, clk.unix_timestamp, clk.epoch);
             let mut last_clk = self.last_clock.lock();
             if *last_clk != stamp {
-                svm.set_sysvar(&clk);
+                svm.set_sysvar(&to_svm_clock(&clk));
                 *last_clk = stamp;
             }
         }
         if !alt_updates.is_empty() {
             let mut synced_alts_guard = self.synced_alts.lock();
             for (pk, alt_stamp, acc) in alt_updates {
-                if let Err(e) = svm.set_account(pk, acc) {
+                if let Err(e) = svm.set_account(to_svm_addr(pk), to_svm_account(&acc)) {
                     return InRamSvmOutcome::IncompleteState {
                         reason: format!("set_account(ALT {pk}) failed: {e:?}"),
                         missing_keys: Vec::new(),
@@ -1342,7 +1352,7 @@ impl InRamSvmSimulator {
                 synced_guard.clear();
             }
             for (pk, stamp, acc) in updates {
-                if let Err(e) = svm.set_account(pk, acc) {
+                if let Err(e) = svm.set_account(to_svm_addr(pk), to_svm_account(&acc)) {
                     return InRamSvmOutcome::IncompleteState {
                         reason: format!("set_account({pk}) failed: {e:?}"),
                         missing_keys: Vec::new(),
@@ -1391,7 +1401,11 @@ impl InRamSvmSimulator {
                 let mut failed_pks: Vec<Pubkey> = Vec::new();
                 for (pk, pre_opt) in self.saved_pre_overlay.drain(..).rev() {
                     let restore_acc = pre_opt.unwrap_or_default();
-                    if self.svm.set_account(pk, restore_acc).is_err() {
+                    if self
+                        .svm
+                        .set_account(to_svm_addr(pk), to_svm_account(&restore_acc))
+                        .is_err()
+                    {
                         failed_pks.push(pk);
                     }
                 }
@@ -1416,7 +1430,28 @@ impl InRamSvmSimulator {
             }
         }
 
+        let eff_svm_tx = match to_svm_tx(eff_tx) {
+            Ok(t) => t,
+            Err(reason) => {
+                return InRamSvmOutcome::IncompleteState {
+                    reason,
+                    missing_keys: Vec::new(),
+                    sim_us: el_us(),
+                };
+            }
+        };
+
         let sim_result = if let Some((victim_tx, overrides)) = eff_preblock_victim {
+            let victim_svm_tx = match to_svm_tx(victim_tx) {
+                Ok(t) => t,
+                Err(reason) => {
+                    return InRamSvmOutcome::IncompleteState {
+                        reason,
+                        missing_keys: Vec::new(),
+                        sim_us: el_us(),
+                    };
+                }
+            };
             let mut guard = CowOverlayGuard::new(
                 &mut svm,
                 &self.synced_accounts,
@@ -1424,11 +1459,12 @@ impl InRamSvmSimulator {
                 overrides.len().saturating_add(16),
             );
             for (pk, acc) in overrides {
+                let svm_pk = to_svm_addr(*pk);
                 if !guard.saved_keys.contains(pk) {
-                    let cur = guard.svm.get_account(pk);
+                    let cur = guard.svm.get_account(&svm_pk).map(from_svm_account);
                     guard.record_pre_if_unseen(*pk, cur);
                 }
-                if let Err(e) = guard.svm.set_account(*pk, acc.clone()) {
+                if let Err(e) = guard.svm.set_account(svm_pk, to_svm_account(acc)) {
                     guard.rollback();
                     return InRamSvmOutcome::IncompleteState {
                         reason: format!("set_account(ephemeral {pk}) failed: {e:?}"),
@@ -1437,14 +1473,15 @@ impl InRamSvmSimulator {
                     };
                 }
             }
-            match guard.svm.simulate_transaction(victim_tx.clone()) {
+            match guard.svm.simulate_transaction(victim_svm_tx) {
                 Ok(victim_info) => {
-                    for (pk, post_shared) in victim_info.post_accounts {
+                    for (svm_pk, post_shared) in victim_info.post_accounts {
+                        let pk = from_svm_addr(svm_pk);
                         if is_builtin_or_sysvar(&pk) || loaded_progs.contains(&pk) {
                             continue;
                         }
-                        let post_acc = Account::from(post_shared);
-                        let cur_acc = guard.svm.get_account(&pk);
+                        let post_acc = from_svm_account(SvmAccount::from(post_shared));
+                        let cur_acc = guard.svm.get_account(&svm_pk).map(from_svm_account);
                         let unchanged = cur_acc
                             .as_ref()
                             .map_or(post_acc == Account::default(), |c| *c == post_acc);
@@ -1454,7 +1491,7 @@ impl InRamSvmSimulator {
                         if !guard.saved_keys.contains(&pk) {
                             guard.record_pre_if_unseen(pk, cur_acc);
                         }
-                        let _ = guard.svm.set_account(pk, post_acc);
+                        let _ = guard.svm.set_account(svm_pk, to_svm_account(&post_acc));
                     }
                 }
                 Err(failed) => {
@@ -1465,11 +1502,11 @@ impl InRamSvmSimulator {
                     };
                 }
             }
-            let res = guard.svm.simulate_transaction(eff_tx.clone());
+            let res = guard.svm.simulate_transaction(eff_svm_tx);
             guard.rollback();
             res
         } else {
-            svm.simulate_transaction(eff_tx.clone())
+            svm.simulate_transaction(eff_svm_tx)
         };
 
         match sim_result {
@@ -1756,7 +1793,10 @@ mod tests {
         // Ensure failed upgradeable deployment did not leave a stray ProgramData account behind.
         let (pd_pk, _) = Pubkey::find_program_address(&[pid.as_ref()], &bpf_loader_upgradeable::id());
         assert!(
-            sim.svm.lock().get_account(&pd_pk).is_none_or(|a| a.data.is_empty()),
+            sim.svm
+                .lock()
+                .get_account(&to_svm_addr(pd_pk))
+                .is_none_or(|a| a.data.is_empty()),
             "stray ProgramData account must be cleared on ELF rejection"
         );
     }
@@ -2011,7 +2051,7 @@ mod tests {
                 &clk,
             );
         };
-        let ix = system_instruction::transfer(&payer.pubkey(), &recipient, 10_000);
+        let ix = system_instruction::transfer(&payer.pubkey(), &recipient, 1_000_000);
         let msg = V0Message::try_compile(&payer.pubkey(), &[ix], &[], Hash::new_unique()).unwrap();
         let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&payer]).unwrap();
 
@@ -2105,20 +2145,49 @@ mod tests {
             sim.simulate_v0_from_store_with_payer_lamports(&our_tx, &store, &[], SIM_MEASURE_CU_CAP, 500_000),
             InRamSvmOutcome::RuntimeError { .. }
         ));
-        assert!(sim.svm.lock().get_account(&victim_payer).is_none_or(|a| a.lamports == 0));
+        assert!(sim
+            .svm
+            .lock()
+            .get_account(&to_svm_addr(victim_payer))
+            .is_none_or(|a| a.lamports == 0));
     }
 
     #[test]
-    fn load_program_elf_gracefully_rejects_agave_final_sbpfv3_header() {
+    fn load_program_elf_gracefully_rejects_corrupt_sbpfv3_header_and_loads_real_sbpfv3_when_present() {
         let sim = InRamSvmSimulator::new_empty();
         let pid = Pubkey::new_unique();
+        // Truncated/corrupt 64B ELF with SBPFv3 flags must still fail closed cleanly.
         let mut fake_elf = vec![0u8; 64];
         fake_elf[0..4].copy_from_slice(b"\x7fELF");
         fake_elf[18..20].copy_from_slice(&0xf7u16.to_le_bytes()); // EM_BPF
         fake_elf[48..52].copy_from_slice(&3u32.to_le_bytes()); // SBPFv3
-        fake_elf[56..58].copy_from_slice(&3u16.to_le_bytes()); // e_phnum = 3 (< 5)
+        fake_elf[56..58].copy_from_slice(&3u16.to_le_bytes()); // e_phnum = 3
         assert!(!sim.load_program_elf(pid, &fake_elf));
         assert!(!sim.has_program(&pid));
+
+        // When real Mainnet SBPFv3 ELFs exist on the Linux host, verify litesvm 0.18.5 loads them natively!
+        for (label, prog_str, path_str) in [
+            (
+                "MeteoraDLMM_SBPFv3",
+                "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",
+                "/var/lib/solana-arb/programs/LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo.so",
+            ),
+            (
+                "PinocchioRouter_SBPFv3",
+                "8aMe8dqx9yaikk6TfJwg26UQxw7HkNNuD8gP3xjMn3Po",
+                "/var/lib/solana-arb/programs/arb_pinocchio_router_mainnet_v3.so",
+            ),
+        ] {
+            let p = Path::new(path_str);
+            if p.is_file() {
+                let real_pid = Pubkey::from_str_const(prog_str);
+                let sha = sim
+                    .load_program_elf_from_path(real_pid, p)
+                    .unwrap_or_else(|e| panic!("{label} SBPFv3 ELF failed to load in litesvm 0.18.5: {e}"));
+                assert!(!sha.is_empty());
+                assert!(sim.has_program(&real_pid), "{label} must be registered as loaded");
+            }
+        }
     }
 
     #[test]
@@ -2184,15 +2253,26 @@ mod tests {
         assert_eq!(sim.synced_accounts.lock().len(), pre_synced_len);
         assert_eq!(sim.synced_accounts.lock().get(&shared_acct).copied(), pre_shared_stamp);
         assert_eq!(
-            sim.svm.lock().get_account(&shared_acct).map(|a| a.lamports),
+            sim.svm
+                .lock()
+                .get_account(&to_svm_addr(shared_acct))
+                .map(|a| a.lamports),
             Some(1_234_567)
         );
         assert_eq!(
-            sim.svm.lock().get_account(&newly_created).unwrap_or_default(),
+            sim.svm
+                .lock()
+                .get_account(&to_svm_addr(newly_created))
+                .map(from_svm_account)
+                .unwrap_or_default(),
             Account::default()
         );
         assert_eq!(
-            sim.svm.lock().get_account(&victim_payer).unwrap_or_default(),
+            sim.svm
+                .lock()
+                .get_account(&to_svm_addr(victim_payer))
+                .map(from_svm_account)
+                .unwrap_or_default(),
             Account::default()
         );
 
@@ -2203,7 +2283,10 @@ mod tests {
             InRamSvmOutcome::Ok { .. }
         ));
         assert_eq!(
-            sim.svm.lock().get_account(&shared_acct).map(|a| a.lamports),
+            sim.svm
+                .lock()
+                .get_account(&to_svm_addr(shared_acct))
+                .map(|a| a.lamports),
             Some(7_777_777)
         );
 
@@ -2230,11 +2313,18 @@ mod tests {
         ));
         assert_eq!(sim.synced_accounts.lock().get(&shared_acct).copied(), pre_revert_stamp);
         assert_eq!(
-            sim.svm.lock().get_account(&victim_payer).unwrap_or_default(),
+            sim.svm
+                .lock()
+                .get_account(&to_svm_addr(victim_payer))
+                .map(from_svm_account)
+                .unwrap_or_default(),
             Account::default()
         );
         assert_eq!(
-            sim.svm.lock().get_account(&shared_acct).map(|a| a.lamports),
+            sim.svm
+                .lock()
+                .get_account(&to_svm_addr(shared_acct))
+                .map(|a| a.lamports),
             Some(7_777_777)
         );
     }
@@ -2782,7 +2872,10 @@ mod tests {
         sim.loaded_programs.write().insert(system_program::ID);
         let (warmed, _us) = sim.warmup_loaded_programs();
         assert_eq!(warmed, 1);
-        let payer_after = sim.svm.lock().get_account(&Pubkey::new_from_array([0x77; 32]));
+        let payer_after = sim
+            .svm
+            .lock()
+            .get_account(&to_svm_addr(Pubkey::new_from_array([0x77; 32])));
         assert!(
             payer_after.as_ref().map_or(true, |a| a.lamports == 0 && a.data.is_empty()),
             "warmup throwaway payer must be restored cleanly"

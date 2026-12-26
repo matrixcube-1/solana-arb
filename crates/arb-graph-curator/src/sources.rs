@@ -1141,6 +1141,116 @@ async fn fetch_pumpswap_dexscreener_hints(
                 .or_insert((hint, buys_h1, sells_h1, swaps_m5));
         }
     }
+    // Supplement with GeckoTerminal top active PumpSwap pools (pages 1..=5 => up to 100 hot pools)
+    // since DexScreener `/search` caps around ~30 overlapping pairs per query while PumpSwap carries
+    // ~65%+ of Solana AMM swap flow.
+    let mut gt_join = tokio::task::JoinSet::new();
+    for page in 1u8..=5u8 {
+        let cl = client.clone();
+        let url = format!(
+            "https://api.geckoterminal.com/api/v2/networks/solana/dexes/pumpswap/pools?page={page}"
+        );
+        gt_join.spawn(async move { get_json_resilient(&cl, &url).await });
+    }
+    while let Some(res) = gt_join.join_next().await {
+        let Ok(Some(v)) = res else {
+            continue;
+        };
+        let Some(items) = v.get("data").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            let Some(attrs) = item.get("attributes") else {
+                continue;
+            };
+            let Ok(pool_pk) = attrs
+                .get("address")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .parse::<Pubkey>()
+            else {
+                continue;
+            };
+            let rel = item.get("relationships");
+            let base = rel
+                .and_then(|r| r.get("base_token"))
+                .and_then(|t| t.get("data"))
+                .and_then(|d| d.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .strip_prefix("solana_")
+                .unwrap_or_default();
+            let quote = rel
+                .and_then(|r| r.get("quote_token"))
+                .and_then(|t| t.get("data"))
+                .and_then(|d| d.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .strip_prefix("solana_")
+                .unwrap_or_default();
+            let base_hub = base == WSOL_MINT_STR || base == USDC_MINT_STR;
+            let quote_hub = quote == WSOL_MINT_STR || quote == USDC_MINT_STR;
+            if base.is_empty() || quote.is_empty() || base_hub == quote_hub {
+                continue;
+            }
+            let tvl_usd = attrs
+                .get("reserve_in_usd")
+                .map(json_as_f64)
+                .unwrap_or(0.0);
+            let price = attrs
+                .get("base_token_price_usd")
+                .map(json_as_f64)
+                .unwrap_or(0.0);
+            let vol = attrs.get("volume_usd");
+            let vol_1h_usd = vol.and_then(|d| d.get("h1")).map(json_as_f64).unwrap_or(0.0);
+            let vol_24h_usd = vol
+                .and_then(|d| d.get("h24"))
+                .map(json_as_f64)
+                .unwrap_or(0.0);
+            let tx_h1 = attrs.get("transactions").and_then(|t| t.get("h1"));
+            let buys_h1 = tx_h1
+                .and_then(|h| h.get("buys"))
+                .map(json_as_u32)
+                .unwrap_or(0);
+            let sells_h1 = tx_h1
+                .and_then(|h| h.get("sells"))
+                .map(json_as_u32)
+                .unwrap_or(0);
+            let tx_m5 = attrs.get("transactions").and_then(|t| t.get("m5"));
+            let swaps_m5 = tx_m5
+                .and_then(|h| h.get("buys"))
+                .map(json_as_u32)
+                .unwrap_or(0)
+                .saturating_add(
+                    tx_m5
+                        .and_then(|h| h.get("sells"))
+                        .map(json_as_u32)
+                        .unwrap_or(0),
+                );
+            let hint = NativePoolHint {
+                pool_pk,
+                dex_hint: Some(ExecutableDex::PumpSwap),
+                mint_a: base.to_string(),
+                mint_b: quote.to_string(),
+                tvl_usd,
+                price,
+                vol_1h_usd,
+                vol_24h_usd,
+                swaps_30m: ((buys_h1.saturating_add(sells_h1)) / 2).max(swaps_m5),
+                avg_fee_ppm: 3_000,
+                low_px: 0.0,
+                high_px: 0.0,
+            };
+            by_pk
+                .entry(pool_pk)
+                .and_modify(|e| {
+                    if vol_24h_usd > e.0.vol_24h_usd {
+                        *e = (hint.clone(), buys_h1, sells_h1, swaps_m5);
+                    }
+                })
+                .or_insert((hint, buys_h1, sells_h1, swaps_m5));
+        }
+    }
     by_pk.into_values().collect()
 }
 
