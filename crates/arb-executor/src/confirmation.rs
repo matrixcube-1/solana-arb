@@ -703,11 +703,34 @@ pub mod real {
         pub token_program: Pubkey,
     }
 
-    /// Fetch all open, closable non-wSOL SPL Token AND Token-2022 accounts owned by `payer`.
-    pub async fn fetch_open_intermediate_atas_with_program(
+    /// Detailed outcome of a `#E2` dust intermediate ATA reclaim sweep.
+    #[derive(Debug, Clone, Default)]
+    pub struct ReclaimedDustAtas {
+        /// `(ata_pubkey, reclaimed_lamports)` for every ATA confirmed closed on-chain.
+        pub closed_atas: Vec<(Pubkey, u64)>,
+        pub lamports_reclaimed: u64,
+        pub tx_count: usize,
+        pub partial_err: Option<String>,
+    }
+
+    const CANONICAL_WSOL_MINT: Pubkey =
+        solana_sdk::pubkey!("So11111111111111111111111111111111111111112");
+    const CANONICAL_USDC_MINT: Pubkey =
+        solana_sdk::pubkey!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+    #[inline]
+    fn is_protected_hub_mint(mint: &Pubkey, extra_protected_mints: &[Pubkey]) -> bool {
+        *mint == CANONICAL_WSOL_MINT
+            || *mint == CANONICAL_USDC_MINT
+            || extra_protected_mints.contains(mint)
+    }
+
+    /// Fetch all open, closable non-hub (non-WSOL, non-USDC, and not in `protected_mints`)
+    /// SPL Token AND Token-2022 accounts owned by `payer`.
+    pub async fn fetch_open_intermediate_atas_excluding_mints(
         rpc: &RpcClient,
         payer: &Pubkey,
-        wsol_mint: &Pubkey,
+        protected_mints: &[Pubkey],
     ) -> Result<Vec<OpenIntermediateAta>, String> {
         use base64::Engine as _;
         let spl_program: Pubkey = crate::solana_tx::TOKEN_PROGRAM
@@ -796,7 +819,7 @@ pub mod real {
                 } else {
                     continue;
                 };
-                if &mint_pk == wsol_mint {
+                if is_protected_hub_mint(&mint_pk, protected_mints) {
                     continue;
                 }
                 out.push(OpenIntermediateAta {
@@ -812,7 +835,17 @@ pub mod real {
         Ok(out)
     }
 
-    /// Fetch all open non-wSOL SPL Token and Token-2022 accounts owned by `payer`:
+    /// Fetch all open, closable non-hub (non-wSOL and non-USDC) SPL Token AND Token-2022 accounts owned by `payer`.
+    pub async fn fetch_open_intermediate_atas_with_program(
+        rpc: &RpcClient,
+        payer: &Pubkey,
+        wsol_mint: &Pubkey,
+    ) -> Result<Vec<OpenIntermediateAta>, String> {
+        fetch_open_intermediate_atas_excluding_mints(rpc, payer, std::slice::from_ref(wsol_mint))
+            .await
+    }
+
+    /// Fetch all open non-hub SPL Token and Token-2022 accounts owned by `payer`:
     /// returns `(ata_pubkey, mint_pubkey, raw_token_amount, lamports)`.
     pub async fn fetch_open_intermediate_atas(
         rpc: &RpcClient,
@@ -824,6 +857,94 @@ pub mod real {
             .into_iter()
             .map(|x| (x.ata, x.mint, x.raw_amount, x.lamports))
             .collect())
+    }
+
+    /// Reclaim SOL rent from open non-hub intermediate ATAs holding `<= max_dust_raw_units`
+    /// by issuing `BurnChecked` (`tag = 15`, when `amt > 0`) + `CloseAccount` (`tag = 9`)
+    /// under each ATA's owning token program (SPL Token or Token-2022), while strictly
+    /// preserving canonical WSOL, canonical USDC, and all `protected_mints` hub ATAs.
+    pub async fn reclaim_dust_intermediate_atas_excluding_mints_with_read_rpc(
+        send_rpc: &RpcClient,
+        read_rpc: &RpcClient,
+        payer_kp: &solana_sdk::signer::keypair::Keypair,
+        protected_mints: &[Pubkey],
+        max_dust_raw_units: u64,
+    ) -> Result<ReclaimedDustAtas, String> {
+        use solana_sdk::signer::Signer;
+        let payer = payer_kp.pubkey();
+        let atas =
+            fetch_open_intermediate_atas_excluding_mints(read_rpc, &payer, protected_mints).await?;
+        let eligible: Vec<OpenIntermediateAta> = atas
+            .into_iter()
+            .filter(|x| {
+                x.raw_amount <= max_dust_raw_units && (x.raw_amount == 0 || x.decimals.is_some())
+            })
+            .collect();
+        if eligible.is_empty() {
+            return Ok(ReclaimedDustAtas::default());
+        }
+        let confirmed = solana_sdk::commitment_config::CommitmentConfig::confirmed();
+        let mut out = ReclaimedDustAtas::default();
+        for chunk in eligible.chunks(6) {
+            let mut ixs = Vec::with_capacity(chunk.len() * 2);
+            let mut chunk_lamports = 0u64;
+            for item in chunk {
+                if item.raw_amount > 0 {
+                    let dec = item.decimals.unwrap_or(0);
+                    ixs.push(burn_checked_token_ix(
+                        &item.token_program,
+                        &item.ata,
+                        &item.mint,
+                        &payer,
+                        item.raw_amount,
+                        dec,
+                    ));
+                }
+                ixs.push(close_token_account_ix(&item.token_program, &payer, &item.ata));
+                chunk_lamports = chunk_lamports.saturating_add(item.lamports);
+            }
+            arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
+            let (bh, last_valid_bh) = match send_rpc
+                .get_latest_blockhash_with_commitment(confirmed)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!(
+                        "getLatestBlockhash (reclaim): {}",
+                        arb_config::redact_url(&e.to_string())
+                    );
+                    if out.closed_atas.is_empty() {
+                        return Err(msg);
+                    }
+                    out.partial_err = Some(msg);
+                    break;
+                }
+            };
+            let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
+                &ixs,
+                Some(&payer),
+                &[payer_kp],
+                bh,
+            );
+            if let Err(e) =
+                send_and_confirm_via_statuses(send_rpc, &tx, last_valid_bh, Duration::from_secs(45))
+                    .await
+            {
+                let msg = format!("reclaim dust ATA tx: {e}");
+                if out.closed_atas.is_empty() {
+                    return Err(msg);
+                }
+                out.partial_err = Some(msg);
+                break;
+            }
+            for item in chunk {
+                out.closed_atas.push((item.ata, item.lamports));
+            }
+            out.lamports_reclaimed = out.lamports_reclaimed.saturating_add(chunk_lamports);
+            out.tx_count += 1;
+        }
+        Ok(out)
     }
 
     /// Reclaim SOL rent from open intermediate ATAs holding `<= max_dust_raw_units`
@@ -846,55 +967,15 @@ pub mod real {
         wsol_mint: &Pubkey,
         max_dust_raw_units: u64,
     ) -> Result<(usize, u64), String> {
-        use solana_sdk::signer::Signer;
-        let payer = payer_kp.pubkey();
-        let atas = fetch_open_intermediate_atas_with_program(read_rpc, &payer, wsol_mint).await?;
-        let eligible: Vec<OpenIntermediateAta> = atas
-            .into_iter()
-            .filter(|x| x.raw_amount <= max_dust_raw_units && (x.raw_amount == 0 || x.decimals.is_some()))
-            .collect();
-        if eligible.is_empty() {
-            return Ok((0, 0));
-        }
-        let confirmed = solana_sdk::commitment_config::CommitmentConfig::confirmed();
-        let mut total_closed = 0usize;
-        let mut total_reclaimed = 0u64;
-        for chunk in eligible.chunks(6) {
-            let mut ixs = Vec::with_capacity(chunk.len() * 2);
-            let mut chunk_lamports = 0u64;
-            for item in chunk {
-                if item.raw_amount > 0 {
-                    let dec = item.decimals.unwrap_or(0);
-                    ixs.push(burn_checked_token_ix(
-                        &item.token_program,
-                        &item.ata,
-                        &item.mint,
-                        &payer,
-                        item.raw_amount,
-                        dec,
-                    ));
-                }
-                ixs.push(close_token_account_ix(&item.token_program, &payer, &item.ata));
-                chunk_lamports = chunk_lamports.saturating_add(item.lamports);
-            }
-            arb_metrics::count_rpc(arb_metrics::RpcMethod::GetLatestBlockhash);
-            let (bh, last_valid_bh) = send_rpc
-                .get_latest_blockhash_with_commitment(confirmed)
-                .await
-                .map_err(|e| format!("getLatestBlockhash (reclaim): {}", arb_config::redact_url(&e.to_string())))?;
-            let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
-                &ixs,
-                Some(&payer),
-                &[payer_kp],
-                bh,
-            );
-            send_and_confirm_via_statuses(send_rpc, &tx, last_valid_bh, Duration::from_secs(45))
-                .await
-                .map_err(|e| format!("reclaim dust ATA tx: {e}"))?;
-            total_closed += chunk.len();
-            total_reclaimed = total_reclaimed.saturating_add(chunk_lamports);
-        }
-        Ok((total_closed, total_reclaimed))
+        let rep = reclaim_dust_intermediate_atas_excluding_mints_with_read_rpc(
+            send_rpc,
+            read_rpc,
+            payer_kp,
+            std::slice::from_ref(wsol_mint),
+            max_dust_raw_units,
+        )
+        .await?;
+        Ok((rep.closed_atas.len(), rep.lamports_reclaimed))
     }
 
     /// `#E8` Ephemeral WSOL -> Native SOL treasury rebalancer: opens a temporary 165-byte WSOL
@@ -1352,5 +1433,212 @@ mod tests {
         let close = real::close_token_account_ix(&t22, &payer, &ata);
         assert_eq!(close.program_id, t22);
         assert_eq!(close.data, vec![9]);
+    }
+
+    #[cfg(feature = "solana")]
+    #[tokio::test]
+    async fn reclaim_dust_intermediate_atas_preserves_canonical_wsol_and_usdc_hub_atas() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        use solana_client::nonblocking::rpc_client::RpcClient;
+        use solana_sdk::{
+            hash::Hash,
+            pubkey::Pubkey,
+            signature::{keypair_from_seed, Signer},
+            transaction::Transaction,
+        };
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payer_kp = keypair_from_seed(&[0x77u8; 32]).unwrap();
+        let payer_pk = payer_kp.pubkey();
+        let wsol_mint: Pubkey = "So11111111111111111111111111111111111111112"
+            .parse()
+            .unwrap();
+        let usdc_mint: Pubkey = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+            .parse()
+            .unwrap();
+        let meme_zero_mint = Pubkey::new_unique();
+        let meme_dust_mint = Pubkey::new_unique();
+        let meme_rich_mint = Pubkey::new_unique();
+
+        let wsol_ata = Pubkey::new_unique();
+        let usdc_ata = Pubkey::new_unique();
+        let meme_zero_ata = Pubkey::new_unique();
+        let meme_dust_ata = Pubkey::new_unique();
+        let meme_rich_ata = Pubkey::new_unique();
+        let spl_prog_str = crate::solana_tx::TOKEN_PROGRAM;
+        let bh_b58 = Hash::new_unique().to_string();
+
+        let mk_parsed_acct = |ata: Pubkey, mint: Pubkey, amt: u64, dec: u8, rent: u64| {
+            serde_json::json!({
+                "pubkey": ata.to_string(),
+                "account": {
+                    "lamports": rent,
+                    "owner": spl_prog_str,
+                    "executable": false,
+                    "rentEpoch": 0,
+                    "space": 165,
+                    "data": {
+                        "program": "spl-token",
+                        "space": 165,
+                        "parsed": {
+                            "type": "account",
+                            "info": {
+                                "isNative": mint == wsol_mint,
+                                "mint": mint.to_string(),
+                                "owner": payer_pk.to_string(),
+                                "state": "initialized",
+                                "tokenAmount": {
+                                    "amount": amt.to_string(),
+                                    "decimals": dec,
+                                    "uiAmount": 0.0,
+                                    "uiAmountString": "0"
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        let spl_accounts = serde_json::json!([
+            mk_parsed_acct(wsol_ata, wsol_mint, 0, 9, 1_488_440),
+            // Persistent USDC hub borrow ATA with 500 micro-USDC ($0.0005 <= 1_000 dust threshold):
+            // MUST NEVER be burned or closed by #E2!
+            mk_parsed_acct(usdc_ata, usdc_mint, 500, 6, 1_488_440),
+            mk_parsed_acct(meme_zero_ata, meme_zero_mint, 0, 6, 1_488_440),
+            mk_parsed_acct(meme_dust_ata, meme_dust_mint, 250, 6, 1_488_440),
+            mk_parsed_acct(meme_rich_ata, meme_rich_mint, 5_000, 6, 1_488_440),
+        ]);
+
+        let sent_txs: Arc<Mutex<Vec<Transaction>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_txs_srv = Arc::clone(&sent_txs);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let spl_accts = spl_accounts.clone();
+                let bh = bh_b58.clone();
+                let txs_store = Arc::clone(&sent_txs_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65_536];
+                    let Ok(n) = sock.read(&mut buf).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let Ok(req_json) = serde_json::from_str::<serde_json::Value>(body) else {
+                        return;
+                    };
+                    let id = req_json.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let method = req_json.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let resp_result = match method {
+                        "getTokenAccountsByOwner" => {
+                            let prog = req_json
+                                .pointer("/params/1/programId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let val = if prog == spl_prog_str {
+                                spl_accts
+                            } else {
+                                serde_json::json!([])
+                            };
+                            serde_json::json!({
+                                "context": { "slot": 100 },
+                                "value": val
+                            })
+                        }
+                        "getLatestBlockhash" => serde_json::json!({
+                            "context": { "slot": 100 },
+                            "value": {
+                                "blockhash": bh,
+                                "lastValidBlockHeight": 250
+                            }
+                        }),
+                        "sendTransaction" => {
+                            let raw_b64 = req_json
+                                .pointer("/params/0")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let raw = B64.decode(raw_b64).unwrap();
+                            let tx: Transaction = bincode::deserialize(&raw).unwrap();
+                            let sig = tx.signatures[0].to_string();
+                            txs_store.lock().unwrap().push(tx);
+                            serde_json::json!(sig)
+                        }
+                        "getSignatureStatuses" => serde_json::json!({
+                            "context": { "slot": 101 },
+                            "value": [{
+                                "slot": 101,
+                                "confirmations": 1,
+                                "err": null,
+                                "status": { "Ok": null },
+                                "confirmationStatus": "confirmed"
+                            }]
+                        }),
+                        "getBlockHeight" => serde_json::json!(200u64),
+                        _ => serde_json::json!(null),
+                    };
+                    let resp_body = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": resp_result
+                    })
+                    .to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        let rpc = RpcClient::new(format!("http://{addr}"));
+        let (closed, reclaimed) = real::reclaim_dust_intermediate_atas_with_read_rpc(
+            &rpc, &rpc, &payer_kp, &wsol_mint, 1_000,
+        )
+        .await
+        .expect("reclaim succeeds");
+        // Also verify custom hub mint exclusion + detailed `ReclaimedDustAtas` output:
+        let detailed = real::reclaim_dust_intermediate_atas_excluding_mints_with_read_rpc(
+            &rpc,
+            &rpc,
+            &payer_kp,
+            &[wsol_mint, usdc_mint, meme_zero_mint],
+            1_000,
+        )
+        .await
+        .expect("detailed reclaim succeeds");
+        srv.abort();
+
+        // ONLY the 2 intermediate memecoin ATAs (`meme_zero_ata` and `meme_dust_ata`) may be closed;
+        // `wsol_ata`, `usdc_ata` (even at <= 1_000 micro-USDC!), and `meme_rich_ata` MUST stay open!
+        assert_eq!(
+            closed, 2,
+            "persistent USDC hub ATA must NEVER be burned or closed by #E2 reaper"
+        );
+        assert_eq!(reclaimed, 2 * 1_488_440);
+        assert_eq!(
+            detailed.closed_atas,
+            vec![(meme_dust_ata, 1_488_440)],
+            "custom protected mint list must also exclude specified mints and report exact closed ATAs"
+        );
+        assert_eq!(detailed.lamports_reclaimed, 1_488_440);
+        assert_eq!(detailed.tx_count, 1);
+        assert!(detailed.partial_err.is_none());
+        let captured = sent_txs.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        let keys = &captured[0].message.account_keys;
+        assert!(!keys.contains(&usdc_ata), "USDC hub ATA must not be touched");
+        assert!(!keys.contains(&usdc_mint), "USDC mint must not be burned");
+        assert!(!keys.contains(&wsol_ata), "WSOL hub ATA must not be touched");
+        assert!(!keys.contains(&meme_rich_ata), "non-dust ATA must not be touched");
+        assert!(keys.contains(&meme_zero_ata));
+        assert!(keys.contains(&meme_dust_ata));
     }
 }

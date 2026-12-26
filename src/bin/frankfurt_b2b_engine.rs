@@ -3916,6 +3916,97 @@ fn record_dispatch_cooldowns(
 }
 
 #[inline]
+const fn effective_initial_equity_lamports(
+    initial_equity_lamports: u64,
+    preboot_reclaimed_rent_lamports: u64,
+) -> u64 {
+    if initial_equity_lamports > 0 {
+        initial_equity_lamports.saturating_add(preboot_reclaimed_rent_lamports)
+    } else {
+        0
+    }
+}
+
+/// Synchronize in-RAM ATA caches, `AccountStore`, and Stage-2A session equity ledgers
+/// when `#E2` closes zero/dust intermediate ATAs on-chain:
+/// 1. Evicts every closed ATA from `known_open_atas` so pre-dispatch `estimate_uncached_ata_rent_lamports`
+///    and fallback `get_balance` reconciliation accurately account for re-creation rent.
+/// 2. Marks tracked closed ATAs empty (`&[]`) in `AccountStore` immediately so `compile_v0`
+///    never omits `CreateIdempotent` while awaiting Geyser close propagation.
+/// 3. Conserves `cur_equity - effective_initial_equity == -tx_fee_lamports` (`0-ULP` phantom-gain free)
+///    across both pre-boot seeded ATAs and session-opened ATAs (including open -> reap -> re-open -> reap).
+#[allow(clippy::too_many_arguments)]
+fn apply_reclaimed_ata_hygiene(
+    closed_atas: &[(Pubkey, u64)],
+    tx_fee_lamports: u64,
+    known_open_atas: &StdRwLock<HashSet<Pubkey>>,
+    preboot_open_atas: &StdMutex<HashSet<Pubkey>>,
+    exact_store: Option<&PlRwLock<AccountStore>>,
+    session_recoverable_credits: &AtomicU64,
+    preboot_reclaimed_rent: &AtomicU64,
+    session_pnl: &AtomicI64,
+) {
+    if !closed_atas.is_empty() {
+        if let Ok(mut open) = known_open_atas.write() {
+            for (ata_pk, _) in closed_atas {
+                open.remove(ata_pk);
+            }
+        }
+        let mut preboot_rent = 0u64;
+        let mut session_rent = 0u64;
+        let mut pb_guard = preboot_open_atas.lock().ok();
+        for &(ata_pk, lamports) in closed_atas {
+            let was_preboot = pb_guard.as_mut().is_some_and(|pb| pb.remove(&ata_pk));
+            if was_preboot {
+                preboot_rent = preboot_rent.saturating_add(lamports);
+            } else {
+                session_rent = session_rent.saturating_add(lamports);
+            }
+        }
+        drop(pb_guard);
+
+        let mut deducted = 0u64;
+        if session_rent > 0 {
+            let mut cur = session_recoverable_credits.load(Ordering::Relaxed);
+            loop {
+                let d = cur.min(session_rent);
+                match session_recoverable_credits.compare_exchange_weak(
+                    cur,
+                    cur - d,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        deducted = d;
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+        let unabsorbed = session_rent.saturating_sub(deducted);
+        let add_initial = preboot_rent.saturating_add(unabsorbed);
+        if add_initial > 0 {
+            preboot_reclaimed_rent.fetch_add(add_initial, Ordering::Relaxed);
+        }
+
+        if let Some(store_lock) = exact_store {
+            let mut st = store_lock.write();
+            let slot = st.watermark_slot().max(st.max_slot()).max(1);
+            for (ata_pk, _) in closed_atas {
+                let kb = ata_pk.to_bytes();
+                if st.is_tracked(&kb) {
+                    st.upsert(kb, slot, &[]);
+                }
+            }
+        }
+    }
+    if tx_fee_lamports > 0 {
+        session_pnl.fetch_sub(tx_fee_lamports as i64, Ordering::Relaxed);
+    }
+}
+
+#[inline]
 fn apply_alt_table_rent_delta(
     pre_table_lamports: u64,
     post_table_lamports: u64,
@@ -5534,6 +5625,8 @@ async fn run_frankfurt_b2b_engine(
             &ata_vec,
         );
     }
+    let preboot_open_atas = Arc::new(StdMutex::new(seeded_atas.clone()));
+    let preboot_reclaimed_rent_lamports = Arc::new(AtomicU64::new(0));
     let known_open_atas = Arc::new(StdRwLock::new(seeded_atas));
     let boot_hydrate_pks: Vec<Pubkey> = boot_static_keys
         .iter()
@@ -6870,9 +6963,16 @@ async fn run_frankfurt_b2b_engine(
             .unwrap_or_else(|| Arc::clone(&rpc_client));
         let payer_hyg = Arc::clone(&payer);
         let wal_hyg = Arc::clone(&wallet_lamports);
+        let atas_hyg = Arc::clone(&known_open_atas);
+        let preboot_atas_hyg = Arc::clone(&preboot_open_atas);
+        let store_hyg = Arc::clone(&exact_store);
+        let session_rec_cred_hyg = Arc::clone(&session_recoverable_credits_lamports);
+        let preboot_rec_rent_hyg = Arc::clone(&preboot_reclaimed_rent_lamports);
+        let session_pnl_hyg = Arc::clone(&session_realized_pnl_lamports);
         let mut s_rx_hyg = shutdown_rx.clone();
         let min_native_sol_hyg = config.risk.min_hub_balance_sol.max(0.05);
         let target_native_sol_hyg = (min_native_sol_hyg * 2.0).max(0.10);
+        let protected_hub_mints = [wsol_mint, usdc_mint];
         bg_tasks.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(120));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -6882,15 +6982,35 @@ async fn run_frankfurt_b2b_engine(
                         if *s_rx_hyg.borrow() { break; }
                     }
                     _ = ticker.tick() => {
-                        match arb_executor::confirmation::real::reclaim_dust_intermediate_atas_with_read_rpc(
+                        match arb_executor::confirmation::real::reclaim_dust_intermediate_atas_excluding_mints_with_read_rpc(
                             &rpc_hyg,
                             &rpc_hyg_read,
                             &payer_hyg,
-                            &wsol_mint,
+                            &protected_hub_mints,
                             1_000,
                         ).await {
-                            Ok((closed, reclaimed)) if closed > 0 => {
-                                info!(closed, reclaimed, "[HYGIENE #E2] Reclaimed zero/dust intermediate ATAs");
+                            Ok(rep) if !rep.closed_atas.is_empty() => {
+                                let closed = rep.closed_atas.len();
+                                let reclaimed = rep.lamports_reclaimed;
+                                let tx_fee = (rep.tx_count as u64).saturating_mul(5_000);
+                                apply_reclaimed_ata_hygiene(
+                                    &rep.closed_atas,
+                                    tx_fee,
+                                    &atas_hyg,
+                                    &preboot_atas_hyg,
+                                    Some(&store_hyg),
+                                    &session_rec_cred_hyg,
+                                    &preboot_rec_rent_hyg,
+                                    &session_pnl_hyg,
+                                );
+                                if let Ok(fresh_bal) = rpc_hyg.get_balance(&payer_hyg.pubkey()).await {
+                                    wal_hyg.store(fresh_bal, Ordering::Relaxed);
+                                }
+                                if let Some(ref err) = rep.partial_err {
+                                    debug!(closed, reclaimed, err = %err, "[HYGIENE #E2] Partial dust ATA reclaim landed before RPC error");
+                                } else {
+                                    info!(closed, reclaimed, "[HYGIENE #E2] Reclaimed zero/dust intermediate ATAs");
+                                }
                             }
                             Ok(_) => {}
                             Err(e) => debug!("[HYGIENE #E2] ATA reaper skipped: {}", e),
@@ -7609,6 +7729,7 @@ async fn run_frankfurt_b2b_engine(
         let in_flight_bf_ing = Arc::clone(&in_flight_backfill);
         let session_pnl_ing = Arc::clone(&session_realized_pnl_lamports);
         let session_rec_cred_ing = Arc::clone(&session_recoverable_credits_lamports);
+        let preboot_rec_rent_ing = Arc::clone(&preboot_reclaimed_rent_lamports);
         let alt_rent_ing = Arc::clone(&alt_rent_spent_lamports);
         let slot_tx_packed_ing = Arc::clone(&slot_tx_packed);
         let route_cooldown_ing = Arc::clone(&route_cooldown_map);
@@ -7903,7 +8024,10 @@ async fn run_frankfurt_b2b_engine(
                                             .saturating_add(alt_rent_ing.load(Ordering::Relaxed));
                                         let loss_hit = session_equity_loss_limit_reached(
                                             &session_pnl_ing,
-                                            initial_equity_lamports,
+                                            effective_initial_equity_lamports(
+                                                initial_equity_lamports,
+                                                preboot_rec_rent_ing.load(Ordering::Relaxed),
+                                            ),
                                             wal_lamports_ing.load(Ordering::Relaxed),
                                             own_wsol_bal_ing.load(Ordering::Relaxed),
                                             rec_credits,
@@ -9076,7 +9200,10 @@ async fn run_frankfurt_b2b_engine(
                                         .saturating_add(alt_rent_ing.load(Ordering::Relaxed));
                                     if session_equity_loss_limit_reached(
                                         &session_pnl_ing,
-                                        initial_equity_lamports,
+                                        effective_initial_equity_lamports(
+                                            initial_equity_lamports,
+                                            preboot_rec_rent_ing.load(Ordering::Relaxed),
+                                        ),
                                         wal_lamports_ing.load(Ordering::Relaxed),
                                         own_wsol_bal_ing.load(Ordering::Relaxed),
                                         rec_credits,
@@ -12006,6 +12133,7 @@ async fn run_frankfurt_b2b_engine(
         let calt_refresh_ws = client_alt_refresh_tx.clone();
         let session_pnl_ws = Arc::clone(&session_realized_pnl_lamports);
         let session_rec_cred_ws = Arc::clone(&session_recoverable_credits_lamports);
+        let preboot_rec_rent_ws = Arc::clone(&preboot_reclaimed_rent_lamports);
         let alt_rent_ws = Arc::clone(&alt_rent_spent_lamports);
         let max_session_loss_ws = config.risk.max_session_loss_lamports;
         let inline_close_ws_sent =
@@ -12025,7 +12153,10 @@ async fn run_frankfurt_b2b_engine(
                         .saturating_add(alt_rent_ws.load(Ordering::Relaxed));
                     if session_equity_loss_limit_reached(
                         &session_pnl_ws,
-                        initial_equity_lamports,
+                        effective_initial_equity_lamports(
+                            initial_equity_lamports,
+                            preboot_rec_rent_ws.load(Ordering::Relaxed),
+                        ),
                         wal_l_ws.load(Ordering::Relaxed),
                         own_wsol_ws.load(Ordering::Relaxed),
                         rec_credits,
@@ -15074,6 +15205,195 @@ mod tests {
         assert_eq!(
             estimate_uncached_ata_rent_lamports(&uni, &wsol_own, &payer, &wsol, &open_atas, false),
             ATA_RENT_LAMPORTS
+        );
+    }
+
+    #[test]
+    fn hygiene_e2_reclaim_prunes_open_atas_invalidates_store_and_conserves_session_equity() {
+        let wsol: Pubkey = SOL_MINT.parse().unwrap();
+        let spl_tok: Pubkey = SPL_TOKEN_PROGRAM_STR.parse().unwrap();
+        let v4_prog: Pubkey = ExecutableDex::RaydiumV4.program_id_str().parse().unwrap();
+        let payer = Pubkey::new_unique();
+        let meme = Pubkey::new_unique();
+        let payer_meme_ata = derive_ata_pubkey(&payer, &spl_tok, &meme);
+
+        let pool = arb_b2b_engine::types::CuratedPoolMeta {
+            pool_pk: Pubkey::new_unique(),
+            pool_b58: String::new(),
+            dex: ExecutableDex::RaydiumV4,
+            program_id: v4_prog,
+            token_a_mint: wsol,
+            token_b_mint: meme,
+            token_a_program: spl_tok,
+            token_b_program: spl_tok,
+            decimals_a: 9,
+            decimals_b: 6,
+            vault_a: None,
+            vault_b: None,
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2_500,
+            empirical_leg_cu_p99: 36_000,
+            mev_score_scaled: 1,
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            200,
+            vec![pool],
+            wsol,
+            USDC_MINT.parse().unwrap(),
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let mut legs = arb_b2b_engine::smallvec::SmallVec::new();
+        legs.push(arb_b2b_engine::types::ResolvedLegInt {
+            pool_id: 0,
+            a_to_b: true,
+            input_mint: wsol,
+            output_mint: meme,
+            amount_in_raw: 1_000_000,
+            expected_out_raw: 1_000_000,
+            min_out_raw: 1_000_000,
+        });
+        legs.push(arb_b2b_engine::types::ResolvedLegInt {
+            pool_id: 0,
+            a_to_b: false,
+            input_mint: meme,
+            output_mint: wsol,
+            amount_in_raw: 1_000_000,
+            expected_out_raw: 1_000_000,
+            min_out_raw: 1_000_000,
+        });
+        let signed = SignedV0Payload {
+            raw_tx_bytes: Vec::new(),
+            base64_tx: String::new(),
+            signature_b58: String::new(),
+            opportunity: ArbOpportunity {
+                opportunity_id: 1,
+                detect_slot: 200,
+                borrow_mint: wsol,
+                flash_borrow_raw: 2_000_000_000_000,
+                kamino_fee_raw: 20_000_000,
+                expected_out_raw: 2_000_020_500_000,
+                gross_profit_raw: 500_000,
+                base_tx_fee_lamports: 5_000,
+                partner_rebate_lamports: 0,
+                relay_tip_lamports: 0,
+                net_profit_raw: 495_000,
+                calibrated_cu_limit: 200_000,
+                priority_micro_lamports: 1_000,
+                use_own_wsol: false,
+                complexity: arb_b2b_engine::RouteComplexityClass::TwoHopCpmmOnly,
+                legs,
+            },
+        };
+
+        // Boot state: `SOL_0 = 200M`, `WSOL_0 = 50M` (`initial_equity = 250M`), plus one
+        // pre-boot dust ATA (`payer_meme_ata`, `ATA_RENT_LAMPORTS`) seeded into `known_open_atas`
+        // and tracked initialized in `AccountStore`.
+        let initial_equity: u64 = 250_000_000;
+        let mut cur_sol: u64 = 200_000_000;
+        let cur_wsol: u64 = 50_000_000;
+        let max_loss: u64 = 3_000_000;
+
+        let mut seeded = HashSet::new();
+        seeded.insert(payer_meme_ata);
+        let preboot_open = StdMutex::new(seeded.clone());
+        let known_open = StdRwLock::new(seeded);
+        let preboot_reclaimed = AtomicU64::new(0);
+        // Simulate +2_000_000 L of USDC `non_wsol_fx_credit` already in `session_recoverable_credits`:
+        let session_rec_cred = AtomicU64::new(2_000_000);
+        cur_sol -= 200_000; // gas spent earning that USDC credit
+        let session_pnl = AtomicI64::new(1_800_000);
+
+        let mut init_st = AccountStore::new();
+        init_st.track(payer_meme_ata.to_bytes());
+        let mut spl_data = vec![0u8; 165];
+        spl_data[108] = 1; // AccountState::Initialized
+        init_st.upsert(payer_meme_ata.to_bytes(), 200, &spl_data);
+        let store = PlRwLock::new(init_st);
+
+        // Before #E2 reap: `payer_meme_ata` is open -> 0 uncached rent.
+        assert_eq!(
+            estimate_uncached_ata_rent_lamports(&uni, &signed, &payer, &wsol, &known_open, true),
+            0
+        );
+
+        // Step 1: #E2 reaps pre-boot `payer_meme_ata` (1 tx -> 5_000 L fee).
+        cur_sol = cur_sol + ATA_RENT_LAMPORTS - 5_000;
+        apply_reclaimed_ata_hygiene(
+            &[(payer_meme_ata, ATA_RENT_LAMPORTS)],
+            5_000,
+            &known_open,
+            &preboot_open,
+            Some(&store),
+            &session_rec_cred,
+            &preboot_reclaimed,
+            &session_pnl,
+        );
+        // Must evict from `known_open`, invalidate `AccountStore` (`len == 0`), preserve USDC
+        // `session_rec_cred`, and lift `effective_initial_equity` so pre-boot rent NEVER masks losses!
+        assert!(!known_open.read().unwrap().contains(&payer_meme_ata));
+        assert_eq!(
+            estimate_uncached_ata_rent_lamports(&uni, &signed, &payer, &wsol, &known_open, true),
+            ATA_RENT_LAMPORTS
+        );
+        assert_eq!(
+            store.read().get(&payer_meme_ata.to_bytes()).map(|d| d.len()),
+            Some(0),
+            "reaped tracked ATA must immediately read closed (0 bytes) in AccountStore"
+        );
+        assert_eq!(session_rec_cred.load(Ordering::Relaxed), 2_000_000);
+        assert_eq!(preboot_reclaimed.load(Ordering::Relaxed), ATA_RENT_LAMPORTS);
+
+        // Verify a 3_100_000 L equity drop STILL trips `session_equity_loss_limit_reached`
+        // (cannot be masked by the +1_488_440 L pre-boot rent reclaim!):
+        let sim_pnl_zero = AtomicI64::new(0);
+        let eff_init_1 = effective_initial_equity_lamports(
+            initial_equity,
+            preboot_reclaimed.load(Ordering::Relaxed),
+        );
+        assert!(session_equity_loss_limit_reached(
+            &sim_pnl_zero,
+            eff_init_1,
+            cur_sol - 4_900_000, // net equity 3.105M below boot
+            cur_wsol,
+            session_rec_cred.load(Ordering::Relaxed),
+            0,
+            max_loss,
+        ));
+
+        // Step 2: Subsequent trade re-creates `payer_meme_ata` during this session:
+        cur_sol -= ATA_RENT_LAMPORTS;
+        known_open.write().unwrap().insert(payer_meme_ata);
+        session_rec_cred.fetch_add(ATA_RENT_LAMPORTS, Ordering::Relaxed);
+        store.write().upsert(payer_meme_ata.to_bytes(), 205, &spl_data);
+
+        // Step 3: #E2 reaps `payer_meme_ata` a SECOND time (now session-created -> deducts from `session_rec_cred`):
+        cur_sol = cur_sol + ATA_RENT_LAMPORTS - 5_000;
+        apply_reclaimed_ata_hygiene(
+            &[(payer_meme_ata, ATA_RENT_LAMPORTS)],
+            5_000,
+            &known_open,
+            &preboot_open,
+            Some(&store),
+            &session_rec_cred,
+            &preboot_reclaimed,
+            &session_pnl,
+        );
+        assert!(!known_open.read().unwrap().contains(&payer_meme_ata));
+        assert_eq!(session_rec_cred.load(Ordering::Relaxed), 2_000_000);
+        assert_eq!(preboot_reclaimed.load(Ordering::Relaxed), ATA_RENT_LAMPORTS);
+
+        // Exact 0-ULP conservation: `(cur_sol + cur_wsol + session_rec_cred) - eff_init == session_pnl`!
+        let eff_init_2 = effective_initial_equity_lamports(
+            initial_equity,
+            preboot_reclaimed.load(Ordering::Relaxed),
+        );
+        let cur_eq_2 = cur_sol + cur_wsol + session_rec_cred.load(Ordering::Relaxed);
+        assert_eq!(
+            cur_eq_2 as i64 - eff_init_2 as i64,
+            session_pnl.load(Ordering::Relaxed),
+            "multi-cycle pre-boot + session ATA reap/re-open must conserve equity to 0 lamports"
         );
     }
 }
