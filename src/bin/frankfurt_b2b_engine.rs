@@ -34,7 +34,7 @@ use arb_b2b_engine::{
     solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache,
     solve_and_build_v0_with_relay_and_router_with_client_alts,
     v0_tx_has_unresolved_writable_alt_arc, ArbOpportunity, B2bBidPolicy, ClientSwapSource,
-    CuratedPoolMeta, EvalTrigger, ExecutableDex, OfaSubmissionConfig, PoolStateEnum, PoolUniverse,
+    EvalTrigger, ExecutableDex, OfaSubmissionConfig, PoolStateEnum, PoolUniverse,
     SharedPoolUniverse, ShredSolveProfile, SignedV0Payload, SolverConfigInt,
     Stage2aExecutionPolicy, SwqosBuildConfig, BLOCKRAZOR_CANNIBAL_GUARD_MAX_PRIO_LAMPORTS,
     BLOCKRAZOR_GEYSER_MAX_PRIORITY_FEE_LAMPORTS, BLOCKRAZOR_MAX_PRIORITY_FEE_LAMPORTS,
@@ -198,7 +198,7 @@ struct DispatchedPending {
     is_blockrazor: bool,
     is_swqos: bool,
     is_shred_source: bool,
-    leg_pool_ids: smallvec::SmallVec<[u16; 4]>,
+    leg_pool_ids: arb_b2b_engine::smallvec::SmallVec<[u16; 4]>,
     expected_net_raw: u64,
     rebate_lamports: u64,
     fee_lamports: u64,
@@ -973,15 +973,27 @@ fn derive_ata_pubkey(owner: &Pubkey, tok_prog: &Pubkey, mint: &Pubkey) -> Pubkey
     Pubkey::find_program_address(&[owner.as_ref(), tok_prog.as_ref(), mint.as_ref()], &ata_prog).0
 }
 
+#[inline]
+fn wsol_ata_remains_open_if_created(
+    opp: &ArbOpportunity,
+    wsol_mint: &Pubkey,
+    inline_close_wsol_ata: bool,
+) -> bool {
+    !opp.use_own_wsol && (!inline_close_wsol_ata || &opp.borrow_mint != wsol_mint)
+}
+
 fn collect_non_wsol_output_atas(
     snap: &PoolUniverse,
     signed: &SignedV0Payload,
     payer_pk: &Pubkey,
     wsol_mint: &Pubkey,
+    inline_close_wsol_ata: bool,
 ) -> Vec<Pubkey> {
+    let keep_wsol =
+        wsol_ata_remains_open_if_created(&signed.opportunity, wsol_mint, inline_close_wsol_ata);
     let mut out = Vec::new();
     for leg in &signed.opportunity.legs {
-        if &leg.output_mint == wsol_mint {
+        if &leg.output_mint == wsol_mint && !keep_wsol {
             continue;
         }
         if let Some(meta) = snap.pools.get(usize::from(leg.pool_id)) {
@@ -1005,13 +1017,16 @@ fn estimate_uncached_ata_rent_lamports(
     payer_pk: &Pubkey,
     wsol_mint: &Pubkey,
     open_atas: &StdRwLock<HashSet<Pubkey>>,
+    inline_close_wsol_ata: bool,
 ) -> u64 {
+    let keep_wsol =
+        wsol_ata_remains_open_if_created(&signed.opportunity, wsol_mint, inline_close_wsol_ata);
     let t22_prog = Pubkey::from_str(TOKEN_2022_PROGRAM_STR).ok();
     let mut seen: Vec<Pubkey> = Vec::new();
     let mut total = 0u64;
     let open_guard = open_atas.read().ok();
     for leg in &signed.opportunity.legs {
-        if &leg.output_mint == wsol_mint {
+        if &leg.output_mint == wsol_mint && !keep_wsol {
             continue;
         }
         if let Some(meta) = snap.pools.get(usize::from(leg.pool_id)) {
@@ -2907,9 +2922,21 @@ fn parse_payer_token_delta_raw(
     mint_b58: &str,
 ) -> Option<i64> {
     let meta = result.get("meta")?;
+    // A token account created inside the TX (cold ATA) has no pre-entry, and some RPC
+    // encodings omit / null an empty side entirely. Treat ONE missing side as empty, but
+    // stay `None` (unknown) when the node returned no token-balance data at all.
+    let pre_present = meta.get("preTokenBalances").is_some_and(|v| v.is_array());
+    let post_present = meta.get("postTokenBalances").is_some_and(|v| v.is_array());
+    if !pre_present && !post_present {
+        return None;
+    }
     let sum = |key: &str| -> Option<i128> {
         let mut total: i128 = 0;
-        for e in meta.get(key)?.as_array()? {
+        let arr = match meta.get(key) {
+            None | Some(serde_json::Value::Null) => return Some(0),
+            Some(v) => v.as_array()?,
+        };
+        for e in arr {
             let owner_ok = e.get("owner").and_then(|v| v.as_str()) == Some(payer_b58);
             let mint_ok = e.get("mint").and_then(|v| v.as_str()) == Some(mint_b58);
             if owner_ok && mint_ok {
@@ -3449,6 +3476,7 @@ fn run_dry_run_inram_svm_check(
     }
 }
 
+#[cfg(test)]
 fn clamp_borrow_cap_to_vault(
     configured_cap: u64,
     vault_available: u64,
@@ -3800,18 +3828,39 @@ fn any_jito_endpoint_available(pool: &[(String, AtomicU64)], min_interval_ms: u6
 }
 
 #[inline]
+fn gross_lamports_for_opp_with_fx(
+    opp: &arb_b2b_engine::ArbOpportunity,
+    wsol_mint: &Pubkey,
+    cfg: &arb_b2b_engine::SolverConfigInt,
+    lamports_per_1m_usdc: u64,
+) -> u64 {
+    if &opp.borrow_mint == wsol_mint {
+        opp.gross_profit_raw
+    } else {
+        let (num, den) = if lamports_per_1m_usdc > 0 {
+            (u128::from(lamports_per_1m_usdc), 1_000_000u128)
+        } else {
+            (
+                u128::from(cfg.usdc_to_lamports_num.max(1)),
+                u128::from(cfg.usdc_to_lamports_den.max(1)),
+            )
+        };
+        ((u128::from(opp.gross_profit_raw) * num) / den).min(u128::from(u64::MAX)) as u64
+    }
+}
+
+#[inline]
 fn gross_lamports_for_opp(
     opp: &arb_b2b_engine::ArbOpportunity,
     wsol_mint: &Pubkey,
     cfg: &arb_b2b_engine::SolverConfigInt,
 ) -> u64 {
-    if &opp.borrow_mint == wsol_mint {
-        opp.gross_profit_raw
-    } else {
-        let num = u128::from(cfg.usdc_to_lamports_num.max(1));
-        let den = u128::from(cfg.usdc_to_lamports_den.max(1));
-        ((u128::from(opp.gross_profit_raw) * num) / den).min(u128::from(u64::MAX)) as u64
-    }
+    gross_lamports_for_opp_with_fx(
+        opp,
+        wsol_mint,
+        cfg,
+        arb_b2b_engine::blackbox_v0::latest_live_lamports_per_1m_usdc(),
+    )
 }
 
 #[inline]
@@ -3879,9 +3928,15 @@ fn apply_alt_table_rent_delta(
         alt_rent_lamports.fetch_add(rent_delta, Ordering::Relaxed);
     } else if pre_table_lamports > post_table_lamports {
         let reclaimed = pre_table_lamports - post_table_lamports;
-        let _ = alt_rent_lamports.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            Some(cur.saturating_sub(reclaimed))
-        });
+        let mut cur = alt_rent_lamports.load(Ordering::Relaxed);
+        while let Err(actual) = alt_rent_lamports.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(reclaimed),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = actual;
+        }
     }
     if tx_fee_lamports > 0 {
         session_pnl.fetch_sub(tx_fee_lamports as i64, Ordering::Relaxed);
@@ -8047,8 +8102,8 @@ async fn run_frankfurt_b2b_engine(
                                             } else {
                                             let mut shred_touched_pools = [0u16; 16];
                                             let mut shred_touched_len = 0usize;
-                                            let mut shred_touched_pks: smallvec::SmallVec<[Pubkey; 16]> =
-                                                smallvec::SmallVec::new();
+                                            let mut shred_touched_pks: arb_b2b_engine::smallvec::SmallVec<[Pubkey; 16]> =
+                                                arb_b2b_engine::smallvec::SmallVec::new();
                                             for leg in &decoded_batch.legs {
                                                 if shred_touched_len < shred_touched_pools.len()
                                                     && !shred_touched_pools[..shred_touched_len]
@@ -8568,10 +8623,10 @@ async fn run_frankfurt_b2b_engine(
                                                                 });
                                                         let can_fund = |p: &SignedV0Payload| -> Option<(Vec<Pubkey>, u64)> {
                                                             let out_atas = collect_non_wsol_output_atas(
-                                                                &snap, p, &payer_pk, &wsol_mint,
+                                                                &snap, p, &payer_pk, &wsol_mint, eval_cfg.inline_close_wsol_ata,
                                                             );
                                                             let rent_needed = estimate_uncached_ata_rent_lamports(
-                                                                &snap, p, &payer_pk, &wsol_mint, &atas_ing,
+                                                                &snap, p, &payer_pk, &wsol_mint, &atas_ing, eval_cfg.inline_close_wsol_ata,
                                                             );
                                                             let min_needed = required_native_sol_lamports(
                                                                 min_sol_lamports,
@@ -8885,7 +8940,7 @@ async fn run_frankfurt_b2b_engine(
                                                             "[SHRED PRE-BLOCK SHADOW] Solved 0-ULP pre-block backrun (0 HTTP sent)"
                                                         );
                                                         let dry_out_atas = collect_non_wsol_output_atas(
-                                                            &snap, &dry_primary, &payer_pk, &wsol_mint,
+                                                            &snap, &dry_primary, &payer_pk, &wsol_mint, eval_cfg.inline_close_wsol_ata,
                                                         );
                                                         record_dispatch_and_maybe_queue_reconcile(
                                                             &tel_ing,
@@ -9210,7 +9265,7 @@ async fn run_frankfurt_b2b_engine(
                                                 .map(|v| v.as_slice())
                                                 .unwrap_or(&[])
                                         };
-                                    let geyser_touched_pks: smallvec::SmallVec<[Pubkey; 16]> =
+                                    let geyser_touched_pks: arb_b2b_engine::smallvec::SmallVec<[Pubkey; 16]> =
                                         geyser_touched_pools
                                             .iter()
                                             .take(16)
@@ -9379,7 +9434,7 @@ async fn run_frankfurt_b2b_engine(
                                             }
                                         }
                                         let out_atas = collect_non_wsol_output_atas(
-                                            &snap, &signed, &payer_pk, &wsol_mint,
+                                            &snap, &signed, &payer_pk, &wsol_mint, eval_cfg.inline_close_wsol_ata,
                                         );
                                         record_dispatch_and_maybe_queue_reconcile(
                                             &tel_ing,
@@ -9610,7 +9665,7 @@ async fn run_frankfurt_b2b_engine(
                                         let now_sw_ms = now_mono_ms();
                                         let rail_is_funded = |p: &SignedV0Payload| -> bool {
                                             let rent_needed = estimate_uncached_ata_rent_lamports(
-                                                &snap, p, &payer_pk, &wsol_mint, &atas_ing,
+                                                &snap, p, &payer_pk, &wsol_mint, &atas_ing, eval_cfg.inline_close_wsol_ata,
                                             );
                                             cur_wal
                                                 >= required_native_sol_lamports(
@@ -9842,10 +9897,10 @@ async fn run_frankfurt_b2b_engine(
                                             {
                                                 if br_zero_revert_fast {
                                                     let out_atas = collect_non_wsol_output_atas(
-                                                        &snap, &tx_br, &payer_pk, &wsol_mint,
+                                                        &snap, &tx_br, &payer_pk, &wsol_mint, eval_cfg.inline_close_wsol_ata,
                                                     );
                                                     let rent_needed = estimate_uncached_ata_rent_lamports(
-                                                        &snap, &tx_br, &payer_pk, &wsol_mint, &atas_ing,
+                                                        &snap, &tx_br, &payer_pk, &wsol_mint, &atas_ing, eval_cfg.inline_close_wsol_ata,
                                                     );
                                                     let min_needed_sol = required_native_sol_lamports(
                                                         min_sol_lamports,
@@ -9930,10 +9985,10 @@ async fn run_frankfurt_b2b_engine(
                                         // Rail 1 (`tx_jito`): fire IMMEDIATELY at 0 ms ONLY in zero-revert mode & never concurrently with `tx_br`/`tx_swqos`.
                                         if let Some(tx_jito) = dual.tx_jito.filter(|_| exclusive_zero_revert_mode && !geyser_br_sent) {
                                             let out_atas = collect_non_wsol_output_atas(
-                                                &snap, &tx_jito, &payer_pk, &wsol_mint,
+                                                &snap, &tx_jito, &payer_pk, &wsol_mint, eval_cfg.inline_close_wsol_ata,
                                             );
                                             let rent_needed = estimate_uncached_ata_rent_lamports(
-                                                &snap, &tx_jito, &payer_pk, &wsol_mint, &atas_ing,
+                                                &snap, &tx_jito, &payer_pk, &wsol_mint, &atas_ing, eval_cfg.inline_close_wsol_ata,
                                             );
                                             let min_needed_sol = required_native_sol_lamports(
                                                 min_sol_lamports,
@@ -10095,10 +10150,10 @@ async fn run_frankfurt_b2b_engine(
                                             (dual.tx_br.filter(|_| exclusive_zero_revert_mode && !jito_dispatched && !geyser_br_sent), &br_cl_ing)
                                         {
                                             let out_atas = collect_non_wsol_output_atas(
-                                                &snap, &tx_br, &payer_pk, &wsol_mint,
+                                                &snap, &tx_br, &payer_pk, &wsol_mint, eval_cfg.inline_close_wsol_ata,
                                             );
                                             let rent_needed = estimate_uncached_ata_rent_lamports(
-                                                &snap, &tx_br, &payer_pk, &wsol_mint, &atas_ing,
+                                                &snap, &tx_br, &payer_pk, &wsol_mint, &atas_ing, eval_cfg.inline_close_wsol_ata,
                                             );
                                             let min_needed_sol = required_native_sol_lamports(
                                                 min_sol_lamports,
@@ -10587,10 +10642,10 @@ async fn run_frankfurt_b2b_engine(
                                             let swqos_prio_budget_l = dual.swqos_prio_budget_lamports;
                                             let legacy_spl_cu_counts = dual.legacy_spl_cu_counts;
                                             let out_atas = collect_non_wsol_output_atas(
-                                                &snap, &tx_swqos, &payer_pk, &wsol_mint,
+                                                &snap, &tx_swqos, &payer_pk, &wsol_mint, eval_cfg.inline_close_wsol_ata,
                                             );
                                             let rent_needed = estimate_uncached_ata_rent_lamports(
-                                                &snap, &tx_swqos, &payer_pk, &wsol_mint, &atas_ing,
+                                                &snap, &tx_swqos, &payer_pk, &wsol_mint, &atas_ing, eval_cfg.inline_close_wsol_ata,
                                             );
                                             let min_needed_sol = required_native_sol_lamports(
                                                 min_sol_lamports,
@@ -11953,6 +12008,8 @@ async fn run_frankfurt_b2b_engine(
         let session_rec_cred_ws = Arc::clone(&session_recoverable_credits_lamports);
         let alt_rent_ws = Arc::clone(&alt_rent_spent_lamports);
         let max_session_loss_ws = config.risk.max_session_loss_lamports;
+        let inline_close_ws_sent =
+            solver_cfg.inline_close_wsol_ata && !config.execution.own_wsol_enabled;
         let s_rx = shutdown_rx.clone();
         let chan_label = ws_cfg.partner.label();
 
@@ -12062,7 +12119,13 @@ async fn run_frankfurt_b2b_engine(
                     );
                     return None;
                 }
-                let out_atas = collect_non_wsol_output_atas(&snap, &signed, &payer_pk, &wsol_mint);
+                let out_atas = collect_non_wsol_output_atas(
+                    &snap,
+                    &signed,
+                    &payer_pk,
+                    &wsol_mint,
+                    solver_cfg.inline_close_wsol_ata,
+                );
                 let solve_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                 if dry_run {
                     record_dispatch_and_maybe_queue_reconcile(
@@ -12088,7 +12151,12 @@ async fn run_frankfurt_b2b_engine(
                     None
                 } else {
                     let rent_needed = estimate_uncached_ata_rent_lamports(
-                        &snap, &signed, &payer_pk, &wsol_mint, &atas_ws,
+                        &snap,
+                        &signed,
+                        &payer_pk,
+                        &wsol_mint,
+                        &atas_ws,
+                        solver_cfg.inline_close_wsol_ata,
                     );
                     let cur_wal = wal_l_ws.load(Ordering::Relaxed);
                     let min_needed_sol = required_native_sol_lamports(
@@ -12121,7 +12189,13 @@ async fn run_frankfurt_b2b_engine(
                 }
                 last_d_ws_sent.store(now_mono_ms(), Ordering::Relaxed);
                 let snap_s = uni_ws_sent.load();
-                let out_atas = collect_non_wsol_output_atas(&snap_s, signed, &payer_pk, &wsol_mint);
+                let out_atas = collect_non_wsol_output_atas(
+                    &snap_s,
+                    signed,
+                    &payer_pk,
+                    &wsol_mint,
+                    inline_close_ws_sent,
+                );
                 record_dispatch_and_maybe_queue_reconcile(
                     &tel_ws_sent,
                     Some(&rec_ws_sent),
@@ -13734,6 +13808,24 @@ mod tests {
         }});
         assert_eq!(parse_payer_token_delta_raw(&tx, "P", "U"), Some(750));
         assert_eq!(parse_payer_token_delta_raw(&serde_json::json!({}), "P", "U"), None);
+        // No token-balance data at all -> unknown, never a silent 0.
+        assert_eq!(parse_payer_token_delta_raw(&serde_json::json!({"meta": {}}), "P", "U"), None);
+        assert_eq!(
+            parse_payer_token_delta_raw(
+                &serde_json::json!({"meta": {"preTokenBalances": null, "postTokenBalances": null}}),
+                "P",
+                "U"
+            ),
+            None
+        );
+        // Cold ATA created in-TX: only the post side exists -> full post amount is the delta.
+        let cold = serde_json::json!({"meta": {"postTokenBalances": [
+            {"owner": "P", "mint": "U", "uiTokenAmount": {"amount": "1750"}}
+        ]}});
+        assert_eq!(parse_payer_token_delta_raw(&cold, "P", "U"), Some(1750));
+        // Corrupt (non-array, non-null) side -> unknown.
+        let corrupt = serde_json::json!({"meta": {"preTokenBalances": "x", "postTokenBalances": []}});
+        assert_eq!(parse_payer_token_delta_raw(&corrupt, "P", "U"), None);
     }
 
     #[test]
@@ -14831,5 +14923,157 @@ mod tests {
         assert!(bincode::serialize(&big_vtx).unwrap().len() > MAX_TX_SIZE);
         let b64_big = resolve_v1_rpc_sim_base64(&fake_v1_raw, Some(&big_vtx));
         assert_eq!(b64_big, B64.encode(&fake_v1_raw));
+    }
+
+    #[test]
+    fn live_fx_gross_lamports_and_persistent_wsol_ata_rent_cover_all_modes() {
+        let wsol: Pubkey = SOL_MINT.parse().unwrap();
+        let usdc: Pubkey = USDC_MINT.parse().unwrap();
+        let meme = Pubkey::new_unique();
+        let spl_tok: Pubkey = SPL_TOKEN_PROGRAM_STR.parse().unwrap();
+        let v4_prog: Pubkey = ExecutableDex::RaydiumV4.program_id_str().parse().unwrap();
+        let payer = Pubkey::new_unique();
+        let payer_wsol_ata = derive_ata_pubkey(&payer, &spl_tok, &wsol);
+        let payer_usdc_ata = derive_ata_pubkey(&payer, &spl_tok, &usdc);
+        let payer_meme_ata = derive_ata_pubkey(&payer, &spl_tok, &meme);
+
+        let mk_pool = |ta: Pubkey, tb: Pubkey| arb_b2b_engine::types::CuratedPoolMeta {
+            pool_pk: Pubkey::new_unique(),
+            pool_b58: String::new(),
+            dex: ExecutableDex::RaydiumV4,
+            program_id: v4_prog,
+            token_a_mint: ta,
+            token_b_mint: tb,
+            token_a_program: spl_tok,
+            token_b_program: spl_tok,
+            decimals_a: 9,
+            decimals_b: 6,
+            vault_a: None,
+            vault_b: None,
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2_500,
+            empirical_leg_cu_p99: 36_000,
+            mev_score_scaled: 1,
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            100,
+            vec![mk_pool(wsol, meme), mk_pool(usdc, wsol)],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+
+        let cfg = SolverConfigInt::default();
+        let mk_signed = |borrow_mint: Pubkey,
+                         use_own_wsol: bool,
+                         legs: Vec<(u16, Pubkey, Pubkey)>,
+                         gross_raw: u64| {
+            let mut leg_vec = arb_b2b_engine::smallvec::SmallVec::new();
+            for (pid, im, om) in legs {
+                leg_vec.push(arb_b2b_engine::types::ResolvedLegInt {
+                    pool_id: pid,
+                    a_to_b: true,
+                    input_mint: im,
+                    output_mint: om,
+                    amount_in_raw: 1_000_000,
+                    expected_out_raw: 1_000_000,
+                    min_out_raw: 1_000_000,
+                });
+            }
+            SignedV0Payload {
+                raw_tx_bytes: Vec::new(),
+                base64_tx: String::new(),
+                signature_b58: String::new(),
+                opportunity: ArbOpportunity {
+                    opportunity_id: 1,
+                    detect_slot: 100,
+                    borrow_mint,
+                    flash_borrow_raw: 500_000_000_000,
+                    kamino_fee_raw: 5_000_000,
+                    expected_out_raw: 500_100_000_000,
+                    gross_profit_raw: gross_raw,
+                    base_tx_fee_lamports: 5_000,
+                    partner_rebate_lamports: 0,
+                    relay_tip_lamports: 0,
+                    net_profit_raw: 94_000_000,
+                    calibrated_cu_limit: 200_000,
+                    priority_micro_lamports: 1_000,
+                    use_own_wsol,
+                    complexity: arb_b2b_engine::RouteComplexityClass::TwoHopCpmmOnly,
+                    legs: leg_vec,
+                },
+            }
+        };
+
+        // 1. Live FX conversion on 500k USDC flash loan (+100 USDC = 100_000_000 micro-USDC gross):
+        let usdc_signed = mk_signed(
+            usdc,
+            false,
+            vec![(1, usdc, wsol), (1, wsol, usdc)],
+            100_000_000,
+        );
+        // At $80/SOL (12_500_000 L per 1M micro-USDC), 100 USDC = 1.25 SOL = 1_250_000_000 L.
+        assert_eq!(
+            gross_lamports_for_opp_with_fx(&usdc_signed.opportunity, &wsol, &cfg, 12_500_000),
+            1_250_000_000
+        );
+        // At $250/SOL (4_000_000 L per 1M micro-USDC), 100 USDC = 0.40 SOL = 400_000_000 L.
+        assert_eq!(
+            gross_lamports_for_opp_with_fx(&usdc_signed.opportunity, &wsol, &cfg, 4_000_000),
+            400_000_000
+        );
+        // Fallback when live FX == 0 uses SolverConfigInt ratio.
+        assert_eq!(
+            gross_lamports_for_opp_with_fx(&usdc_signed.opportunity, &wsol, &cfg, 0),
+            ((100_000_000u128 * u128::from(cfg.usdc_to_lamports_num))
+                / u128::from(cfg.usdc_to_lamports_den)) as u64
+        );
+
+        // 2. Cold USDC -> WSOL -> USDC cycle: BOTH USDC and WSOL ATAs remain open post-TX!
+        let open_atas = StdRwLock::new(HashSet::new());
+        assert_eq!(
+            estimate_uncached_ata_rent_lamports(&uni, &usdc_signed, &payer, &wsol, &open_atas, true),
+            2 * ATA_RENT_LAMPORTS
+        );
+        let usdc_out_atas = collect_non_wsol_output_atas(&uni, &usdc_signed, &payer, &wsol, true);
+        assert!(usdc_out_atas.contains(&payer_wsol_ata));
+        assert!(usdc_out_atas.contains(&payer_usdc_ata));
+
+        // 3. 2,000 WSOL Kamino cycle:
+        //    - inline_close_wsol_ata = true  -> WSOL ATA closed at TX end (only MEME ATA rent).
+        //    - inline_close_wsol_ata = false -> cold WSOL ATA stays open (MEME + WSOL ATA rent);
+        //      once WSOL ATA is seeded in open_atas, only MEME ATA rent is charged.
+        //    - use_own_wsol = true           -> WSOL ATA already open (only MEME ATA rent).
+        let wsol_kamino = mk_signed(wsol, false, vec![(0, wsol, meme), (0, meme, wsol)], 200_000);
+        assert_eq!(
+            estimate_uncached_ata_rent_lamports(&uni, &wsol_kamino, &payer, &wsol, &open_atas, true),
+            ATA_RENT_LAMPORTS
+        );
+        assert_eq!(
+            collect_non_wsol_output_atas(&uni, &wsol_kamino, &payer, &wsol, true),
+            vec![payer_meme_ata]
+        );
+        assert_eq!(
+            estimate_uncached_ata_rent_lamports(&uni, &wsol_kamino, &payer, &wsol, &open_atas, false),
+            2 * ATA_RENT_LAMPORTS
+        );
+        assert_eq!(
+            collect_non_wsol_output_atas(&uni, &wsol_kamino, &payer, &wsol, false),
+            vec![payer_meme_ata, payer_wsol_ata]
+        );
+        open_atas.write().unwrap().insert(payer_wsol_ata);
+        assert_eq!(
+            estimate_uncached_ata_rent_lamports(&uni, &wsol_kamino, &payer, &wsol, &open_atas, false),
+            ATA_RENT_LAMPORTS
+        );
+
+        let wsol_own = mk_signed(wsol, true, vec![(0, wsol, meme), (0, meme, wsol)], 200_000);
+        open_atas.write().unwrap().clear();
+        assert_eq!(
+            estimate_uncached_ata_rent_lamports(&uni, &wsol_own, &payer, &wsol, &open_atas, false),
+            ATA_RENT_LAMPORTS
+        );
     }
 }

@@ -2281,9 +2281,10 @@ mod solana_e2e {
             "V0 TX {}B exceeds 1232B cap",
             signed.tx_size_bytes
         );
-        // [AUDIT-4 P0.1] ATA CreateIdempotent ixs are emitted before the
-        // borrow: 2 CU + 3 ATA creates + borrow + 3 swaps + repay + tip.
-        assert_eq!(signed.num_instructions, 11);
+        // [AUDIT-4 P0.1 / 5-axis] ATA CreateIdempotent ixs are emitted before
+        // the borrow, and ComputeUnitPrice also emits SetLoadedAccountsDataSizeLimit:
+        // 3 CU + 3 ATA creates + borrow + 3 swaps + repay + tip = 12 ixs.
+        assert_eq!(signed.num_instructions, 12);
 
         // Decode compiled V0 TX to verify total static + ALT account locks <= 60 (< MAX_TX_ACCOUNT_LOCKS=64):
         let decoded_tx: VersionedTransaction = bincode::deserialize(

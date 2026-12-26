@@ -5,6 +5,10 @@ pub mod client_tx_decoder;
 pub mod exact_int_solver;
 pub mod types;
 
+/// Re-export so the root `frankfurt_b2b_engine` binary can use the exact same `SmallVec`
+/// (hot-path stack buffers) without a root-level `Cargo.toml` dependency (`--locked`).
+pub use smallvec;
+
 pub use blackbox_v0::{
     apply_jito_usdc_cost_guard, clamp_borrow_cap_to_vault, compute_dual_rail_fee_split,
     compute_ev_prio_cap, hydrate_pool_state_ro, read_passive_sysvar_clock_ts,

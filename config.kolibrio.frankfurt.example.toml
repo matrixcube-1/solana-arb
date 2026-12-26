@@ -165,9 +165,11 @@ pyth_max_age_ms = 2000
 # Degrades gracefully with a `warn!` if `CAP_SYS_NICE`, `CAP_IPC_LOCK`, or `RLIMIT_MEMLOCK`
 # is missing, or if `brain_cpu` exceeds online vCPUs on a smaller staging VM.
 enabled = true
-brain_cpu = 2
-network_cpu = 3
-execution_cpu = 4
+brain_cpu = 1
+network_cpu = 2
+# Optional on >= 5-core hosts: dedicate core 4 to `fra-shred-dec` (defaults to `network_cpu` at FIFO 80 below `fra-shred-udp` FIFO 82):
+# decode_cpu = 4
+execution_cpu = 3
 brain_priority = 90
 mlockall = true
 prefault_stack_bytes = 8388608

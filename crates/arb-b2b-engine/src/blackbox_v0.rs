@@ -7654,4 +7654,396 @@ mod lot_l6_tests {
             assert_ne!(b.accounts[5].pubkey, borrow_ata);
         }
     }
+
+    /// Full-circuit 500_000 USDC regression test:
+    /// Pre-block client swap -> live on-chain WSOL/USDC bridge FX derivation -> 0-ULP integer
+    /// sizing -> live Kamino USDC vault clamp -> signed V0 compilation (both standalone Direct-CPI
+    /// and Pinocchio on-chain Router modes) with exact KLend USDC borrow/repay verification.
+    #[test]
+    fn full_circuit_500k_usdc_cap_with_live_fx_binds_and_compiles_exact_kamino_pair() {
+        const KLEND_PROG: Pubkey =
+            Pubkey::from_str_const("KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
+        const SPL_TOK: Pubkey =
+            Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        const ATA_PROG: Pubkey =
+            Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+        const CAP_USDC: u64 = 500_000_000_000; // 500_000 USDC (6 decimals)
+
+        let wsol = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+        let usdc = Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let meme = Pubkey::new_unique();
+        let router_pk = Pubkey::new_unique();
+        let v4_prog: Pubkey = ExecutableDex::RaydiumV4.program_id_str().parse().unwrap();
+        let payer = solana_sdk::signer::keypair::keypair_from_seed(&[0x61u8; 32]).unwrap();
+        let victim = solana_sdk::signer::keypair::keypair_from_seed(&[0x62u8; 32]).unwrap();
+        let reserves = arb_executor::kamino_flash::real::build_reserve_pair_for_payer(
+            &payer.pubkey(),
+            &arb_config::KaminoConfig::default(),
+        )
+        .expect("kamino reserve pair");
+        let usdc_reserve_pk: Pubkey = reserves.usdc.reserve.parse().unwrap();
+        let payer_usdc_ata = cached_derive_ata(payer.pubkey(), SPL_TOK, usdc, &ATA_PROG);
+
+        let mk_v4_pool = |pool_pk: Pubkey,
+                          va: Pubkey,
+                          vb: Pubkey,
+                          mint_a: Pubkey,
+                          dec_a: u8,
+                          mint_b: Pubkey,
+                          dec_b: u8,
+                          ra: u64,
+                          rb: u64| {
+            let mut raw = vec![0u8; 752];
+            raw[0..8].copy_from_slice(&1u64.to_le_bytes());
+            raw[176..184].copy_from_slice(&1u64.to_le_bytes());
+            raw[184..192].copy_from_slice(&10_000u64.to_le_bytes());
+            raw[336..368].copy_from_slice(va.as_ref());
+            raw[368..400].copy_from_slice(vb.as_ref());
+            raw[400..432].copy_from_slice(mint_a.as_ref());
+            raw[432..464].copy_from_slice(mint_b.as_ref());
+            let mut sa = vec![0u8; 72];
+            sa[64..72].copy_from_slice(&ra.to_le_bytes());
+            let mut sb = vec![0u8; 72];
+            sb[64..72].copy_from_slice(&rb.to_le_bytes());
+            let meta = CuratedPoolMeta {
+                pool_pk,
+                pool_b58: pool_pk.to_string(),
+                dex: ExecutableDex::RaydiumV4,
+                program_id: v4_prog,
+                token_a_mint: mint_a,
+                token_b_mint: mint_b,
+                token_a_program: SPL_TOK,
+                token_b_program: SPL_TOK,
+                decimals_a: dec_a,
+                decimals_b: dec_b,
+                vault_a: Some(va),
+                vault_b: Some(vb),
+                amm_config: None,
+                prewarmed_arrays: Vec::new(),
+                base_fee_ppm: 100,
+                empirical_leg_cu_p99: 36_000,
+                mev_score_scaled: 1,
+            };
+            (meta, raw, sa, sb)
+        };
+
+        // Two deep 100M USDC / 100M MEME pools + one USDC/WSOL bridge pool for live on-chain FX.
+        let (p1, p2, p_fx) = (Pubkey::new_unique(), Pubkey::new_unique(), Pubkey::new_unique());
+        let (va1, vb1, va2, vb2, v_fx_usdc, v_fx_wsol) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let deep_usdc: u64 = 100_000_000_000_000; // 100M USDC
+        let deep_meme: u64 = 100_000_000_000_000; // 100M MEME
+        let (m1, r1, bva1, bvb1) = mk_v4_pool(p1, va1, vb1, usdc, 6, meme, 6, deep_usdc, deep_meme);
+        let (m2, r2, bva2, bvb2) = mk_v4_pool(p2, va2, vb2, usdc, 6, meme, 6, deep_usdc, deep_meme);
+        let (m_fx, r_fx, b_fx_usdc_80, b_fx_wsol_80) = mk_v4_pool(
+            p_fx,
+            v_fx_usdc,
+            v_fx_wsol,
+            usdc,
+            6,
+            wsol,
+            9,
+            10_000_000_000_000,  // $10M USDC
+            125_000_000_000_000, // 125k WSOL (~$80/SOL => ~12_498_750 L per 1 USDC)
+        );
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            300,
+            vec![m1, m2, m_fx],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        assert!(
+            !uni.bridge_pool_ids.is_empty(),
+            "USDC/WSOL pool must register as a live FX bridge pool"
+        );
+
+        // 5M USDC victim swap on p1 -> ~10% dislocation (q* ~2.5M USDC >> 500k USDC cap).
+        let victim_usdc = cached_derive_ata(victim.pubkey(), SPL_TOK, usdc, &ATA_PROG);
+        let victim_meme = cached_derive_ata(victim.pubkey(), SPL_TOK, meme, &ATA_PROG);
+        let mut ix_data = Vec::with_capacity(17);
+        ix_data.push(16u8);
+        ix_data.extend_from_slice(&5_000_000_000_000u64.to_le_bytes());
+        ix_data.extend_from_slice(&1u64.to_le_bytes());
+        let victim_ix = Instruction {
+            program_id: v4_prog,
+            accounts: vec![
+                AccountMeta::new_readonly(SPL_TOK, false),
+                AccountMeta::new(p1, false),
+                AccountMeta::new_readonly(Pubkey::new_unique(), false),
+                AccountMeta::new(va1, false),
+                AccountMeta::new(vb1, false),
+                AccountMeta::new(victim_usdc, false),
+                AccountMeta::new(victim_meme, false),
+                AccountMeta::new_readonly(victim.pubkey(), true),
+            ],
+            data: ix_data,
+        };
+        let v_msg =
+            v0::Message::try_compile(&victim.pubkey(), &[victim_ix], &[], Hash::new_unique())
+                .unwrap();
+        let v_tx = VersionedTransaction::try_new(VersionedMessage::V0(v_msg), &[&victim]).unwrap();
+        let client_tx_bytes = bincode::serialize(&v_tx).unwrap();
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::BackrunOnlySignal {
+            rev_recv_address: payer.pubkey(),
+        });
+
+        let mut store = AccountStore::with_max_slot_lag(2);
+        for pk in [p1, va1, vb1, p2, va2, vb2, p_fx, v_fx_usdc, v_fx_wsol] {
+            store.track(pk.to_bytes());
+        }
+        let upsert_trade_pools = |st: &mut AccountStore, slot: u64| {
+            for (pk, d) in [
+                (p1, &r1),
+                (va1, &bva1),
+                (vb1, &bvb1),
+                (p2, &r2),
+                (va2, &bva2),
+                (vb2, &bvb2),
+            ] {
+                st.upsert(pk.to_bytes(), slot, d);
+            }
+            st.advance_watermark(slot);
+        };
+
+        let warm = WarmAltSnapshot::default();
+        let base_cfg = SolverConfigInt {
+            allow_usdc_borrow: true,
+            own_wsol_balance_raw: 0,
+            kamino_fee_ppm: 10,
+            min_net_profit_usdc_raw: 50_000, // $0.05
+            max_borrow_wsol_raw: 2_000_000_000_000,
+            max_borrow_usdc_raw: CAP_USDC,
+            inline_close_wsol_ata: true,
+            ..SolverConfigInt::default()
+        };
+        let swqos = SwqosBuildConfig {
+            enabled: true,
+            policy_override: Some(Some((15_000, 200_000))),
+            max_priority_fee_lamports: Some(200_000),
+            leader_client_kind: arb_network::LeaderClientKind::Agave,
+            ..Default::default()
+        };
+        let solve = |cfg: &SolverConfigInt, st: &AccountStore, router_opt: Option<Pubkey>| {
+            solve_and_build_v0_multi_rail_stage2a(
+                &EvalTrigger::PreBlockClientSwap {
+                    client_tx_bytes: &client_tx_bytes,
+                    policy,
+                },
+                &uni,
+                st,
+                &ShredDirtySet::new(),
+                &warm,
+                &[],
+                Hash::new_unique(),
+                &reserves,
+                &payer,
+                &wsol,
+                &usdc,
+                cfg,
+                2,
+                2,
+                None,
+                None,
+                None,
+                false,
+                Some(None),
+                Some(swqos),
+                router_opt,
+                Stage2aExecutionPolicy::default(),
+            )
+        };
+
+        let check_usdc_payload = |p: &SignedV0Payload, cap: u64, expect_router: bool| {
+            let opp = &p.opportunity;
+            assert_eq!(opp.borrow_mint, usdc);
+            assert!(!opp.use_own_wsol);
+            assert!(
+                opp.flash_borrow_raw <= cap,
+                "USDC flash_borrow_raw={} must never exceed cap {cap}",
+                opp.flash_borrow_raw
+            );
+            assert!(
+                u128::from(opp.flash_borrow_raw) * 100 >= u128::from(cap) * 99,
+                "q* (~2.5M USDC) >> cap: sizing must saturate cap (got {} vs {cap})",
+                opp.flash_borrow_raw
+            );
+            let exp_fee =
+                crate::exact_int_solver::kamino_fee_ceil_raw(opp.flash_borrow_raw, 10).unwrap();
+            assert_eq!(opp.kamino_fee_raw, exp_fee);
+            let last = opp.legs.last().unwrap();
+            assert!(
+                last.min_out_raw > opp.flash_borrow_raw + opp.kamino_fee_raw,
+                "final-leg USDC floor {} must strictly cover borrow {} + Kamino fee {}",
+                last.min_out_raw,
+                opp.flash_borrow_raw,
+                opp.kamino_fee_raw
+            );
+            assert!(last.min_out_raw <= last.expected_out_raw);
+
+            let vtx: VersionedTransaction =
+                bincode::deserialize(&p.raw_tx_bytes).expect("signed v0 tx deserializes");
+            assert!(p.raw_tx_bytes.len() <= MAX_TX_SIZE);
+            let VersionedMessage::V0(ref msg) = vtx.message else {
+                panic!("expected v0 message");
+            };
+            // USDC ATA must NEVER emit an SPL CloseAccount (tag 9) even when inline_close_wsol_ata=true.
+            let has_spl_close = msg.instructions.iter().any(|ix| {
+                msg.account_keys.get(usize::from(ix.program_id_index)) == Some(&SPL_TOK)
+                    && ix.data.as_slice() == [9u8]
+            });
+            assert!(!has_spl_close, "USDC borrow ATA must never be closed inline");
+
+            let klend_ixs: Vec<(usize, &solana_sdk::instruction::CompiledInstruction)> = msg
+                .instructions
+                .iter()
+                .enumerate()
+                .filter(|(_, ix)| {
+                    msg.account_keys.get(usize::from(ix.program_id_index)) == Some(&KLEND_PROG)
+                })
+                .collect();
+            assert_eq!(klend_ixs.len(), 2, "exactly one KLend flash_borrow + one flash_repay");
+            let (borrow_pos, borrow_ix) = klend_ixs[0];
+            let (repay_pos, repay_ix) = klend_ixs[1];
+            assert!(borrow_pos < repay_pos);
+            assert_eq!(
+                borrow_ix.data[0..8],
+                arb_executor::kamino_flash::FLASH_BORROW_DISCRIMINATOR
+            );
+            assert_eq!(
+                repay_ix.data[0..8],
+                arb_executor::kamino_flash::FLASH_REPAY_DISCRIMINATOR
+            );
+            let amt = |d: &[u8]| u64::from_le_bytes(d[8..16].try_into().unwrap());
+            assert_eq!(amt(&borrow_ix.data), opp.flash_borrow_raw);
+            assert_eq!(amt(&repay_ix.data), opp.flash_borrow_raw);
+            assert_eq!(usize::from(repay_ix.data[16]), borrow_pos);
+            assert_eq!(borrow_ix.accounts, repay_ix.accounts);
+            // Verify KLend 12-account binding: [2] == main_market, [3] == USDC reserve,
+            // [4] == USDC mint, [6] == payer USDC ATA.
+            let main_market_pk: Pubkey = reserves.usdc.lending_market.parse().unwrap();
+            assert_eq!(
+                msg.account_keys.get(usize::from(borrow_ix.accounts[2])),
+                Some(&main_market_pk)
+            );
+            assert_eq!(
+                msg.account_keys.get(usize::from(borrow_ix.accounts[3])),
+                Some(&usdc_reserve_pk)
+            );
+            assert_eq!(
+                msg.account_keys.get(usize::from(borrow_ix.accounts[4])),
+                Some(&usdc)
+            );
+            assert_eq!(
+                msg.account_keys.get(usize::from(borrow_ix.accounts[6])),
+                Some(&payer_usdc_ata)
+            );
+
+            if expect_router {
+                let router_ixs: Vec<&solana_sdk::instruction::CompiledInstruction> = msg
+                    .instructions
+                    .iter()
+                    .filter(|ix| {
+                        msg.account_keys.get(usize::from(ix.program_id_index)) == Some(&router_pk)
+                    })
+                    .collect();
+                assert_eq!(router_ixs.len(), 1, "Pinocchio router packs all hops into 1 ix");
+                let decoded =
+                    arb_executor::pinocchio_router::decode_wire_bytes(&router_ixs[0].data)
+                        .expect("valid Pinocchio router wire payload");
+                assert_eq!(decoded.flags, arb_executor::pinocchio_router::FLAG_KAMINO_MODE);
+                assert_eq!(decoded.n_legs, 2);
+                assert_eq!(decoded.amount_in, opp.flash_borrow_raw);
+                assert_eq!(decoded.repay_total, opp.flash_borrow_raw + opp.kamino_fee_raw);
+                assert_eq!(
+                    decoded.min_gross_delta,
+                    last.min_out_raw - opp.flash_borrow_raw
+                );
+            }
+        };
+
+        // 0. Fail-closed FX guard: USDC/MEME pools hydrated at slot 310 WITHOUT fresh WSOL/USDC bridge -> None.
+        upsert_trade_pools(&mut store, 310);
+        assert!(
+            solve(&base_cfg, &store, None).is_none(),
+            "missing/stale live WSOL/USDC bridge FX must fail closed on USDC flash loans"
+        );
+
+        // A. Hydrate live WSOL/USDC bridge at ~$80/SOL (slot 311) -> 500_000 USDC cap binds.
+        upsert_trade_pools(&mut store, 311);
+        store.upsert(p_fx.to_bytes(), 311, &r_fx);
+        store.upsert(v_fx_usdc.to_bytes(), 311, &b_fx_usdc_80);
+        store.upsert(v_fx_wsol.to_bytes(), 311, &b_fx_wsol_80);
+        let res_80 = solve(&base_cfg, &store, None).expect("500k USDC build @ $80/SOL");
+        check_usdc_payload(res_80.tx_swqos.as_ref().unwrap(), CAP_USDC, false);
+        let fx_80 = latest_live_lamports_per_1m_usdc();
+        assert!(
+            (12_400_000..=12_600_000).contains(&fx_80),
+            "expected ~$80/SOL live FX (~12.5M L/USDC), got {fx_80}"
+        );
+
+        // B. Shift live WSOL/USDC bridge to ~$250/SOL (slot 312: $10M USDC / 40k WSOL) + Pinocchio Router mode.
+        let mut b_fx_wsol_250 = vec![0u8; 72];
+        b_fx_wsol_250[64..72].copy_from_slice(&40_000_000_000_000u64.to_le_bytes());
+        upsert_trade_pools(&mut store, 312);
+        store.upsert(p_fx.to_bytes(), 312, &r_fx);
+        store.upsert(v_fx_usdc.to_bytes(), 312, &b_fx_usdc_80);
+        store.upsert(v_fx_wsol.to_bytes(), 312, &b_fx_wsol_250);
+        let mut router_cfg = base_cfg;
+        router_cfg.pinocchio_router_enabled = true;
+        let res_250_router =
+            solve(&router_cfg, &store, Some(router_pk)).expect("500k USDC Pinocchio build @ $250/SOL");
+        check_usdc_payload(res_250_router.tx_swqos.as_ref().unwrap(), CAP_USDC, true);
+        let fx_250 = latest_live_lamports_per_1m_usdc();
+        assert!(
+            (3_950_000..=4_050_000).contains(&fx_250),
+            "expected ~$250/SOL live FX (~4.0M L/USDC), got {fx_250}"
+        );
+
+        // C. Live Kamino USDC vault clamping: healthy (~9.875M USDC) -> 500k cap; drained (300k) -> 298.5k; empty -> None.
+        let usdc_vault_pk =
+            arb_quote_exact::pda::from_b58(&reserves.usdc.reserve_source_liquidity).unwrap();
+        let mk_spl = |amt: u64| {
+            let mut d = vec![0u8; 165];
+            d[64..72].copy_from_slice(&amt.to_le_bytes());
+            d[108] = 1;
+            d
+        };
+        store.track(usdc_vault_pk);
+        store.upsert(usdc_vault_pk, 312, &mk_spl(9_875_201_000_000));
+        let mut cfg_healthy = base_cfg;
+        clamp_solver_config_to_live_kamino_state(&mut cfg_healthy, &store, &reserves);
+        assert_eq!(cfg_healthy.max_borrow_usdc_raw, CAP_USDC);
+        let res_healthy = solve(&cfg_healthy, &store, None).expect("healthy USDC vault build");
+        check_usdc_payload(res_healthy.tx_swqos.as_ref().unwrap(), CAP_USDC, false);
+
+        store.upsert(usdc_vault_pk, 312, &mk_spl(300_000_000_000));
+        let mut cfg_drained = base_cfg;
+        clamp_solver_config_to_live_kamino_state(&mut cfg_drained, &store, &reserves);
+        assert_eq!(cfg_drained.max_borrow_usdc_raw, 298_500_000_000);
+        let res_drained = solve(&cfg_drained, &store, None).expect("drained USDC vault build");
+        check_usdc_payload(
+            res_drained.tx_swqos.as_ref().unwrap(),
+            298_500_000_000,
+            false,
+        );
+
+        store.upsert(usdc_vault_pk, 312, &mk_spl(0));
+        let mut cfg_empty = base_cfg;
+        clamp_solver_config_to_live_kamino_state(&mut cfg_empty, &store, &reserves);
+        assert_eq!(cfg_empty.max_borrow_usdc_raw, 0);
+        assert!(
+            solve(&cfg_empty, &store, None)
+                .and_then(|r| r.tx_swqos)
+                .is_none(),
+            "drained Kamino USDC vault must never build a USDC flash-loan tx"
+        );
+    }
 }
