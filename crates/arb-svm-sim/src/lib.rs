@@ -624,19 +624,21 @@ impl InRamSvmSimulator {
                 if let Ok(bytes) = std::fs::read(&p) {
                     if !bytes.is_empty() {
                         // Restore exact persisted Program + ProgramData byte length when available.
-                        // If no `.size` sidecar exists, leave unrecorded so calibrated conservative
-                        // fallbacks apply instead of underestimating `--max-len`-padded ProgramData.
+                        // When a pre-dumped `.so` lacks a `.size` sidecar (e.g. `solana program dump`),
+                        // its file length already equals the on-chain ProgramData ELF buffer (`max_len`),
+                        // so always record at least `bytes.len() + 36 (Program) + 45 (ProgramData hdr)`.
+                        let disk_loaded_floor = bytes.len().saturating_add(36 + 45);
                         let size_p = dir.join(format!("{pid}.size"));
-                        if let Ok(sz_txt) = std::fs::read_to_string(&size_p) {
-                            if let Ok(exact_sz) = sz_txt.trim().parse::<usize>() {
-                                if exact_sz > 0 {
-                                    self.program_loaded_sizes
-                                        .write()
-                                        .entry(pid)
-                                        .or_insert(exact_sz);
-                                }
-                            }
-                        }
+                        let recorded_sz = std::fs::read_to_string(&size_p)
+                            .ok()
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                            .filter(|&sz| sz > 0)
+                            .map_or(disk_loaded_floor, |exact_sz| exact_sz.max(disk_loaded_floor));
+                        self.program_loaded_sizes
+                            .write()
+                            .entry(pid)
+                            .and_modify(|cur| *cur = (*cur).max(recorded_sz))
+                            .or_insert(recorded_sz);
                         if self.load_program_elf(pid, &bytes) {
                             loaded += 1;
                             continue;
@@ -2659,5 +2661,61 @@ mod tests {
             clk_ts, 1_776_000_010,
             "non-Reserve KLend account must NOT advance LiteSVM Clock.unix_timestamp (got {clk_ts})"
         );
+    }
+
+    #[test]
+    fn disk_cached_so_without_size_sidecar_records_full_programdata_floor() {
+        use std::future::Future;
+        let dir = std::env::temp_dir().join(format!(
+            "arb_svm_sim_sidecar_floor_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Write a pre-dumped 10 MiB .so without a `.size` sidecar (like `solana program dump`)
+        // plus one with an explicit `.size` sidecar to verify `program_loaded_sizes` is populated
+        // BEFORE `load_program_elf` even when `.size` is absent.
+        let pid_no_sidecar = Pubkey::new_unique();
+        let fake_klend = vec![0u8; 10 * 1024 * 1024];
+        std::fs::write(dir.join(format!("{pid_no_sidecar}.so")), &fake_klend).unwrap();
+
+        let pid_with_sidecar = Pubkey::new_unique();
+        let fake_small = vec![0u8; 1024];
+        std::fs::write(dir.join(format!("{pid_with_sidecar}.so")), &fake_small).unwrap();
+        std::fs::write(
+            dir.join(format!("{pid_with_sidecar}.size")),
+            "10485796",
+        )
+        .unwrap();
+
+        let sim = InRamSvmSimulator::new_empty();
+        // `rpc_url = ""` returns immediately after synchronous disk scan (1 poll, zero tokio dep).
+        let pids = [pid_no_sidecar, pid_with_sidecar];
+        let fut = sim.fetch_and_cache_mainnet_programs("", &pids, Some(&dir));
+        let mut fut = Box::pin(fut);
+        const VTABLE: std::task::RawWakerVTable = std::task::RawWakerVTable::new(
+            |p| std::task::RawWaker::new(p, &VTABLE),
+            |_| {},
+            |_| {},
+            |_| {},
+        );
+        // SAFETY: no-op static vtable waker for a future that never yields (`rpc_url == ""`).
+        let waker = unsafe { std::task::Waker::from_raw(std::task::RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), std::task::Poll::Ready(_)));
+
+        assert_eq!(
+            sim.loaded_program_data_size(&pid_no_sidecar),
+            Some(10 * 1024 * 1024 + 81),
+            "pre-dumped .so without .size sidecar must still record full Program+ProgramData floor"
+        );
+        assert_eq!(
+            sim.loaded_program_data_size(&pid_with_sidecar),
+            Some(10_485_796),
+            ".size sidecar must take precedence when larger than .so bytes + 81"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

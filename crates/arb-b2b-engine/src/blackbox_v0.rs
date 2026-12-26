@@ -1800,12 +1800,14 @@ fn fallback_program_loaded_bytes(pk: &Pubkey, router_program_id: Option<Pubkey>)
         return Some(512 * 1024);
     }
     match *pk {
-        KLEND => Some(6 * 1024 * 1024),
-        RAY_CPMM | RAY_CLMM | ORCA | DLMM | PUMPSWAP => Some(3 * 1024 * 1024),
-        RAY_V4 => Some(1024 * 1024),
-        T22 => Some(1536 * 1024),
+        // Real Mainnet Upgradeable ProgramData allocations (`max_len` = 10 MiB = 10,485,760 B):
+        // KLend2g3, Orca Whirlpool, and PumpSwap all occupy 10.000 MiB ProgramData on Mainnet.
+        KLEND | ORCA | PUMPSWAP => Some(11 * 1024 * 1024),
+        RAY_CLMM | DLMM => Some(3 * 1024 * 1024),
+        RAY_V4 | T22 => Some(2 * 1024 * 1024),
+        RAY_CPMM | PFEE => Some(1536 * 1024),
         MEMO => Some(64 * 1024),
-        SPL_TOK | ATA_PROG | PFEE => Some(512 * 1024),
+        SPL_TOK | ATA_PROG => Some(512 * 1024),
         _ => None,
     }
 }
@@ -5943,6 +5945,52 @@ mod lot_l2_l3_tests {
         );
         // base: payer(64) + prog(64) + progdata(64) + 600_000 = 600_192 -> *1.1 = 660_211 -> ceil 32 KiB = 688_128
         assert_eq!(lim_upg, 688_128);
+
+        // Canary #1 Mainnet regression: KLend2g3 (10 MiB ProgramData) + Raydium CLMM (1.62 MiB)
+        // + Tokenkeg + ATA + Pinocchio + state accounts requires ~12.52 MiB on Mainnet.
+        // Even with cold cache (fallback path), SetLoadedAccountsDataSizeLimit must exceed 13 MiB
+        // so Mainnet never reverts at 0 CU with MaxLoadedAccountsDataSizeExceeded.
+        let klend = Pubkey::from_str_const("KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
+        let clmm = Pubkey::from_str_const("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK");
+        let orca = Pubkey::from_str_const("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc");
+        let pumpswap = Pubkey::from_str_const("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA");
+        assert!(fallback_program_loaded_bytes(&klend, None).unwrap() >= 10_485_796);
+        assert!(fallback_program_loaded_bytes(&orca, None).unwrap() >= 10_485_796);
+        assert!(fallback_program_loaded_bytes(&pumpswap, None).unwrap() >= 10_485_796);
+        let router_pk = Pubkey::new_unique();
+        let canary_ixs = vec![
+            Instruction {
+                program_id: klend,
+                accounts: vec![AccountMeta::new_readonly(clmm, false)],
+                data: vec![],
+            },
+            Instruction {
+                program_id: router_pk,
+                accounts: vec![
+                    AccountMeta::new_readonly(
+                        Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+                        false,
+                    ),
+                    AccountMeta::new_readonly(
+                        Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"),
+                        false,
+                    ),
+                ],
+                data: vec![],
+            },
+        ];
+        let lim_canary = estimate_loaded_accounts_data_size_limit_bytes(
+            &payer,
+            &canary_ixs,
+            &store,
+            &[],
+            &[],
+            Some(router_pk),
+        );
+        assert!(
+            lim_canary > 13 * 1024 * 1024,
+            "Kamino + CLMM + Pinocchio limit must clear real Mainnet ~12.52 MiB (got {lim_canary})"
+        );
     }
 
     #[test]

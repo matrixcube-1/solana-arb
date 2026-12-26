@@ -3341,6 +3341,27 @@ fn session_equity_loss_limit_reached(
     false
 }
 
+/// Panic-safe RAII counter marking an on-chain ALT create/extend TX as in-flight so
+/// live Geyser mark-to-market equity checks never trip on transient rent debits before
+/// `alt_rent_spent_lamports` is reconciled (reconciled `session_pnl_lamports` stop-loss
+/// remains 100% enforced throughout).
+struct AltInflightGuard<'a>(&'a AtomicUsize);
+
+impl<'a> AltInflightGuard<'a> {
+    #[inline]
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for AltInflightGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[inline]
 fn compute_profit_factor_x100(
     gross_captured_lamports: u64,
@@ -6153,6 +6174,7 @@ async fn run_frankfurt_b2b_engine(
     let dry_sim_inflight = Arc::new(AtomicU64::new(0));
     let alt_misses_total = Arc::new(AtomicU64::new(0));
     let alt_rent_spent_lamports = Arc::new(AtomicU64::new(0));
+    let alt_provisioning_inflight = Arc::new(AtomicUsize::new(0));
     let live_cands_total = Arc::new(AtomicU64::new(0));
     let simgate_pass_total = Arc::new(AtomicU64::new(0));
     let simgate_abort_total = Arc::new(AtomicU64::new(0));
@@ -7916,6 +7938,7 @@ async fn run_frankfurt_b2b_engine(
         let session_rec_cred_ing = Arc::clone(&session_recoverable_credits_lamports);
         let preboot_rec_rent_ing = Arc::clone(&preboot_reclaimed_rent_lamports);
         let alt_rent_ing = Arc::clone(&alt_rent_spent_lamports);
+        let alt_inflight_ing = Arc::clone(&alt_provisioning_inflight);
         let slot_tx_packed_ing = Arc::clone(&slot_tx_packed);
         let route_cooldown_ing = Arc::clone(&route_cooldown_map);
         let shred_mint_cooldown_ing = Arc::clone(&shred_mint_cooldown_map);
@@ -8216,7 +8239,9 @@ async fn run_frankfurt_b2b_engine(
                                             wal_lamports_ing.load(Ordering::Relaxed),
                                             own_wsol_bal_ing.load(Ordering::Relaxed),
                                             rec_credits,
-                                            inflight_ing.load(Ordering::Relaxed),
+                                            inflight_ing
+                                                .load(Ordering::Relaxed)
+                                                .saturating_add(alt_inflight_ing.load(Ordering::Acquire)),
                                             max_session_loss_lamports,
                                         );
                                         if loss_hit
@@ -9396,7 +9421,9 @@ async fn run_frankfurt_b2b_engine(
                                         wal_lamports_ing.load(Ordering::Relaxed),
                                         own_wsol_bal_ing.load(Ordering::Relaxed),
                                         rec_credits,
-                                        inflight_ing.load(Ordering::Relaxed),
+                                        inflight_ing
+                                            .load(Ordering::Relaxed)
+                                            .saturating_add(alt_inflight_ing.load(Ordering::Acquire)),
                                         max_session_loss_lamports,
                                     ) {
                                         if !session_loss_alerted_ing.swap(true, Ordering::AcqRel) {
@@ -11705,6 +11732,7 @@ async fn run_frankfurt_b2b_engine(
         let payer_alt = Arc::clone(&payer);
         let alt_miss_cnt = Arc::clone(&alt_misses_total);
         let alt_rent_cl = Arc::clone(&alt_rent_spent_lamports);
+        let alt_inflight_cl = Arc::clone(&alt_provisioning_inflight);
         let wal_alt = Arc::clone(&wallet_lamports);
         let wal_slot_alt = Arc::clone(&wallet_lamports_slot);
         let session_pnl_alt = Arc::clone(&session_realized_pnl_lamports);
@@ -12151,6 +12179,7 @@ async fn run_frankfurt_b2b_engine(
                         }
 
                         let base_record = if needs_new_table {
+                            let _alt_create_guard = AltInflightGuard::new(&alt_inflight_cl);
                             match arb_executor::alt_manager::real::create_new_alt_with_pending_path(
                                 &rpc_alt,
                                 &payer_alt,
@@ -12201,10 +12230,12 @@ async fn run_frankfurt_b2b_engine(
                                         let slot_w = store_alt.read().watermark_slot().max(fresh.created_at_slot);
                                         update_native_wal_monotonic(&wal_alt, &wal_slot_alt, slot_w, fresh_bal);
                                     }
+                                    drop(_alt_create_guard);
                                     tokio::time::sleep(Duration::from_millis(500)).await;
                                     fresh
                                 }
                                 Err(e) => {
+                                    drop(_alt_create_guard);
                                     warn!(
                                         "[ALT] create_new_alt failed (backoff {}s): {}",
                                         backoff_secs,
@@ -12223,87 +12254,103 @@ async fn run_frankfurt_b2b_engine(
                         };
 
                         let target_table_pk = base_record.table_pubkey.clone();
-                        let pre_table_lamports = if let Ok(pk) = target_table_pk.parse::<Pubkey>() {
+                        let mut running_rec = base_record;
+                        let mut batch_pre_lamports = if let Ok(pk) = target_table_pk.parse::<Pubkey>() {
                             rpc_alt.get_account(&pk).await.map(|a| a.lamports).unwrap_or(0)
                         } else {
                             0
                         };
-                        match arb_executor::alt_manager::real::extend_alt_on_chain(
-                            &rpc_alt,
-                            &payer_alt,
-                            &base_record,
-                            &target_keys,
-                        )
-                        .await
-                        {
-                            Ok(extended) => {
-                                let verified = arb_executor::alt_manager::real::hydrate_alt_from_chain(
-                                    &rpc_alt,
-                                    &target_table_pk,
-                                    &payer_alt.pubkey(),
-                                )
-                                .await;
-                                match verified {
-                                    Ok(v_rec) => {
-                                        let act_slot = v_rec.created_at_slot.saturating_add(1);
-                                        let mut guard = alt_mgr_cl.lock().await;
-                                        guard.insert(v_rec.clone());
-                                        if let Some(acct) = build_alt_account_from_record(&v_rec) {
-                                            let next_snap =
-                                                warm_alt_cl.load().merge_extended_table(acct, act_slot);
-                                            warm_alt_cl.publish(next_snap);
-                                        } else {
-                                            warm_alt_cl.publish(WarmAltSnapshot::from_alt_manager(&guard));
-                                        }
-                                    }
-                                    Err(_) => {
-                                        let fallback_slot = cur_slot.saturating_add(2);
-                                        let mut guard = alt_mgr_cl.lock().await;
-                                        guard.insert(extended.clone());
-                                        if let Some(acct) = build_alt_account_from_record(&extended) {
-                                            let next_snap = warm_alt_cl
-                                                .load()
-                                                .merge_extended_table(acct, fallback_slot);
-                                            warm_alt_cl.publish(next_snap);
-                                        } else {
-                                            warm_alt_cl.publish(WarmAltSnapshot::from_alt_manager(&guard));
-                                        }
+                        let mut extend_err: Option<String> = None;
+                        // Extend in single-TX wire-safe batches (<=24 keys) while reconciling
+                        // `alt_rent_spent_lamports` per batch under `AltInflightGuard` so Geyser
+                        // balance updates can never outrun rent accounting and trip MTM stop-loss.
+                        for chunk in target_keys.chunks(EXTEND_WIRE_SAFE_BATCH) {
+                            let _alt_ext_guard = AltInflightGuard::new(&alt_inflight_cl);
+                            match arb_executor::alt_manager::real::extend_alt_on_chain(
+                                &rpc_alt,
+                                &payer_alt,
+                                &running_rec,
+                                chunk,
+                            )
+                            .await
+                            {
+                                Ok(extended) => {
+                                    running_rec = extended;
+                                    let batch_post_lamports = if let Ok(pk) = target_table_pk.parse::<Pubkey>() {
+                                        rpc_alt.get_account(&pk).await.map(|a| a.lamports).unwrap_or(batch_pre_lamports)
+                                    } else {
+                                        batch_pre_lamports
+                                    };
+                                    apply_alt_table_rent_delta(
+                                        batch_pre_lamports,
+                                        batch_post_lamports,
+                                        ALT_TX_FEE_LAMPORTS,
+                                        &alt_rent_cl,
+                                        &session_pnl_alt,
+                                    );
+                                    batch_pre_lamports = batch_post_lamports;
+                                    if let Ok(fresh_bal) = rpc_alt.get_balance(&payer_alt.pubkey()).await {
+                                        let slot_w = store_alt.read().watermark_slot().max(cur_slot);
+                                        update_native_wal_monotonic(&wal_alt, &wal_slot_alt, slot_w, fresh_bal);
                                     }
                                 }
-                                let post_table_lamports = if let Ok(pk) = target_table_pk.parse::<Pubkey>() {
-                                    rpc_alt.get_account(&pk).await.map(|a| a.lamports).unwrap_or(pre_table_lamports)
-                                } else {
-                                    pre_table_lamports
-                                };
-                                let batch_txs =
-                                    (target_keys.len().max(1)).div_ceil(EXTEND_WIRE_SAFE_BATCH) as u64;
-                                apply_alt_table_rent_delta(
-                                    pre_table_lamports,
-                                    post_table_lamports,
-                                    batch_txs.saturating_mul(ALT_TX_FEE_LAMPORTS),
-                                    &alt_rent_cl,
-                                    &session_pnl_alt,
-                                );
-                                if let Ok(fresh_bal) = rpc_alt.get_balance(&payer_alt.pubkey()).await {
-                                    let slot_w = store_alt.read().watermark_slot().max(cur_slot);
-                                    update_native_wal_monotonic(&wal_alt, &wal_slot_alt, slot_w, fresh_bal);
+                                Err(e) => {
+                                    let batch_post_lamports = if let Ok(pk) = target_table_pk.parse::<Pubkey>() {
+                                        rpc_alt.get_account(&pk).await.map(|a| a.lamports).unwrap_or(batch_pre_lamports)
+                                    } else {
+                                        batch_pre_lamports
+                                    };
+                                    apply_alt_table_rent_delta(
+                                        batch_pre_lamports,
+                                        batch_post_lamports,
+                                        ALT_TX_FEE_LAMPORTS,
+                                        &alt_rent_cl,
+                                        &session_pnl_alt,
+                                    );
+                                    if let Ok(fresh_bal) = rpc_alt.get_balance(&payer_alt.pubkey()).await {
+                                        let slot_w = store_alt.read().watermark_slot().max(cur_slot);
+                                        update_native_wal_monotonic(&wal_alt, &wal_slot_alt, slot_w, fresh_bal);
+                                    }
+                                    extend_err = Some(e.to_string());
+                                    break;
                                 }
-                                backoff_secs = 15;
                             }
-                            Err(e) => {
-                                warn!(
-                                    "[ALT] extend_alt_on_chain error on {} (re-hydrating partial state, backoff {}s): {}",
-                                    target_table_pk,
-                                    backoff_secs,
-                                    arb_config::redact_url(&e.to_string())
-                                );
-                                if let Ok(v_rec) = arb_executor::alt_manager::real::hydrate_alt_from_chain(
-                                    &rpc_alt,
-                                    &target_table_pk,
-                                    &payer_alt.pubkey(),
-                                )
-                                .await
-                                {
+                        }
+
+                        if let Some(err_str) = extend_err {
+                            warn!(
+                                "[ALT] extend_alt_on_chain error on {} (re-hydrating partial state, backoff {}s): {}",
+                                target_table_pk,
+                                backoff_secs,
+                                arb_config::redact_url(&err_str)
+                            );
+                            if let Ok(v_rec) = arb_executor::alt_manager::real::hydrate_alt_from_chain(
+                                &rpc_alt,
+                                &target_table_pk,
+                                &payer_alt.pubkey(),
+                            )
+                            .await
+                            {
+                                let act_slot = v_rec.created_at_slot.saturating_add(1);
+                                let mut guard = alt_mgr_cl.lock().await;
+                                guard.insert(v_rec.clone());
+                                if let Some(acct) = build_alt_account_from_record(&v_rec) {
+                                    let next_snap =
+                                        warm_alt_cl.load().merge_extended_table(acct, act_slot);
+                                    warm_alt_cl.publish(next_snap);
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                            backoff_secs = (backoff_secs * 2).min(60);
+                        } else {
+                            let verified = arb_executor::alt_manager::real::hydrate_alt_from_chain(
+                                &rpc_alt,
+                                &target_table_pk,
+                                &payer_alt.pubkey(),
+                            )
+                            .await;
+                            match verified {
+                                Ok(v_rec) => {
                                     let act_slot = v_rec.created_at_slot.saturating_add(1);
                                     let mut guard = alt_mgr_cl.lock().await;
                                     guard.insert(v_rec.clone());
@@ -12311,27 +12358,25 @@ async fn run_frankfurt_b2b_engine(
                                         let next_snap =
                                             warm_alt_cl.load().merge_extended_table(acct, act_slot);
                                         warm_alt_cl.publish(next_snap);
+                                    } else {
+                                        warm_alt_cl.publish(WarmAltSnapshot::from_alt_manager(&guard));
                                     }
                                 }
-                                let post_table_lamports = if let Ok(pk) = target_table_pk.parse::<Pubkey>() {
-                                    rpc_alt.get_account(&pk).await.map(|a| a.lamports).unwrap_or(pre_table_lamports)
-                                } else {
-                                    pre_table_lamports
-                                };
-                                apply_alt_table_rent_delta(
-                                    pre_table_lamports,
-                                    post_table_lamports,
-                                    ALT_TX_FEE_LAMPORTS,
-                                    &alt_rent_cl,
-                                    &session_pnl_alt,
-                                );
-                                if let Ok(fresh_bal) = rpc_alt.get_balance(&payer_alt.pubkey()).await {
-                                    let slot_w = store_alt.read().watermark_slot().max(cur_slot);
-                                    update_native_wal_monotonic(&wal_alt, &wal_slot_alt, slot_w, fresh_bal);
+                                Err(_) => {
+                                    let fallback_slot = cur_slot.saturating_add(2);
+                                    let mut guard = alt_mgr_cl.lock().await;
+                                    guard.insert(running_rec.clone());
+                                    if let Some(acct) = build_alt_account_from_record(&running_rec) {
+                                        let next_snap = warm_alt_cl
+                                            .load()
+                                            .merge_extended_table(acct, fallback_slot);
+                                        warm_alt_cl.publish(next_snap);
+                                    } else {
+                                        warm_alt_cl.publish(WarmAltSnapshot::from_alt_manager(&guard));
+                                    }
                                 }
-                                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                                backoff_secs = (backoff_secs * 2).min(60);
                             }
+                            backoff_secs = 15;
                         }
                     }
                 }
@@ -12381,6 +12426,7 @@ async fn run_frankfurt_b2b_engine(
         let session_rec_cred_ws = Arc::clone(&session_recoverable_credits_lamports);
         let preboot_rec_rent_ws = Arc::clone(&preboot_reclaimed_rent_lamports);
         let alt_rent_ws = Arc::clone(&alt_rent_spent_lamports);
+        let alt_inflight_ws = Arc::clone(&alt_provisioning_inflight);
         let max_session_loss_ws = config.risk.max_session_loss_lamports;
         let inline_close_ws_sent =
             solver_cfg.inline_close_wsol_ata && !config.execution.own_wsol_enabled;
@@ -12406,7 +12452,9 @@ async fn run_frankfurt_b2b_engine(
                         wal_l_ws.load(Ordering::Relaxed),
                         own_wsol_ws.load(Ordering::Relaxed),
                         rec_credits,
-                        infl_ws.load(Ordering::Relaxed),
+                        infl_ws
+                            .load(Ordering::Relaxed)
+                            .saturating_add(alt_inflight_ws.load(Ordering::Acquire)),
                         max_session_loss_ws,
                     ) {
                         debug!(partner = chan_label, "[RISK] Stage-2A max_session_loss_lamports reached; blocking B2B WS reply");
@@ -15780,5 +15828,52 @@ mod tests {
         // loaded_program_count() == 0 -> still false
         assert!(!is_inram_svm_ready_for_router(&sim, None));
         assert!(!is_inram_svm_ready_for_router(&sim, Some(missing_router_pk)));
+    }
+
+    #[test]
+    fn alt_inflight_guard_blocks_phantom_mtm_drawdown_while_preserving_reconciled_stoploss() {
+        let alt_inflight = AtomicUsize::new(0);
+        let init_eq = 166_399_089u64 + 44_245_525u64;
+        let max_loss = 3_000_000u64;
+        let clean_pnl = AtomicI64::new(-10_000);
+
+        // Simulate Canary #1 t=13s: Geyser observes -14.4M L native debit while ALT extend TX is in-flight
+        // before `alt_rent_spent_lamports` has been incremented.
+        {
+            let _g = AltInflightGuard::new(&alt_inflight);
+            assert_eq!(alt_inflight.load(Ordering::Acquire), 1);
+            // MTM check must NOT falsely trip while ALT TX is in-flight:
+            assert!(!session_equity_loss_limit_reached(
+                &clean_pnl,
+                init_eq,
+                152_001_489,
+                44_245_525,
+                473_800,
+                alt_inflight.load(Ordering::Acquire),
+                max_loss,
+            ));
+            // Reconciled PnL stop-loss MUST STILL trip immediately even while ALT TX is in-flight:
+            let real_loss_pnl = AtomicI64::new(-3_000_000);
+            assert!(session_equity_loss_limit_reached(
+                &real_loss_pnl,
+                init_eq,
+                152_001_489,
+                44_245_525,
+                473_800,
+                alt_inflight.load(Ordering::Acquire),
+                max_loss,
+            ));
+        }
+        // Guard dropped -> counter back to 0; once batch rent is credited, settled equity stays healthy.
+        assert_eq!(alt_inflight.load(Ordering::Acquire), 0);
+        assert!(!session_equity_loss_limit_reached(
+            &clean_pnl,
+            init_eq,
+            152_001_489,
+            44_245_525,
+            14_397_600,
+            alt_inflight.load(Ordering::Acquire),
+            max_loss,
+        ));
     }
 }
