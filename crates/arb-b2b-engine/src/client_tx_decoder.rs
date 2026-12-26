@@ -819,41 +819,68 @@ fn parse_jup6_route_plan(plan_bytes: &[u8], is_v2: bool) -> Option<SmallVec<[Jup
     Some(steps)
 }
 
+/// Propagate effective input share (in bps of total tx `in_amount`, max `10_000`) through
+/// Jupiter V6's topological `RoutePlan` DAG using zero heap allocations (`<= 16` steps).
+/// Fixes split+multi-hop amplification where a 2nd-hop step has local `bps = 10_000` (100% of
+/// an intermediate token `input_index > 0` that only received e.g. `4999` bps from `input_index = 0`).
+#[inline]
+fn compute_jup6_effective_bps(steps: &[Jup6RouteStep]) -> Option<([u16; 16], [u32; 16])> {
+    if steps.is_empty() || steps.len() > 16 {
+        return None;
+    }
+    let mut flow_bps = [0u32; 16];
+    let mut step_eff = [0u16; 16];
+    flow_bps[0] = 10_000;
+    for (idx, s) in steps.iter().enumerate() {
+        let in_i = usize::from(s.input_index);
+        let out_i = usize::from(s.output_index);
+        if in_i >= 16 || out_i >= 16 || in_i == out_i {
+            return None;
+        }
+        let avail = flow_bps[in_i];
+        let eff = ((u64::from(avail) * u64::from(s.bps.min(10_000))) / 10_000) as u32;
+        step_eff[idx] = eff.min(10_000) as u16;
+        flow_bps[out_i] = flow_bps[out_i].saturating_add(eff).min(10_000);
+    }
+    Some((step_eff, flow_bps))
+}
+
 #[inline]
 fn resolve_last_hop_wsol_input(
     meta: &CuratedPoolMeta,
     universe: &PoolUniverse,
     store_opt: Option<&AccountStore>,
     usd_in_scaled: u64,
-    quoted_out: u64,
-    split_bps: u16,
+    quoted_out_leg: u64,
+    is_exclusive_full_dst: bool,
     client_a_to_b: bool,
     wsol_mint: &Pubkey,
     usdc_mint: &Pubkey,
 ) -> Option<u64> {
     let spot_est = estimate_wsol_from_usd_spot(universe, store_opt, usd_in_scaled, wsol_mint, usdc_mint);
-    let inv_est = if split_bps == 10_000 && quoted_out > 0 {
+    let inv_est = if quoted_out_leg > 0 {
         hydrate_pool_for_decoder(meta, store_opt)
-            .and_then(|st| invert_pool_input_for_output(&st, quoted_out, client_a_to_b))
+            .and_then(|st| invert_pool_input_for_output(&st, quoted_out_leg, client_a_to_b))
     } else {
         None
     };
+    let max_div_bps: u128 = if is_exclusive_full_dst { 500 } else { 800 };
     match (spot_est, inv_est) {
         (Some(spot), Some(inv)) => {
             let max_v = spot.max(inv);
             if max_v == 0 {
                 return None;
             }
-            // Cross-check spot vs curve inversion (`> 5%` divergence = abort to protect All-Pay).
+            // Cross-check spot vs curve inversion (`> 5%` full / `> 8%` split = abort to protect All-Pay).
             let div_bps = u128::from(abs_diff_u64(spot, inv)) * 10_000 / u128::from(max_v);
-            if div_bps > 500 {
+            if div_bps > max_div_bps {
                 return None;
             }
             Some(spot.min(inv))
         }
         (Some(spot), None) => Some(spot),
-        (None, Some(inv)) => Some(inv),
-        (None, None) => None,
+        (None, Some(inv)) if is_exclusive_full_dst => Some(inv),
+        _ => None,
     }
 }
 
@@ -1089,6 +1116,7 @@ where
 
     // Parse full Borsh `route_plan` and fail closed on `DynamicV1`/`DynamicV2` or unused pools.
     let steps = parse_jup6_route_plan(plan_bytes, is_v2)?;
+    let (step_eff_bps, flow_bps) = compute_jup6_effective_bps(&steps)?;
     let pid = find_unique_non_hub_pool_in_ix(acct_indices, key_at, universe, wsol_mint, usdc_mint, None)?;
     let meta = universe.pools.get(usize::from(pid))?;
 
@@ -1104,10 +1132,16 @@ where
         }
     }
     let step = matched_step?;
-    let split = step.bps.min(10_000);
+    let split = step_eff_bps[matched_idx];
     if split == 0 {
         return None;
     }
+    let dst_idx = usize::from(step.output_index);
+    let parallel_dst_writers = steps
+        .iter()
+        .filter(|s| usize::from(s.output_index) == dst_idx && s.bps > 0)
+        .count();
+    let is_exclusive_full_dst = split == 10_000 && parallel_dst_writers == 1;
 
     let dir_hint_ok = |a_to_b: bool| -> bool {
         match step.dir_hint {
@@ -1154,11 +1188,12 @@ where
                 }
                 let amt = u64::try_from(u128::from(in_amount) * u128::from(split) / 10_000).ok()?;
                 let other = if a_to_b { meta.token_b_mint } else { meta.token_a_mint };
-                let min_o = if steps.len() == 1 && dst_mint_opt == Some(other) && split == 10_000 {
-                    min_out_slip(quoted_out)
-                } else {
-                    0
-                };
+                let min_o =
+                    if steps.len() == 1 && dst_mint_opt == Some(other) && is_exclusive_full_dst {
+                        min_out_slip(quoted_out)
+                    } else {
+                        0
+                    };
                 return build_decoded_for_pool(pid, meta, amt, min_o, a_to_b, wsol_mint, usdc_mint);
             }
         }
@@ -1177,6 +1212,11 @@ where
                     return None;
                 }
                 let in_mint = if a_to_b { meta.token_a_mint } else { meta.token_b_mint };
+                let dst_total_bps = flow_bps[dst_idx].max(u32::from(split)).max(1);
+                let quoted_out_leg = u64::try_from(
+                    u128::from(quoted_out) * u128::from(split) / u128::from(dst_total_bps),
+                )
+                .unwrap_or(0);
                 if in_mint == *wsol_mint
                     && matches!(src_mint_opt, Some(m) if m == *usdc_mint || m == USDT_MINT)
                 {
@@ -1187,13 +1227,13 @@ where
                         universe,
                         store_opt,
                         usd_scaled,
-                        quoted_out,
-                        split,
+                        quoted_out_leg,
+                        is_exclusive_full_dst,
                         a_to_b,
                         wsol_mint,
                         usdc_mint,
                     )?;
-                    let min_o = if split == 10_000 {
+                    let min_o = if is_exclusive_full_dst {
                         min_out_slip(quoted_out)
                     } else {
                         0
@@ -1207,7 +1247,7 @@ where
                         wsol_mint,
                         usdc_mint,
                     );
-                } else if split == 10_000 && quoted_out > 0 {
+                } else if is_exclusive_full_dst && quoted_out > 0 {
                     if let Some(st) = hydrate_pool_for_decoder(meta, store_opt) {
                         if let Some(inv) = invert_pool_input_for_output(&st, quoted_out, a_to_b) {
                             return build_decoded_for_pool(
@@ -1485,7 +1525,7 @@ where
                     store_opt,
                     in_amount,
                     quoted_or_min_out,
-                    10_000,
+                    true,
                     a_to_b,
                     wsol_mint,
                     usdc_mint,
@@ -5707,6 +5747,150 @@ mod tests {
                 Some(&store),
             );
         }
+    }
+
+    #[test]
+    fn canary2_jup6_tx10_dag_split_propagation_prevents_2x_victim_amplification() {
+        // Exact 184-byte Mainnet `shared_accounts_route_v2_with_attestation` payload from Canary #2
+        // slot 486265537 tx[10] (`5Yhz8M9v...`):
+        //   200 USDC -> split 49.99% HumidiFi (in=0->1) -> 100% of idx 1 on RaydiumClmm 3RA4PDZA (in=1->3)
+        //            -> split 50.01% MeteoraDlmm (in=0->3)
+        let hex_str = "252ef97ec9a238ca0b00c2eb0b0000000010c5a3ddf5000000c2031400000003000000e30100000001000000bbd2fb1c0000000050006c93cc369585867602dd96192d3611f61de496aede87abcd51e463fdd95f03a48374fc47d8ca63fc5800871300011a102701032689130003015fd3fb1c00000000008cfe03b4b60e93bb33d360095de43be7a3fae21cd0396f4afa096b3cd6142bc5710a4d9fcda40e7193c0f0a24490cf3cc3be6edbc2cef45e52fd24f9b71902ea";
+        let data: Vec<u8> = (0..hex_str.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex_str[i..i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(data.len(), 184);
+        let plan_bytes = &data[31..data.len() - 74];
+        let steps = parse_jup6_route_plan(plan_bytes, true).expect("parse live tx[10] route_plan");
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].bps, 4999);
+        assert_eq!((steps[0].input_index, steps[0].output_index), (0, 1));
+        assert_eq!(steps[1].dex, Some(ExecutableDex::RaydiumClmm));
+        assert_eq!(steps[1].bps, 10_000);
+        assert_eq!((steps[1].input_index, steps[1].output_index), (1, 3));
+        assert_eq!(steps[2].bps, 5001);
+        assert_eq!((steps[2].input_index, steps[2].output_index), (0, 3));
+
+        // DAG flow propagation must scale Step 1 from local 10_000 bps -> effective 4_999 bps!
+        let (eff, flow) = compute_jup6_effective_bps(&steps).expect("dag flow");
+        assert_eq!(eff[0], 4999);
+        assert_eq!(eff[1], 4999, "2nd hop after 49.99% split must NOT amplify to 10000 bps");
+        assert_eq!(eff[2], 5001);
+        assert_eq!(flow[1], 4999);
+        assert_eq!(flow[3], 10_000);
+
+        // Verify decode_jup6_ix on a universe with a WSOL/USDC spot pool (1 SOL = $60 -> 100 USDC = 1.666 SOL)
+        // produces ~1.666 WSOL (NOT ~3.333 WSOL!) for the RaydiumClmm watched pool.
+        let wsol = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+        let usdc = Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let meme = Pubkey::from_str_const("7JA5eZdCzztSfQbJvS8aVVxMFfd81Rs9VvwnocV1mKHu");
+        let spl = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let clmm_pool = Pubkey::from_str_const("3RA4PDZAZ49nm6hdDCnCTrnECqQD93ny8oHP4T1CSTcR");
+        let hub_pool = Pubkey::new_from_array([0x41; 32]);
+        let hub_va = Pubkey::new_from_array([0x42; 32]);
+        let hub_vb = Pubkey::new_from_array([0x43; 32]);
+        let clmm_va = Pubkey::new_from_array([0x44; 32]);
+        let clmm_vb = Pubkey::new_from_array([0x45; 32]);
+
+        let v4_prog = Pubkey::from_str_const("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            486_265_537,
+            vec![
+                CuratedPoolMeta {
+                    pool_pk: hub_pool,
+                    pool_b58: hub_pool.to_string(),
+                    dex: ExecutableDex::RaydiumV4,
+                    program_id: v4_prog,
+                    token_a_mint: wsol,
+                    token_b_mint: usdc,
+                    token_a_program: spl,
+                    token_b_program: spl,
+                    decimals_a: 9,
+                    decimals_b: 6,
+                    vault_a: Some(hub_va),
+                    vault_b: Some(hub_vb),
+                    amm_config: None,
+                    prewarmed_arrays: vec![],
+                    base_fee_ppm: 100,
+                    empirical_leg_cu_p99: 36_000,
+                    mev_score_scaled: 1_000_000,
+                },
+                CuratedPoolMeta {
+                    pool_pk: clmm_pool,
+                    pool_b58: clmm_pool.to_string(),
+                    dex: ExecutableDex::RaydiumClmm,
+                    program_id: Pubkey::from_str_const("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"),
+                    token_a_mint: wsol,
+                    token_b_mint: meme,
+                    token_a_program: spl,
+                    token_b_program: spl,
+                    decimals_a: 9,
+                    decimals_b: 6,
+                    vault_a: Some(clmm_va),
+                    vault_b: Some(clmm_vb),
+                    amm_config: None,
+                    prewarmed_arrays: vec![],
+                    base_fee_ppm: 2500,
+                    empirical_leg_cu_p99: 55_000,
+                    mev_score_scaled: 900_000,
+                },
+            ],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        // Seed hub WSOL/USDC V4 bridge pool at $60/SOL (1000 WSOL = 60,000 USDC -> 100 USDC = 1.6666 WSOL).
+        let mut store = AccountStore::new();
+        let mut v4_raw = vec![0u8; 752];
+        v4_raw[0..8].copy_from_slice(&1u64.to_le_bytes());
+        v4_raw[176..184].copy_from_slice(&1u64.to_le_bytes());
+        v4_raw[184..192].copy_from_slice(&10_000u64.to_le_bytes());
+        v4_raw[336..368].copy_from_slice(hub_va.as_ref());
+        v4_raw[368..400].copy_from_slice(hub_vb.as_ref());
+        v4_raw[400..432].copy_from_slice(wsol.as_ref());
+        v4_raw[432..464].copy_from_slice(usdc.as_ref());
+        for pk in [hub_pool, hub_va, hub_vb] {
+            store.track(pk.to_bytes());
+        }
+        store.upsert(hub_pool.to_bytes(), 486_265_537, &v4_raw);
+        let make_tok = |amt: u64| {
+            let mut b = vec![0u8; 165];
+            b[64..72].copy_from_slice(&amt.to_le_bytes());
+            b[108] = 1; // AccountState::Initialized
+            b
+        };
+        store.upsert(hub_va.to_bytes(), 486_265_537, &make_tok(1_000_000_000_000));
+        store.upsert(hub_vb.to_bytes(), 486_265_537, &make_tok(60_000_000_000));
+        store.advance_watermark(486_265_537);
+
+        // Account keys for JUP6_SHARED_ROUTE_V2_ATT_DISC: idx 6 = src_mint (USDC), idx 7 = dst_mint (meme), idx 12 = clmm_pool.
+        let mut keys = vec![Pubkey::new_unique(); 14];
+        keys[6] = usdc;
+        keys[7] = meme;
+        keys[12] = clmm_pool;
+        let acct_indices: Vec<u8> = (0u8..14u8).collect();
+        let decoded = decode_jupiter_v6_ix(
+            &acct_indices,
+            &data,
+            &|i| keys.get(i).copied(),
+            &uni,
+            &wsol,
+            &usdc,
+            &[],
+            Some(&store),
+        )
+        .expect("decode live tx[10]");
+        assert_eq!(decoded.pool_id, 1);
+        assert!(decoded.client_a_to_b);
+        assert_eq!(decoded.min_out_raw, 0, "split leg must keep min_out=0");
+        // Expected ~1.6663 WSOL (99.98 USDC / 60), strictly < 1.8 WSOL (old buggy code produced ~3.33 WSOL!).
+        assert!(
+            decoded.amount_in_raw >= 1_600_000_000 && decoded.amount_in_raw <= 1_750_000_000,
+            "expected ~1.666 WSOL for 49.99% split of 200 USDC, got {}",
+            decoded.amount_in_raw
+        );
     }
 
 }

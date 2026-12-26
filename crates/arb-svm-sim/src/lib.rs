@@ -722,6 +722,59 @@ impl InRamSvmSimulator {
             .collect()
     }
 
+    /// Touch every loaded sBPF program ELF and LiteSVM's `SysvarCache` once at boot so
+    /// cold instruction/TLB pages and sysvar cloning do not add first-trade jitter on `+0`.
+    /// Leaves zero residual account state (ephemeral throwaway payer is cleared afterward).
+    pub fn warmup_loaded_programs(&self) -> (usize, u64) {
+        let t0 = std::time::Instant::now();
+        let progs: Vec<Pubkey> = self.loaded_programs.read().iter().copied().collect();
+        if progs.is_empty() {
+            return (0, 0);
+        }
+        const WARMUP_PAYER: Pubkey = Pubkey::new_from_array([0x77; 32]);
+        let mut svm = self.svm.lock();
+        let prev_payer = svm.get_account(&WARMUP_PAYER);
+        let _ = svm.set_account(
+            WARMUP_PAYER,
+            Account {
+                lamports: 10_000_000,
+                data: Vec::new(),
+                owner: system_program::ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        );
+        let warm_clk = Clock {
+            slot: 1,
+            unix_timestamp: 1,
+            ..Clock::default()
+        };
+        svm.set_sysvar(&warm_clk);
+        let bh = svm.latest_blockhash();
+        let mut warmed = 0usize;
+        for pid in progs {
+            let ix = solana_sdk::instruction::Instruction {
+                program_id: pid,
+                accounts: Vec::new(),
+                data: Vec::new(),
+            };
+            if let Ok(msg) =
+                solana_sdk::message::v0::Message::try_compile(&WARMUP_PAYER, &[ix], &[], bh)
+            {
+                let tx = VersionedTransaction {
+                    signatures: vec![solana_sdk::signature::Signature::default()],
+                    message: VersionedMessage::V0(msg),
+                };
+                // Expected to return a program error on empty data — the goal is warming the
+                // runtime program-cache lookup, sysvar cache, and ELF code pages in RAM.
+                let _ = svm.simulate_transaction(tx);
+                warmed += 1;
+            }
+        }
+        let _ = svm.set_account(WARMUP_PAYER, prev_payer.unwrap_or_default());
+        (warmed, t0.elapsed().as_micros() as u64)
+    }
+
     /// Pre-simulate raw bincode-serialized `VersionedTransaction` bytes in RAM.
     pub fn simulate_v0_bytes_from_store(
         &self,
@@ -2717,5 +2770,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warmup_loaded_programs_is_idempotent_and_leaves_zero_payer_residue() {
+        let sim = InRamSvmSimulator::new_empty();
+        // Empty simulator returns (0, _) cleanly.
+        assert_eq!(sim.warmup_loaded_programs().0, 0);
+        // Simulate a loaded program entry (builtin SystemProgram is always invocable) and verify
+        // warmup runs cleanly and clears the ephemeral payer afterward.
+        sim.loaded_programs.write().insert(system_program::ID);
+        let (warmed, _us) = sim.warmup_loaded_programs();
+        assert_eq!(warmed, 1);
+        let payer_after = sim.svm.lock().get_account(&Pubkey::new_from_array([0x77; 32]));
+        assert!(
+            payer_after.as_ref().map_or(true, |a| a.lamports == 0 && a.data.is_empty()),
+            "warmup throwaway payer must be restored cleanly"
+        );
     }
 }

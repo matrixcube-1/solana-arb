@@ -6340,6 +6340,12 @@ async fn run_frankfurt_b2b_engine(
                     Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"),
                     64 * 1024,
                 );
+                let (warmed_progs, warmup_us) = sim_cl.warmup_loaded_programs();
+                info!(
+                    warmed_progs,
+                    warmup_us,
+                    "[INRAM-SVM] Warmed loaded sBPF programs & SysvarCache in RAM at boot"
+                );
                 info!(
                     spl_loaded,
                     uses_legacy_bundled_tokenkeg = sim_cl.uses_legacy_bundled_tokenkeg(),
