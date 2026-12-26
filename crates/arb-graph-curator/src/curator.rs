@@ -90,6 +90,12 @@ pub struct CurationAuditReport {
     pub rejected_organic_quality: usize,
     pub rejected_fee_ceiling: usize,
     pub rejected_toxic_or_honeypot: usize,
+    #[serde(default)]
+    pub rejected_t22_shield: usize,
+    #[serde(default)]
+    pub rejected_honeypot_one_way: usize,
+    #[serde(default)]
+    pub rejected_no_two_way: usize,
     pub rejected_single_pool_topology: usize,
     pub evicted_two_zero_volume_cycles: usize,
     pub curated_mints: usize,
@@ -395,10 +401,12 @@ impl GraphCurator {
                     || (p.sell_count_1h >= 5 && p.buy_count_1h == 0);
                 if confirmed_one_way {
                     rep.rejected_toxic_or_honeypot += 1;
+                    rep.rejected_honeypot_one_way += 1;
                     continue;
                 }
             } else if p.buy_count_1h == 0 || p.sell_count_1h == 0 {
                 rep.rejected_toxic_or_honeypot += 1;
+                rep.rejected_honeypot_one_way += 1;
                 continue;
             }
             let uses_t22 = p.token_a_program == token2022_pk || p.token_b_program == token2022_pk;
@@ -407,6 +415,7 @@ impl GraphCurator {
             // `OrcaWhirlpool` (`swap_v2`), and `RaydiumClmm` (`swap_v2`) execute verified `0-bps` Token-2022!
             if uses_t22 && matches!(p.dex, ExecutableDex::RaydiumV4) {
                 rep.rejected_toxic_or_honeypot += 1;
+                rep.rejected_t22_shield += 1;
                 continue;
             }
             if let Some((ref owner_str, ref mint_bytes)) = p.non_hub_mint_raw_account {
@@ -424,10 +433,12 @@ impl GraphCurator {
                     .is_safe()
                 {
                     rep.rejected_toxic_or_honeypot += 1;
+                    rep.rejected_t22_shield += 1;
                     continue;
                 }
             } else if uses_t22 {
                 rep.rejected_toxic_or_honeypot += 1;
+                rep.rejected_t22_shield += 1;
                 continue;
             }
 
@@ -477,6 +488,7 @@ impl GraphCurator {
                     .any(|p| p.buy_count_1h > 0 && p.sell_count_1h > 0);
                 if !any_two_way {
                     rep.rejected_toxic_or_honeypot += group.len();
+                    rep.rejected_no_two_way += group.len();
                     continue;
                 }
             }

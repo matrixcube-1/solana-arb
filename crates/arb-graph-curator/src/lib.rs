@@ -370,4 +370,52 @@ mod tests {
             "derive_prewarmed_arrays must include non-contiguous bitmap PDAs"
         );
     }
+
+    #[test]
+    fn toxic_subcounters_split_t22_shield_one_way_and_no_two_way() {
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+        let spl_prog: Pubkey = SPL_TOKEN_PROGRAM_STR.parse().unwrap();
+        let tok2022_prog: Pubkey = TOKEN_2022_PROGRAM_STR.parse().unwrap();
+        let mint_ok = Pubkey::new_unique();
+        let mint_no_two_way = Pubkey::new_unique();
+
+        let p_ok1 = sample_valid_pool(ExecutableDex::OrcaWhirlpool, wsol, mint_ok, spl_prog);
+        let p_ok2 = sample_valid_pool(ExecutableDex::RaydiumClmm, wsol, mint_ok, spl_prog);
+
+        // 1) One-way honeypot (buys=9, sells=0)
+        let mut p_one_way = sample_valid_pool(ExecutableDex::PumpSwap, wsol, mint_ok, spl_prog);
+        p_one_way.buy_count_1h = 9;
+        p_one_way.sell_count_1h = 0;
+
+        // 2) T22 shield (uninspected Token-2022)
+        let mut p_t22 = sample_valid_pool(ExecutableDex::OrcaWhirlpool, wsol, mint_ok, tok2022_prog);
+        p_t22.non_hub_mint_raw_account = None;
+
+        // 3) Group with 2 pools where neither has two-way trades (buys=0, sells=0)
+        let mut p_ntw1 = sample_valid_pool(ExecutableDex::OrcaWhirlpool, wsol, mint_no_two_way, spl_prog);
+        p_ntw1.buy_count_1h = 0;
+        p_ntw1.sell_count_1h = 0;
+        let mut p_ntw2 = sample_valid_pool(ExecutableDex::RaydiumClmm, wsol, mint_no_two_way, spl_prog);
+        p_ntw2.buy_count_1h = 0;
+        p_ntw2.sell_count_1h = 0;
+
+        let cfg = CuratorFilterConfig {
+            counterparty_pool_mode: true,
+            ..Default::default()
+        };
+        let shared = new_shared_pool_universe();
+        let mut curator = GraphCurator::new(cfg, wsol, usdc);
+        let rep = curator.curate_raw_pools(
+            vec![p_ok1, p_ok2, p_one_way, p_t22, p_ntw1, p_ntw2],
+            490_000_300,
+            arb_b2b_engine::DEFAULT_CALIBRATED_REBATE_BPS,
+            &shared,
+        );
+        assert_eq!(rep.curated_pools, 2);
+        assert_eq!(rep.rejected_honeypot_one_way, 1);
+        assert_eq!(rep.rejected_t22_shield, 1);
+        assert_eq!(rep.rejected_no_two_way, 2);
+        assert_eq!(rep.rejected_toxic_or_honeypot, 4);
+    }
 }

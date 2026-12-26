@@ -84,6 +84,9 @@ pub struct SwqosBuildConfig {
     pub empirical_win_rate_bps: Option<u16>,
     /// Number of landed observations backing `empirical_win_rate_bps`.
     pub empirical_sample_count: u32,
+    /// When `true`, Stage-1 `InRamSvmSimulator` will recalibrate outbound `SetComputeUnitLimit`
+    /// before egress, so pre-sim `p90_floor` uses warm projected CU instead of cold-wallet worst-case CU.
+    pub inram_svm_cu_recalibration: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -114,6 +117,17 @@ pub struct Stage2aExecutionPolicy {
 }
 
 #[cfg(feature = "solana")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SwqosPostSimPricing {
+    pub prio_budget_lamports: u64,
+    pub base_bid_lamports: u64,
+    pub tier_min_prio_lamports: u64,
+    pub ev_max_prio_lamports: u64,
+    pub prio_cap_bound_lamports: u64,
+    pub allow_zero_prio_with_whale_tip: bool,
+}
+
+#[cfg(feature = "solana")]
 #[derive(Debug, Clone)]
 pub struct DualSignedV0Payloads {
     pub tx_jito: Option<SignedV0Payload>,
@@ -123,7 +137,73 @@ pub struct DualSignedV0Payloads {
     pub tx_br_vtx: Option<solana_sdk::transaction::VersionedTransaction>,
     pub tx_swqos_vtx: Option<solana_sdk::transaction::VersionedTransaction>,
     pub swqos_prio_budget_lamports: u64,
+    pub swqos_pricing: SwqosPostSimPricing,
     pub legacy_spl_cu_counts: (u32, u32),
+}
+
+/// Estimate realistic warm-state CU limit for pre-LiteSVM `PoolFeeOracle` `p90_floor` pricing
+/// when Stage-1 `InRamSvmSimulator` will recalibrate outbound CU before egress.
+#[inline]
+pub const fn estimate_pre_sim_p90_cu_limit(
+    cold_calibrated_cu: u32,
+    use_own_wsol: bool,
+    complexity: crate::types::RouteComplexityClass,
+) -> u32 {
+    let eff = if cold_calibrated_cu == 0 {
+        1
+    } else {
+        cold_calibrated_cu
+    };
+    let (scale_pct, floor_cu): (u64, u64) = if use_own_wsol {
+        (70, 95_000)
+    } else if matches!(
+        complexity,
+        crate::types::RouteComplexityClass::TwoHopCpmmOnly
+    ) {
+        (75, 145_000)
+    } else {
+        (75, 150_000)
+    };
+    let scaled = ((eff as u64) * scale_pct) / 100;
+    let with_floor = if scaled < floor_cu { floor_cu } else { scaled };
+    let clamped = if with_floor > (eff as u64) {
+        eff as u64
+    } else {
+        with_floor
+    };
+    clamped as u32
+}
+
+/// Reconcile post-LiteSVM SWQoS priority-fee budget against exact measured `outbound_cu_limit`
+/// and `local_pool_p90_micro_per_cu` without violating `tier_min_prio`, `cap_bound`, or `ev_max_prio`.
+#[cfg(feature = "solana")]
+#[inline]
+pub fn reconcile_post_sim_swqos_prio_budget(
+    pricing: SwqosPostSimPricing,
+    outbound_cu_limit: u32,
+    local_pool_p90_micro_per_cu: Option<u64>,
+) -> Option<u64> {
+    if pricing.allow_zero_prio_with_whale_tip {
+        return Some(pricing.prio_budget_lamports);
+    }
+    let Some(p90_micro) = local_pool_p90_micro_per_cu.filter(|&m| m > 0) else {
+        return Some(pricing.prio_budget_lamports);
+    };
+    if pricing.ev_max_prio_lamports == 0 || pricing.prio_cap_bound_lamports == 0 {
+        return Some(pricing.prio_budget_lamports);
+    }
+    let eff_cu = outbound_cu_limit.max(95_000);
+    let exact_p90_floor = priority_fee_lamports_int(eff_cu, p90_micro);
+    let req_floor = exact_p90_floor.max(pricing.tier_min_prio_lamports);
+    let upper = pricing
+        .prio_cap_bound_lamports
+        .min(pricing.ev_max_prio_lamports);
+    if req_floor > upper {
+        return None;
+    }
+    let budget = pricing.base_bid_lamports.max(req_floor).min(upper);
+    let micro = floor_cu_price_for_lamport_budget(eff_cu, budget);
+    (budget > 0 && micro > 0).then_some(budget)
 }
 
 /// Compute exact All-Pay EV-calibrated priority-fee cap from `surplus_after_tip` (`G`) and `k_ev_raw`:
@@ -466,6 +546,36 @@ pub const fn policy_revshare_recipient(policy: &B2bBidPolicy) -> Option<Pubkey> 
     }
 }
 
+/// Deterministic rejection classification for Shred pre-block evaluation telemetry.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ShredRejectReason {
+    #[default]
+    None,
+    OverlayNone,
+    NoPositiveSpot,
+    MinGross,
+    EvGate,
+    P90Floor,
+    TxSize,
+    CompileOther,
+}
+
+impl ShredRejectReason {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::OverlayNone => "overlay_none",
+            Self::NoPositiveSpot => "no_positive_spot",
+            Self::MinGross => "min_gross",
+            Self::EvGate => "ev_gate",
+            Self::P90Floor => "p90_floor",
+            Self::TxSize => "tx_size",
+            Self::CompileOther => "compile_other",
+        }
+    }
+}
+
 /// Per-call microsecond stage breakdown for `PreBlockClientSwap` latency profiling.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ShredSolveProfile {
@@ -479,6 +589,13 @@ pub struct ShredSolveProfile {
     pub routes_checked: u64,
     pub hydrated_misses: u64,
     pub candidates_cnt: u64,
+    /// When `true` (dry-run only), probes top spot candidate with zero floor on `MinGross`
+    /// rejection so `rejected_gross_lamports` reports exact 0-ULP sub-threshold spread.
+    pub capture_rejected_gross: bool,
+    pub reject_reason: ShredRejectReason,
+    pub rejected_gross_lamports: u64,
+    pub rejected_p90_floor_lamports: u64,
+    pub rejected_ev_max_prio_lamports: u64,
 }
 
 /// Extract exact `0-ULP` predicted post-swap vault balances for a decoded client swap
@@ -806,6 +923,10 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
             )?;
             apply_decoded_batch(&batch);
             if overlays.is_empty() || target_mints.is_empty() {
+                if let Some(p) = profile_out.as_deref_mut() {
+                    p.overlay_us = t_overlay.elapsed().as_micros() as u64;
+                    p.reject_reason = ShredRejectReason::OverlayNone;
+                }
                 return None;
             }
             *policy
@@ -813,6 +934,10 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
         EvalTrigger::PreBlockDecodedSwap { batch, policy } => {
             apply_decoded_batch(batch);
             if overlays.is_empty() || target_mints.is_empty() {
+                if let Some(p) = profile_out.as_deref_mut() {
+                    p.overlay_us = t_overlay.elapsed().as_micros() as u64;
+                    p.reject_reason = ShredRejectReason::OverlayNone;
+                }
                 return None;
             }
             *policy
@@ -899,6 +1024,8 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
         rustc_hash::FxHashMap::default();
     let mut candidates: smallvec::SmallVec<[(usize, Option<(u128, u128)>); 64]> =
         smallvec::SmallVec::new();
+    let mut spot_profitable_but_below_min_gross = false;
+    let mut max_spot_ub_gross_lamports: u64 = 0;
 
     let is_shred_trigger = trigger.is_preblock_shred();
     let dirty_min_slot = match trigger {
@@ -1046,9 +1173,14 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
             if let Some((min_gross_req, _)) =
                 compute_min_gross_req_and_cu(universe, route, is_wsol, &live_cfg, &policy, None)
             {
+                let kamino_ub = if spot_slope_profitable(r, route_kamino_fee_ppm) {
+                    spot_upper_bound_gross(q_max_route, r, route_kamino_fee_ppm)
+                } else {
+                    None
+                };
                 let kamino_ok = spot_slope_profitable(r, route_kamino_fee_ppm)
-                    && spot_upper_bound_gross(q_max_route, r, route_kamino_fee_ppm)
-                        .is_none_or(|max_ub| max_ub > (min_gross_req - 1).max(0));
+                    && kamino_ub.is_none_or(|max_ub| max_ub > (min_gross_req - 1).max(0));
+                let mut own_ub: Option<i128> = None;
                 let own_ok = if own_active {
                     let own_cfg = SolverConfigInt {
                         max_borrow_wsol_raw: q_max_route.min(live_cfg.own_wsol_balance_raw),
@@ -1057,13 +1189,27 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
                     };
                     compute_min_gross_req_and_cu(universe, route, true, &own_cfg, &policy, None)
                         .is_some_and(|(min_own, _)| {
-                            spot_upper_bound_gross(own_cfg.max_borrow_wsol_raw, r, 0)
-                                .is_none_or(|ub| ub > (min_own - 1).max(0))
+                            own_ub = spot_upper_bound_gross(own_cfg.max_borrow_wsol_raw, r, 0);
+                            own_ub.is_none_or(|ub| ub > (min_own - 1).max(0))
                         })
                 } else {
                     false
                 };
                 if !kamino_ok && !own_ok {
+                    spot_profitable_but_below_min_gross = true;
+                    for ub in [kamino_ub, own_ub].into_iter().flatten() {
+                        if ub > 0 {
+                            let ub_l = if is_wsol {
+                                ub.min(i128::from(u64::MAX)) as u64
+                            } else {
+                                ((ub as u128)
+                                    .saturating_mul(u128::from(live_cfg.usdc_to_lamports_num))
+                                    / u128::from(live_cfg.usdc_to_lamports_den.max(1)))
+                                .min(u128::from(u64::MAX)) as u64
+                            };
+                            max_spot_ub_gross_lamports = max_spot_ub_gross_lamports.max(ub_l);
+                        }
+                    }
                     continue;
                 }
             }
@@ -1077,6 +1223,14 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
         p.candidates_cnt = candidates.len() as u64;
     }
     if candidates.is_empty() {
+        if let Some(p) = profile_out.as_deref_mut() {
+            if spot_profitable_but_below_min_gross {
+                p.reject_reason = ShredRejectReason::MinGross;
+                p.rejected_gross_lamports = max_spot_ub_gross_lamports;
+            } else {
+                p.reject_reason = ShredRejectReason::NoPositiveSpot;
+            }
+        }
         return None;
     }
     let t_opt = std::time::Instant::now();
@@ -1108,6 +1262,9 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
     let mut two_hop_evaluated: usize = 0;
     let mut three_hop_evaluated: usize = 0;
     let mut total_evaluated: usize = 0;
+
+    let mut evaluated_indices: smallvec::SmallVec<[(usize, Option<(u128, u128)>); 8]> =
+        smallvec::SmallVec::new();
 
     for (r_idx, spot_opt) in candidates {
         if total_evaluated >= MAX_TOTAL_CANDIDATE_EVALS_PER_MINT {
@@ -1159,6 +1316,9 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
         if !refs_ok {
             continue;
         }
+        if evaluated_indices.len() < 4 {
+            evaluated_indices.push((r_idx, spot_opt));
+        }
         let cand = optimize_route_exact_int_with_refs(
             universe,
             route,
@@ -1178,6 +1338,67 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
             if replace {
                 best_net_lamports = Some(cand_net);
                 best = Some(opp);
+            }
+        }
+    }
+    if best.is_none() {
+        if let Some(p) = profile_out.as_deref_mut() {
+            p.reject_reason = ShredRejectReason::MinGross;
+            if p.capture_rejected_gross && !evaluated_indices.is_empty() {
+                let probe_cfg = SolverConfigInt {
+                    min_gross_profit_lamports: 0,
+                    min_gross_profit_own_wsol_lamports: 0,
+                    min_net_profit_wsol_raw: 1,
+                    min_net_profit_usdc_raw: 1,
+                    relay_tip_floor_lamports: 0,
+                    relay_tip_min_protocol_lamports: 0,
+                    relay_tip_share_bps: 0,
+                    default_cu_price_micro_lamports: 0,
+                    ..live_cfg
+                };
+                let mut best_rej_gross: u64 = 0;
+                for (r_idx, spot_opt) in evaluated_indices {
+                    let route = &routes[r_idx];
+                    let mut leg_refs: smallvec::SmallVec<[&PoolStateEnum; 4]> =
+                        smallvec::SmallVec::with_capacity(route.legs.len());
+                    let mut refs_ok = true;
+                    for leg in &route.legs {
+                        if let Some((_, ov_state)) = overlays.iter().find(|(ov_id, _)| *ov_id == leg.pool_id) {
+                            leg_refs.push(ov_state);
+                        } else if let Some(cached) = hydrated_cache.get(&leg.pool_id) {
+                            leg_refs.push(cached);
+                        } else {
+                            refs_ok = false;
+                            break;
+                        }
+                    }
+                    if !refs_ok {
+                        continue;
+                    }
+                    if let Some(probe_opp) = optimize_route_exact_int_with_refs(
+                        universe,
+                        route,
+                        detect_slot,
+                        wsol_mint,
+                        &probe_cfg,
+                        &policy,
+                        &leg_refs,
+                        None,
+                        Some(spot_opt),
+                        Some(&mut leg_memo),
+                    ) {
+                        let g_l = if &probe_opp.borrow_mint == wsol_mint {
+                            probe_opp.gross_profit_raw
+                        } else {
+                            ((u128::from(probe_opp.gross_profit_raw)
+                                * u128::from(probe_cfg.usdc_to_lamports_num))
+                                / u128::from(probe_cfg.usdc_to_lamports_den.max(1)))
+                            .min(u128::from(u64::MAX)) as u64
+                        };
+                        best_rej_gross = best_rej_gross.max(g_l);
+                    }
+                }
+                p.rejected_gross_lamports = best_rej_gross;
             }
         }
     }
@@ -3723,7 +3944,8 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                            defer_sign: bool,
                            v1_egress: bool,
                            prio_budget_override: Option<u64>,
-                           cache: &rustc_hash::FxHashMap<u16, PoolStateEnum>|
+                           cache: &rustc_hash::FxHashMap<u16, PoolStateEnum>,
+                           tx_size_rejected_out: Option<&mut bool>|
      -> Option<(SignedV0Payload, VersionedTransaction)> {
         let (msg, core_ixs, loaded_data_limit, _core_borrow_idx) =
             compile_v0_message_and_core_ixs_with_cache(
@@ -3761,7 +3983,7 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                     variant_opp.priority_micro_lamports,
                 )
             });
-            let (raw_tx_bytes, sig_b58) = compile_v1_tx_from_core_ixs_inner(
+            let Some((raw_tx_bytes, sig_b58)) = compile_v1_tx_from_core_ixs_inner(
                 &core_ixs,
                 recent_blockhash,
                 prio_lamports,
@@ -3769,7 +3991,12 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                 loaded_data_limit,
                 payer,
                 !defer_sign,
-            )?;
+            ) else {
+                if let Some(flag) = tx_size_rejected_out {
+                    *flag = true;
+                }
+                return None;
+            };
             let base64_tx = if defer_sign {
                 String::new()
             } else {
@@ -3789,6 +4016,9 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
             let num_sigs = usize::from(msg.header.num_required_signatures).max(1);
             let wire_len = arb_executor::exact_v0_message_size(&msg);
             if wire_len > MAX_TX_SIZE {
+                if let Some(flag) = tx_size_rejected_out {
+                    *flag = true;
+                }
                 return None;
             }
             let vtx = VersionedTransaction {
@@ -3797,6 +4027,9 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
             };
             let raw_tx_bytes = bincode::serialize(&vtx).ok()?;
             if raw_tx_bytes.len() > MAX_TX_SIZE {
+                if let Some(flag) = tx_size_rejected_out {
+                    *flag = true;
+                }
                 return None;
             }
             return Some((
@@ -3812,6 +4045,9 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
         let vtx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[payer]).ok()?;
         let raw_tx_bytes = bincode::serialize(&vtx).ok()?;
         if raw_tx_bytes.len() > MAX_TX_SIZE {
+            if let Some(flag) = tx_size_rejected_out {
+                *flag = true;
+            }
             return None;
         }
         let sig_b58 = vtx.signatures.first()?.to_string();
@@ -3865,6 +4101,10 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
         stage2a.min_gross_profit_lamports
     };
     if eff_min_gross_profit_lamports > 0 && opp_gross_lamports < eff_min_gross_profit_lamports {
+        if let Some(p) = profile_out.as_deref_mut() {
+            p.reject_reason = ShredRejectReason::MinGross;
+            p.rejected_gross_lamports = opp_gross_lamports;
+        }
         return None;
     }
 
@@ -3971,6 +4211,7 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                     false,
                     None,
                     &hydrated_cache,
+                    None,
                 )
             }) {
                 Some((p, v)) => (Some(p), Some(v)),
@@ -4035,6 +4276,7 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                         false,
                         None,
                         &hydrated_cache,
+                        None,
                     ) {
                         Some((p, v)) => (Some(p), Some(v)),
                         None => (None, None),
@@ -4079,6 +4321,7 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                                 false,
                                 None,
                                 &hydrated_cache,
+                                None,
                             ) {
                                 Some((p, v)) => (Some(p), Some(v)),
                                 None => (None, None),
@@ -4105,6 +4348,14 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
     };
 
     let mut swqos_prio_budget_lamports = 0u64;
+    let mut swqos_base_bid_lamports = 0u64;
+    let mut swqos_tier_min_prio_lamports = 0u64;
+    let mut swqos_ev_max_prio_lamports = 0u64;
+    let mut swqos_prio_cap_bound_lamports = 0u64;
+    let mut swqos_allow_zero_prio_with_whale_tip = false;
+    let mut swqos_reject_reason = ShredRejectReason::None;
+    let mut swqos_reject_p90_floor = 0u64;
+    let mut swqos_reject_ev_max = 0u64;
     let (tx_swqos, tx_swqos_vtx) = match (swqos_cfg, resolved_swqos_policy) {
         (Some(sc), Some((k_ev_raw, mode_cap))) if sc.enabled => {
             let mut effective_mode_cap = match sc.max_priority_fee_lamports.filter(|&v| v > 0) {
@@ -4149,15 +4400,13 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
             } else {
                 effective_mode_cap
             };
-            // Decouple Pure-ERPC SWQoS from `BLOCKRAZOR_MIN_PRIORITY_FEE_LAMPORTS` (15_000 L).
+            // Decouple Pure-ERPC SWQoS from `BLOCKRAZOR_MIN_PRIORITY_FEE_LAMPORTS` (15_000 L):
+            // live Mainnet priority fees are p50=4k / p75=5.5k, so 5_000 L floor + PoolFeeOracle p90_floor
+            // unlocks EV+ micro-arbs without underbidding congested pools.
             let tier_min_prio: u64 = if allow_zero_prio_with_whale_tip {
                 0
-            } else if is_shred_tier1 {
-                15_000
-            } else if is_shred_tier2 {
-                10_000
-            } else if is_shred {
-                15_000
+            } else if is_shred_tier1 || is_shred_tier2 || is_shred {
+                5_000
             } else {
                 1
             };
@@ -4179,7 +4428,14 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                     10_000,
                 ),
             };
-            let g_lamports = u128::from(max_budget_prio);
+            // Exact All-Pay EV inequality: `p_win * (gross - rebate - tip) - (5_000 + prio) > 0`,
+            // while `max_budget_prio = total_surplus_l - min_net_lamports - tip` preserves the
+            // win-branch net-profit guard without double-deducting `5_000 + min_net_lamports`.
+            let g_lamports = u128::from(
+                opp_gross_lamports
+                    .saturating_sub(opp.partner_rebate_lamports)
+                    .saturating_sub(swqos_tip),
+            );
             let raw_ev_max_prio = ((g_lamports.saturating_mul(u128::from(p_win_est_bps))) / 10_000)
                 .saturating_sub(u128::from(BASE_SIGNATURE_FEE_LAMPORTS))
                 .saturating_sub(1);
@@ -4188,6 +4444,7 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                 .min(u128::from(u64::MAX)) as u64;
 
             let leader_bid_scale_bps = cold_win_scale_bps.min(ev_scale_bps);
+            let mut tier2_min_gross_rejected = false;
             let base_bid = if is_shred && stage2a.shred_option_b_bidding {
                 if is_shred_tier1 {
                     if active_prio_cap < tier_min_prio || max_budget_prio < tier_min_prio {
@@ -4207,10 +4464,10 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                     } else {
                         200_000
                     };
-                    if opp_gross_lamports < tier2_min_g
-                        || active_prio_cap < tier_min_prio
-                        || max_budget_prio < tier_min_prio
-                    {
+                    if opp_gross_lamports < tier2_min_g {
+                        tier2_min_gross_rejected = true;
+                        0
+                    } else if active_prio_cap < tier_min_prio || max_budget_prio < tier_min_prio {
                         0
                     } else {
                         let raw_10pct = ((u128::from(opp_gross_lamports) * 10) / 100) as u64;
@@ -4232,39 +4489,62 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                 scaled_ev_cap.min(active_prio_cap).min(max_budget_prio)
             };
 
+            let p90_cu = if sc.inram_svm_cu_recalibration {
+                estimate_pre_sim_p90_cu_limit(eff_cu, opp.use_own_wsol, opp.complexity)
+            } else {
+                eff_cu
+            };
             let p90_floor_opt = if !allow_zero_prio_with_whale_tip && base_bid > 0 {
                 sc.local_pool_p90_micro_per_cu
-                    .map(|p90_micro| priority_fee_lamports_int(eff_cu, p90_micro))
+                    .map(|p90_micro| priority_fee_lamports_int(p90_cu, p90_micro))
             } else {
                 None
             };
 
+            let cap_bound = active_prio_cap.min(max_budget_prio);
             // Reject rather than underbidding below a required `p90_floor` or `tier_min_prio`.
             let final_prio_budget_opt: Option<u64> = if allow_zero_prio_with_whale_tip {
                 Some(base_bid.min(active_prio_cap).min(ev_max_prio))
+            } else if tier2_min_gross_rejected {
+                swqos_reject_reason = ShredRejectReason::MinGross;
+                None
             } else if base_bid == 0 || active_prio_cap < tier_min_prio || ev_max_prio < tier_min_prio
             {
+                swqos_reject_reason = ShredRejectReason::EvGate;
+                swqos_reject_ev_max = ev_max_prio;
                 None
             } else if let Some(p90_floor) = p90_floor_opt {
                 let req_floor = p90_floor.max(tier_min_prio);
-                let cap_bound = active_prio_cap.min(max_budget_prio);
                 if req_floor > cap_bound || req_floor > ev_max_prio {
+                    swqos_reject_reason = ShredRejectReason::P90Floor;
+                    swqos_reject_p90_floor = p90_floor;
+                    swqos_reject_ev_max = ev_max_prio;
                     None
                 } else {
                     Some(base_bid.max(req_floor).min(cap_bound).min(ev_max_prio))
                 }
             } else {
-                let clamped = base_bid.min(active_prio_cap).min(max_budget_prio).min(ev_max_prio);
-                (clamped >= tier_min_prio).then_some(clamped)
+                let clamped = base_bid.min(cap_bound).min(ev_max_prio);
+                if clamped >= tier_min_prio {
+                    Some(clamped)
+                } else {
+                    swqos_reject_reason = ShredRejectReason::EvGate;
+                    swqos_reject_ev_max = ev_max_prio;
+                    None
+                }
             };
 
             // Strict final EV gate: `total_fee * 10_000 < g_lamports * p_win_est_bps`.
             let ev_checked_budget = final_prio_budget_opt.and_then(|budget| {
                 if budget > active_prio_cap {
+                    swqos_reject_reason = ShredRejectReason::EvGate;
+                    swqos_reject_ev_max = ev_max_prio;
                     return None;
                 }
                 let final_micro_check = floor_cu_price_for_lamport_budget(eff_cu, budget);
                 if !allow_zero_prio_with_whale_tip && (budget == 0 || final_micro_check == 0) {
+                    swqos_reject_reason = ShredRejectReason::EvGate;
+                    swqos_reject_ev_max = ev_max_prio;
                     return None;
                 }
                 if allow_zero_prio_with_whale_tip {
@@ -4276,6 +4556,10 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                 let ev_ok = total_fee < g_lamports
                     && total_fee.saturating_mul(10_000)
                         < g_lamports.saturating_mul(u128::from(p_win_est_bps));
+                if !ev_ok {
+                    swqos_reject_reason = ShredRejectReason::EvGate;
+                    swqos_reject_ev_max = ev_max_prio;
+                }
                 ev_ok.then_some(budget)
             });
 
@@ -4284,6 +4568,7 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                 let actual_prio = priority_fee_lamports_int(eff_cu, final_micro);
                 let new_base_tx_fee = BASE_SIGNATURE_FEE_LAMPORTS.saturating_add(actual_prio);
                 let defer_swqos = stage2a.defer_swqos_sign;
+                let mut tx_size_rej = false;
                 if &opp.borrow_mint == wsol_mint {
                     let min_net_wsol = solver_cfg.min_net_profit_wsol_raw.max(1);
                     let cost_before_net = opp
@@ -4322,15 +4607,33 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                                 sc.tx_v1_egress_enabled,
                                 Some(final_prio_budget),
                                 &hydrated_cache,
+                                Some(&mut tx_size_rej),
                             ) {
                                 Some((p, v)) => {
                                     swqos_prio_budget_lamports = final_prio_budget;
+                                    swqos_base_bid_lamports = base_bid;
+                                    swqos_tier_min_prio_lamports = tier_min_prio;
+                                    swqos_ev_max_prio_lamports = ev_max_prio;
+                                    swqos_prio_cap_bound_lamports = cap_bound;
+                                    swqos_allow_zero_prio_with_whale_tip =
+                                        allow_zero_prio_with_whale_tip;
                                     (Some(p), Some(v))
                                 }
-                                None => (None, None),
+                                None => {
+                                    swqos_reject_reason = if tx_size_rej {
+                                        ShredRejectReason::TxSize
+                                    } else {
+                                        ShredRejectReason::CompileOther
+                                    };
+                                    (None, None)
+                                }
                             }
                         }
-                        _ => (None, None),
+                        _ => {
+                            swqos_reject_reason = ShredRejectReason::EvGate;
+                            swqos_reject_ev_max = ev_max_prio;
+                            (None, None)
+                        }
                     }
                 } else {
                     let den = u128::from(fx_cfg.usdc_to_lamports_den.max(1));
@@ -4381,15 +4684,33 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
                                 sc.tx_v1_egress_enabled,
                                 Some(final_prio_budget),
                                 &hydrated_cache,
+                                Some(&mut tx_size_rej),
                             ) {
                                 Some((p, v)) => {
                                     swqos_prio_budget_lamports = final_prio_budget;
+                                    swqos_base_bid_lamports = base_bid;
+                                    swqos_tier_min_prio_lamports = tier_min_prio;
+                                    swqos_ev_max_prio_lamports = ev_max_prio;
+                                    swqos_prio_cap_bound_lamports = cap_bound;
+                                    swqos_allow_zero_prio_with_whale_tip =
+                                        allow_zero_prio_with_whale_tip;
                                     (Some(p), Some(v))
                                 }
-                                None => (None, None),
+                                None => {
+                                    swqos_reject_reason = if tx_size_rej {
+                                        ShredRejectReason::TxSize
+                                    } else {
+                                        ShredRejectReason::CompileOther
+                                    };
+                                    (None, None)
+                                }
                             }
                         }
-                        _ => (None, None),
+                        _ => {
+                            swqos_reject_reason = ShredRejectReason::EvGate;
+                            swqos_reject_ev_max = ev_max_prio;
+                            (None, None)
+                        }
                     }
                 }
             } else {
@@ -4400,6 +4721,17 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
     };
 
     if tx_jito.is_none() && tx_br.is_none() && tx_swqos.is_none() {
+        if let Some(p) = profile_out.as_deref_mut() {
+            p.v0_build_sign_us = t_v0_build.elapsed().as_micros() as u64;
+            p.reject_reason = if swqos_reject_reason != ShredRejectReason::None {
+                swqos_reject_reason
+            } else {
+                ShredRejectReason::CompileOther
+            };
+            p.rejected_gross_lamports = opp_gross_lamports;
+            p.rejected_p90_floor_lamports = swqos_reject_p90_floor;
+            p.rejected_ev_max_prio_lamports = swqos_reject_ev_max;
+        }
         return None;
     }
 
@@ -4414,6 +4746,14 @@ pub fn solve_and_build_v0_multi_rail_stage2a_with_profile_and_cache(
         tx_br_vtx,
         tx_swqos_vtx,
         swqos_prio_budget_lamports,
+        swqos_pricing: SwqosPostSimPricing {
+            prio_budget_lamports: swqos_prio_budget_lamports,
+            base_bid_lamports: swqos_base_bid_lamports,
+            tier_min_prio_lamports: swqos_tier_min_prio_lamports,
+            ev_max_prio_lamports: swqos_ev_max_prio_lamports,
+            prio_cap_bound_lamports: swqos_prio_cap_bound_lamports,
+            allow_zero_prio_with_whale_tip: swqos_allow_zero_prio_with_whale_tip,
+        },
         legacy_spl_cu_counts,
     })
 }
@@ -4959,7 +5299,7 @@ impl PoolWinRateTracker {
 
 #[cfg(feature = "solana")]
 pub fn derive_pumpswap_fee_accounts(
-    uni_opt: Option<&PoolUniverse>,
+    _uni_opt: Option<&PoolUniverse>,
     store: &AccountStore,
     payer_pk: &Pubkey,
     wsol_mint: &Pubkey,
@@ -4996,18 +5336,10 @@ pub fn derive_pumpswap_fee_accounts(
         Pubkey::find_program_address(&[b"user_volume_accumulator", payer_pk.as_ref()], &ps_pid).0,
     );
 
-    let mut quote_pairs: Vec<(Pubkey, Pubkey)> =
-        vec![(spl_token_pid, *wsol_mint), (spl_token_pid, *usdc_mint)];
-    if let Some(uni) = uni_opt {
-        for meta in &uni.pools {
-            if meta.dex == ExecutableDex::PumpSwap {
-                let qp = (meta.token_b_program, meta.token_b_mint);
-                if !quote_pairs.contains(&qp) {
-                    quote_pairs.push(qp);
-                }
-            }
-        }
-    }
+    // Strictly restrict quote ATAs to canonical hub quotes (`WSOL`, `USDC`) so reverse-PumpSwap
+    // Token-2022 memecoins never trigger a 16×N Cartesian explosion that starves paid ALT slots.
+    let quote_pairs: [(Pubkey, Pubkey); 2] =
+        [(spl_token_pid, *wsol_mint), (spl_token_pid, *usdc_mint)];
 
     let mut push_wallet_and_atas = |wallet: Pubkey| {
         push_unique(wallet);
@@ -5852,6 +6184,47 @@ pub fn recalibrate_and_sign_v1_payload(
     true
 }
 
+/// Exact structural check matching `erpc-sdk-0.14.0/src/swqos/check.rs::parse_v1`
+/// (verifying SIMD-0385 Transaction v1 `0x81` header, `0x0F` config mask, instruction bounds,
+/// and non-zero Ed25519 signature).
+#[cfg(feature = "solana")]
+pub fn verify_v1_wire_frame(bytes: &[u8]) -> Result<(), &'static str> {
+    if bytes.len() < 42 + 64 || bytes.len() > 4_096 {
+        return Err("bad length");
+    }
+    if bytes[0] != 0x81 || bytes[1] != 1 {
+        return Err("bad header");
+    }
+    let mask = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if mask != 0x0F {
+        return Err("bad mask");
+    }
+    let n_ixs = usize::from(bytes[40]);
+    let n_addr = usize::from(bytes[41]);
+    if n_addr == 0 || n_addr > 64 || n_ixs == 0 || n_ixs > 64 {
+        return Err("bad counts");
+    }
+    let cfg_off = 42 + n_addr * 32;
+    let hdrs_off = cfg_off + 16;
+    let mut cursor = hdrs_off + n_ixs * 4;
+    if cursor + 64 > bytes.len() {
+        return Err("truncated headers");
+    }
+    for i in 0..n_ixs {
+        let h = hdrs_off + i * 4;
+        let accts = usize::from(bytes[h + 1]);
+        let dlen = usize::from(u16::from_le_bytes([bytes[h + 2], bytes[h + 3]]));
+        cursor = cursor.checked_add(accts + dlen).ok_or("overflow")?;
+    }
+    if cursor + 64 != bytes.len() {
+        return Err("trailing bytes");
+    }
+    if bytes[cursor..].iter().all(|&b| b == 0) {
+        return Err("empty signature");
+    }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "solana"))]
 mod lot_l2_l3_tests {
     use super::*;
@@ -5864,45 +6237,6 @@ mod lot_l2_l3_tests {
         signature::Signer,
         system_instruction,
     };
-
-    /// Exact structural check matching `erpc-sdk-0.14.0/src/swqos/check.rs::parse_v1`
-    /// (since `arb-b2b-engine` does not activate `arb-network/swqos`).
-    fn verify_v1_wire_frame(bytes: &[u8]) -> Result<(), &'static str> {
-        if bytes.len() < 42 + 64 || bytes.len() > 4_096 {
-            return Err("bad length");
-        }
-        if bytes[0] != 0x81 || bytes[1] != 1 {
-            return Err("bad header");
-        }
-        let mask = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        if mask != 0x0F {
-            return Err("bad mask");
-        }
-        let n_ixs = usize::from(bytes[40]);
-        let n_addr = usize::from(bytes[41]);
-        if n_addr == 0 || n_addr > 64 || n_ixs == 0 || n_ixs > 64 {
-            return Err("bad counts");
-        }
-        let cfg_off = 42 + n_addr * 32;
-        let hdrs_off = cfg_off + 16;
-        let mut cursor = hdrs_off + n_ixs * 4;
-        if cursor + 64 > bytes.len() {
-            return Err("truncated headers");
-        }
-        for i in 0..n_ixs {
-            let h = hdrs_off + i * 4;
-            let accts = usize::from(bytes[h + 1]);
-            let dlen = usize::from(u16::from_le_bytes([bytes[h + 2], bytes[h + 3]]));
-            cursor = cursor.checked_add(accts + dlen).ok_or("overflow")?;
-        }
-        if cursor + 64 != bytes.len() {
-            return Err("trailing bytes");
-        }
-        if bytes[cursor..].iter().all(|&b| b == 0) {
-            return Err("empty signature");
-        }
-        Ok(())
-    }
 
     #[test]
     fn loaded_data_sizes_account_for_memo_sysvars_and_programdata_base_bytes() {
@@ -8092,6 +8426,343 @@ mod lot_l6_tests {
                 .and_then(|r| r.tx_swqos)
                 .is_none(),
             "drained Kamino USDC vault must never build a USDC flash-loan tx"
+        );
+    }
+
+    #[test]
+    fn micro_ev_tier_min_prio_5k_g_lamports_and_rejection_telemetry() {
+        // Victim creates ~52_000 L gross dislocation on 1 SOL V4 pool (Own-WSOL path).
+        let (uni, store, reserves, payer, wsol, usdc, _meme, client_tx_bytes, policy) =
+            setup_shred_v4_fixture(11_100_000, 1_000_000_000, 1_000_000_000);
+        let warm = WarmAltSnapshot::default();
+        let cfg = SolverConfigInt {
+            own_wsol_balance_raw: 1_000_000_000,
+            kamino_fee_ppm: 100,
+            min_net_profit_wsol_raw: 5_000,
+            max_borrow_wsol_raw: 1_000_000_000,
+            ..SolverConfigInt::default()
+        };
+        let micro_policy = Stage2aExecutionPolicy {
+            min_gross_profit_lamports: 75_000,
+            min_gross_profit_own_wsol_lamports: 45_000,
+            shred_option_b_bidding: true,
+            shred_tier2_max_prio_lamports: 120_000,
+            shred_tier2_min_gross_lamports: 90_000,
+            ..Default::default()
+        };
+
+        // 1. Tier-1 EU Own-WSOL micro-arb (~50k L) succeeds with 5_000 L floor & fixed g_lamports EV gate.
+        let mut prof_ok = ShredSolveProfile::default();
+        let res_ok = solve_and_build_v0_multi_rail_stage2a_with_profile(
+            &EvalTrigger::PreBlockClientSwap {
+                client_tx_bytes: &client_tx_bytes,
+                policy,
+            },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            Some(None),
+            Some(SwqosBuildConfig {
+                enabled: true,
+                policy_override: Some(Some((10_000, 200_000))),
+                max_priority_fee_lamports: Some(200_000),
+                leader_client_kind: arb_network::LeaderClientKind::Agave,
+                inram_svm_cu_recalibration: true,
+                ..Default::default()
+            }),
+            None,
+            micro_policy,
+            None,
+            None,
+            Some(&mut prof_ok),
+        )
+        .expect("Own-WSOL ~50k L micro-arb must pass Tier-1 EU 5k floor + exact EV gate");
+        let sw_opp = &res_ok.tx_swqos.as_ref().unwrap().opportunity;
+        assert!(sw_opp.use_own_wsol);
+        assert!(
+            (45_000..=75_000).contains(&sw_opp.gross_profit_raw),
+            "expected ~50k gross, got {}",
+            sw_opp.gross_profit_raw
+        );
+        assert!(
+            (5_000..=12_000).contains(&res_ok.swqos_prio_budget_lamports),
+            "expected micro prio budget in 5k..12k, got {}",
+            res_ok.swqos_prio_budget_lamports
+        );
+        assert_eq!(prof_ok.reject_reason, ShredRejectReason::None);
+
+        // 2. Post-sim reconciliation with p90: smaller measured CU saves budget, huge p90 rejects.
+        let rec_ok = reconcile_post_sim_swqos_prio_budget(res_ok.swqos_pricing, 100_000, Some(80_000))
+            .expect("80_000 uL/CU @ 100k CU = 8_000 L must fit inside EV ceiling");
+        assert_eq!(rec_ok, 8_000);
+        assert!(
+            reconcile_post_sim_swqos_prio_budget(res_ok.swqos_pricing, 180_000, Some(300_000)).is_none(),
+            "54_000 L p90 floor must reject above EV ceiling"
+        );
+
+        // 3. Sub-threshold MinGross rejection populates ShredRejectReason::MinGross + exact gross when capture_rejected_gross=true.
+        let mut prof_mg = ShredSolveProfile {
+            capture_rejected_gross: true,
+            ..Default::default()
+        };
+        let high_floor_policy = Stage2aExecutionPolicy {
+            min_gross_profit_lamports: 160_000,
+            min_gross_profit_own_wsol_lamports: 110_000,
+            shred_option_b_bidding: true,
+            ..Default::default()
+        };
+        let res_mg = solve_and_build_v0_multi_rail_stage2a_with_profile(
+            &EvalTrigger::PreBlockClientSwap {
+                client_tx_bytes: &client_tx_bytes,
+                policy,
+            },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            Some(None),
+            Some(SwqosBuildConfig {
+                enabled: true,
+                policy_override: Some(Some((10_000, 200_000))),
+                max_priority_fee_lamports: Some(200_000),
+                ..Default::default()
+            }),
+            None,
+            high_floor_policy,
+            None,
+            None,
+            Some(&mut prof_mg),
+        );
+        assert!(res_mg.is_none());
+        assert_eq!(prof_mg.reject_reason, ShredRejectReason::MinGross);
+        assert_eq!(prof_mg.rejected_gross_lamports, sw_opp.gross_profit_raw);
+
+        // 4. P90Floor rejection classifies as ShredRejectReason::P90Floor and records floor & ev_max.
+        let mut prof_p90 = ShredSolveProfile::default();
+        let res_p90 = solve_and_build_v0_multi_rail_stage2a_with_profile(
+            &EvalTrigger::PreBlockClientSwap {
+                client_tx_bytes: &client_tx_bytes,
+                policy,
+            },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            Some(None),
+            Some(SwqosBuildConfig {
+                enabled: true,
+                policy_override: Some(Some((10_000, 200_000))),
+                max_priority_fee_lamports: Some(200_000),
+                local_pool_p90_micro_per_cu: Some(500_000),
+                inram_svm_cu_recalibration: true,
+                ..Default::default()
+            }),
+            None,
+            micro_policy,
+            None,
+            None,
+            Some(&mut prof_p90),
+        );
+        assert!(res_p90.is_none());
+        assert_eq!(prof_p90.reject_reason, ShredRejectReason::P90Floor);
+        assert!(prof_p90.rejected_p90_floor_lamports > prof_p90.rejected_ev_max_prio_lamports);
+
+        // 5. EvGate rejection when empirical win rate is 10% (`0.10 * 50k - 5k = 0 < 5_000 tier_min_prio`).
+        let mut prof_ev = ShredSolveProfile::default();
+        let res_ev = solve_and_build_v0_multi_rail_stage2a_with_profile(
+            &EvalTrigger::PreBlockClientSwap {
+                client_tx_bytes: &client_tx_bytes,
+                policy,
+            },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            Some(None),
+            Some(SwqosBuildConfig {
+                enabled: true,
+                policy_override: Some(Some((10_000, 200_000))),
+                max_priority_fee_lamports: Some(200_000),
+                empirical_win_rate_bps: Some(1_000),
+                empirical_sample_count: 10,
+                ..Default::default()
+            }),
+            None,
+            micro_policy,
+            None,
+            None,
+            Some(&mut prof_ev),
+        );
+        assert!(res_ev.is_none());
+        assert_eq!(prof_ev.reject_reason, ShredRejectReason::EvGate);
+
+        // 6. OverlayNone rejection when decoded swap cannot produce a virtual post-state overlay (empty batch).
+        let mut prof_ov = ShredSolveProfile::default();
+        let empty_batch = crate::client_tx_decoder::DecodedClientSwapBatch {
+            source: crate::client_tx_decoder::ClientSwapSource::JupiterV6,
+            legs: smallvec::SmallVec::new(),
+        };
+        let res_ov = solve_and_build_v0_multi_rail_stage2a_with_profile(
+            &EvalTrigger::PreBlockDecodedSwap {
+                batch: &empty_batch,
+                policy,
+            },
+            &uni,
+            &store,
+            &ShredDirtySet::new(),
+            &warm,
+            &[],
+            Hash::new_unique(),
+            &reserves,
+            &payer,
+            &wsol,
+            &usdc,
+            &cfg,
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            Some(None),
+            Some(SwqosBuildConfig {
+                enabled: true,
+                policy_override: Some(Some((10_000, 200_000))),
+                max_priority_fee_lamports: Some(200_000),
+                ..Default::default()
+            }),
+            None,
+            micro_policy,
+            None,
+            None,
+            Some(&mut prof_ov),
+        );
+        assert!(res_ov.is_none());
+        assert_eq!(prof_ov.reject_reason, ShredRejectReason::OverlayNone);
+    }
+
+    #[test]
+    fn derive_pumpswap_fee_accounts_ignores_reverse_memecoin_quote_mints() {
+        let wsol = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+        let usdc = Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let spl_tok = Pubkey::from_str_const(ALT_SPL_TOKEN_PROGRAM_STR);
+        let t22_tok = Pubkey::from_str_const(ALT_TOKEN_2022_PROGRAM_STR);
+        let ps_prog = Pubkey::from_str_const(arb_quote_exact::pumpswap::PUMPSWAP_PROGRAM_STR);
+        let payer = Pubkey::new_unique();
+
+        // Build 14 reverse-PumpSwap pools where `token_b_mint` is a distinct Token-2022 memecoin.
+        let mut pools = Vec::new();
+        for i in 0..14usize {
+            let pk = Pubkey::new_unique();
+            pools.push(CuratedPoolMeta {
+                pool_pk: pk,
+                pool_b58: format!("rev_ps_{i}"),
+                dex: ExecutableDex::PumpSwap,
+                program_id: ps_prog,
+                token_a_mint: wsol,
+                token_b_mint: Pubkey::new_unique(),
+                token_a_program: spl_tok,
+                token_b_program: t22_tok,
+                decimals_a: 9,
+                decimals_b: 6,
+                vault_a: Some(Pubkey::new_unique()),
+                vault_b: Some(Pubkey::new_unique()),
+                amm_config: None,
+                prewarmed_arrays: Vec::new(),
+                base_fee_ppm: 3_000,
+                empirical_leg_cu_p99: 60_000,
+                mev_score_scaled: 100,
+            });
+        }
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            100,
+            pools,
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+
+        // Populate PumpSwap GlobalConfig with 8 protocol + 8 buyback fee recipients.
+        let gcfg_pk = Pubkey::from_str_const(arb_quote_exact::pumpswap::PUMPSWAP_GLOBAL_CONFIG_STR);
+        let mut gcfg_raw = vec![0u8; 920];
+        // protocol_fee_recipients[8] @ offset 57..313; buyback_fee_recipients[8] @ offset 643..899
+        for i in 0..8usize {
+            let p_rec = Pubkey::new_unique();
+            gcfg_raw[57 + i * 32..57 + (i + 1) * 32].copy_from_slice(p_rec.as_ref());
+            let b_rec = Pubkey::new_unique();
+            gcfg_raw[643 + i * 32..643 + (i + 1) * 32].copy_from_slice(b_rec.as_ref());
+        }
+        let mut store = AccountStore::with_max_slot_lag(4);
+        store.track(gcfg_pk.to_bytes());
+        store.upsert(gcfg_pk.to_bytes(), 100, &gcfg_raw);
+        store.advance_watermark(100);
+
+        let without_uni = derive_pumpswap_fee_accounts(None, &store, &payer, &wsol, &usdc);
+        let with_uni = derive_pumpswap_fee_accounts(Some(&uni), &store, &payer, &wsol, &usdc);
+        assert_eq!(
+            with_uni, without_uni,
+            "reverse-PumpSwap memecoin token_b_mints must NEVER expand derive_pumpswap_fee_accounts"
+        );
+        // 4 fixed PDAs + 18 unique recipients (2 defaults + 8 proto + 8 buyback) * (wallet + WSOL ATA + USDC ATA) = 58 keys (was 250+!).
+        assert_eq!(
+            with_uni.len(),
+            58,
+            "expected exact 58 PumpSwap fee accounts (WSOL+USDC only), got {}",
+            with_uni.len()
         );
     }
 }

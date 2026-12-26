@@ -1120,18 +1120,90 @@ where
     let pid = find_unique_non_hub_pool_in_ix(acct_indices, key_at, universe, wsol_mint, usdc_mint, None)?;
     let meta = universe.pools.get(usize::from(pid))?;
 
-    let mut matched_step: Option<Jup6RouteStep> = None;
-    let mut matched_idx: usize = 0;
+    let mut same_dex_steps: smallvec::SmallVec<[(usize, Jup6RouteStep); 4]> =
+        smallvec::SmallVec::new();
     for (idx, step) in steps.iter().enumerate() {
         if step.dex == Some(meta.dex) && step.bps > 0 {
-            if matched_step.is_some() {
-                return None; // Multiple active steps on same DEX -> fail closed.
-            }
-            matched_step = Some(*step);
-            matched_idx = idx;
+            same_dex_steps.push((idx, *step));
         }
     }
-    let step = matched_step?;
+    let is_final_step = |idx: usize, out_idx: u8| -> bool {
+        !steps
+            .iter()
+            .enumerate()
+            .any(|(i, s)| i > idx && s.input_index == out_idx)
+    };
+    let (matched_idx, step) = match same_dex_steps.as_slice() {
+        [] => return None,
+        &[(idx, s)] => (idx, s),
+        &[(idx_a, sa), (idx_b, sb)] => {
+            // Safe fail-closed widening: allow 2 active steps on `meta.dex` ONLY when `acct_indices`
+            // contains a curated `WSOL/USDC` hub-bridge pool on `meta.dex` and the route unambiguously
+            // chains `(MEME -> hub_a -> hub_b)` or `(hub_b -> hub_a -> MEME)` with `meta` as the unique
+            // non-hub pool (never on parallel same-DEX splits or ambiguous multi-hop chains).
+            let has_same_dex_hub_bridge = acct_indices.iter().any(|&a_idx| {
+                key_at(usize::from(a_idx))
+                    .and_then(|pk| universe.pool_index_by_pk.get(&pk).copied())
+                    .and_then(|p| universe.pools.get(usize::from(p)))
+                    .is_some_and(|m| {
+                        m.dex == meta.dex
+                            && is_hub_mint(&m.token_a_mint, wsol_mint, usdc_mint)
+                            && is_hub_mint(&m.token_b_mint, wsol_mint, usdc_mint)
+                    })
+            });
+            if !has_same_dex_hub_bridge {
+                return None;
+            }
+            let (Some(sm), Some(dm)) = (src_mint_opt, dst_mint_opt) else {
+                return None;
+            };
+            let meta_non_hub = if is_hub_mint(&meta.token_a_mint, wsol_mint, usdc_mint)
+                && !is_hub_mint(&meta.token_b_mint, wsol_mint, usdc_mint)
+            {
+                meta.token_b_mint
+            } else if is_hub_mint(&meta.token_b_mint, wsol_mint, usdc_mint)
+                && !is_hub_mint(&meta.token_a_mint, wsol_mint, usdc_mint)
+            {
+                meta.token_a_mint
+            } else {
+                return None;
+            };
+            let a_starts = sa.input_index == 0;
+            let b_starts = sb.input_index == 0;
+            let a_final = is_final_step(idx_a, sa.output_index);
+            let b_final = is_final_step(idx_b, sb.output_index);
+            if sm == meta_non_hub
+                && is_hub_mint(&dm, wsol_mint, usdc_mint)
+                && dm != meta.token_a_mint
+                && dm != meta.token_b_mint
+            {
+                // `MEME -> hub_a (meta) -> hub_b (bridge)`: unique `input_index == 0` non-final step is `meta`.
+                if a_starts && !a_final && !b_starts && b_final {
+                    (idx_a, sa)
+                } else if b_starts && !b_final && !a_starts && a_final {
+                    (idx_b, sb)
+                } else {
+                    return None;
+                }
+            } else if dm == meta_non_hub
+                && is_hub_mint(&sm, wsol_mint, usdc_mint)
+                && sm != meta.token_a_mint
+                && sm != meta.token_b_mint
+            {
+                // `hub_b (bridge) -> hub_a -> MEME (meta)`: unique final non-zero-input step is `meta`.
+                if a_final && !a_starts && b_starts && !b_final {
+                    (idx_a, sa)
+                } else if b_final && !b_starts && a_starts && !a_final {
+                    (idx_b, sb)
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        _ => return None, // >=3 active steps on same DEX -> fail closed.
+    };
     let split = step_eff_bps[matched_idx];
     if split == 0 {
         return None;
@@ -5890,6 +5962,273 @@ mod tests {
             decoded.amount_in_raw >= 1_600_000_000 && decoded.amount_in_raw <= 1_750_000_000,
             "expected ~1.666 WSOL for 49.99% split of 200 USDC, got {}",
             decoded.amount_in_raw
+        );
+    }
+
+    #[test]
+    fn jup6_same_dex_with_hub_bridge_decodes_unambiguously_and_fails_closed_otherwise() {
+        let wsol = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+        let usdc = Pubkey::from_str_const("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let meme = Pubkey::new_unique();
+        let spl = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let orca_prog = Pubkey::from_str_const("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc");
+
+        let hub_pool = Pubkey::new_unique();
+        let hub_va = Pubkey::new_unique();
+        let hub_vb = Pubkey::new_unique();
+        let meme_pool = Pubkey::new_unique();
+        let meme_va = Pubkey::new_unique();
+        let meme_vb = Pubkey::new_unique();
+
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            100,
+            vec![
+                CuratedPoolMeta {
+                    pool_pk: hub_pool,
+                    pool_b58: hub_pool.to_string(),
+                    dex: ExecutableDex::OrcaWhirlpool,
+                    program_id: orca_prog,
+                    token_a_mint: wsol,
+                    token_b_mint: usdc,
+                    token_a_program: spl,
+                    token_b_program: spl,
+                    decimals_a: 9,
+                    decimals_b: 6,
+                    vault_a: Some(hub_va),
+                    vault_b: Some(hub_vb),
+                    amm_config: None,
+                    prewarmed_arrays: vec![],
+                    base_fee_ppm: 400,
+                    empirical_leg_cu_p99: 60_000,
+                    mev_score_scaled: 1_000_000,
+                },
+                CuratedPoolMeta {
+                    pool_pk: meme_pool,
+                    pool_b58: meme_pool.to_string(),
+                    dex: ExecutableDex::OrcaWhirlpool,
+                    program_id: orca_prog,
+                    token_a_mint: wsol,
+                    token_b_mint: meme,
+                    token_a_program: spl,
+                    token_b_program: spl,
+                    decimals_a: 9,
+                    decimals_b: 6,
+                    vault_a: Some(meme_va),
+                    vault_b: Some(meme_vb),
+                    amm_config: None,
+                    prewarmed_arrays: vec![],
+                    base_fee_ppm: 2_500,
+                    empirical_leg_cu_p99: 60_000,
+                    mev_score_scaled: 900_000,
+                },
+            ],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+
+        // Build JUP6_ROUTE_V2 ix: 2 serial Orca WhirlpoolV2 steps (`variant = 47`, `a_to_b`, `remaining_accounts_info = None`):
+        // Step 0: `input=0 -> output=1`, `bps=10_000`; Step 1: `input=1 -> output=2`, `bps=10_000`.
+        let build_route_v2 = |in_amt: u64, out_amt: u64, step0_a2b: u8, step1_a2b: u8, s0_in: u8, s0_out: u8, s1_in: u8, s1_out: u8| {
+            let mut d = Vec::new();
+            d.extend_from_slice(&JUP6_ROUTE_V2_DISC);
+            d.extend_from_slice(&in_amt.to_le_bytes());
+            d.extend_from_slice(&out_amt.to_le_bytes());
+            d.extend_from_slice(&50u16.to_le_bytes());
+            d.extend_from_slice(&0u16.to_le_bytes());
+            d.extend_from_slice(&0u16.to_le_bytes());
+            // Vec<RoutePlanStepV2> len = 2
+            d.extend_from_slice(&2u32.to_le_bytes());
+            // Step 0: WhirlpoolSwapV2 (variant 47) + a_to_b(1) + remaining_accounts_info(Option::None = 0)
+            d.extend_from_slice(&[47, step0_a2b, 0]);
+            d.extend_from_slice(&10_000u16.to_le_bytes());
+            d.push(s0_in);
+            d.push(s0_out);
+            // Step 1: WhirlpoolSwapV2 (variant 47)
+            d.extend_from_slice(&[47, step1_a2b, 0]);
+            d.extend_from_slice(&10_000u16.to_le_bytes());
+            d.push(s1_in);
+            d.push(s1_out);
+            d
+        };
+
+        // Case A: `MEME -> WSOL (meme_pool, !a_to_b) -> USDC (hub_pool, a_to_b)` on Orca+Orca!
+        let data_a = build_route_v2(50_000_000, 100_000_000, 0, 1, 0, 1, 1, 2);
+        let mut keys_a = vec![Pubkey::new_unique(); 12];
+        keys_a[3] = meme;
+        keys_a[4] = usdc;
+        keys_a[10] = meme_pool;
+        keys_a[11] = hub_pool;
+        let idx_a: Vec<u8> = (0u8..12u8).collect();
+        let dec_a = decode_jupiter_v6_ix(
+            &idx_a,
+            &data_a,
+            &|i| keys_a.get(i).copied(),
+            &uni,
+            &wsol,
+            &usdc,
+            &[],
+            None,
+        )
+        .expect("MEME->WSOL->USDC Orca+Orca with hub bridge must decode");
+        assert_eq!(dec_a.pool_id, 1);
+        assert!(!dec_a.client_a_to_b);
+        assert_eq!(dec_a.amount_in_raw, 50_000_000);
+
+        // Negative 1: Missing curated hub_pool in accounts -> MUST fail closed (`None`).
+        let mut keys_no_bridge = keys_a.clone();
+        keys_no_bridge[11] = Pubkey::new_unique();
+        assert!(
+            decode_jupiter_v6_ix(
+                &idx_a,
+                &data_a,
+                &|i| keys_no_bridge.get(i).copied(),
+                &uni,
+                &wsol,
+                &usdc,
+                &[],
+                None,
+            )
+            .is_none(),
+            "2 same-DEX steps without curated hub bridge in accounts must fail closed"
+        );
+
+        // Negative 2: Parallel same-DEX split (`0 -> 1` and `0 -> 1`) -> MUST fail closed (`None`).
+        let data_par = build_route_v2(50_000_000, 100_000_000, 0, 0, 0, 1, 0, 1);
+        assert!(
+            decode_jupiter_v6_ix(
+                &idx_a,
+                &data_par,
+                &|i| keys_a.get(i).copied(),
+                &uni,
+                &wsol,
+                &usdc,
+                &[],
+                None,
+            )
+            .is_none(),
+            "parallel same-DEX split must fail closed"
+        );
+
+        // Case B: `USDC -> WSOL (hub_pool, !a_to_b) -> MEME (meme_pool, a_to_b)` on Orca+Orca!
+        // Seed a V4 WSOL/USDC bridge pool in `AccountStore` for `resolve_last_hop_wsol_input` FX quote
+        // while `hub_pool` (Orca) sits in `acct_indices` as the curated same-DEX bridge.
+        let v4_fx_pool = Pubkey::new_unique();
+        let v4_fx_va = Pubkey::new_unique();
+        let v4_fx_vb = Pubkey::new_unique();
+        let uni_b = PoolUniverse::from_curated_pools(
+            1,
+            100,
+            vec![
+                CuratedPoolMeta {
+                    pool_pk: v4_fx_pool,
+                    pool_b58: v4_fx_pool.to_string(),
+                    dex: ExecutableDex::RaydiumV4,
+                    program_id: Pubkey::from_str_const("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"),
+                    token_a_mint: wsol,
+                    token_b_mint: usdc,
+                    token_a_program: spl,
+                    token_b_program: spl,
+                    decimals_a: 9,
+                    decimals_b: 6,
+                    vault_a: Some(v4_fx_va),
+                    vault_b: Some(v4_fx_vb),
+                    amm_config: None,
+                    prewarmed_arrays: vec![],
+                    base_fee_ppm: 100,
+                    empirical_leg_cu_p99: 36_000,
+                    mev_score_scaled: 1_000_000,
+                },
+                CuratedPoolMeta {
+                    pool_pk: hub_pool,
+                    pool_b58: hub_pool.to_string(),
+                    dex: ExecutableDex::OrcaWhirlpool,
+                    program_id: orca_prog,
+                    token_a_mint: wsol,
+                    token_b_mint: usdc,
+                    token_a_program: spl,
+                    token_b_program: spl,
+                    decimals_a: 9,
+                    decimals_b: 6,
+                    vault_a: Some(hub_va),
+                    vault_b: Some(hub_vb),
+                    amm_config: None,
+                    prewarmed_arrays: vec![],
+                    base_fee_ppm: 400,
+                    empirical_leg_cu_p99: 60_000,
+                    mev_score_scaled: 950_000,
+                },
+                CuratedPoolMeta {
+                    pool_pk: meme_pool,
+                    pool_b58: meme_pool.to_string(),
+                    dex: ExecutableDex::OrcaWhirlpool,
+                    program_id: orca_prog,
+                    token_a_mint: wsol,
+                    token_b_mint: meme,
+                    token_a_program: spl,
+                    token_b_program: spl,
+                    decimals_a: 9,
+                    decimals_b: 6,
+                    vault_a: Some(meme_va),
+                    vault_b: Some(meme_vb),
+                    amm_config: None,
+                    prewarmed_arrays: vec![],
+                    base_fee_ppm: 2_500,
+                    empirical_leg_cu_p99: 60_000,
+                    mev_score_scaled: 900_000,
+                },
+            ],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        let mut store_b = AccountStore::new();
+        let mut v4_raw = vec![0u8; 752];
+        v4_raw[0..8].copy_from_slice(&1u64.to_le_bytes());
+        v4_raw[176..184].copy_from_slice(&1u64.to_le_bytes());
+        v4_raw[184..192].copy_from_slice(&10_000u64.to_le_bytes());
+        v4_raw[336..368].copy_from_slice(v4_fx_va.as_ref());
+        v4_raw[368..400].copy_from_slice(v4_fx_vb.as_ref());
+        v4_raw[400..432].copy_from_slice(wsol.as_ref());
+        v4_raw[432..464].copy_from_slice(usdc.as_ref());
+        for pk in [v4_fx_pool, v4_fx_va, v4_fx_vb] {
+            store_b.track(pk.to_bytes());
+        }
+        store_b.upsert(v4_fx_pool.to_bytes(), 100, &v4_raw);
+        let mk_tok = |amt: u64| {
+            let mut b = vec![0u8; 165];
+            b[64..72].copy_from_slice(&amt.to_le_bytes());
+            b[108] = 1;
+            b
+        };
+        store_b.upsert(v4_fx_va.to_bytes(), 100, &mk_tok(1_000_000_000_000));
+        store_b.upsert(v4_fx_vb.to_bytes(), 100, &mk_tok(100_000_000_000)); // $100/SOL
+        store_b.advance_watermark(100);
+
+        let data_b = build_route_v2(100_000_000, 50_000_000, 0, 1, 0, 1, 1, 2);
+        let mut keys_b = vec![Pubkey::new_unique(); 12];
+        keys_b[3] = usdc;
+        keys_b[4] = meme;
+        keys_b[10] = hub_pool;
+        keys_b[11] = meme_pool;
+        let dec_b = decode_jupiter_v6_ix(
+            &idx_a,
+            &data_b,
+            &|i| keys_b.get(i).copied(),
+            &uni_b,
+            &wsol,
+            &usdc,
+            &[],
+            Some(&store_b),
+        )
+        .expect("USDC->WSOL->MEME Orca+Orca with hub bridge must decode");
+        assert_eq!(dec_b.pool_id, 2);
+        assert!(dec_b.client_a_to_b);
+        assert!(
+            (950_000_000..=1_050_000_000).contains(&dec_b.amount_in_raw),
+            "expected ~1.0 WSOL for 100 USDC @ $100/SOL, got {}",
+            dec_b.amount_in_raw
         );
     }
 

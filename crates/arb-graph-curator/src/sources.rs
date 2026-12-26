@@ -628,6 +628,7 @@ struct RollingPoolStats {
     native_tvl_usd: f64,
     from_native_feed: bool,
     from_geyser_live: bool,
+    matched_pumpswap_mint: bool,
     geyser_updates: u32,
     has_dexscreener_txns: bool,
 }
@@ -1131,6 +1132,7 @@ fn rank_expand_mints(
 async fn expand_dexscreener_token_pairs(
     client: &reqwest::Client,
     mints: &[String],
+    dlmm_enabled: bool,
     stats_by_pool: &mut FxHashMap<Pubkey, RollingPoolStats>,
 ) {
     for (idx, chunk) in mints.chunks(4).enumerate() {
@@ -1152,6 +1154,7 @@ async fn expand_dexscreener_token_pairs(
                 let dex_fallback = match dex_id {
                     "pumpswap" => Some(ExecutableDex::PumpSwap),
                     "orca" => Some(ExecutableDex::OrcaWhirlpool),
+                    "meteora" if !dlmm_enabled => continue,
                     "meteora" | "raydium" => None, // Resolved authoritatively from Stage-2 on-chain owner
                     _ => continue,
                 };
@@ -1457,6 +1460,41 @@ fn ingest_geyser_live_hints(
     }
 }
 
+/// Cross-match already-fetched native Raydium v3 / Orca v2 pools against active PumpSwap mints
+/// (zero extra HTTP calls) so stale low-TVL API hints for newly migrated PumpSwap tokens still
+/// enter Stage-2 on-chain RPC vault verification as counterparties (confirmed one-way honeypots stay blocked).
+fn promote_pumpswap_matched_native_pools(
+    pumpswap_priority_mints: &FxHashSet<String>,
+    enabled_dexes: &[ExecutableDex],
+    stats_by_pool: &mut FxHashMap<Pubkey, RollingPoolStats>,
+) -> usize {
+    if pumpswap_priority_mints.is_empty() {
+        return 0;
+    }
+    let mut promoted = 0usize;
+    for st in stats_by_pool.values_mut() {
+        if !st.from_native_feed || st.from_geyser_live || st.matched_pumpswap_mint {
+            continue;
+        }
+        let dex_ok = enabled_dexes.is_empty() || st.dex.is_none_or(|d| enabled_dexes.contains(&d));
+        if !dex_ok || st.dex == Some(ExecutableDex::PumpSwap) {
+            continue;
+        }
+        let confirmed_one_way = st.has_dexscreener_txns
+            && ((st.buys >= 5 && st.sells == 0) || (st.sells >= 5 && st.buys == 0));
+        if confirmed_one_way {
+            continue;
+        }
+        if let Some(ref nh) = st.non_hub_mint {
+            if pumpswap_priority_mints.contains(nh) {
+                st.matched_pumpswap_mint = true;
+                promoted += 1;
+            }
+        }
+    }
+    promoted
+}
+
 fn is_rolling_pool_solvency_eligible(
     st: &RollingPoolStats,
     enabled_dexes: &[ExecutableDex],
@@ -1473,6 +1511,7 @@ fn is_rolling_pool_solvency_eligible(
     (st.buys > 0 && st.sells > 0)
         || (st.from_native_feed && st.native_tvl_usd >= 400.0)
         || st.from_geyser_live
+        || st.matched_pumpswap_mint
 }
 
 fn rolling_pool_score(st: &RollingPoolStats) -> f64 {
@@ -1494,10 +1533,10 @@ fn compute_native_fallback_activity(st: &RollingPoolStats, quote_usd: f64) -> (u
         && st.buys == 0
         && st.sells == 0
         && ((st.from_native_feed && (st.native_tvl_usd >= 400.0 || st.vol_24h_usd >= 50.0))
-            || (st.from_geyser_live && quote_usd >= 200.0));
+            || ((st.from_geyser_live || st.matched_pumpswap_mint) && quote_usd >= 200.0));
     let vol_1h = st.vol_1h_usd;
     let est_swaps_1h = if use_native_lower_bound {
-        if st.from_geyser_live && vol_1h <= 0.0 {
+        if (st.from_geyser_live || st.matched_pumpswap_mint) && vol_1h <= 0.0 {
             st.geyser_updates.clamp(6, 200)
         } else {
             ((vol_1h / 150.0).round() as u32).clamp(6, 200)
@@ -1556,12 +1595,52 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
             .as_secs();
         let cutoff_30m = now_unix.saturating_sub(1_800);
 
+        let ray_enabled = self.enabled_dexes.is_empty()
+            || self.enabled_dexes.iter().any(|d| {
+                matches!(
+                    d,
+                    ExecutableDex::RaydiumV4
+                        | ExecutableDex::RaydiumCpmm
+                        | ExecutableDex::RaydiumClmm
+                )
+            });
+        let orca_enabled = self.enabled_dexes.is_empty()
+            || self.enabled_dexes.contains(&ExecutableDex::OrcaWhirlpool);
+        let dlmm_enabled = self.enabled_dexes.is_empty()
+            || self.enabled_dexes.contains(&ExecutableDex::MeteoraDlmm);
+        let ps_enabled = self.enabled_dexes.is_empty()
+            || self.enabled_dexes.contains(&ExecutableDex::PumpSwap);
+
         let (swaps, ray_hints, orca_hints, met_hints, ps_hints, trending_mints) = tokio::join!(
             self.fetch_recent_swaps_window(now_unix),
-            fetch_raydium_v3_hints(&self.client),
-            fetch_orca_v2_hints(&self.client),
-            fetch_meteora_dlmm_hints(&self.client),
-            fetch_pumpswap_dexscreener_hints(&self.client),
+            async {
+                if ray_enabled {
+                    fetch_raydium_v3_hints(&self.client).await
+                } else {
+                    Vec::new()
+                }
+            },
+            async {
+                if orca_enabled {
+                    fetch_orca_v2_hints(&self.client).await
+                } else {
+                    Vec::new()
+                }
+            },
+            async {
+                if dlmm_enabled {
+                    fetch_meteora_dlmm_hints(&self.client).await
+                } else {
+                    Vec::new()
+                }
+            },
+            async {
+                if ps_enabled {
+                    fetch_pumpswap_dexscreener_hints(&self.client).await
+                } else {
+                    Vec::new()
+                }
+            },
             fetch_dexscreener_trending_solana_mints(&self.client),
         );
         let swaps = swaps.unwrap_or_default();
@@ -1622,6 +1701,9 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
                 continue;
             };
             if !dex.is_quoter_and_cpi_ready() {
+                continue;
+            }
+            if !self.enabled_dexes.is_empty() && !self.enabled_dexes.contains(&dex) {
                 continue;
             }
             let Ok(pool_pk) = s.amm_pool.parse::<Pubkey>() else {
@@ -1832,9 +1914,14 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
             Some(&mut candidate_mint_stats),
             Some(&mut pumpswap_priority_mints),
         );
+        let ps_cross_matched_pre = promote_pumpswap_matched_native_pools(
+            &pumpswap_priority_mints,
+            &self.enabled_dexes,
+            &mut stats_by_pool,
+        );
 
         // Stage 1C: Expand top candidate Long-Tail mints via DexScreener `/token-pairs/v1/solana/{mint}`
-        // so single/dual-pool mints across PumpSwap, Meteora DLMM, Raydium & Orca get counterparties & 1h txns.
+        // so single/dual-pool mints across enabled DEXes get counterparties & 1h txns.
         let ranked_mints: Vec<(String, u32, f64)> = candidate_mint_stats
             .into_iter()
             .map(|(m, (cnt, vol))| (m, cnt, vol))
@@ -1849,7 +1936,13 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
         };
         let expand_mints =
             rank_expand_mints(ranked_mints, &pumpswap_priority_mints, eff_expand_max);
-        expand_dexscreener_token_pairs(&self.client, &expand_mints, &mut stats_by_pool).await;
+        expand_dexscreener_token_pairs(
+            &self.client,
+            &expand_mints,
+            dlmm_enabled,
+            &mut stats_by_pool,
+        )
+        .await;
 
         let now_after_expand = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1861,8 +1954,21 @@ impl PoolDiscoverySource for PinaxTokenApiSource {
             now_after_expand,
             &mut stats_by_pool,
             None,
-            None,
+            Some(&mut pumpswap_priority_mints),
         );
+        let ps_cross_matched_post = promote_pumpswap_matched_native_pools(
+            &pumpswap_priority_mints,
+            &self.enabled_dexes,
+            &mut stats_by_pool,
+        );
+        if ps_cross_matched_pre + ps_cross_matched_post > 0 {
+            tracing::debug!(
+                ps_mints = pumpswap_priority_mints.len(),
+                promoted = ps_cross_matched_pre + ps_cross_matched_post,
+                dlmm_enabled,
+                "[CURATOR] Cross-matched PumpSwap mints against native Raydium/Orca hints"
+            );
+        }
 
         // Always include canonical Mainnet WSOL/USDC bridge pools so 3-hop cycles resolve!
         for &(pk_str, dex) in CANONICAL_WSOL_USDC_BRIDGE_POOLS {
@@ -2738,5 +2844,81 @@ mod geyser_discovery_tests {
             !is_rolling_pool_solvency_eligible(&one_way_ps, &enabled),
             "confirmed_one_way PumpSwap honeypot must remain strictly blocked"
         );
+    }
+
+    #[test]
+    fn promote_pumpswap_matched_native_pools_unlocks_low_api_tvl_raydium_and_orca_counterparties() {
+        let mint_hit = Pubkey::new_unique().to_string();
+        let mint_other = Pubkey::new_unique().to_string();
+        let enabled = vec![
+            ExecutableDex::RaydiumClmm,
+            ExecutableDex::OrcaWhirlpool,
+            ExecutableDex::PumpSwap,
+        ];
+        let mut ps_mints = FxHashSet::default();
+        ps_mints.insert(mint_hit.clone());
+
+        let ray_pk = Pubkey::new_unique();
+        let orca_hp_pk = Pubkey::new_unique();
+        let dlmm_pk = Pubkey::new_unique();
+        let other_pk = Pubkey::new_unique();
+
+        let mut stats = FxHashMap::default();
+        // Low stale API TVL ($150 < $400) Raydium CLMM pool sharing mint_hit with Geyser PumpSwap pool.
+        stats.insert(
+            ray_pk,
+            RollingPoolStats {
+                dex: Some(ExecutableDex::RaydiumClmm),
+                non_hub_mint: Some(mint_hit.clone()),
+                from_native_feed: true,
+                native_tvl_usd: 150.0,
+                ..Default::default()
+            },
+        );
+        // Confirmed one-way honeypot Orca pool on mint_hit MUST NOT be promoted.
+        stats.insert(
+            orca_hp_pk,
+            RollingPoolStats {
+                dex: Some(ExecutableDex::OrcaWhirlpool),
+                non_hub_mint: Some(mint_hit.clone()),
+                from_native_feed: true,
+                has_dexscreener_txns: true,
+                buys: 8,
+                sells: 0,
+                ..Default::default()
+            },
+        );
+        // Disabled Meteora DLMM pool on mint_hit MUST NOT be promoted.
+        stats.insert(
+            dlmm_pk,
+            RollingPoolStats {
+                dex: Some(ExecutableDex::MeteoraDlmm),
+                non_hub_mint: Some(mint_hit.clone()),
+                from_native_feed: true,
+                native_tvl_usd: 150.0,
+                ..Default::default()
+            },
+        );
+        // Unrelated low-TVL Raydium pool MUST stay ineligible.
+        stats.insert(
+            other_pk,
+            RollingPoolStats {
+                dex: Some(ExecutableDex::RaydiumClmm),
+                non_hub_mint: Some(mint_other),
+                from_native_feed: true,
+                native_tvl_usd: 150.0,
+                ..Default::default()
+            },
+        );
+
+        let promoted = promote_pumpswap_matched_native_pools(&ps_mints, &enabled, &mut stats);
+        assert_eq!(promoted, 1);
+        assert!(is_rolling_pool_solvency_eligible(&stats[&ray_pk], &enabled));
+        assert!(!is_rolling_pool_solvency_eligible(&stats[&orca_hp_pk], &enabled));
+        assert!(!is_rolling_pool_solvency_eligible(&stats[&dlmm_pk], &enabled));
+        assert!(!is_rolling_pool_solvency_eligible(&stats[&other_pk], &enabled));
+        // Native fallback activity unlocks when on-chain quote_usd >= $200.
+        let (est_swaps, _, _, _, buys, sells) = compute_native_fallback_activity(&stats[&ray_pk], 300.0);
+        assert!(est_swaps >= 6 && buys >= 3 && sells >= 3);
     }
 }

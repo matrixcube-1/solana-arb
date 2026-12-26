@@ -524,8 +524,10 @@ impl LeaderScheduleTracker {
     /// - Tier 1 (`rtt <= 12 ms`): returns `Some(11_500)` (`k = 1.15` -> ~`46.5%` of surplus), max age `250 ms` on `slot % 4 == 3` (`340 ms` intra-rotation).
     /// - Tier 2 (`12 ms < rtt <= max_leader_rtt_ms`, default `25 ms`): returns `Some(17_000)` (`k = 1.70` -> ~`37.0%` of surplus), max age `180 ms` on `slot % 4 == 3` (`260 ms` intra-rotation).
     /// - `rtt > max_leader_rtt_ms` or unknown (`None` when `fail_closed_on_unknown_rtt = true`): returns `None` (SWQoS blocked!).
-    /// - Rotation guard (`enforce_next_leader_on_last_slot = true` on `!is_shred`): when `slot % 4 == 3`
-    ///   (last slot of 4-slot leader rotation), `leader(slot + 1)` MUST also satisfy `rtt <= max_leader_rtt_ms`.
+    /// - Rotation guard (`enforce_next_leader_on_last_slot = true`): when `slot % 4 == 3`
+    ///   (last slot of 4-slot leader rotation) AND `slot_elapsed_ms >= handoff_check_ms`
+    ///   (`190 ms` Shred / `150 ms` Geyser), `leader(slot + 1)` MUST also satisfy
+    ///   `rtt <= max_leader_rtt_ms` so early EU slots (`0..189 ms` Shred) are not discarded.
     #[inline]
     pub fn arrival_leader_swqos_stage2a_policy(
         &self,
@@ -581,13 +583,12 @@ impl LeaderScheduleTracker {
         let cur_rtt_us = eval_slot_rtt_us(slot)?;
         let is_last_rotation_slot = (slot % 4) == 3;
         let handoff_check_ms: u64 = if is_shred { 190 } else { 150 };
-        let eff_rtt_us = if is_last_rotation_slot && enforce_next_leader_on_last_slot {
+        let eff_rtt_us = if is_last_rotation_slot
+            && enforce_next_leader_on_last_slot
+            && slot_elapsed_ms >= handoff_check_ms
+        {
             let next_rtt_us = eval_slot_rtt_us(slot.saturating_add(1))?;
-            if slot_elapsed_ms >= handoff_check_ms {
-                cur_rtt_us.max(next_rtt_us)
-            } else {
-                cur_rtt_us
-            }
+            cur_rtt_us.max(next_rtt_us)
         } else {
             cur_rtt_us
         };
@@ -1173,7 +1174,8 @@ pub async fn run_leader_schedule_poller(
 
 /// Same as [`run_leader_schedule_poller`], falling back to `fallback_rpc_url` (e.g. public
 /// Solana RPC) when the primary Unlimited RPC returns `-32601` / rejects `getSlotLeaders` or
-/// `getClusterNodes`. Throttles fallback `getSlotLeaders` refreshes to once every 16 s.
+/// `getClusterNodes`. Throttles fallback `getSlotLeaders` refreshes to once every 45 s
+/// (`512`-slot = `~204 s` lookahead -> `~1.3 RPM` on public RPC fallback).
 pub async fn run_leader_schedule_poller_with_fallback(
     rpc_url: String,
     fallback_rpc_url: Option<String>,
@@ -1183,7 +1185,7 @@ pub async fn run_leader_schedule_poller_with_fallback(
 ) {
     const LEADER_LOOKAHEAD_SLOTS: u64 = 512;
     const CLUSTER_NODES_CACHE_TTL: Duration = Duration::from_secs(120);
-    const FALLBACK_LEADERS_MIN_INTERVAL: Duration = Duration::from_secs(16);
+    const FALLBACK_LEADERS_MIN_INTERVAL: Duration = Duration::from_secs(45);
     const NEGATIVE_RTT_TTL: Duration = Duration::from_secs(120);
     let mut use_fallback_for_leaders = false;
     let use_fallback_for_cluster_nodes = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1297,7 +1299,7 @@ pub async fn run_leader_schedule_poller_with_fallback(
                     if let Some(fb) = fb_url_opt {
                         tracing::info!(
                             error = %e,
-                            "[LEADER-SCHEDULE] primary getSlotLeaders failed; switching to fallback RPC (16s interval)"
+                            "[LEADER-SCHEDULE] primary getSlotLeaders failed; switching to fallback RPC (45s interval)"
                         );
                         use_fallback_for_leaders = true;
                         last_fallback_leaders_at = Some(Instant::now());
@@ -2591,9 +2593,19 @@ mod tests {
             tracker.arrival_leader_swqos_stage2a_policy(482_303_265, 90, false, true, 25, true),
             Some(11_500)
         );
-        // Slot 267 (`267 % 4 == 3`, handoff to Tokyo at 268!): MUST be blocked when enforce_next_leader_on_last_slot=true!
+        // Slot 267 (`267 % 4 == 3`, handoff to Tokyo at 268!):
+        // Early in slot (`< 150 ms` Geyser) lands inside EU slot 267 -> Tier 1 (`11_500`);
+        // once `>= 150 ms` handoff window is reached -> MUST be blocked (`None`)!
         assert_eq!(
             tracker.arrival_leader_swqos_stage2a_policy(482_303_267, 40, false, true, 25, true),
+            Some(11_500)
+        );
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_267, 149, false, true, 25, true),
+            Some(11_500)
+        );
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_267, 150, false, true, 25, true),
             None
         );
         // Slot 268 (Tokyo): blocked!
@@ -2606,9 +2618,14 @@ mod tests {
             tracker.arrival_leader_swqos_stage2a_policy(482_303_273, 120, false, true, 25, true),
             Some(17_000)
         );
-        // Slot 275 (`275 % 4 == 3`, handoff to UNKNOWN_ID at 276): blocked under Fail-Closed!
+        // Slot 275 (`275 % 4 == 3`, handoff to UNKNOWN_ID at 276):
+        // Early (`50 ms < 150 ms`) admitted as Dublin Tier-2 (`17_000`); at handoff (`150 ms`) blocked!
         assert_eq!(
             tracker.arrival_leader_swqos_stage2a_policy(482_303_275, 50, false, true, 25, true),
+            Some(17_000)
+        );
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_275, 150, false, true, 25, true),
             None
         );
         // Slot 276 (UNKNOWN_ID): blocked under Fail-Closed!
@@ -2642,8 +2659,9 @@ mod tests {
             None
         );
 
-        // ShredStream Fail-Closed EU parity check (no fail-open bypass!)
-        // Tier 1 Frankfurt (`k_bps = 10_000`), handoff to Tokyo blocked even for ShredStream,
+        // ShredStream Fail-Closed EU parity check (no fail-open bypass!):
+        // Tier 1 Frankfurt (`k_bps = 10_000`); on `slot % 4 == 3` (`267`), early Shred (`0..189 ms`)
+        // lands inside EU slot 267 (`Some(10_000)`), while `>= 190 ms` handoff to Tokyo is blocked (`None`),
         // and timeout sentinel (`250_001`) fails closed:
         let mut rtts2 = tracker.rtt_us_by_identity.load_full().as_ref().clone();
         rtts2.insert("UNKNOWN_ID".to_string(), LEADER_PROBE_TIMEOUT_SENTINEL_US);
@@ -2654,6 +2672,14 @@ mod tests {
         );
         assert_eq!(
             tracker.arrival_leader_swqos_stage2a_policy(482_303_267, 40, true, true, 25, true),
+            Some(10_000)
+        );
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_267, 189, true, true, 25, true),
+            Some(10_000)
+        );
+        assert_eq!(
+            tracker.arrival_leader_swqos_stage2a_policy(482_303_267, 190, true, true, 25, true),
             None
         );
         assert_eq!(
