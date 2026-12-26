@@ -1033,7 +1033,8 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
 
         if let Some(r) = spot_acc {
             let own_active = is_wsol && live_cfg.own_wsol_balance_raw > 0;
-            let eff_spot_fee_ppm = if own_active { 0 } else { live_cfg.kamino_fee_ppm };
+            let route_kamino_fee_ppm = live_cfg.kamino_fee_ppm_for_asset(is_wsol);
+            let eff_spot_fee_ppm = if own_active { 0 } else { route_kamino_fee_ppm };
             if !spot_slope_profitable(r, eff_spot_fee_ppm) {
                 continue;
             }
@@ -1045,8 +1046,8 @@ pub(crate) fn solve_best_opportunity_int_with_cache_and_profile(
             if let Some((min_gross_req, _)) =
                 compute_min_gross_req_and_cu(universe, route, is_wsol, &live_cfg, &policy, None)
             {
-                let kamino_ok = spot_slope_profitable(r, live_cfg.kamino_fee_ppm)
-                    && spot_upper_bound_gross(q_max_route, r, live_cfg.kamino_fee_ppm)
+                let kamino_ok = spot_slope_profitable(r, route_kamino_fee_ppm)
+                    && spot_upper_bound_gross(q_max_route, r, route_kamino_fee_ppm)
                         .is_none_or(|max_ub| max_ub > (min_gross_req - 1).max(0));
                 let own_ok = if own_active {
                     let own_cfg = SolverConfigInt {
@@ -2007,7 +2008,12 @@ fn compile_v0_message_and_core_ixs_with_cache(
         None
     } else {
         let borrow_mint_str = opp.borrow_mint.to_string();
-        Some(kamino_reserves.for_mint_str(&borrow_mint_str)?)
+        let accts = kamino_reserves.for_mint_str(&borrow_mint_str)?;
+        // Fail-closed if the caller supplied a `KaminoReservePair` built for a different payer.
+        if accts.user_authority != payer_pk.to_string() {
+            return None;
+        }
+        Some(accts)
     };
     const ATA_PROG: Pubkey = Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
     const SPL_TOK_PROG: Pubkey =
@@ -2025,14 +2031,15 @@ fn compile_v0_message_and_core_ixs_with_cache(
     ));
 
     // 1. In Kamino flash-loan mode, emit `CreateIdempotent` for `opp.borrow_mint` unless
-    //    `borrow_ata` is our persistent open WSOL ATA (`!inline_close_wsol_ata`) already
-    //    verified initialized (`AccountState::Initialized == 1`) in `exact_store`.
+    //    `borrow_ata` is persistent (WSOL with `!inline_close_wsol_ata`, or USDC which is
+    //    never closed inline) AND already verified initialized (`AccountState::Initialized == 1`)
+    //    in `exact_store` (`-7,339` CU saved + avoids ATA program lock).
     let eff_lag = AccountStore::effective_live_max_lag(max_slot_lag);
     let borrow_ata = cached_derive_ata(payer_pk, SPL_TOK_PROG, opp.borrow_mint, &ATA_PROG);
     let mut created_mints: smallvec::SmallVec<[Pubkey; 4]> = smallvec::SmallVec::new();
     let mut user_atas: smallvec::SmallVec<[Pubkey; 6]> = smallvec::SmallVec::new();
-    let persistent_borrow_ata_verified_open = !inline_close_wsol_ata
-        && &opp.borrow_mint == wsol_mint
+    let borrow_ata_is_persistent = !inline_close_wsol_ata || &opp.borrow_mint != wsol_mint;
+    let persistent_borrow_ata_verified_open = borrow_ata_is_persistent
         && exact_store.is_tracked(&borrow_ata.to_bytes())
         && exact_store
             .get(&borrow_ata.to_bytes())
@@ -2396,6 +2403,138 @@ pub fn encode_unsigned_sim_v0_base64(msg: solana_sdk::message::v0::Message) -> O
         return None;
     }
     Some(B64.encode(&raw_tx_bytes))
+}
+
+/// Apply the `99.5%` Kamino vault safety margin while preserving Own-WSOL inventory (`own_inventory_raw`).
+#[inline]
+pub const fn clamp_borrow_cap_to_vault(
+    configured_cap: u64,
+    vault_available: u64,
+    own_inventory_raw: u64,
+) -> u64 {
+    let safe_cap = ((vault_available as u128 * 995) / 1_000) as u64;
+    let bound = if safe_cap > own_inventory_raw {
+        safe_cap
+    } else {
+        own_inventory_raw
+    };
+    if configured_cap < bound {
+        configured_cap
+    } else {
+        bound
+    }
+}
+
+#[cfg(feature = "solana")]
+#[inline]
+fn resolve_live_kamino_reserve_limit_and_fee(
+    store: &AccountStore,
+    accts: &arb_executor::KaminoFlashAccounts,
+) -> Option<(u64, Option<u128>)> {
+    use arb_executor::kamino_flash::{KaminoLendingMarketLiveState, KaminoReserveLiveState};
+
+    // 1. Global `LendingMarket` emergency_mode / version guard (mirrors KLend
+    //    `#[access_control(emergency_mode_disabled(&ctx.accounts.lending_market))]`).
+    if let Some(mkt_raw) = arb_quote_exact::pda::from_b58(&accts.lending_market)
+        .and_then(|pk| store.get(&pk))
+    {
+        let Some(mkt_state) = KaminoLendingMarketLiveState::parse(mkt_raw) else {
+            return Some((0, None));
+        };
+        if !mkt_state.is_flash_loan_enabled() {
+            return Some((0, None));
+        }
+    }
+
+    // 2. SPL `supply_vault` check: distinguish "not yet hydrated" (`None`) from
+    //    "present in AccountStore but frozen/uninitialized/closed/corrupt" (fail closed -> 0).
+    let vault_raw_opt = arb_quote_exact::pda::from_b58(&accts.reserve_source_liquidity)
+        .and_then(|pk| store.get(&pk));
+    let vault_avail_opt = match vault_raw_opt {
+        Some(vault_raw) => match arb_quote_exact::spl_token_amount(vault_raw) {
+            Some(v) => Some(v),
+            None => return Some((0, None)),
+        },
+        None => None,
+    };
+
+    // 3. `Reserve` account check (8-byte Anchor discriminator, account bindings,
+    //    version, status != Obsolete, emergency_mode == 0, flash_loan_fee_sf != u64::MAX).
+    let reserve_raw_opt =
+        arb_quote_exact::pda::from_b58(&accts.reserve).and_then(|pk| store.get(&pk));
+    if let Some(reserve_raw) = reserve_raw_opt {
+        let Some(state) = KaminoReserveLiveState::parse(reserve_raw) else {
+            return Some((0, None));
+        };
+        let (Some(mkt), Some(mint), Some(sv), Some(fv)) = (
+            arb_quote_exact::pda::from_b58(&accts.lending_market),
+            arb_quote_exact::pda::from_b58(&accts.reserve_liquidity_mint),
+            arb_quote_exact::pda::from_b58(&accts.reserve_source_liquidity),
+            arb_quote_exact::pda::from_b58(&accts.reserve_liquidity_fee_receiver),
+        ) else {
+            return Some((0, None));
+        };
+        if !state.matches_expected_accounts(&mkt, &mint, &sv, &fv) || !state.is_flash_loan_enabled()
+        {
+            return Some((0, None));
+        }
+        let eff_avail = match vault_avail_opt {
+            Some(v) => state.effective_available_liquidity(v),
+            None => state.total_available_amount,
+        };
+        return Some((eff_avail, state.flash_loan_fee_ppm_ceil()));
+    }
+
+    vault_avail_opt.map(|v| (v, None))
+}
+
+/// Clamp `max_borrow_wsol_raw` / `max_borrow_usdc_raw` and sync per-reserve live Kamino
+/// flash-loan fees (`kamino_fee_ppm` / `kamino_fee_usdc_ppm`) directly from RAM `AccountStore`:
+/// - Reads `LendingMarket`, SPL `supply_vault`, AND Kamino KLend `Reserve` accounts when present.
+/// - Fails closed (`0`, preserving `own_wsol_balance_raw` on WSOL) if `LendingMarket` has
+///   `emergency_mode != 0` / `version != 1` / invalid discriminator, if `supply_vault` is
+///   frozen/uninitialized/closed/corrupt, or if `Reserve` is corrupt, fails account-binding
+///   checks, is deprecated (`version != 1`), `Obsolete`, in `emergency_mode`, or has
+///   `flash_loan_fee_sf == u64::MAX` (`FlashLoansDisabled`).
+/// - Caps available liquidity at `min(supply_vault_spl_amount, reserve.total_available_amount)`
+///   before applying the `99.5%` safety margin (prevents borrowing uncounted vault surplus).
+/// - Elevates per-reserve fee conservatively (`max(configured_ppm, live_onchain_ppm_ceil)`)
+///   without cross-asset bleed between WSOL and USDC.
+#[cfg(feature = "solana")]
+#[inline]
+pub fn clamp_solver_config_to_live_kamino_state(
+    eval_cfg: &mut SolverConfigInt,
+    store: &AccountStore,
+    kamino: &KaminoReservePair,
+) {
+    // Snapshot USDC's pre-mutation base fee BEFORE WSOL can mutate shared `kamino_fee_ppm`
+    // so a WSOL governance fee spike can NEVER bleed into USDC routes.
+    let orig_usdc_base = eval_cfg.kamino_fee_ppm_for_asset(false);
+    if let Some((avail, live_fee_ppm_opt)) =
+        resolve_live_kamino_reserve_limit_and_fee(store, &kamino.wsol)
+    {
+        eval_cfg.max_borrow_wsol_raw = clamp_borrow_cap_to_vault(
+            eval_cfg.max_borrow_wsol_raw,
+            avail,
+            eval_cfg.own_wsol_balance_raw,
+        );
+        if let Some(live_ppm) = live_fee_ppm_opt {
+            let new_wsol_ppm = eval_cfg.kamino_fee_ppm.max(live_ppm);
+            if new_wsol_ppm != eval_cfg.kamino_fee_ppm && eval_cfg.kamino_fee_usdc_ppm.is_none() {
+                eval_cfg.kamino_fee_usdc_ppm = Some(orig_usdc_base);
+            }
+            eval_cfg.kamino_fee_ppm = new_wsol_ppm;
+        }
+    }
+    if let Some((avail, live_fee_ppm_opt)) =
+        resolve_live_kamino_reserve_limit_and_fee(store, &kamino.usdc)
+    {
+        eval_cfg.max_borrow_usdc_raw =
+            clamp_borrow_cap_to_vault(eval_cfg.max_borrow_usdc_raw, avail, 0);
+        if let Some(live_ppm) = live_fee_ppm_opt {
+            eval_cfg.kamino_fee_usdc_ppm = Some(orig_usdc_base.max(live_ppm));
+        }
+    }
 }
 
 /// Complete `< 2 ms` Black-Box entry point: solves `0-ULP` integer sizing AND compiles + signs
@@ -3075,9 +3214,12 @@ pub fn count_legacy_tokenkeg_cpis(
         // 1 transfer on flash_borrow + 1 transfer (principal) + 1 transfer (fee when > 0) on flash_repay.
         tokenkeg_cpis += if opp.kamino_fee_raw > 0 { 3 } else { 2 };
         let borrow_ata = cached_derive_ata(payer_pk, SPL_TOK_PROG, opp.borrow_mint, &ATA_PROG);
-        let borrow_open = exact_store
-            .get(&borrow_ata.to_bytes())
-            .is_some_and(|d| d.len() >= 165 && d[108] == 1);
+        let borrow_ata_is_persistent = !inline_close_wsol_ata || &opp.borrow_mint != wsol_mint;
+        let borrow_open = borrow_ata_is_persistent
+            && exact_store.is_tracked(&borrow_ata.to_bytes())
+            && exact_store
+                .get(&borrow_ata.to_bytes())
+                .is_some_and(|d| d.len() >= 165 && d[108] == 1);
         if !borrow_open {
             cold_ata_creates += 1;
         }
@@ -6830,5 +6972,686 @@ mod lot_l6_tests {
             freq.record_pool_hit(Pubkey::new_unique());
         }
         assert!(freq.len() <= 64);
+    }
+
+    #[test]
+    fn usdc_persistent_ata_skips_redundant_create_idempotent_and_rejects_mismatched_kamino_payer() {
+        const ATA_PROG: Pubkey =
+            Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+        const SPL_TOK: Pubkey =
+            Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        const KLEND_PROG: Pubkey =
+            Pubkey::from_str_const("KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
+
+        let (mut uni, mut store, reserves, payer, wsol, usdc, meme, _client_tx, policy) =
+            setup_shred_v4_fixture(10_000_000, 1_000_000_000, 1_000_000_000);
+        let payer_pk = payer.pubkey();
+        // Retarget fixture pools from (wsol, meme) to (usdc, meme) so USDC Kamino compile succeeds.
+        for meta in &mut uni.pools {
+            meta.token_a_mint = usdc;
+            if let Some(raw) = store.get(&meta.pool_pk.to_bytes()).map(|s| s.to_vec()) {
+                let mut patched = raw;
+                // Raydium V4 coin_mint offset = 400..432
+                patched[400..432].copy_from_slice(usdc.as_ref());
+                store.upsert(meta.pool_pk.to_bytes(), 100, &patched);
+            }
+        }
+
+        // Mark payer's USDC borrow ATA AND meme intermediate ATA as tracked & initialized in store.
+        let usdc_ata = cached_derive_ata(payer_pk, SPL_TOK, usdc, &ATA_PROG);
+        let meme_ata = cached_derive_ata(payer_pk, SPL_TOK, meme, &ATA_PROG);
+        let mut init_spl = vec![0u8; 165];
+        init_spl[108] = 1; // AccountState::Initialized
+        store.track(usdc_ata.to_bytes());
+        store.upsert(usdc_ata.to_bytes(), 100, &init_spl);
+        store.track(meme_ata.to_bytes());
+        store.upsert(meme_ata.to_bytes(), 100, &init_spl);
+        store.advance_watermark(100);
+
+        let opp_usdc = ArbOpportunity {
+            opportunity_id: 9001,
+            detect_slot: 100,
+            borrow_mint: usdc,
+            flash_borrow_raw: 1_000_000_000,
+            expected_out_raw: 1_005_000_000,
+            kamino_fee_raw: 10_000,
+            gross_profit_raw: 4_990_000,
+            base_tx_fee_lamports: 5_000,
+            partner_rebate_lamports: 0,
+            relay_tip_lamports: 0,
+            net_profit_raw: 4_900_000,
+            calibrated_cu_limit: 220_000,
+            priority_micro_lamports: 0,
+            complexity: crate::types::RouteComplexityClass::TwoHopCpmmOnly,
+            use_own_wsol: false,
+            legs: smallvec::smallvec![
+                crate::types::ResolvedLegInt {
+                    pool_id: 0,
+                    a_to_b: true,
+                    input_mint: usdc,
+                    output_mint: meme,
+                    amount_in_raw: 1_000_000_000,
+                    expected_out_raw: 990_000_000,
+                    min_out_raw: 1,
+                },
+                crate::types::ResolvedLegInt {
+                    pool_id: 1,
+                    a_to_b: false,
+                    input_mint: meme,
+                    output_mint: usdc,
+                    amount_in_raw: 990_000_000,
+                    expected_out_raw: 1_005_000_000,
+                    min_out_raw: 1_000_020_000,
+                },
+            ],
+        };
+
+        // Even with `inline_close_wsol_ata = true`, USDC ATA is NEVER closed inline, so a tracked
+        // open USDC ATA MUST skip the redundant `CreateIdempotent` (-7,339 CU + no ATA lock).
+        let (msg, core_ixs, _, core_borrow_idx) = compile_v0_message_and_core_ixs_with_cache(
+            &opp_usdc,
+            policy,
+            payer_pk,
+            &uni,
+            &store,
+            &[],
+            &reserves,
+            &wsol,
+            Hash::new_unique(),
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            None,
+            true,
+            true,
+        )
+        .expect("USDC Kamino v0/v1 compile must succeed");
+
+        assert!(
+            !core_ixs.iter().any(|ix| ix.program_id == ATA_PROG),
+            "tracked open USDC borrow ATA + meme ATA must emit ZERO CreateIdempotent instructions"
+        );
+        assert_eq!(core_borrow_idx, Some(0), "core_ixs[0] must be flash_borrow");
+        assert_eq!(core_ixs[0].program_id, KLEND_PROG);
+        let repay_ix = core_ixs
+            .iter()
+            .find(|ix| ix.program_id == KLEND_PROG && ix.data.len() == 17)
+            .expect("flash_repay ix present");
+        assert_eq!(repay_ix.data[16], 0, "v1 repay borrow_ix_index must be 0 when no CreateIdempotent");
+        let v0_repay_ix = msg
+            .instructions
+            .iter()
+            .find(|ix| ix.data.len() == 17 && ix.data[0..8] == arb_executor::kamino_flash::FLASH_REPAY_DISCRIMINATOR)
+            .expect("v0 repay ix present");
+        assert_eq!(v0_repay_ix.data[16], 3, "v0 repay borrow_ix_index must be 3 (after 3 CB ixs)");
+
+        // Mismatched payer vs `kamino_reserves.usdc.user_authority` MUST fail closed (`None`)!
+        let wrong_payer = Pubkey::new_unique();
+        let bad = compile_v0_message_and_core_ixs_with_cache(
+            &opp_usdc,
+            policy,
+            wrong_payer,
+            &uni,
+            &store,
+            &[],
+            &reserves,
+            &wsol,
+            Hash::new_unique(),
+            2,
+            2,
+            None,
+            None,
+            None,
+            false,
+            None,
+            true,
+            true,
+        );
+        assert!(
+            bad.is_none(),
+            "mismatched payer_pk vs kamino_accts.user_authority must fail closed"
+        );
+    }
+
+    #[test]
+    fn clamp_solver_config_to_live_kamino_state_handles_mainnet_gap_kill_switches_and_fee_sync() {
+        use arb_executor::kamino_flash::{
+            reserve_off, KAMINO_FLASH_LOAN_DISABLED_SF, KAMINO_MAINNET_DEFAULT_FEE_SF,
+            KAMINO_PROGRAM_VERSION, KAMINO_RESERVE_MIN_LEN, KAMINO_RESERVE_STATUS_ACTIVE,
+            KAMINO_RESERVE_STATUS_OBSOLETE,
+        };
+
+        let payer = solana_sdk::signer::keypair::keypair_from_seed(&[0x77u8; 32]).unwrap();
+        let kamino = arb_executor::kamino_flash::real::build_reserve_pair_for_payer(
+            &payer.pubkey(),
+            &arb_config::KaminoConfig::default(),
+        )
+        .expect("default mainnet kamino reserves");
+
+        let mk_spl = |amt: u64| {
+            let mut d = vec![0u8; 165];
+            d[64..72].copy_from_slice(&amt.to_le_bytes());
+            d[108] = 1;
+            d
+        };
+        let mk_reserve = |accts: &arb_executor::KaminoFlashAccounts,
+                          total_avail: u64,
+                          status: u8,
+                          emerg: u8,
+                          fee_sf: u64| {
+            let mut r = vec![0u8; KAMINO_RESERVE_MIN_LEN];
+            r[0..8].copy_from_slice(&arb_executor::kamino_flash::KAMINO_RESERVE_DISCRIMINATOR);
+            r[reserve_off::VERSION..reserve_off::VERSION + 8]
+                .copy_from_slice(&KAMINO_PROGRAM_VERSION.to_le_bytes());
+            r[reserve_off::LENDING_MARKET..reserve_off::LENDING_MARKET + 32]
+                .copy_from_slice(&arb_quote_exact::pda::from_b58(&accts.lending_market).unwrap());
+            r[reserve_off::LIQUIDITY_MINT..reserve_off::LIQUIDITY_MINT + 32].copy_from_slice(
+                &arb_quote_exact::pda::from_b58(&accts.reserve_liquidity_mint).unwrap(),
+            );
+            r[reserve_off::SUPPLY_VAULT..reserve_off::SUPPLY_VAULT + 32].copy_from_slice(
+                &arb_quote_exact::pda::from_b58(&accts.reserve_source_liquidity).unwrap(),
+            );
+            r[reserve_off::FEE_VAULT..reserve_off::FEE_VAULT + 32].copy_from_slice(
+                &arb_quote_exact::pda::from_b58(&accts.reserve_liquidity_fee_receiver).unwrap(),
+            );
+            r[reserve_off::TOTAL_AVAILABLE_AMOUNT..reserve_off::TOTAL_AVAILABLE_AMOUNT + 8]
+                .copy_from_slice(&total_avail.to_le_bytes());
+            r[reserve_off::CONFIG_STATUS] = status;
+            r[reserve_off::CONFIG_EMERGENCY_MODE] = emerg;
+            r[reserve_off::FLASH_LOAN_FEE_SF..reserve_off::FLASH_LOAN_FEE_SF + 8]
+                .copy_from_slice(&fee_sf.to_le_bytes());
+            r
+        };
+
+        let wsol_r = arb_quote_exact::pda::from_b58(&kamino.wsol.reserve).unwrap();
+        let wsol_v = arb_quote_exact::pda::from_b58(&kamino.wsol.reserve_source_liquidity).unwrap();
+        let usdc_r = arb_quote_exact::pda::from_b58(&kamino.usdc.reserve).unwrap();
+        let usdc_v = arb_quote_exact::pda::from_b58(&kamino.usdc.reserve_source_liquidity).unwrap();
+
+        // 1. Live Mainnet values:
+        //    WSOL: vault == reserve == 288_687_549_070_539 L (~288,687.55 WSOL)
+        //    USDC: vault = 9_878_127_882_976 > reserve = 9_875_201_260_464 (+2,926.62 USDC uncounted!)
+        let mut store = AccountStore::new();
+        store.upsert(wsol_v, 100, &mk_spl(288_687_549_070_539));
+        store.upsert(
+            wsol_r,
+            100,
+            &mk_reserve(
+                &kamino.wsol,
+                288_687_549_070_539,
+                KAMINO_RESERVE_STATUS_ACTIVE,
+                0,
+                KAMINO_MAINNET_DEFAULT_FEE_SF,
+            ),
+        );
+        store.upsert(usdc_v, 100, &mk_spl(9_878_127_882_976));
+        store.upsert(
+            usdc_r,
+            100,
+            &mk_reserve(
+                &kamino.usdc,
+                9_875_201_260_464,
+                KAMINO_RESERVE_STATUS_ACTIVE,
+                0,
+                KAMINO_MAINNET_DEFAULT_FEE_SF,
+            ),
+        );
+
+        let mut cfg = SolverConfigInt {
+            max_borrow_wsol_raw: 300_000_000_000_000, // 300,000 WSOL (> live 288,687 WSOL)
+            max_borrow_usdc_raw: 15_000_000_000_000,  // 15,000,000 USDC (> live 9,875,201 USDC)
+            own_wsol_balance_raw: 45_000_000,
+            ..SolverConfigInt::default()
+        };
+        clamp_solver_config_to_live_kamino_state(&mut cfg, &store, &kamino);
+        assert_eq!(
+            cfg.max_borrow_wsol_raw,
+            clamp_borrow_cap_to_vault(300_000_000_000_000, 288_687_549_070_539, 45_000_000)
+        );
+        // USDC MUST clamp to 99.5% of reserve.total_available_amount (9_875_201_260_464), NOT vault!
+        assert_eq!(
+            cfg.max_borrow_usdc_raw,
+            clamp_borrow_cap_to_vault(15_000_000_000_000, 9_875_201_260_464, 0)
+        );
+        assert_eq!(cfg.kamino_fee_ppm, 10);
+        assert_eq!(cfg.kamino_fee_usdc_ppm, Some(10));
+
+        // 2. Governance raises USDC flash_loan_fee_sf to 5x (50 ppm) while WSOL stays 10 ppm.
+        store.upsert(
+            usdc_r,
+            101,
+            &mk_reserve(
+                &kamino.usdc,
+                9_875_201_260_464,
+                KAMINO_RESERVE_STATUS_ACTIVE,
+                0,
+                KAMINO_MAINNET_DEFAULT_FEE_SF * 5,
+            ),
+        );
+        let mut cfg_fee = SolverConfigInt {
+            max_borrow_wsol_raw: 2_000_000_000_000,
+            max_borrow_usdc_raw: 500_000_000_000,
+            ..SolverConfigInt::default()
+        };
+        clamp_solver_config_to_live_kamino_state(&mut cfg_fee, &store, &kamino);
+        assert_eq!(cfg_fee.kamino_fee_ppm, 10);
+        assert_eq!(cfg_fee.kamino_fee_usdc_ppm, Some(50));
+
+        // 3. WSOL enters emergency_mode = 1 -> fail closed to own_wsol_balance_raw (0 if none),
+        //    while USDC remains active!
+        store.upsert(
+            wsol_r,
+            102,
+            &mk_reserve(
+                &kamino.wsol,
+                288_687_549_070_539,
+                KAMINO_RESERVE_STATUS_ACTIVE,
+                1,
+                KAMINO_MAINNET_DEFAULT_FEE_SF,
+            ),
+        );
+        let mut cfg_emerg = SolverConfigInt {
+            max_borrow_wsol_raw: 2_000_000_000_000,
+            max_borrow_usdc_raw: 500_000_000_000,
+            own_wsol_balance_raw: 45_000_000,
+            ..SolverConfigInt::default()
+        };
+        clamp_solver_config_to_live_kamino_state(&mut cfg_emerg, &store, &kamino);
+        assert_eq!(cfg_emerg.max_borrow_wsol_raw, 45_000_000);
+        assert_eq!(cfg_emerg.max_borrow_usdc_raw, 500_000_000_000);
+
+        // 4. USDC becomes Obsolete or FlashLoansDisabled (u64::MAX) -> fail closed to 0.
+        store.upsert(
+            usdc_r,
+            103,
+            &mk_reserve(
+                &kamino.usdc,
+                9_875_201_260_464,
+                KAMINO_RESERVE_STATUS_OBSOLETE,
+                0,
+                KAMINO_MAINNET_DEFAULT_FEE_SF,
+            ),
+        );
+        let mut cfg_obs = SolverConfigInt {
+            max_borrow_usdc_raw: 500_000_000_000,
+            ..SolverConfigInt::default()
+        };
+        clamp_solver_config_to_live_kamino_state(&mut cfg_obs, &store, &kamino);
+        assert_eq!(cfg_obs.max_borrow_usdc_raw, 0);
+
+        store.upsert(
+            usdc_r,
+            104,
+            &mk_reserve(
+                &kamino.usdc,
+                9_875_201_260_464,
+                KAMINO_RESERVE_STATUS_ACTIVE,
+                0,
+                KAMINO_FLASH_LOAN_DISABLED_SF,
+            ),
+        );
+        let mut cfg_dis = SolverConfigInt {
+            max_borrow_usdc_raw: 500_000_000_000,
+            ..SolverConfigInt::default()
+        };
+        clamp_solver_config_to_live_kamino_state(&mut cfg_dis, &store, &kamino);
+        assert_eq!(cfg_dis.max_borrow_usdc_raw, 0);
+
+        // 5. Corrupt/truncated Reserve bytes fail closed (0).
+        store.upsert(usdc_r, 105, &[0u8; 100]);
+        let mut cfg_bad = SolverConfigInt {
+            max_borrow_usdc_raw: 500_000_000_000,
+            ..SolverConfigInt::default()
+        };
+        clamp_solver_config_to_live_kamino_state(&mut cfg_bad, &store, &kamino);
+        assert_eq!(cfg_bad.max_borrow_usdc_raw, 0);
+    }
+
+    #[test]
+    fn clamp_kamino_prevents_wsol_to_usdc_fee_bleed_frozen_vault_fail_open_and_market_emergency() {
+        use arb_executor::kamino_flash::{
+            reserve_off, KAMINO_MAINNET_DEFAULT_FEE_SF, KAMINO_PROGRAM_VERSION,
+            KAMINO_RESERVE_MIN_LEN, KAMINO_RESERVE_STATUS_ACTIVE,
+        };
+
+        let payer = solana_sdk::signer::keypair::keypair_from_seed(&[0x78u8; 32]).unwrap();
+        let kamino = arb_executor::kamino_flash::real::build_reserve_pair_for_payer(
+            &payer.pubkey(),
+            &arb_config::KaminoConfig::default(),
+        )
+        .expect("default mainnet kamino reserves");
+
+        let mk_spl = |amt: u64, state: u8| {
+            let mut d = vec![0u8; 165];
+            d[64..72].copy_from_slice(&amt.to_le_bytes());
+            d[108] = state;
+            d
+        };
+        let mk_reserve = |accts: &arb_executor::KaminoFlashAccounts, total_avail: u64, fee_sf: u64| {
+            let mut r = vec![0u8; KAMINO_RESERVE_MIN_LEN];
+            r[0..8].copy_from_slice(&[0x2b, 0xf2, 0xcc, 0xca, 0x1a, 0xf7, 0x3b, 0x7f]);
+            r[reserve_off::VERSION..reserve_off::VERSION + 8]
+                .copy_from_slice(&KAMINO_PROGRAM_VERSION.to_le_bytes());
+            r[reserve_off::LENDING_MARKET..reserve_off::LENDING_MARKET + 32]
+                .copy_from_slice(&arb_quote_exact::pda::from_b58(&accts.lending_market).unwrap());
+            r[reserve_off::LIQUIDITY_MINT..reserve_off::LIQUIDITY_MINT + 32].copy_from_slice(
+                &arb_quote_exact::pda::from_b58(&accts.reserve_liquidity_mint).unwrap(),
+            );
+            r[reserve_off::SUPPLY_VAULT..reserve_off::SUPPLY_VAULT + 32].copy_from_slice(
+                &arb_quote_exact::pda::from_b58(&accts.reserve_source_liquidity).unwrap(),
+            );
+            r[reserve_off::FEE_VAULT..reserve_off::FEE_VAULT + 32].copy_from_slice(
+                &arb_quote_exact::pda::from_b58(&accts.reserve_liquidity_fee_receiver).unwrap(),
+            );
+            r[reserve_off::TOTAL_AVAILABLE_AMOUNT..reserve_off::TOTAL_AVAILABLE_AMOUNT + 8]
+                .copy_from_slice(&total_avail.to_le_bytes());
+            r[reserve_off::CONFIG_STATUS] = KAMINO_RESERVE_STATUS_ACTIVE;
+            r[reserve_off::CONFIG_EMERGENCY_MODE] = 0;
+            r[reserve_off::FLASH_LOAN_FEE_SF..reserve_off::FLASH_LOAN_FEE_SF + 8]
+                .copy_from_slice(&fee_sf.to_le_bytes());
+            r
+        };
+        let mk_market = |version: u64, emergency_mode: u8| {
+            let mut m = vec![0u8; 4664];
+            m[0..8].copy_from_slice(&[0xf6, 0x72, 0x32, 0x62, 0x48, 0x9d, 0x1c, 0x78]);
+            m[8..16].copy_from_slice(&version.to_le_bytes());
+            m[122] = emergency_mode;
+            m
+        };
+
+        let mkt_pk = arb_quote_exact::pda::from_b58(&kamino.wsol.lending_market).unwrap();
+        let wsol_r = arb_quote_exact::pda::from_b58(&kamino.wsol.reserve).unwrap();
+        let wsol_v = arb_quote_exact::pda::from_b58(&kamino.wsol.reserve_source_liquidity).unwrap();
+        let usdc_r = arb_quote_exact::pda::from_b58(&kamino.usdc.reserve).unwrap();
+        let usdc_v = arb_quote_exact::pda::from_b58(&kamino.usdc.reserve_source_liquidity).unwrap();
+
+        // 1. WSOL fee spikes to 5,000 ppm while USDC stays 10 ppm (kamino_fee_usdc_ppm starts None):
+        //    WSOL spike MUST NOT bleed into USDC!
+        let mut store = AccountStore::new();
+        store.upsert(mkt_pk, 100, &mk_market(1, 0));
+        store.upsert(wsol_v, 100, &mk_spl(100_000_000_000_000, 1));
+        store.upsert(
+            wsol_r,
+            100,
+            &mk_reserve(&kamino.wsol, 100_000_000_000_000, KAMINO_MAINNET_DEFAULT_FEE_SF * 500),
+        );
+        store.upsert(usdc_v, 100, &mk_spl(5_000_000_000_000, 1));
+        store.upsert(
+            usdc_r,
+            100,
+            &mk_reserve(&kamino.usdc, 5_000_000_000_000, KAMINO_MAINNET_DEFAULT_FEE_SF),
+        );
+        let mut cfg_bleed = SolverConfigInt {
+            kamino_fee_ppm: 10,
+            kamino_fee_usdc_ppm: None,
+            max_borrow_wsol_raw: 2_000_000_000_000,
+            max_borrow_usdc_raw: 500_000_000_000,
+            ..SolverConfigInt::default()
+        };
+        clamp_solver_config_to_live_kamino_state(&mut cfg_bleed, &store, &kamino);
+        assert_eq!(cfg_bleed.kamino_fee_ppm_for_asset(true), 5_000);
+        assert_eq!(
+            cfg_bleed.kamino_fee_ppm_for_asset(false),
+            10,
+            "WSOL fee spike must NOT bleed into USDC fee when kamino_fee_usdc_ppm started None"
+        );
+
+        // 1b. WSOL fee spike when USDC Reserve is NOT YET in AccountStore must STILL NOT bleed into USDC!
+        let mut store_wsol_only = AccountStore::new();
+        store_wsol_only.upsert(mkt_pk, 100, &mk_market(1, 0));
+        store_wsol_only.upsert(wsol_v, 100, &mk_spl(100_000_000_000_000, 1));
+        store_wsol_only.upsert(
+            wsol_r,
+            100,
+            &mk_reserve(&kamino.wsol, 100_000_000_000_000, KAMINO_MAINNET_DEFAULT_FEE_SF * 500),
+        );
+        let mut cfg_wsol_only = SolverConfigInt {
+            kamino_fee_ppm: 10,
+            kamino_fee_usdc_ppm: None,
+            ..SolverConfigInt::default()
+        };
+        clamp_solver_config_to_live_kamino_state(&mut cfg_wsol_only, &store_wsol_only, &kamino);
+        assert_eq!(cfg_wsol_only.kamino_fee_ppm_for_asset(true), 5_000);
+        assert_eq!(
+            cfg_wsol_only.kamino_fee_ppm_for_asset(false),
+            10,
+            "WSOL fee spike must NOT bleed into USDC even when USDC Reserve is not yet hydrated"
+        );
+
+        // 2. Frozen (state=2) or closed (len=0) supply_vault with healthy Reserve MUST fail closed (0),
+        //    NOT fall back to Reserve.total_available_amount!
+        store.upsert(usdc_v, 101, &mk_spl(5_000_000_000_000, 2)); // Frozen
+        let mut cfg_frozen = SolverConfigInt {
+            max_borrow_usdc_raw: 500_000_000_000,
+            ..SolverConfigInt::default()
+        };
+        clamp_solver_config_to_live_kamino_state(&mut cfg_frozen, &store, &kamino);
+        assert_eq!(
+            cfg_frozen.max_borrow_usdc_raw, 0,
+            "Frozen Kamino supply_vault must fail closed to 0"
+        );
+        store.upsert(usdc_v, 102, &[]); // Closed/empty
+        let mut cfg_closed = SolverConfigInt {
+            max_borrow_usdc_raw: 500_000_000_000,
+            ..SolverConfigInt::default()
+        };
+        clamp_solver_config_to_live_kamino_state(&mut cfg_closed, &store, &kamino);
+        assert_eq!(
+            cfg_closed.max_borrow_usdc_raw, 0,
+            "Closed Kamino supply_vault must fail closed to 0"
+        );
+
+        // 3. Global LendingMarket.emergency_mode == 1 MUST disable BOTH WSOL & USDC flash loans
+        //    (preserving Own-WSOL on WSOL), even when both individual Reserves have emergency_mode == 0!
+        store.upsert(usdc_v, 103, &mk_spl(5_000_000_000_000, 1));
+        store.upsert(mkt_pk, 103, &mk_market(1, 1));
+        let mut cfg_global_em = SolverConfigInt {
+            max_borrow_wsol_raw: 2_000_000_000_000,
+            max_borrow_usdc_raw: 500_000_000_000,
+            own_wsol_balance_raw: 45_000_000,
+            ..SolverConfigInt::default()
+        };
+        clamp_solver_config_to_live_kamino_state(&mut cfg_global_em, &store, &kamino);
+        assert_eq!(
+            cfg_global_em.max_borrow_wsol_raw, 45_000_000,
+            "Global LendingMarket.emergency_mode must fail WSOL Kamino closed while preserving Own-WSOL"
+        );
+        assert_eq!(
+            cfg_global_em.max_borrow_usdc_raw, 0,
+            "Global LendingMarket.emergency_mode must fail USDC Kamino closed to 0"
+        );
+    }
+
+    /// Full-circuit regression at the production caps (`2_000 WSOL`): detection (pre-block
+    /// victim swap decode) -> exact-int sizing -> live Kamino vault clamp -> V0 compile + sign.
+    /// The unconstrained optimum of this dislocation is ~25k WSOL, so the configured cap MUST bind,
+    /// and the KLend borrow/repay pair + strict zero-loss final-leg floor MUST encode that exact size.
+    #[test]
+    fn full_circuit_2000_wsol_cap_binds_and_compiles_exact_kamino_pair() {
+        const KLEND_PROG: Pubkey =
+            Pubkey::from_str_const("KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
+        const CAP_WSOL: u64 = 2_000_000_000_000; // 2_000 WSOL
+
+        // 1M WSOL / 1M MEME pools; 50k WSOL victim swap -> ~10% dislocation (q* >> 2_000 WSOL).
+        let (uni, mut store, reserves, payer, wsol, usdc, _meme, client_tx_bytes, policy) =
+            setup_shred_v4_fixture(50_000_000_000_000, 1_000_000_000_000_000, 1_000_000_000_000_000);
+        let warm = WarmAltSnapshot::default();
+        let base_cfg = SolverConfigInt {
+            own_wsol_balance_raw: 0,
+            kamino_fee_ppm: 10,
+            min_net_profit_wsol_raw: 5_000,
+            max_borrow_wsol_raw: CAP_WSOL,
+            max_borrow_usdc_raw: 500_000_000_000,
+            ..SolverConfigInt::default()
+        };
+        let swqos = SwqosBuildConfig {
+            enabled: true,
+            policy_override: Some(Some((15_000, 200_000))),
+            max_priority_fee_lamports: Some(200_000),
+            leader_client_kind: arb_network::LeaderClientKind::Agave,
+            ..Default::default()
+        };
+        let solve = |cfg: &SolverConfigInt, store: &AccountStore| {
+            solve_and_build_v0_multi_rail_stage2a(
+                &EvalTrigger::PreBlockClientSwap {
+                    client_tx_bytes: &client_tx_bytes,
+                    policy,
+                },
+                &uni,
+                store,
+                &ShredDirtySet::new(),
+                &warm,
+                &[],
+                Hash::new_unique(),
+                &reserves,
+                &payer,
+                &wsol,
+                &usdc,
+                cfg,
+                2,
+                2,
+                None,
+                None,
+                None,
+                false,
+                Some(None),
+                Some(swqos),
+                None,
+                Stage2aExecutionPolicy::default(),
+            )
+        };
+
+        let check_payload = |p: &SignedV0Payload, cap: u64| {
+            let opp = &p.opportunity;
+            assert_eq!(opp.borrow_mint, wsol);
+            assert!(!opp.use_own_wsol, "own_wsol_balance_raw == 0 must route through Kamino");
+            assert!(
+                opp.flash_borrow_raw <= cap,
+                "flash_borrow_raw={} must never exceed the cap {cap}",
+                opp.flash_borrow_raw
+            );
+            assert!(
+                u128::from(opp.flash_borrow_raw) * 100 >= u128::from(cap) * 99,
+                "q* (~25k WSOL) >> cap: sizing must saturate the cap (got {} vs cap {cap})",
+                opp.flash_borrow_raw
+            );
+            assert_eq!(
+                opp.kamino_fee_raw,
+                crate::exact_int_solver::kamino_fee_ceil_raw(opp.flash_borrow_raw, 10).unwrap()
+            );
+            assert_eq!(opp.legs.first().unwrap().amount_in_raw, opp.flash_borrow_raw);
+            let last = opp.legs.last().unwrap();
+            assert!(
+                last.min_out_raw > opp.flash_borrow_raw + opp.kamino_fee_raw,
+                "final-leg floor {} must strictly cover borrow {} + Kamino fee {}",
+                last.min_out_raw,
+                opp.flash_borrow_raw,
+                opp.kamino_fee_raw
+            );
+            assert!(last.min_out_raw <= last.expected_out_raw);
+
+            let vtx: VersionedTransaction =
+                bincode::deserialize(&p.raw_tx_bytes).expect("signed v0 tx deserializes");
+            assert!(p.raw_tx_bytes.len() <= MAX_TX_SIZE);
+            let VersionedMessage::V0(ref msg) = vtx.message else {
+                panic!("expected v0 message");
+            };
+            let klend_ixs: Vec<(usize, &solana_sdk::instruction::CompiledInstruction)> = msg
+                .instructions
+                .iter()
+                .enumerate()
+                .filter(|(_, ix)| {
+                    msg.account_keys.get(usize::from(ix.program_id_index)) == Some(&KLEND_PROG)
+                })
+                .collect();
+            assert_eq!(klend_ixs.len(), 2, "exactly one KLend flash_borrow + one flash_repay");
+            let (borrow_pos, borrow_ix) = klend_ixs[0];
+            let (repay_pos, repay_ix) = klend_ixs[1];
+            assert!(borrow_pos < repay_pos);
+            assert_eq!(
+                borrow_ix.data[0..8],
+                arb_executor::kamino_flash::FLASH_BORROW_DISCRIMINATOR
+            );
+            assert_eq!(
+                repay_ix.data[0..8],
+                arb_executor::kamino_flash::FLASH_REPAY_DISCRIMINATOR
+            );
+            let amt = |d: &[u8]| u64::from_le_bytes(d[8..16].try_into().unwrap());
+            assert_eq!(amt(&borrow_ix.data), opp.flash_borrow_raw);
+            assert_eq!(amt(&repay_ix.data), opp.flash_borrow_raw);
+            assert_eq!(usize::from(repay_ix.data[16]), borrow_pos, "repay.borrow_ix_index");
+            // KLend `flash_borrow_check_matching_repay`: identical 12-account lists.
+            assert_eq!(borrow_ix.accounts, repay_ix.accounts);
+        };
+
+        // A. No live Kamino state hydrated yet -> configured 2_000 WSOL cap binds.
+        let res = solve(&base_cfg, &store).expect("2_000 WSOL full-circuit build must succeed");
+        let p = res.tx_swqos.as_ref().expect("ERPC SWQoS payload");
+        check_payload(p, CAP_WSOL);
+
+        // B. Healthy live vault (~288,694 WSOL, measured Mainnet) -> cap unchanged at 2_000 WSOL.
+        let vault_pk = arb_quote_exact::pda::from_b58(&reserves.wsol.reserve_source_liquidity).unwrap();
+        let mk_spl = |amt: u64| {
+            let mut d = vec![0u8; 165];
+            d[64..72].copy_from_slice(&amt.to_le_bytes());
+            d[108] = 1;
+            d
+        };
+        store.track(vault_pk);
+        store.upsert(vault_pk, 100, &mk_spl(288_694_137_385_777));
+        let mut cfg_live = base_cfg;
+        clamp_solver_config_to_live_kamino_state(&mut cfg_live, &store, &reserves);
+        assert_eq!(cfg_live.max_borrow_wsol_raw, CAP_WSOL);
+        let res_live = solve(&cfg_live, &store).expect("healthy vault build must succeed");
+        check_payload(res_live.tx_swqos.as_ref().unwrap(), CAP_WSOL);
+
+        // C. Vault drained to 1_500 WSOL -> clamp to 99.5% (1_492.5 WSOL) and size to that bound.
+        store.upsert(vault_pk, 100, &mk_spl(1_500_000_000_000));
+        let mut cfg_drained = base_cfg;
+        clamp_solver_config_to_live_kamino_state(&mut cfg_drained, &store, &reserves);
+        assert_eq!(cfg_drained.max_borrow_wsol_raw, 1_492_500_000_000);
+        let res_drained = solve(&cfg_drained, &store).expect("drained-vault build must succeed");
+        check_payload(res_drained.tx_swqos.as_ref().unwrap(), 1_492_500_000_000);
+
+        // D. Vault fully drained (0) with no Own-WSOL -> no Kamino trade at all.
+        store.upsert(vault_pk, 100, &mk_spl(0));
+        let mut cfg_empty = base_cfg;
+        clamp_solver_config_to_live_kamino_state(&mut cfg_empty, &store, &reserves);
+        assert_eq!(cfg_empty.max_borrow_wsol_raw, 0);
+        assert!(
+            solve(&cfg_empty, &store).and_then(|r| r.tx_swqos).is_none(),
+            "drained Kamino vault without Own-WSOL must never build a WSOL flash-loan tx"
+        );
+    }
+
+    /// Pins the by-construction invariant the V0 compiler relies on: the boot-time
+    /// `KaminoReservePair` credits/debits exactly the payer ATA that swap legs spend from.
+    #[test]
+    fn boot_kamino_reserve_pair_user_liquidity_is_payer_borrow_ata() {
+        const ATA_PROG: Pubkey =
+            Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+        const SPL_TOK: Pubkey =
+            Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let payer = solana_sdk::signer::keypair::keypair_from_seed(&[0x79u8; 32]).unwrap();
+        let pk = payer.pubkey();
+        let pair = arb_executor::kamino_flash::real::build_reserve_pair_for_payer(
+            &pk,
+            &arb_config::KaminoConfig::default(),
+        )
+        .expect("default mainnet kamino reserves");
+        for accts in [&pair.wsol, &pair.usdc] {
+            let mint: Pubkey = accts.reserve_liquidity_mint.parse().unwrap();
+            let borrow_ata = cached_derive_ata(pk, SPL_TOK, mint, &ATA_PROG);
+            assert_eq!(accts.user_authority, pk.to_string());
+            assert_eq!(accts.user_destination_liquidity, borrow_ata.to_string());
+            let b = arb_executor::kamino_flash::real::flash_borrow_ix(accts, 1_000_000).unwrap();
+            let r = arb_executor::kamino_flash::real::flash_repay_ix(accts, 1_000_000, 3).unwrap();
+            assert_eq!(b.accounts[6].pubkey, borrow_ata);
+            assert_eq!(r.accounts[6].pubkey, borrow_ata);
+            assert_ne!(b.accounts[5].pubkey, borrow_ata);
+        }
     }
 }

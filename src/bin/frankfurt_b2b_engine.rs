@@ -856,15 +856,18 @@ fn build_solver_config_int(config: &AppConfig) -> SolverConfigInt {
     let kamino_fee_ppm = if config.fees.kamino_flash_fee_bps > 0.0
         && config.fees.kamino_flash_fee_bps.is_finite()
     {
-        ((config.fees.kamino_flash_fee_bps * 100.0).round().max(1.0)) as u128
+        ((config.fees.kamino_flash_fee_bps * 100.0 - 1e-9).ceil().max(1.0)) as u128
     } else {
         KAMINO_DEFAULT_FEE_PPM
     };
+    const MAX_SAFE_BORROW_WSOL: f64 = 10_000_000.0; // 1e16 lamports (< u64::MAX, >> Kamino reserve)
+    const MAX_SAFE_BORROW_USDC: f64 = 10_000_000_000.0; // 1e16 micro-USDC (< u64::MAX, >> Kamino reserve)
     let dedicated = |v: f64| v.is_finite() && v > 0.0;
     let max_borrow_wsol_raw = if dedicated(config.b2b.max_borrow_wsol) {
-        (config.b2b.max_borrow_wsol * 1_000_000_000.0).round() as u64
+        (config.b2b.max_borrow_wsol.min(MAX_SAFE_BORROW_WSOL) * 1_000_000_000.0).round() as u64
     } else if config.brain.budget_sol > 0.0 && config.brain.budget_sol.is_finite() {
-        ((config.brain.budget_sol * 1_000_000_000.0).round() as u64).max(100_000_000)
+        ((config.brain.budget_sol.min(MAX_SAFE_BORROW_WSOL) * 1_000_000_000.0).round() as u64)
+            .max(100_000_000)
     } else {
         defaults.max_borrow_wsol_raw
     };
@@ -922,9 +925,9 @@ fn build_solver_config_int(config: &AppConfig) -> SolverConfigInt {
         150.0
     };
     let max_borrow_usdc_raw = if dedicated(config.b2b.max_borrow_usdc) {
-        (config.b2b.max_borrow_usdc * 1_000_000.0).round() as u64
+        (config.b2b.max_borrow_usdc.min(MAX_SAFE_BORROW_USDC) * 1_000_000.0).round() as u64
     } else if config.brain.budget_sol > 0.0 && config.brain.budget_sol.is_finite() {
-        ((config.brain.budget_sol * sol_usd * 1_000_000.0).round() as u64)
+        (((config.brain.budget_sol * sol_usd).min(MAX_SAFE_BORROW_USDC) * 1_000_000.0).round() as u64)
             .max(defaults.max_borrow_usdc_raw)
     } else {
         defaults.max_borrow_usdc_raw
@@ -3451,8 +3454,7 @@ fn clamp_borrow_cap_to_vault(
     vault_available: u64,
     own_inventory_raw: u64,
 ) -> u64 {
-    let safe_cap = ((u128::from(vault_available) * 995) / 1_000) as u64;
-    configured_cap.min(safe_cap.max(own_inventory_raw))
+    arb_b2b_engine::clamp_borrow_cap_to_vault(configured_cap, vault_available, own_inventory_raw)
 }
 
 #[inline]
@@ -3499,28 +3501,7 @@ fn clamp_eval_cfg_to_live_kamino_vaults(
     store: &AccountStore,
     kamino: &arb_executor::KaminoReservePair,
 ) {
-    if let Some(wsol_v) = arb_quote_exact::pda::from_b58(&kamino.wsol.reserve_source_liquidity) {
-        if let Some(raw) = store.get(&wsol_v) {
-            if let Some(avail) = arb_quote_exact::spl_token_amount(raw) {
-                // Fail-closed when Kamino WSOL vault is drained while still preserving the
-                // Own-WSOL inventory fast-path (`own_wsol_balance_raw`).
-                eval_cfg.max_borrow_wsol_raw = clamp_borrow_cap_to_vault(
-                    eval_cfg.max_borrow_wsol_raw,
-                    avail,
-                    eval_cfg.own_wsol_balance_raw,
-                );
-            }
-        }
-    }
-    if let Some(usdc_v) = arb_quote_exact::pda::from_b58(&kamino.usdc.reserve_source_liquidity) {
-        if let Some(raw) = store.get(&usdc_v) {
-            if let Some(avail) = arb_quote_exact::spl_token_amount(raw) {
-                // Fail-closed when Kamino USDC vault is drained.
-                eval_cfg.max_borrow_usdc_raw =
-                    clamp_borrow_cap_to_vault(eval_cfg.max_borrow_usdc_raw, avail, 0);
-            }
-        }
-    }
+    arb_b2b_engine::clamp_solver_config_to_live_kamino_state(eval_cfg, store, kamino);
 }
 
 fn intra_slot_shred_locks() -> &'static PlRwLock<(u64, FxHashSet<[u8; 32]>)> {
@@ -5281,6 +5262,8 @@ async fn run_frankfurt_b2b_engine(
         .expect("SPL token program const");
     let payer_wsol_ata = derive_ata_pubkey(&payer_pk, &spl_tok_prog, &wsol_mint);
     let payer_wsol_ata_b58 = payer_wsol_ata.to_string();
+    let payer_usdc_ata = derive_ata_pubkey(&payer_pk, &spl_tok_prog, &usdc_mint);
+    let payer_usdc_ata_b58 = payer_usdc_ata.to_string();
     let mut init_store = AccountStore::with_max_slot_lag(max_slot_lag);
     let mut boot_static_keys: HashSet<String> = HashSet::new();
     let wsol_mint_b58 = wsol_mint.to_string();
@@ -5289,6 +5272,7 @@ async fn run_frankfurt_b2b_engine(
         SYSVAR_CLOCK_B58,
         payer_pk_b58.as_str(),
         payer_wsol_ata_b58.as_str(),
+        payer_usdc_ata_b58.as_str(),
         wsol_mint_b58.as_str(),
         usdc_mint_b58.as_str(),
         kamino_reserves.wsol.lending_market.as_str(),

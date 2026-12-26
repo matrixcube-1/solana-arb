@@ -166,6 +166,48 @@ impl AppConfig {
                 );
             }
         }
+        if !self.b2b.max_borrow_wsol.is_finite() || self.b2b.max_borrow_wsol < 0.0 {
+            anyhow::bail!(
+                "b2b.max_borrow_wsol must be finite and >= 0.0 (got {})",
+                self.b2b.max_borrow_wsol
+            );
+        }
+        if !self.b2b.max_borrow_usdc.is_finite() || self.b2b.max_borrow_usdc < 0.0 {
+            anyhow::bail!(
+                "b2b.max_borrow_usdc must be finite and >= 0.0 (got {})",
+                self.b2b.max_borrow_usdc
+            );
+        }
+        if !self.b2b.min_net_profit_usdc.is_finite() || self.b2b.min_net_profit_usdc < 0.0 {
+            anyhow::bail!(
+                "b2b.min_net_profit_usdc must be finite and >= 0.0 (got {})",
+                self.b2b.min_net_profit_usdc
+            );
+        }
+        if !self.fees.kamino_flash_fee_bps.is_finite()
+            || !(0.0..=1_000.0).contains(&self.fees.kamino_flash_fee_bps)
+        {
+            anyhow::bail!(
+                "fees.kamino_flash_fee_bps must be finite and within [0.0, 1000.0] (got {})",
+                self.fees.kamino_flash_fee_bps
+            );
+        }
+        if !self.brain.budget_sol.is_finite() || self.brain.budget_sol < 0.0 {
+            anyhow::bail!(
+                "brain.budget_sol must be finite and >= 0.0 (got {})",
+                self.brain.budget_sol
+            );
+        }
+        if self.kamino.wsol_reserve.trim().is_empty()
+            || self.kamino.usdc_reserve.trim().is_empty()
+            || self.kamino.wsol_reserve == self.kamino.usdc_reserve
+            || self.kamino.wsol_supply_vault == self.kamino.usdc_supply_vault
+            || self.kamino.wsol_fee_vault == self.kamino.usdc_fee_vault
+        {
+            anyhow::bail!(
+                "kamino WSOL and USDC reserves/vaults must be non-empty and mutually distinct"
+            );
+        }
         self.validate_pinocchio_router_config()?;
         Ok(())
     }
@@ -3605,6 +3647,46 @@ stale_pool_ttl_ms=0"#,
             "live_025sol.example.toml emitted unwired warnings: {:?}",
             cfg.unwired_field_warnings()
         );
+    }
+
+    #[test]
+    fn validate_rejects_invalid_flash_borrow_caps_and_kamino_fee_bps() {
+        let base: AppConfig = toml::from_str(include_str!(
+            "../../../config.kolibrio.frankfurt.live_025sol.example.toml"
+        ))
+        .expect("live_025sol example profile parses");
+        assert!(base.validate().is_ok());
+        assert_eq!(base.b2b.max_borrow_wsol, 2_000.0);
+        assert_eq!(base.b2b.max_borrow_usdc, 500_000.0);
+        assert_eq!(base.brain.budget_sol, 2_000.0);
+
+        let mut neg_wsol = base.clone();
+        neg_wsol.b2b.max_borrow_wsol = -1.0;
+        assert!(neg_wsol.validate().is_err(), "negative max_borrow_wsol must fail validate()");
+
+        let mut nan_usdc = base.clone();
+        nan_usdc.b2b.max_borrow_usdc = f64::NAN;
+        assert!(nan_usdc.validate().is_err(), "NaN max_borrow_usdc must fail validate()");
+
+        let mut neg_min_usdc = base.clone();
+        neg_min_usdc.b2b.min_net_profit_usdc = -0.01;
+        assert!(neg_min_usdc.validate().is_err(), "negative min_net_profit_usdc must fail validate()");
+
+        let mut bad_fee_neg = base.clone();
+        bad_fee_neg.fees.kamino_flash_fee_bps = -0.1;
+        assert!(bad_fee_neg.validate().is_err(), "negative kamino_flash_fee_bps must fail validate()");
+
+        let mut bad_fee_huge = base.clone();
+        bad_fee_huge.fees.kamino_flash_fee_bps = 1001.0;
+        assert!(bad_fee_huge.validate().is_err(), "kamino_flash_fee_bps > 1000 must fail validate()");
+
+        let mut bad_budget = base.clone();
+        bad_budget.brain.budget_sol = -10.0;
+        assert!(bad_budget.validate().is_err(), "negative brain.budget_sol must fail validate()");
+
+        let mut dup_kamino = base;
+        dup_kamino.kamino.usdc_reserve = dup_kamino.kamino.wsol_reserve.clone();
+        assert!(dup_kamino.validate().is_err(), "duplicate WSOL/USDC kamino reserves must fail validate()");
     }
 }
 

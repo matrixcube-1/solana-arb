@@ -47,7 +47,7 @@ l_max = 4
 min_profit_threshold_pct = 0.03
 max_candidates = 64
 top_k_for_solver = 32
-budget_sol = 25.0
+budget_sol = 2000.0
 max_simultaneous_cycles = 2
 reference_trade_sol = 0.25
 mlofi_k = 0.003719520463677073
@@ -229,9 +229,12 @@ freeze_after_warmup = true
 max_curated_pools = 8000
 revshare_default_recipient = "5EH6qM4b3mqW2WnagpakTj4YJgyVUCKiJFqr6GoDY6Fe"
 allow_usdc_borrow = true
-# Stage-2A Micro-Canary caps (after 1st landed TX + positive PnL, raise to 2000.0 / 500000.0 for Stage-2B).
-max_borrow_wsol = 25.0
-max_borrow_usdc = 5000.0
+# Kamino Main Market flash loans are 100% uncollateralized & atomic (0.25 SOL wallet only pays gas/rent).
+# Measured live Mainnet liquidity: ~288,687 WSOL / ~9,875,201 USDC (0.1 bp fee); runtime dynamically
+# clamps to `99.5% * min(supply_vault, reserve.total_available_amount)` + live fee & emergency guards.
+# Concave 0-ULP solver sizes each trade to q*; calibrated to 2000 WSOL / 500000 USDC (scale further once Pinocchio router is active).
+max_borrow_wsol = 2000.0
+max_borrow_usdc = 500000.0
 min_net_profit_usdc = 0.05
 
 [b2b.ofa]

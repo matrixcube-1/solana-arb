@@ -17,21 +17,21 @@
 //!
 //! # Account layout — Solend Program v2
 //!
-//! Source of truth: `solend-program-library/token-lending/program/src/instruction.rs`,
+//! Source of truth: `solendprotocol/solana-program-library@mainnet`
+//! (`token-lending/program/src/processor.rs` & `token-lending/sdk/src/instruction.rs`),
 //! variants `FlashBorrowReserveLiquidity` (tag 19) and
 //! `FlashRepayReserveLiquidity` (tag 20).
 //!
-//! `flash_borrow_reserve_liquidity` (tag 19) — 8 accounts:
+//! `flash_borrow_reserve_liquidity` (tag 19) — 7 accounts:
 //!   0. `[writable]` Source liquidity (reserve supply SPL token account).
 //!   1. `[writable]` Destination liquidity (user SPL token account).
 //!   2. `[writable]` Reserve account.
-//!   3. `[writable]` Flash loan fee receiver account (reserve fee receiver).
-//!   4. `[writable]` Host fee receiver account.
-//!   5. `[]`         Lending market account.
-//!   6. `[]`         Derived lending market authority (PDA).
-//!   7. `[]`         Token program id (SPL Token).
+//!   3. `[]`         Lending market account.
+//!   4. `[]`         Derived lending market authority (PDA).
+//!   5. `[]`         Sysvar instructions (`Sysvar1nstructions1111111111111111111111111`).
+//!   6. `[]`         Token program id (SPL Token).
 //!
-//! `flash_repay_reserve_liquidity` (tag 20) — 10 accounts:
+//! `flash_repay_reserve_liquidity` (tag 20) — 9 accounts:
 //!   0. `[writable]` Source liquidity (user SPL token account, debited).
 //!   1. `[writable]` Destination liquidity (reserve supply SPL token, credited).
 //!   2. `[writable]` Reserve liquidity fee receiver.
@@ -208,7 +208,8 @@ pub mod real {
     /// Build a real `flash_borrow_reserve_liquidity` Instruction for Solend.
     ///
     /// Instruction data = `[tag=19, u64::to_le_bytes(amount)]` (9 bytes).
-    /// Accounts = 8 metas, see module doc.
+    /// Accounts = 7 metas matching `solendprotocol/solana-program-library@mainnet`
+    /// `process_flash_borrow_reserve_liquidity` (`processor.rs:2599`).
     pub fn flash_borrow_ix(
         accounts: &SolendFlashAccounts,
         amount_lamports: u64,
@@ -232,15 +233,13 @@ pub mod real {
             AccountMeta::new(parse_pk(&accounts.user_destination_liquidity)?, false),
             // 2: reserve — WRITABLE
             AccountMeta::new(parse_pk(&accounts.reserve)?, false),
-            // 3: flash_loan_fee_receiver — WRITABLE
-            AccountMeta::new(parse_pk(&accounts.reserve_liquidity_fee_receiver)?, false),
-            // 4: host_fee_receiver — WRITABLE
-            AccountMeta::new(parse_pk(&accounts.host_fee_receiver)?, false),
-            // 5: lending_market — readonly
+            // 3: lending_market — readonly
             AccountMeta::new_readonly(parse_pk(&accounts.lending_market)?, false),
-            // 6: lending_market_authority (PDA) — readonly
+            // 4: lending_market_authority (PDA) — readonly
             AccountMeta::new_readonly(parse_pk(&accounts.lending_market_authority)?, false),
-            // 7: token_program — readonly
+            // 5: sysvar_instructions — readonly
+            AccountMeta::new_readonly(sysvar::instructions::id(), false),
+            // 6: token_program — readonly
             AccountMeta::new_readonly(token_program, false),
         ];
 
@@ -418,7 +417,11 @@ mod tests {
             SOLEND_PROGRAM,
             "flash_borrow must target Solend program"
         );
-        assert_eq!(ix.accounts.len(), 8, "flash_borrow must have 8 account metas");
+        assert_eq!(
+            ix.accounts.len(),
+            7,
+            "flash_borrow must have 7 account metas matching Solend mainnet processor"
+        );
         assert_eq!(ix.data.len(), 9, "flash_borrow data = tag(1) + amount(8)");
         assert_eq!(ix.data[0], SOLEND_FLASH_BORROW_TAG);
         // Borrow leg has NO signer (permissionless — the repay enforces atomicity).
@@ -445,6 +448,37 @@ mod tests {
             .filter_map(|(i, m)| if m.is_signer { Some(i) } else { None })
             .collect();
         assert_eq!(signer_indices, vec![6], "only account 6 must be signer");
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_real_flash_borrow_matches_mainnet_solend_processor_accounts() {
+        use solana_sdk::{pubkey::Pubkey, sysvar};
+        use std::str::FromStr;
+
+        let accts = real_sample_accounts();
+        let ix = real::flash_borrow_ix(&accts, 500_000_000).unwrap();
+        // Official solendprotocol/solana-program-library@mainnet processor.rs:2599:
+        // [source_liquidity(w), dest_liquidity(w), reserve(w), lending_market(r),
+        //  lending_market_authority(r), sysvar::instructions(r), spl_token(r)]
+        assert_eq!(ix.accounts.len(), 7, "Solend mainnet FlashBorrow takes exactly 7 accounts");
+        assert_eq!(ix.accounts[0].pubkey, Pubkey::from_str(&accts.reserve_source_liquidity).unwrap());
+        assert!(ix.accounts[0].is_writable);
+        assert_eq!(ix.accounts[1].pubkey, Pubkey::from_str(&accts.user_destination_liquidity).unwrap());
+        assert!(ix.accounts[1].is_writable);
+        assert_eq!(ix.accounts[2].pubkey, Pubkey::from_str(&accts.reserve).unwrap());
+        assert!(ix.accounts[2].is_writable);
+        assert_eq!(ix.accounts[3].pubkey, Pubkey::from_str(&accts.lending_market).unwrap());
+        assert!(!ix.accounts[3].is_writable);
+        assert_eq!(ix.accounts[4].pubkey, Pubkey::from_str(&accts.lending_market_authority).unwrap());
+        assert!(!ix.accounts[4].is_writable);
+        assert_eq!(ix.accounts[5].pubkey, sysvar::instructions::id());
+        assert!(!ix.accounts[5].is_writable);
+        assert_eq!(
+            ix.accounts[6].pubkey,
+            Pubkey::from_str("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA").unwrap()
+        );
+        assert!(!ix.accounts[6].is_writable);
     }
 
     #[cfg(feature = "solana")]

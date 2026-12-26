@@ -83,8 +83,12 @@ fn p2_six_dex_program_ids_and_live_025sol_config_verified() {
     let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("config.kolibrio.frankfurt.live_025sol.example.toml");
     let cfg = arb_config::AppConfig::load(&cfg_path).expect("live_025sol config");
+    cfg.validate().expect("live_025sol config validate");
     assert!(cfg.network.okx_router_url.is_empty());
-    assert_eq!(cfg.scanner.dexes.len(), 6);
+    assert_eq!(cfg.scanner.dexes.len(), 5);
+    assert!(!cfg.scanner.dexes.iter().any(|d| d == "meteora_dlmm"));
+    assert_eq!(cfg.b2b.max_borrow_wsol, 2_000.0);
+    assert_eq!(cfg.b2b.max_borrow_usdc, 500_000.0);
 }
 
 #[test]

@@ -1193,6 +1193,7 @@ mod tests {
         assert!(real::PendingTx::new("not-a-sig", 0.0).is_none());
     }
 
+    #[cfg(feature = "solana")]
     #[test]
     fn test_evaluate_status_poll_without_is_blockhash_valid() {
         use real::{evaluate_status_poll, StatusPollVerdict};

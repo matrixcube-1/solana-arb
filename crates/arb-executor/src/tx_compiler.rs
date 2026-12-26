@@ -311,7 +311,18 @@ pub mod real {
                         let owner = payer.to_string();
                         let mut seen: std::collections::HashSet<String> =
                             std::collections::HashSet::new();
-                        let mut mints: Vec<&str> = vec![crate::solana_tx::WSOL_MINT];
+                        let initial_borrow_mint: &str = if provider == "kamino"
+                            && (kamino_accounts.reserve_liquidity_mint == crate::solana_tx::WSOL_MINT
+                                || kamino_accounts.reserve_liquidity_mint == arb_config::USDC_MINT
+                                || swap_legs.first().is_some_and(|l| {
+                                    l.input_mint == kamino_accounts.reserve_liquidity_mint
+                                }))
+                        {
+                            kamino_accounts.reserve_liquidity_mint.as_str()
+                        } else {
+                            crate::solana_tx::WSOL_MINT
+                        };
+                        let mut mints: Vec<&str> = vec![initial_borrow_mint];
                         for (i, leg) in swap_legs.iter().enumerate() {
                             let accts = swap_accts.get(i).ok_or_else(|| {
                                 TxCompileError::CompileFailed(format!(
@@ -1439,6 +1450,40 @@ mod tests {
         // CreateIdempotent discrimininator byte.
         assert_eq!(ixs[3].data, vec![1u8]);
         assert_eq!(ixs[4].data, vec![1u8]);
+    }
+
+    #[cfg(feature = "solana")]
+    #[test]
+    fn test_plan_to_instructions_kamino_usdc_borrow_creates_usdc_ata_not_wsol() {
+        use solana_sdk::{pubkey::Pubkey, signer::Signer};
+
+        let payer = j1e_test_kp(62).pubkey();
+        let usdc_kamino = crate::kamino_flash::real::build_usdc_accounts_for_payer(
+            &payer,
+            &arb_config::KaminoConfig::default(),
+        )
+        .expect("usdc kamino accounts");
+        let ixs = real::plan_to_instructions(
+            &p01_plan(),
+            &usdc_kamino,
+            None,
+            &[],
+            &[],
+            "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+            &payer,
+        )
+        .expect("usdc kamino plan must compile");
+        let expected_usdc_ata: Pubkey = crate::account_resolver::real::derive_ata_real(
+            &payer.to_string(),
+            arb_config::USDC_MINT,
+        )
+        .unwrap()
+        .parse()
+        .unwrap();
+        assert_eq!(
+            ixs[3].accounts[1].pubkey, expected_usdc_ata,
+            "USDC Kamino borrow must emit CreateIdempotent for USDC ATA, not hardcoded WSOL ATA"
+        );
     }
 
     #[cfg(feature = "solana")]

@@ -148,8 +148,12 @@ pub struct SolverConfigInt {
     pub max_borrow_wsol_raw: u64,
     /// Maximum flash borrow in `USDC` micro-units (e.g., `50_000_000_000` = 50,000 USDC).
     pub max_borrow_usdc_raw: u64,
-    /// Kamino flash-loan fee in parts per million (`10` = `0.1 bps`).
+    /// Kamino flash-loan fee in parts per million for WSOL (`10` = `0.1 bps`),
+    /// and fallback for USDC when `kamino_fee_usdc_ppm` is `None`.
     pub kamino_fee_ppm: u128,
+    /// Optional per-asset Kamino flash-loan fee override for USDC in parts per million
+    /// (`None` = inherit `kamino_fee_ppm`; synced live from on-chain USDC `Reserve.flash_loan_fee_sf`).
+    pub kamino_fee_usdc_ppm: Option<u128>,
     /// Inter-leg cascade safety in ppm (`0` for atomic single-TX exact-in, or `10..50` if desired).
     pub inter_leg_safety_ppm: u64,
     /// Dynamic upper bound in ppm (pure integer, 0 = disabled) applied per intermediate leg when
@@ -197,12 +201,28 @@ pub struct SolverConfigInt {
     pub min_gross_profit_own_wsol_lamports: u64,
 }
 
+impl SolverConfigInt {
+    /// Effective Kamino flash-loan fee in parts per million for the given borrow asset.
+    #[inline]
+    pub const fn kamino_fee_ppm_for_asset(&self, is_wsol: bool) -> u128 {
+        if is_wsol {
+            self.kamino_fee_ppm
+        } else {
+            match self.kamino_fee_usdc_ppm {
+                Some(v) => v,
+                None => self.kamino_fee_ppm,
+            }
+        }
+    }
+}
+
 impl Default for SolverConfigInt {
     fn default() -> Self {
         Self {
             max_borrow_wsol_raw: 200_000_000_000, // 200 SOL
             max_borrow_usdc_raw: 35_000_000_000,  // 35,000 USDC
             kamino_fee_ppm: KAMINO_DEFAULT_FEE_PPM,
+            kamino_fee_usdc_ppm: None,
             inter_leg_safety_ppm: 0,
             adaptive_inter_leg_safety_max_ppm: 0,
             inter_leg_atomic_guard: 0,
@@ -523,6 +543,11 @@ fn eval_route_chain(
     let Some(kfee) = kamino_fee_ceil_raw(q, cfg.kamino_fee_ppm) else {
         return EvalClass::TooLarge;
     };
+    // Kamino KLend `ReserveFees::calculate_fees` rejects `origination_fee_f >= amount`
+    // (`LendingError::BorrowTooSmall`, e.g. `q == 1` whenever `flash_loan_fee_sf > 0`).
+    if cfg.kamino_fee_ppm > 0 && kfee >= q {
+        return EvalClass::TooSmall;
+    }
     let repay = (q as i128) + (kfee as i128);
     EvalClass::Ok {
         out: amt,
@@ -1183,7 +1208,7 @@ fn optimize_route_exact_int_impl<'a>(
     )
     .filter(|k| opp_meets_min_gross_floor(k, is_wsol, cfg));
 
-    if is_wsol && own_cap > 0 && cfg.kamino_fee_ppm > 0 {
+    if is_wsol && own_cap > 0 {
         // Case B1: optimal Kamino size already fits inside Own-WSOL -> already priced as Own-WSOL.
         if kamino_cand.as_ref().is_some_and(|o| o.use_own_wsol) {
             return kamino_cand;
@@ -1322,17 +1347,28 @@ fn optimize_route_exact_int_inner<'a>(
     if route.legs.len() < 2 || leg_states.len() != route.legs.len() {
         return None;
     }
+    let is_wsol = &route.borrow_mint == wsol_mint;
+    if !is_wsol && !cfg.allow_usdc_borrow {
+        return None;
+    }
+    let route_kamino_fee_ppm = cfg.kamino_fee_ppm_for_asset(is_wsol);
     let router_cfg_override;
-    let cfg = if cfg.pinocchio_router_enabled
+    let needs_router_zero = cfg.pinocchio_router_enabled
         && (cfg.inter_leg_safety_ppm != 0
             || cfg.adaptive_inter_leg_safety_max_ppm != 0
-            || cfg.inter_leg_atomic_guard != 0)
-    {
+            || cfg.inter_leg_atomic_guard != 0);
+    let needs_fee_override = route_kamino_fee_ppm != cfg.kamino_fee_ppm;
+    let cfg = if needs_router_zero || needs_fee_override {
         router_cfg_override = SolverConfigInt {
-            inter_leg_safety_ppm: 0,
-            adaptive_inter_leg_safety_max_ppm: 0,
-            inter_leg_atomic_guard: 0,
-            ..cfg.clone()
+            kamino_fee_ppm: route_kamino_fee_ppm,
+            inter_leg_safety_ppm: if needs_router_zero { 0 } else { cfg.inter_leg_safety_ppm },
+            adaptive_inter_leg_safety_max_ppm: if needs_router_zero {
+                0
+            } else {
+                cfg.adaptive_inter_leg_safety_max_ppm
+            },
+            inter_leg_atomic_guard: if needs_router_zero { 0 } else { cfg.inter_leg_atomic_guard },
+            ..*cfg
         };
         &router_cfg_override
     } else {
@@ -1347,10 +1383,6 @@ fn optimize_route_exact_int_inner<'a>(
         leg_metas.push(meta);
     }
 
-    let is_wsol = &route.borrow_mint == wsol_mint;
-    if !is_wsol && !cfg.allow_usdc_borrow {
-        return None;
-    }
     let q_max = if is_wsol {
         cfg.max_borrow_wsol_raw
     } else {
@@ -2106,12 +2138,18 @@ fn build_opportunity_from_best_q<'a>(
     calibrated_cu_limit: u32,
 ) -> Option<ArbOpportunity> {
     let use_own_wsol = is_wsol && cfg.own_wsol_balance_raw > 0 && best_q <= cfg.own_wsol_balance_raw;
+    let route_kamino_fee_ppm = cfg.kamino_fee_ppm_for_asset(is_wsol);
     let mut eff_cfg = *cfg;
     let kamino_fee_raw = if use_own_wsol {
         eff_cfg.kamino_fee_ppm = 0;
         0
     } else {
-        kamino_fee_ceil_raw(best_q, cfg.kamino_fee_ppm)?
+        eff_cfg.kamino_fee_ppm = route_kamino_fee_ppm;
+        let kfee = kamino_fee_ceil_raw(best_q, route_kamino_fee_ppm)?;
+        if route_kamino_fee_ppm > 0 && kfee >= best_q {
+            return None;
+        }
+        kfee
     };
     let calibrated_cu_limit = if use_own_wsol {
         calibrate_route_cu_limit_for_router_mode(
@@ -2362,5 +2400,363 @@ mod lot_l1_solver_tests {
         if let Some(v) = q_clamp {
             assert!(v > 1000 && v < 1500 && v != 1200);
         }
+    }
+
+    #[test]
+    fn kamino_borrow_too_small_q1_rejected_while_zero_fee_own_wsol_allows_q1() {
+        use arb_quote_exact::cp::V4Pool;
+        use std::sync::Arc;
+
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let p0 = PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+            coin_vault_amount: 1_000_000,
+            pc_vault_amount: 10_000_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            swap_fee_numerator: 0,
+            swap_fee_denominator: 10_000,
+            status: 6,
+            pool_open_time: 0,
+            now: None,
+        })));
+        let p1 = PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+            coin_vault_amount: 10_000_000,
+            pc_vault_amount: 1_000_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            swap_fee_numerator: 0,
+            swap_fee_denominator: 10_000,
+            status: 6,
+            pool_open_time: 0,
+            now: None,
+        })));
+        let route = PrecomputedRoute {
+            borrow_mint: mint_a,
+            legs: smallvec::smallvec![
+                crate::types::PrecomputedLeg {
+                    pool_id: 0,
+                    a_to_b: true,
+                    input_mint: mint_a,
+                    output_mint: mint_b,
+                },
+                crate::types::PrecomputedLeg {
+                    pool_id: 1,
+                    a_to_b: false,
+                    input_mint: mint_b,
+                    output_mint: mint_a,
+                },
+            ],
+            complexity: RouteComplexityClass::TwoHopCpmmOnly,
+        };
+        let cfg_kamino = SolverConfigInt {
+            kamino_fee_ppm: KAMINO_DEFAULT_FEE_PPM,
+            ..SolverConfigInt::default()
+        };
+        // On Kamino KLend (`fee_sf > 0`), borrowing q = 1 always triggers `LendingError::BorrowTooSmall`
+        // because `minimum_fee = 1 >= amount = 1`.
+        assert!(
+            matches!(
+                eval_route_chain(&route, &[&p0, &p1], &cfg_kamino, 1, None),
+                EvalClass::TooSmall
+            ),
+            "q = 1 with non-zero Kamino fee must classify as TooSmall to match KLend BorrowTooSmall"
+        );
+        // With 0 fee (Own-WSOL fast-path), q = 1 is NOT rejected by Kamino fee floor.
+        let cfg_zero = SolverConfigInt {
+            kamino_fee_ppm: 0,
+            ..SolverConfigInt::default()
+        };
+        assert!(matches!(
+            eval_route_chain(&route, &[&p0, &p1], &cfg_zero, 1, None),
+            EvalClass::Ok { .. }
+        ));
+    }
+
+    #[test]
+    fn per_asset_kamino_fee_usdc_ppm_prices_usdc_independently_of_wsol() {
+        use crate::types::{CuratedPoolMeta, ExecutableDex, DEFAULT_CALIBRATED_REBATE_BPS};
+        use arb_quote_exact::cp::V4Pool;
+        use std::sync::Arc;
+
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+        let meme = Pubkey::new_unique();
+        let spl = Pubkey::new_unique();
+        let v4_prog = Pubkey::new_unique();
+
+        let mk_meta = |pool_pk: Pubkey, ta: Pubkey, tb: Pubkey| CuratedPoolMeta {
+            pool_pk,
+            pool_b58: pool_pk.to_string(),
+            dex: ExecutableDex::RaydiumV4,
+            program_id: v4_prog,
+            token_a_mint: ta,
+            token_b_mint: tb,
+            token_a_program: spl,
+            token_b_program: spl,
+            decimals_a: 6,
+            decimals_b: 6,
+            vault_a: Some(Pubkey::new_unique()),
+            vault_b: Some(Pubkey::new_unique()),
+            amm_config: None,
+            prewarmed_arrays: Vec::new(),
+            base_fee_ppm: 2500,
+            empirical_leg_cu_p99: 36_000,
+            mev_score_scaled: 1,
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            100,
+            vec![
+                mk_meta(Pubkey::new_unique(), usdc, meme),
+                mk_meta(Pubkey::new_unique(), usdc, meme),
+            ],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        // ~2.5% composed spread (`1.015^2 * 0.9975^2 ~= 1.025`) on USDC -> MEME -> USDC
+        let p0 = PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+            coin_vault_amount: 100_000_000_000,
+            pc_vault_amount: 101_500_000_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            swap_fee_numerator: 25,
+            swap_fee_denominator: 10_000,
+            status: 6,
+            pool_open_time: 0,
+            now: None,
+        })));
+        let p1 = PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+            coin_vault_amount: 101_500_000_000,
+            pc_vault_amount: 100_000_000_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            swap_fee_numerator: 25,
+            swap_fee_denominator: 10_000,
+            status: 6,
+            pool_open_time: 0,
+            now: None,
+        })));
+        let route = PrecomputedRoute {
+            borrow_mint: usdc,
+            legs: smallvec::smallvec![
+                crate::types::PrecomputedLeg {
+                    pool_id: 0,
+                    a_to_b: true,
+                    input_mint: usdc,
+                    output_mint: meme,
+                },
+                crate::types::PrecomputedLeg {
+                    pool_id: 1,
+                    a_to_b: false,
+                    input_mint: meme,
+                    output_mint: usdc,
+                },
+            ],
+            complexity: RouteComplexityClass::TwoHopCpmmOnly,
+        };
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
+            rev_recv_address: Pubkey::new_unique(),
+            priority_micro_lamports: 0,
+        });
+
+        // Base USDC fee = 10 ppm -> profitable!
+        let cfg_low = SolverConfigInt {
+            kamino_fee_ppm: 10,
+            kamino_fee_usdc_ppm: Some(10),
+            max_borrow_usdc_raw: 10_000_000_000,
+            min_net_profit_usdc_raw: 1_000,
+            ..SolverConfigInt::default()
+        };
+        let opp_low = optimize_route_exact_int(&uni, &route, 100, &wsol, &cfg_low, &policy, |id| {
+            if id == 0 { p0.clone() } else { p1.clone() }
+        })
+        .expect("10 ppm USDC route must be profitable");
+        assert_eq!(
+            opp_low.kamino_fee_raw,
+            kamino_fee_ceil_raw(opp_low.flash_borrow_raw, 10).unwrap()
+        );
+
+        // Governance raises USDC Kamino fee to 50_000 ppm (5%) while WSOL stays 10 ppm ->
+        // USDC route MUST price at 50_000 ppm (returns None on 2% spread) without changing WSOL!
+        let cfg_high_usdc = SolverConfigInt {
+            kamino_fee_ppm: 10,
+            kamino_fee_usdc_ppm: Some(50_000),
+            ..cfg_low
+        };
+        assert_eq!(cfg_high_usdc.kamino_fee_ppm_for_asset(true), 10);
+        assert_eq!(cfg_high_usdc.kamino_fee_ppm_for_asset(false), 50_000);
+        assert!(
+            optimize_route_exact_int(&uni, &route, 100, &wsol, &cfg_high_usdc, &policy, |id| {
+                if id == 0 { p0.clone() } else { p1.clone() }
+            })
+            .is_none(),
+            "50_000 ppm USDC fee must reject a 2% USDC spread even while WSOL fee stays 10 ppm"
+        );
+
+        // Production USDC cap (500_000 USDC) on a deep 2.5% dislocation whose unconstrained
+        // optimum is far above the cap: sizing MUST saturate (never exceed) the cap, book the exact
+        // ceil fee, and enforce the strict zero-loss final-leg floor.
+        let deep = |c: u64, p: u64| {
+            PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+                coin_vault_amount: c,
+                pc_vault_amount: p,
+                need_take_pnl_coin: 0,
+                need_take_pnl_pc: 0,
+                swap_fee_numerator: 25,
+                swap_fee_denominator: 10_000,
+                status: 6,
+                pool_open_time: 0,
+                now: None,
+            })))
+        };
+        let d0 = deep(100_000_000_000_000, 101_500_000_000_000); // 100M / 101.5M
+        let d1 = deep(101_500_000_000_000, 100_000_000_000_000);
+        let cap_usdc: u64 = 500_000_000_000; // 500_000 USDC
+        let cfg_cap = SolverConfigInt {
+            max_borrow_usdc_raw: cap_usdc,
+            ..cfg_low
+        };
+        let opp_cap = optimize_route_exact_int(&uni, &route, 100, &wsol, &cfg_cap, &policy, |id| {
+            if id == 0 { d0.clone() } else { d1.clone() }
+        })
+        .expect("deep USDC dislocation must be profitable at the 500k cap");
+        assert!(opp_cap.flash_borrow_raw <= cap_usdc);
+        assert!(
+            u128::from(opp_cap.flash_borrow_raw) * 100 >= u128::from(cap_usdc) * 99,
+            "q* >> 500k USDC: sizing must saturate the cap (got {})",
+            opp_cap.flash_borrow_raw
+        );
+        assert_eq!(
+            opp_cap.kamino_fee_raw,
+            kamino_fee_ceil_raw(opp_cap.flash_borrow_raw, 10).unwrap()
+        );
+        assert_eq!(opp_cap.legs[0].amount_in_raw, opp_cap.flash_borrow_raw);
+        let last_cap = opp_cap.legs.last().unwrap();
+        assert!(last_cap.min_out_raw > opp_cap.flash_borrow_raw + opp_cap.kamino_fee_raw);
+        assert!(last_cap.min_out_raw <= last_cap.expected_out_raw);
+
+        // Intermediate bump (5_000 ppm = 0.5%): still profitable, must book exact 5_000 ppm fee.
+        let cfg_mid_usdc = SolverConfigInt {
+            kamino_fee_ppm: 10,
+            kamino_fee_usdc_ppm: Some(5_000),
+            ..cfg_low
+        };
+        let opp_mid =
+            optimize_route_exact_int(&uni, &route, 100, &wsol, &cfg_mid_usdc, &policy, |id| {
+                if id == 0 { p0.clone() } else { p1.clone() }
+            })
+            .expect("5_000 ppm USDC route must still be profitable on 2% spread");
+        assert_eq!(
+            opp_mid.kamino_fee_raw,
+            kamino_fee_ceil_raw(opp_mid.flash_borrow_raw, 5_000).unwrap()
+        );
+        assert!(
+            opp_mid.kamino_fee_raw > opp_low.kamino_fee_raw,
+            "higher USDC Kamino fee must increase booked kamino_fee_raw"
+        );
+    }
+
+    #[test]
+    fn zero_fee_kamino_promo_still_evaluates_own_wsol_cu_and_floor_advantage() {
+        use crate::types::{CuratedPoolMeta, ExecutableDex, DEFAULT_CALIBRATED_REBATE_BPS};
+        use arb_quote_exact::cp::V4Pool;
+        use std::sync::Arc;
+
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+        let meme = Pubkey::new_unique();
+        let tok_prog = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let v4_prog = Pubkey::from_str_const(arb_quote_exact::pda::RAYDIUM_V4);
+        let mk_meta = |a: Pubkey, b: Pubkey| CuratedPoolMeta {
+            pool_pk: Pubkey::new_unique(),
+            pool_b58: "p".into(),
+            dex: ExecutableDex::RaydiumV4,
+            program_id: v4_prog,
+            token_a_mint: a,
+            token_b_mint: b,
+            token_a_program: tok_prog,
+            token_b_program: tok_prog,
+            decimals_a: 9,
+            decimals_b: 6,
+            vault_a: None,
+            vault_b: None,
+            amm_config: None,
+            prewarmed_arrays: vec![],
+            base_fee_ppm: 2500,
+            empirical_leg_cu_p99: 40_000,
+            mev_score_scaled: 1,
+        };
+        let uni = PoolUniverse::from_curated_pools(
+            1,
+            100,
+            vec![mk_meta(wsol, meme), mk_meta(wsol, meme)],
+            wsol,
+            usdc,
+            DEFAULT_CALIBRATED_REBATE_BPS,
+        );
+        // Tiny spread whose optimal gross fails the Kamino 250k floor while Own-WSOL passes its 80k floor.
+        let p0 = PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+            coin_vault_amount: 100_000_000_000,
+            pc_vault_amount: 100_800_000_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            swap_fee_numerator: 25,
+            swap_fee_denominator: 10_000,
+            status: 6,
+            pool_open_time: 0,
+            now: None,
+        })));
+        let p1 = PoolStateEnum::Core(Arc::new(ExactPool::RaydiumV4(V4Pool {
+            coin_vault_amount: 100_000_000_000,
+            pc_vault_amount: 100_000_000_000,
+            need_take_pnl_coin: 0,
+            need_take_pnl_pc: 0,
+            swap_fee_numerator: 25,
+            swap_fee_denominator: 10_000,
+            status: 6,
+            pool_open_time: 0,
+            now: None,
+        })));
+        let route = PrecomputedRoute {
+            borrow_mint: wsol,
+            legs: smallvec::smallvec![
+                crate::types::PrecomputedLeg {
+                    pool_id: 0,
+                    a_to_b: true,
+                    input_mint: wsol,
+                    output_mint: meme,
+                },
+                crate::types::PrecomputedLeg {
+                    pool_id: 1,
+                    a_to_b: false,
+                    input_mint: meme,
+                    output_mint: wsol,
+                },
+            ],
+            complexity: RouteComplexityClass::TwoHopCpmmOnly,
+        };
+        let policy = B2bBidPolicy::SelfOriginatingOfa(OfaSubmissionConfig::FullAtomicCapture {
+            rev_recv_address: Pubkey::new_unique(),
+            priority_micro_lamports: 0,
+        });
+        // Kamino 0-fee promo (`kamino_fee_ppm = 0`): Kamino optimal gross (~180k L) fails a
+        // 250k Kamino floor, while Own-WSOL (capped at 45M L) passes its 80k Own-WSOL floor!
+        let cfg = SolverConfigInt {
+            kamino_fee_ppm: 0,
+            max_borrow_wsol_raw: 1_000_000_000,
+            own_wsol_balance_raw: 45_000_000,
+            min_net_profit_wsol_raw: 10_000,
+            min_gross_profit_lamports: 250_000,
+            min_gross_profit_own_wsol_lamports: 80_000,
+            ..SolverConfigInt::default()
+        };
+        let opp = optimize_route_exact_int(&uni, &route, 100, &wsol, &cfg, &policy, |id| {
+            if id == 0 { p0.clone() } else { p1.clone() }
+        })
+        .expect("Own-WSOL fallback must still run when kamino_fee_ppm == 0");
+        assert!(opp.use_own_wsol, "must pick Own-WSOL when Kamino fails floor");
+        assert!(opp.flash_borrow_raw <= cfg.own_wsol_balance_raw);
     }
 }

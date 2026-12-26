@@ -6,8 +6,8 @@ pub mod exact_int_solver;
 pub mod types;
 
 pub use blackbox_v0::{
-    apply_jito_usdc_cost_guard, compute_dual_rail_fee_split, compute_ev_prio_cap,
-    hydrate_pool_state_ro, read_passive_sysvar_clock_ts,
+    apply_jito_usdc_cost_guard, clamp_borrow_cap_to_vault, compute_dual_rail_fee_split,
+    compute_ev_prio_cap, hydrate_pool_state_ro, read_passive_sysvar_clock_ts,
     solve_best_opportunity_int, solve_best_opportunity_int_with_alts,
     compute_predicted_post_swap_vaults, compute_predicted_post_swap_vaults_from_batch,
     verify_onchain_mint_orientation, ShredSolveProfile,
@@ -21,7 +21,7 @@ pub use blackbox_v0::{
 #[cfg(feature = "solana")]
 pub use blackbox_v0::{
     build_synthetic_preblock_victim_v0, build_synthetic_preblock_victim_v0_from_batch,
-    compile_and_sign_v1_tx_from_core_ixs, compile_v0_message_for_opportunity,
+    clamp_solver_config_to_live_kamino_state, compile_and_sign_v1_tx_from_core_ixs, compile_v0_message_for_opportunity,
     compile_v0_message_for_opportunity_with_relay, compile_v0_message_for_opportunity_with_router,
     count_legacy_tokenkeg_cpis, encode_unsigned_sim_v0_base64, recalibrate_and_sign_v0_payload,
     recalibrate_and_sign_v1_payload,

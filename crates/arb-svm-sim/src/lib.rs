@@ -1053,6 +1053,10 @@ impl InRamSvmSimulator {
         let mut seen: FxHashSet<Pubkey> = FxHashSet::default();
         seen.reserve(all_keys.len());
         let mut clock_override: Option<Clock> = None;
+        let mut min_kamino_clock_slot: u64 = 0;
+        let mut min_kamino_clock_ts: i64 = 0;
+        const KAMINO_KLEND_PROGRAM_ID: Pubkey =
+            Pubkey::from_str_const("KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
         if let Some((_owner, _lamports, data)) =
             store.get_account_for_svm(&CLOCK_SYSVAR_ID.to_bytes())
         {
@@ -1118,6 +1122,27 @@ impl InRamSvmSimulator {
                             missing_keys: Vec::new(),
                             sim_us: el_us(),
                         };
+                    }
+                    // Kamino KLend `flash_borrow_reserve_liquidity` calls `refresh_reserve`,
+                    // which executes `clock.slot.checked_sub(reserve.last_update.slot)` and
+                    // fails with `MathOverflow` whenever `Clock` lags behind the Reserve account.
+                    // Verify exact 8-byte Anchor `account:Reserve` discriminator (`sha256("account:Reserve")[0..8]`)
+                    // before reading `last_update.slot` at `[16..24]` and `timestamp` at `[28..32]`.
+                    const KAMINO_RESERVE_DISCRIMINATOR: [u8; 8] =
+                        [0x2b, 0xf2, 0xcc, 0xca, 0x1a, 0xf7, 0x3b, 0x7f];
+                    if owner == KAMINO_KLEND_PROGRAM_ID
+                        && data.len() >= 4912
+                        && data[0..8] == KAMINO_RESERVE_DISCRIMINATOR
+                    {
+                        if let (Ok(s_arr), Ok(ts_arr)) = (
+                            <[u8; 8]>::try_from(&data[16..24]),
+                            <[u8; 4]>::try_from(&data[28..32]),
+                        ) {
+                            min_kamino_clock_slot =
+                                min_kamino_clock_slot.max(u64::from_le_bytes(s_arr));
+                            min_kamino_clock_ts =
+                                min_kamino_clock_ts.max(i64::from(u32::from_le_bytes(ts_arr)));
+                        }
                     }
                     let eff_lamports = if fee_payer_pk == Some(pk) {
                         lamports.max(payer_lamports_hint)
@@ -1213,6 +1238,22 @@ impl InRamSvmSimulator {
                 missing_keys,
                 sim_us: el_us(),
             };
+        }
+
+        if min_kamino_clock_slot > 0 || min_kamino_clock_ts > 0 {
+            match clock_override {
+                Some(ref mut clk) => {
+                    clk.slot = clk.slot.max(min_kamino_clock_slot);
+                    clk.unix_timestamp = clk.unix_timestamp.max(min_kamino_clock_ts);
+                }
+                None => {
+                    clock_override = Some(Clock {
+                        slot: min_kamino_clock_slot.max(1),
+                        unix_timestamp: min_kamino_clock_ts,
+                        ..Clock::default()
+                    });
+                }
+            }
         }
 
         let mut svm = self.svm.lock();
@@ -2435,5 +2476,188 @@ mod tests {
         assert!(matches!(post_rollback, InRamSvmOutcome::RuntimeError { .. }));
         assert!(!sim.synced_alts.lock().contains_key(&SYNTH_INRAM_ALT_PK));
         assert!(!sim.synced_alts.lock().contains_key(&SYNTH_INRAM_VICTIM_ALT_PK));
+    }
+
+    #[test]
+    fn kamino_reserve_ahead_of_clock_advances_litesvm_clock_to_prevent_refresh_reserve_overflow() {
+        use solana_sdk::instruction::AccountMeta;
+
+        let klend_prog =
+            Pubkey::from_str_const("KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
+        let sim = InRamSvmSimulator::new_empty();
+        sim.loaded_programs.write().insert(klend_prog);
+
+        let payer = deterministic_kp(91);
+        let recipient = deterministic_kp(92).pubkey();
+        let kamino_reserve = Pubkey::new_unique();
+        let mut reserve_data = vec![0u8; 8624];
+        reserve_data[0..8].copy_from_slice(&[0x2b, 0xf2, 0xcc, 0xca, 0x1a, 0xf7, 0x3b, 0x7f]); // account:Reserve discriminator
+        reserve_data[8..16].copy_from_slice(&1u64.to_le_bytes()); // version = 1
+        reserve_data[16..24].copy_from_slice(&486_060_775u64.to_le_bytes()); // last_update.slot
+        reserve_data[28..32].copy_from_slice(&1_776_000_020u32.to_le_bytes()); // last_update.timestamp
+
+        // 1. Lagging Clock sysvar (slot 486_060_769 < reserve.last_update.slot 486_060_775)
+        let mut store = AccountStore::new();
+        let sys_owner = system_program::ID.to_bytes();
+        store.upsert_with_full_meta(
+            payer.pubkey().to_bytes(),
+            486_060_769,
+            1,
+            None,
+            sys_owner,
+            1_000_000_000,
+            &[],
+        );
+        store.upsert_with_full_meta(recipient.to_bytes(), 486_060_769, 1, None, sys_owner, 0, &[]);
+        store.upsert_with_full_meta(
+            kamino_reserve.to_bytes(),
+            486_060_775,
+            1,
+            None,
+            klend_prog.to_bytes(),
+            100_000_000,
+            &reserve_data,
+        );
+        let mut clock_bytes = vec![0u8; 40];
+        clock_bytes[0..8].copy_from_slice(&486_060_769u64.to_le_bytes());
+        clock_bytes[32..40].copy_from_slice(&1_776_000_010i64.to_le_bytes());
+        store.upsert_with_full_meta(
+            CLOCK_SYSVAR_ID.to_bytes(),
+            486_060_769,
+            1,
+            None,
+            solana_sdk::sysvar::ID.to_bytes(),
+            1_000_000,
+            &clock_bytes,
+        );
+
+        let mut ix = system_instruction::transfer(&payer.pubkey(), &recipient, 1_000_000);
+        ix.accounts.push(AccountMeta::new_readonly(kamino_reserve, false));
+        let msg = V0Message::try_compile(&payer.pubkey(), &[ix], &[], Hash::new_unique()).unwrap();
+        let tx =
+            VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&payer]).expect("sign");
+
+        let out = sim.simulate_v0_from_store(&tx, &store, &[], 200_000);
+        assert!(matches!(out, InRamSvmOutcome::Ok { .. }), "got {out:?}");
+        let (clk_slot, clk_ts, _) = *sim.last_clock.lock();
+        assert!(
+            clk_slot >= 486_060_775,
+            "LiteSVM Clock slot ({clk_slot}) must be >= Kamino reserve.last_update.slot (486_060_775)"
+        );
+        assert!(
+            clk_ts >= 1_776_000_020,
+            "LiteSVM Clock unix_timestamp ({clk_ts}) must be >= Kamino reserve.last_update.timestamp (1_776_000_020)"
+        );
+
+        // 2. Missing Clock sysvar completely -> must still synthesize Clock >= reserve.last_update
+        let sim2 = InRamSvmSimulator::new_empty();
+        sim2.loaded_programs.write().insert(klend_prog);
+        let mut store_no_clk = AccountStore::new();
+        store_no_clk.upsert_with_full_meta(
+            payer.pubkey().to_bytes(),
+            486_060_775,
+            1,
+            None,
+            sys_owner,
+            1_000_000_000,
+            &[],
+        );
+        store_no_clk.upsert_with_full_meta(
+            recipient.to_bytes(),
+            486_060_775,
+            1,
+            None,
+            sys_owner,
+            0,
+            &[],
+        );
+        store_no_clk.upsert_with_full_meta(
+            kamino_reserve.to_bytes(),
+            486_060_775,
+            1,
+            None,
+            klend_prog.to_bytes(),
+            100_000_000,
+            &reserve_data,
+        );
+        let out2 = sim2.simulate_v0_from_store(&tx, &store_no_clk, &[], 200_000);
+        assert!(matches!(out2, InRamSvmOutcome::Ok { .. }), "got {out2:?}");
+        let (clk_slot2, clk_ts2, _) = *sim2.last_clock.lock();
+        assert!(
+            clk_slot2 >= 486_060_775 && clk_ts2 >= 1_776_000_020,
+            "missing SysvarClock must still synthesize Clock >= Kamino reserve.last_update (got slot={clk_slot2}, ts={clk_ts2})"
+        );
+    }
+
+    #[test]
+    fn non_reserve_klend_account_with_wrong_discriminator_must_not_corrupt_litesvm_clock() {
+        use solana_sdk::instruction::AccountMeta;
+
+        let klend_prog =
+            Pubkey::from_str_const("KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
+        let sim = InRamSvmSimulator::new_empty();
+        sim.loaded_programs.write().insert(klend_prog);
+
+        let payer = deterministic_kp(93);
+        let recipient = deterministic_kp(94).pubkey();
+        let non_reserve = Pubkey::new_unique();
+        // Large KLend-owned account (>= 4912 B) whose 8-byte discriminator is NOT `account:Reserve`,
+        // containing a huge bogus u64 at [16..24] and u32 at [28..32].
+        let mut fake_data = vec![0u8; 8624];
+        fake_data[0..8].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44]);
+        fake_data[16..24].copy_from_slice(&(u64::MAX - 5).to_le_bytes());
+        fake_data[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        let mut store = AccountStore::new();
+        let sys_owner = system_program::ID.to_bytes();
+        store.upsert_with_full_meta(
+            payer.pubkey().to_bytes(),
+            486_060_769,
+            1,
+            None,
+            sys_owner,
+            1_000_000_000,
+            &[],
+        );
+        store.upsert_with_full_meta(recipient.to_bytes(), 486_060_769, 1, None, sys_owner, 0, &[]);
+        store.upsert_with_full_meta(
+            non_reserve.to_bytes(),
+            486_060_769,
+            1,
+            None,
+            klend_prog.to_bytes(),
+            100_000_000,
+            &fake_data,
+        );
+        let mut clock_bytes = vec![0u8; 40];
+        clock_bytes[0..8].copy_from_slice(&486_060_769u64.to_le_bytes());
+        clock_bytes[32..40].copy_from_slice(&1_776_000_010i64.to_le_bytes());
+        store.upsert_with_full_meta(
+            CLOCK_SYSVAR_ID.to_bytes(),
+            486_060_769,
+            1,
+            None,
+            solana_sdk::sysvar::ID.to_bytes(),
+            1_000_000,
+            &clock_bytes,
+        );
+
+        let mut ix = system_instruction::transfer(&payer.pubkey(), &recipient, 1_000_000);
+        ix.accounts.push(AccountMeta::new_readonly(non_reserve, false));
+        let msg = V0Message::try_compile(&payer.pubkey(), &[ix], &[], Hash::new_unique()).unwrap();
+        let tx =
+            VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&payer]).expect("sign");
+
+        let out = sim.simulate_v0_from_store(&tx, &store, &[], 200_000);
+        assert!(matches!(out, InRamSvmOutcome::Ok { .. }), "got {out:?}");
+        let (clk_slot, clk_ts, _) = *sim.last_clock.lock();
+        assert_eq!(
+            clk_slot, 486_060_769,
+            "non-Reserve KLend account must NOT advance LiteSVM Clock.slot to bogus bytes (got {clk_slot})"
+        );
+        assert_eq!(
+            clk_ts, 1_776_000_010,
+            "non-Reserve KLend account must NOT advance LiteSVM Clock.unix_timestamp (got {clk_ts})"
+        );
     }
 }
